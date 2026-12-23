@@ -1,0 +1,21 @@
+title = "Isaac Sim's full warehouse: racks, pallets and ceiling lamps"
+licence = "NVIDIA Isaac Sim assets, for local use: not redistributed"
+source = "https://docs.isaacsim.omniverse.nvidia.com/latest/assets/usd_assets_environments.html"
+data = "hf://buckets/blanchon/mujoco-warp-pbr/assets"
+parts = ["isaac51/Isaac/Environments/Simple_Warehouse/*", "isaac51/Isaac/Props/*"]
+original = "usd"
+ev100 = 9.2
+
+[files]
+usd = "isaac51/Isaac/Environments/Simple_Warehouse/full_warehouse.usd"
+
+[camera]
+eye = [-1.0, -3.0, 2.5]
+target = [-12.0, 15.0, 1.0]
+fovy = 60.0
+
+[motion]  # in the temporal check: a cardboard box
+usd = ["*/SM_CardBoxA_3/*"]
+pivot = [-3.1, 10.7, 0.0]
+turn = 60.0
+move = [-1.5, -2.0, 0.0]

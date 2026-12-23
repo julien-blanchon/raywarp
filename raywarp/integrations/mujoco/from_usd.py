@@ -17,7 +17,7 @@ import os
 import re
 import weakref
 from collections.abc import Mapping, Sequence
-from typing import TYPE_CHECKING, ClassVar, Final, cast, final, override
+from typing import TYPE_CHECKING, ClassVar, Final, final, override
 
 import mujoco
 import mujoco_warp as mjw
@@ -860,10 +860,6 @@ class MjwUsdBinding(Binding[mjw.Data]):
         laxis = g_axis.astype(np.float32)
         shared = min(n_bridge, n_gpu)
         lbody[:shared] = self._light_body_host[:shared]
-        for j in range(shared, n_gpu):
-          inst_id = int(gpu.light_instance[j]) if j < len(gpu.light_instance) else -1
-          if 0 <= inst_id < len(self.bridge.instance_body) and self.bridge.instance_body[inst_id] > 0:
-            lbody[j] = int(self.bridge.instance_body[inst_id])
         for j in range(n_gpu):
           b = int(lbody[j])
           if b > 0:
@@ -942,7 +938,7 @@ class MjwUsdBinding(Binding[mjw.Data]):
   @override
   def slots(self, sim: mjw.Data | None) -> Slots:
     """Slot arrays for `sim`, or declared live `t=0` tables when `sim is None` (no device work)."""
-    out: dict[str, AnyDeviceArray] = {}
+    out: Slots = {}
     if sim is None:
       if (
         self._has_moving_lights
@@ -956,7 +952,7 @@ class MjwUsdBinding(Binding[mjw.Data]):
       if self._cam_t0_pos is not None and self._cam_t0_rot is not None:
         out["camera.pos"] = self._cam_t0_pos
         out["camera.rot"] = self._cam_t0_rot
-      return cast("Slots", out)
+      return out
     self._ensure_tables(sim.nworld)
     if self._light_out is not None and self._light_out[0] == sim.nworld:
       _, lpos, ldir, laxis = self._light_out
@@ -971,7 +967,7 @@ class MjwUsdBinding(Binding[mjw.Data]):
     elif self._ncam_mjm > 0:
       out["camera.pos"] = sim.cam_xpos
       out["camera.rot"] = sim.cam_xmat
-    return cast("Slots", out)
+    return out
 
   @override
   def allocate[NWorld: IntVar, NColumn: IntVar](

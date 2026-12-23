@@ -262,25 +262,21 @@ def test_a_thin_walled_pane_shows_what_is_behind_it_in_a_glass_build(kind: str, 
 
 def test_a_solid_s_exit_face_is_no_layer():
   """A solid's back face adds no light (`layer.absorb_exit`) and is not counted against
-  `transparency.max_layers` (as a closed pane's): with two layers the slab's front face is one and
-  the wall behind it the second, the same image as with four (fast's two layers saw the
-  background behind the floor through solid glass: near-black props). With one layer, the budget
-  ends inside the slab: the ambient light ahead shows through it (here none: no environment, GI
-  or fill), darker than the wall."""
+  `transparency.max_layers`. The surface a ray ends on is always lit: with one layer, two or four,
+  the wall shows through the slab."""
   c = RES // 2
   window = (slice(c - 2, c + 2), slice(c - 2, c + 2))
   two, four = _render(_slab_scene(depth=0.0), layers=2), _render(_slab_scene(depth=0.0), layers=4)
   np.testing.assert_allclose(two[window], four[window], rtol=1e-5, atol=1e-6)
-  one = _render(_slab_scene(depth=0.0), layers=1)[window].mean()
-  assert one < 0.1 * four[window].mean(), (one, four[window].mean())
+  one = _render(_slab_scene(depth=0.0), layers=1)
+  np.testing.assert_allclose(one[window], four[window], rtol=0.02)
 
 
-def test_past_the_layer_budget_solid_glass_shows_the_ambient_light_ahead():
+def test_past_the_layer_budget_solid_glass_still_shows_what_lies_behind():
   """Two solid glass balls one behind the other in front of a white wall, lit by a uniform
-  environment that rays leaving the scene do not show (`environment.background` off: black). With
-  fast's two layers the second ball's entry face is the last counted surface: behind it the ray
-  sees the ambient light ahead (the environment's SH9 irradiance over pi), a bright ball as the
-  four-layer trace's (the wall through both), not the black background (black glass)."""
+  environment that rays leaving the scene do not show (`environment.background` off: black). The
+  budget only leaves out the light of the surfaces in between, so with fast's two layers the wall
+  shows through both balls as with four."""
   c = RES // 2
   b = rw.SceneBuilder()
   wall = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_weight=0.0))
@@ -310,7 +306,7 @@ def test_past_the_layer_budget_solid_glass_shows_the_ambient_light_ahead():
       return float(hdr[c - 1 : c + 1, c - 1 : c + 1].mean())
 
   budget, traced = seen(2), seen(4)
-  assert 0.5 * traced < budget < 2.0 * traced, (budget, traced)
+  assert 0.8 * traced < budget < 1.05 * traced, (budget, traced)
 
 
 def _textured_slab(*, texture: bool, flags: int = 0) -> rw.Scene:
@@ -367,7 +363,7 @@ def test_base_shares_fold_the_texture_to_the_opaque_share():
     )
   scene = b.build()
   surface = np.zeros(len(scene.materials), bool)
-  opaque, transmitted = base_shares(scene.materials, scene.material_extras, surface)
+  opaque, transmitted = base_shares(scene.materials, surface)
   base = derive(scene.materials, scene.material_extras, LoadReport(), volume=surface).base[:, :3]
   np.testing.assert_allclose(opaque + transmitted, base, rtol=1e-6)
   affine = np.tile(TEX_IDENTITY, (4, NTEXROLE, 1, 1))

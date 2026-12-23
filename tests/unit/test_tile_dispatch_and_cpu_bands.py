@@ -45,12 +45,10 @@ def test_fast_div_params_exact_across_divisors() -> None:
 
 @pytest.mark.parametrize("order", ["tiled", "mixed", "world"])
 @pytest.mark.parametrize("spp", [1, 2])
-def test_tile_dispatch_8x4_matches_linear_on_odd_resolution(
-  monkeypatch: pytest.MonkeyPatch, order: str, spp: int
-) -> None:
+def test_tile_dispatch_8x4_matches_linear_on_odd_resolution(monkeypatch: pytest.MonkeyPatch, order: str, spp: int) -> None:
   """8x4 warp-coherent tile dispatch matches linear fallback bit-for-bit on non-tile-multiple
   resolutions `(27, 19)` across `RenderOrder` and `aa.spp`."""
-  monkeypatch.setattr(wavefront, "can_use_sw_inline_fast", lambda *_a, **_k: False)
+  monkeypatch.setattr(wavefront, "inline_fast_tier", lambda *_a, **_kw: "none")
   gpu = rw.upload(_opaque_flat_scene(), device="cpu")
   settings = rw.RenderSettings(
     performance=rw.settings.Performance(traversal="software", render_order=order),  # type: ignore[arg-type]
@@ -79,7 +77,7 @@ def test_tile_dispatch_8x4_matches_linear_on_odd_resolution(
 def test_cpu_banded_wavefront_shading_and_post_parity(monkeypatch: pytest.MonkeyPatch) -> None:
   """Multi-core CPU banded Wavefront shading, bloom, and sensor effects match single-band
   execution."""
-  monkeypatch.setattr(wavefront, "can_use_sw_inline_fast", lambda *_a, **_k: False)
+  monkeypatch.setattr(wavefront, "inline_fast_tier", lambda *_a, **_kw: "none")
   gpu = rw.upload(_rich_scene(), device="cpu")
   settings = rw.RenderSettings(
     performance=rw.settings.Performance(traversal="software"),

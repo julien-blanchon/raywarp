@@ -1,0 +1,21 @@
+title = "An apartment furnished with Poly Haven models"
+licence = "CC0-1.0"
+source = "https://polyhaven.com"
+data = "hf://buckets/blanchon/raywarp-build-cache/scenes/polyhaven_apartment"
+original = "usd"
+ev100 = 10.2
+
+[files]
+usd = "polyhaven/apartment/apartment.usda"
+mjcf = "export/scene.xml"
+
+[camera]
+eye = [5.9, 0.3, 1.7]
+target = [3.31, 3.27, 1.016]
+fovy = 72.0
+
+[motion]  # in the temporal check: a dining chair
+usd = ["*/dining_chair_02_3/*"]
+pivot = [4.65, 2.2, 0.0]
+turn = 40.0
+move = [-0.2, 0.2, 0.0]

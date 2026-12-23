@@ -400,7 +400,7 @@ def test_hit_outputs_agree_across_render_modes(scene, case):
       if kind in ("seg", "material"):
         np.testing.assert_array_equal(img[kind], value, err_msg=kind)
       else:
-        # `sw_fast_spp_resolve` vs wavefront `make_shade_center_obs` may differ by 1-2 float32 ULPs
+        # The sample average vs wavefront `make_shade_center_obs` may differ by 1-2 float32 ULPs
         # (~3e-7 on normalized world normals) from FMA / expression contraction.
         np.testing.assert_allclose(img[kind], value, rtol=1e-5, atol=1e-6, err_msg=kind)
   elif case == "two_sizes":

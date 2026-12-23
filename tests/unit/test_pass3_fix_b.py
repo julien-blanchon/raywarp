@@ -2,7 +2,7 @@
 - Renderer live `grading.*` scalar updates (manual+HDR & locked auto-exposure) and `rgb.alpha`
   `skip_display`
 - Wavefront & dispatch routing/cache/queue fixes (`light.cast_shadow`, `light_cap`, 1-spp
-  `sun_disc`, `sss_mask` reuse & weight tracking, `refl_mult` sizing, `shadows.enabled=False`
+  `sun_disc`, `refl_mult` sizing, `shadows.enabled=False`
   reflection sun visibility)
 - Nested-dielectric `exit_solid_coverage` internal Fresnel against `n_out`
 - `pick_pixel` pinhole accuracy under ray DoF
@@ -27,10 +27,10 @@ from raywarp.core.kernels import layer
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.structs import WANT_RGB, Lens
 from raywarp.core.kernels.wf_common import WavefrontGeo
+from raywarp.core.pipeline.gpu_scene.binding import Slots
 from raywarp.core.post.exposure import auto as exposure_lib
 from raywarp.core.post.exposure import source as exposure_source
 from raywarp.core.trace.optix import dispatch as optix_dispatch
-from raywarp.core.trace.optix.thin_fast_software import sw_fast_mode
 from raywarp.scene.model.types import AlphaMode, Slot, TextureRef
 
 
@@ -43,9 +43,7 @@ def _colored_card_scene(*, color: tuple[float, float, float] = (0.9, 0.2, 0.1)) 
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=color, specular_roughness=0.8))
   b.add_instance("box", material=mat, size=(5.0, 5.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
-  b.add_light(
-    rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=20.0, xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]])
-  )
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=20.0, xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]]))
   return b.build()
 
 
@@ -57,7 +55,7 @@ def _colored_card_scene(*, color: tuple[float, float, float] = (0.9, 0.2, 0.1)) 
 def test_live_grading_update_with_manual_hdr_and_locked_auto_exposure() -> None:
   """Live `update_settings` enabling/changing `grading.*` must affect rendered pixels under both
   `Outputs.of('rgb', 'hdr')` manual exposure (where 'hdr' is already written) and locked
-  auto-exposure (where `_exposure_locked` previously short-circuited `_run_imaging`)."""
+  auto-exposure (the deferred display used to be left out)."""
   gpu = rw.upload(_colored_card_scene(color=(0.95, 0.15, 0.10)), device="cpu")
 
   # Case A: Manual exposure + explicit ("rgb", "hdr"), grading initially off.
@@ -74,7 +72,7 @@ def test_live_grading_update_with_manual_hdr_and_locked_auto_exposure() -> None:
     assert int(rgb0[0]) - int(rgb0[2]) > 40, f"expected red card, got {rgb0}"
 
     # Turn grading on & desaturate; must build `_imaging` and apply grading!
-    r.update_settings(**{"grading.enabled": True, "grading.saturation": 0.0})
+    r.update_settings(**{"grading.saturation": 0.0})
     rgb1 = required(r.render().rgb).numpy()[0, 0, 8, 8, :3].astype(np.int32)
     assert abs(int(rgb1[0]) - int(rgb1[2])) <= 2, f"expected grayscale after saturation=0, got {rgb1}"
 
@@ -94,12 +92,12 @@ def test_live_grading_update_with_manual_hdr_and_locked_auto_exposure() -> None:
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg_auto) as r:
     r.camera_pose.assign(_cam_pose())
     rgb0 = required(r.render().rgb).numpy()[0, 0, 8, 8, :3].astype(np.int32)
-    assert r._exposure_locked is True  # noqa: SLF001
+    assert r._hold.left_out == "display"  # noqa: SLF001
     assert r._params.skip_display == 2  # noqa: SLF001
     assert int(rgb0[0]) - int(rgb0[2]) > 40
 
-    r.update_settings(**{"grading.enabled": True, "grading.saturation": 0.0})
-    assert not r._exposure_locked  # noqa: SLF001
+    r.update_settings(**{"grading.saturation": 0.0})
+    assert r._hold.left_out != "display"  # noqa: SLF001
     assert r._params.skip_display == 1  # noqa: SLF001
     rgb1 = required(r.render().rgb).numpy()[0, 0, 8, 8, :3].astype(np.int32)
     assert abs(int(rgb1[0]) - int(rgb1[2])) <= 2, f"locked auto-exposure dropped grading edit: {rgb1}"
@@ -123,7 +121,6 @@ def test_rgb_alpha_deferred_uses_skip_display_1_and_preserves_coverage() -> None
   )
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg) as r:
     r.camera_pose.assign(_cam_pose())
-    assert r._unlocked_skip_display() == 1  # noqa: SLF001
     assert r._params.skip_display == 1  # noqa: SLF001
     rgba = required(r.render().rgb).numpy()[0, 0]
     assert int(rgba[8, 8, 3]) == 255
@@ -156,8 +153,8 @@ def test_bound_light_cast_shadow_is_conservative_and_cached(monkeypatch: pytest.
   cast_arr = wp.array([[False]], dtype=bool, device="cpu")
   orig_slots = gpu.binding.slots
 
-  def _bound_slots(sim: None) -> dict[str, object]:
-    d = dict(orig_slots(sim))
+  def _bound_slots(sim: None) -> Slots:
+    d: Slots = dict(orig_slots(sim))
     d["light.cast_shadow"] = cast_arr
     return d
 
@@ -240,59 +237,18 @@ def test_dispatch_routing_light_cap_and_1spp_sun_disc() -> None:
       tinted_shadows=False,
     )
     ctx_sun1 = dataclasses.replace(ctx, effective=eff_sun1)
-    assert optix_dispatch.inline_fast_tier(ctx_sun1, out_bits=out_bits, has_optix_tracer=True) == "fast"
-    mode, _, _ = sw_fast_mode(ctx_sun1, has_reflective=False, out_bits=out_bits)
-    assert mode == "core"
+    assert optix_dispatch.inline_fast_tier(ctx_sun1, out_bits=out_bits) == "fast"
 
     # Active light_cap < nlight (2 < 4) must route OptiX inline tier to "rich"!
     ctx_cap = dataclasses.replace(ctx, effective=dataclasses.replace(eff_sun1, light_cap=2))
-    assert optix_dispatch.inline_fast_tier(ctx_cap, out_bits=out_bits, has_optix_tracer=True) == "rich"
+    assert optix_dispatch.inline_fast_tier(ctx_cap, out_bits=out_bits) == "rich"
 
 
-def test_wavefront_sss_mask_reuse_weight_tracking_and_refl_mult() -> None:
-  """`WavefrontRenderer` keeps `_sss_mask_buf` persistently allocated across SSS toggles, updates
-  cached `subsurface_weight` on in-place changes, and sizes `refl_mult` safely for multi-layer
-  glass."""
-  b = rw.SceneBuilder()
-  mat = b.add_material(rw.Material(base_color=(0.8, 0.5, 0.4), specular_roughness=0.5))
-  b.add_instance("box", material=mat, size=(2.0, 2.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
-  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=20.0, xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]]))
-  gpu = rw.upload(b.build(), device="cpu")
-  gpu.derive_inputs.subsurface_weight[0] = 0.5
-  cfg = rw.RenderSettings(
-    exposure=rw.settings.Exposure(mode="manual", ev100=2.0),
-    post=rw.settings.Post(sss_strength=0.5),
-    gi=NO_GI,
-    environment=rw.settings.Environment(enabled=False),
-    performance=rw.settings.Performance(traversal="software"),
-  )
+def test_refl_mult_holds_multi_layer_clearcoated_glass(monkeypatch: pytest.MonkeyPatch) -> None:
+  """The reflect queue holds two entries (base and coat) per layer of clearcoated glass."""
   from raywarp.core.trace.software_backend import SoftwareBackend
 
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg) as r:
-    r.camera_pose.assign(_cam_pose())
-    r.render()
-    assert isinstance(r._backend, SoftwareBackend)
-    wf = r._backend._wavefront  # noqa: SLF001
-    assert wf is not None and wf.sss_mask is not None
-    ptr0 = wf.sss_mask.ptr
-    assert int(wf.sss_mask.numpy()[0].max()) > 0
-
-    # Mutate subsurface_weight to 0 in place: mask must reflect 0 on next render!
-    gpu.derive_inputs.subsurface_weight[0] = 0.0
-    r.render()
-    assert int(wf.sss_mask.numpy()[0].max()) == 0
-
-    # Toggle SSS off then back on: persistent buffer pointer is reused cleanly.
-    r.update_settings(**{"post.sss_strength": 0.0})
-    r.render()
-    assert wf.sss_mask is None
-    assert wf._sss_mask_buf is not None  # noqa: SLF001
-    gpu.derive_inputs.subsurface_weight[0] = 0.8
-    r.update_settings(**{"post.sss_strength": 0.5})
-    r.render()
-    assert wf.sss_mask is not None and wf.sss_mask.ptr == ptr0
-    assert int(wf.sss_mask.numpy()[0].max()) > 0
-
+  monkeypatch.setattr("raywarp.core.trace.optix.wavefront.inline_fast_tier", lambda *_a, **_kw: "none")
   # Multi-layer clearcoated glass: ReflectQueue must hold >= 2 * max_layers per sample.
   b2 = rw.SceneBuilder()
   gmat = b2.add_material(
@@ -309,7 +265,7 @@ def test_wavefront_sss_mask_reuse_weight_tracking_and_refl_mult() -> None:
   b2.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=20.0, xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]]))
   gpu2 = rw.upload(b2.build(), device="cpu")
   cfg2 = rw.RenderSettings(
-    outputs=rw.Outputs.of("rgb", "hdr", "direct"),  # forces Wavefront path
+    outputs=rw.Outputs.of("rgb", "hdr", "direct"),
     exposure=rw.settings.Exposure(mode="manual", ev100=2.0),
     transparency=rw.settings.Transparency(enabled=True, max_layers=4),
     reflections=rw.settings.Reflections(enabled=True),
@@ -447,7 +403,7 @@ def test_pick_pixel_ignores_ray_dof_aperture() -> None:
   }
   cfg_pinhole = rw.RenderSettings(**base)
   cfg_dof = rw.RenderSettings(
-    post=rw.settings.Post(dof_mode="ray", dof_aperture=0.5, dof_focus_distance=5.0),
+    post=rw.settings.Post(dof_aperture=0.5, dof_focus_distance=5.0),
     **base,
   )
   with (
@@ -513,7 +469,7 @@ def test_auto_exposure_dark_velvet_night_and_snow_stability() -> None:
   ev_velvet = _meter_synthetic(velvet)
   # Old unclamped meter boosted +2.5..3 EV (ev <= -2.5), blowing bezel to > 3.0.
   assert ev_velvet > -1.0, f"dark velvet over-boosted watch: ev={ev_velvet:.3f}"
-  assert 0.50 * (2.0 ** -ev_velvet) < 1.2
+  assert 0.50 * (2.0**-ev_velvet) < 1.2
 
   # Scale-invariant high-EV dark background + bright subject (physical SI units: 10 vs 300 nits).
   phys_velvet = np.full((64, 64, 3), 10.0, dtype=np.float32)
@@ -523,7 +479,7 @@ def test_auto_exposure_dark_velvet_night_and_snow_stability() -> None:
   # Skew + highlight protection raises EV to ~7.19 so the 300-nit subject lands near _WHITE (2.0).
   raw_phys_ev = (0.890625 * math.log2(10.0 * 8.0) + 0.109375 * math.log2(300.0 * 8.0)) - math.log2(0.18 / 0.125)
   assert ev_phys > raw_phys_ev + 0.7, f"expected skew+highlight protection: {ev_phys:.3f} vs {raw_phys_ev:.3f}"
-  assert 300.0 * (2.0 ** -ev_phys) < 2.2
+  assert 300.0 * (2.0**-ev_phys) < 2.2
 
   # 2. Night scenes: smooth low-light compression keeps dark night dark and strictly monotone.
   night_dim = np.full((32, 32, 3), 0.005, dtype=np.float32)

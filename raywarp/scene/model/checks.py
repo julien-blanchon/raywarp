@@ -208,23 +208,21 @@ POSITIVE: Final = frozenset({"specular_ior", "coat_ior", "thin_film_ior", "trans
 FLOAT_RANGES: Final = {
   **dict.fromkeys(
     ("base_weight", "base_metalness", "specular_roughness", "transmission_weight", "coat_weight", "coat_roughness",
-     "geometry_opacity", "base_diffuse_roughness", "specular_roughness_anisotropy", "subsurface_weight", "fuzz_weight",
+     "geometry_opacity", "base_diffuse_roughness", "specular_roughness_anisotropy", "fuzz_weight",
      "fuzz_roughness", "coat_darkening", "coat_roughness_anisotropy", "thin_film_weight"),
     _UNIT,
   ),
-  **dict.fromkeys(("transmission_scatter_anisotropy", "subsurface_scatter_anisotropy"), _SIGNED_UNIT),
+  **dict.fromkeys(("transmission_scatter_anisotropy",), _SIGNED_UNIT),
   **dict.fromkeys(
-    ("specular_weight", "emission_luminance", "transmission_depth", "subsurface_radius", "thin_film_thickness",
+    ("specular_weight", "emission_luminance", "transmission_depth", "thin_film_thickness",
      "transmission_dispersion_scale", *POSITIVE),
     _NON_NEGATIVE,
   ),
 }  # fmt: skip
 # The range of every color input: reflectance-like colors in [0, 1], the others >= 0.
 COLOR_RANGES: Final = {
-  **dict.fromkeys(
-    ("base_color", "specular_color", "transmission_color", "coat_color", "subsurface_color", "fuzz_color"), _UNIT
-  ),
-  **dict.fromkeys(("emission_color", "transmission_scatter", "subsurface_radius_scale"), _NON_NEGATIVE),
+  **dict.fromkeys(("base_color", "specular_color", "transmission_color", "coat_color", "fuzz_color"), _UNIT),
+  **dict.fromkeys(("emission_color", "transmission_scatter"), _NON_NEGATIVE),
 }
 # The index of refraction a COAT_GLTF coat assumes.
 FIXED_IOR: Final = 1.5
@@ -341,6 +339,8 @@ def material(mat: Material, ntexture: int) -> None:
   opacity_map = mat.texture(Slot.GEOMETRY_OPACITY) is not None
   if (mat.geometry_opacity < 1.0 or opacity_map) and mat.ext.alpha_mode == AlphaMode.OPAQUE:
     raise ValueError(f"{where}: geometry_opacity < 1 or an opacity texture needs ext.alpha_mode BLEND or MASK")
+  if mat.ext.alpha_mode == AlphaMode.AUTO and not opacity_map:
+    raise ValueError(f"{where}: ext.alpha_mode AUTO needs an opacity texture")
   if mat.ext.flags & MaterialFlags.COAT_GLTF and mat.coat_ior != FIXED_IOR:
     raise ValueError(f"{where}: COAT_GLTF needs coat_ior {FIXED_IOR}, got {mat.coat_ior}")
   slots = [s for s, _ in mat.textures]

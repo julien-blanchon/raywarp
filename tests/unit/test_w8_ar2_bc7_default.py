@@ -19,7 +19,6 @@ from raywarp.core.pipeline.textures import cache as tex_cache
 from raywarp.core.pipeline.textures import compressed as bc
 from raywarp.core.pipeline.textures import uploader as tex_uploader
 from raywarp.core.pipeline.textures.formats import DEFAULT_STORAGE, EXACT_STORAGE, TextureStorage
-from raywarp.integrations.mujoco import textures as mj_textures
 
 CPU = wp.get_device("cpu")
 
@@ -71,43 +70,40 @@ def test_storage_defaults_and_exact_storage_contract(monkeypatch: pytest.MonkeyP
 
 
 def test_auto_select_bc_format_quality_first_matrix() -> None:
-  """`select_bc_format("auto")` selects BC7 for opaque multi-ch sRGB, BC5 for normals and 2-ch
-  linear, BC4 for 1-ch linear/opacity, and keeps 1-ch sRGB, 3+/4-ch linear ORM, and packed RGBA
+  """`select_bc_format("auto")` selects BC7 for opaque multi-ch sRGB, BC5 for 2-ch linear,
+  BC4 for 1-ch linear/opacity, and keeps 1-ch sRGB, 3+/4-ch linear ORM, and packed RGBA
   cutouts uncompressed."""
-  # Opaque multi-channel sRGB -> BC7 (upgraded from BC1).
-  assert bc.select_bc_format("auto", srgb=True, normal=False, nchannels=4, opaque_alpha=True) == "bc7"
-  assert bc.select_bc_format("auto", srgb=True, normal=False, nchannels=3, opaque_alpha=True) == "bc7"
-  assert bc.select_bc_format("auto", srgb=True, normal=False, nchannels=2, opaque_alpha=True) == "bc7"
+  # Opaque multi-channel sRGB -> BC7.
+  assert bc.select_bc_format("auto", srgb=True, nchannels=4, opaque_alpha=True) == "bc7"
+  assert bc.select_bc_format("auto", srgb=True, nchannels=3, opaque_alpha=True) == "bc7"
+  assert bc.select_bc_format("auto", srgb=True, nchannels=2, opaque_alpha=True) == "bc7"
 
-  # Normals -> BC5; 1-ch linear/opacity -> BC4; 2-ch linear (RM) -> BC5.
-  assert bc.select_bc_format("auto", srgb=False, normal=True, nchannels=4, opaque_alpha=True) == "bc5"
-  assert bc.select_bc_format("auto", srgb=False, normal=True, nchannels=2, opaque_alpha=True) == "bc5"
-  assert bc.select_bc_format("auto", srgb=False, normal=False, nchannels=1, opaque_alpha=True) == "bc4"
-  assert bc.select_bc_format("auto", srgb=False, normal=False, nchannels=1, opaque_alpha=False) == "bc4"
-  assert bc.select_bc_format("auto", srgb=False, normal=False, nchannels=2, opaque_alpha=True) == "bc5"
+  # 1-ch linear/opacity -> BC4; 2-ch linear (RM) -> BC5.
+  assert bc.select_bc_format("auto", srgb=False, nchannels=1, opaque_alpha=True) == "bc4"
+  assert bc.select_bc_format("auto", srgb=False, nchannels=1, opaque_alpha=False) == "bc4"
+  assert bc.select_bc_format("auto", srgb=False, nchannels=2, opaque_alpha=True) == "bc5"
 
   # Quality guards in `"auto"`:
   # 1-ch greyscale sRGB (R8_SRGB is already 1 B/tx lossless -> 0% savings as BC7).
-  assert bc.select_bc_format("auto", srgb=True, normal=False, nchannels=1, opaque_alpha=True) == "none"
+  assert bc.select_bc_format("auto", srgb=True, nchannels=1, opaque_alpha=True) == "none"
   # 3-ch / 4-ch linear ORM (uncorrelated channels bleed in BC7 Mode 6).
-  assert bc.select_bc_format("auto", srgb=False, normal=False, nchannels=3, opaque_alpha=True) == "none"
-  assert bc.select_bc_format("auto", srgb=False, normal=False, nchannels=4, opaque_alpha=True) == "none"
+  assert bc.select_bc_format("auto", srgb=False, nchannels=3, opaque_alpha=True) == "none"
+  assert bc.select_bc_format("auto", srgb=False, nchannels=4, opaque_alpha=True) == "none"
   # Packed RGBA with varying alpha (sharp cutout RGB bleeds in BC7 Mode 6).
-  assert bc.select_bc_format("auto", srgb=True, normal=False, nchannels=4, opaque_alpha=False) == "none"
-  assert bc.select_bc_format("auto", srgb=True, normal=False, nchannels=2, opaque_alpha=False) == "none"
+  assert bc.select_bc_format("auto", srgb=True, nchannels=4, opaque_alpha=False) == "none"
+  assert bc.select_bc_format("auto", srgb=True, nchannels=2, opaque_alpha=False) == "none"
 
   # Explicit modes still honor caller intent.
-  assert bc.select_bc_format("bc1", srgb=True, normal=False, nchannels=4, opaque_alpha=True) == "bc1"
-  assert bc.select_bc_format("bc7", srgb=False, normal=False, nchannels=4, opaque_alpha=True) == "bc7"
-  assert bc.select_bc_format("bc7", srgb=True, normal=False, nchannels=4, opaque_alpha=False) == "bc7"
-  assert bc.select_bc_format("none", srgb=True, normal=False, nchannels=4, opaque_alpha=True) == "none"
+  assert bc.select_bc_format("bc7", srgb=False, nchannels=4, opaque_alpha=True) == "bc7"
+  assert bc.select_bc_format("bc7", srgb=True, nchannels=4, opaque_alpha=False) == "bc7"
+  assert bc.select_bc_format("none", srgb=True, nchannels=4, opaque_alpha=True) == "none"
 
 
 def test_auto_host_texture_selection_and_size_threshold(monkeypatch: pytest.MonkeyPatch) -> None:
   """End-to-end `uploader.host_texture` under `"auto"` compresses `>= 128x128` PoT opaque sRGB
-  (BC7), normals (BC5), 2-ch RM (BC5), and 1-ch opacity/roughness (BC4), while leaving `< 128x128`,
-  non-PoT, 1-ch greyscale sRGB, 3-ch uncorrelated ORM, packed RGBA cutouts, HDR float16, and
-  `BORDER` textures uncompressed."""
+  (BC7), unit normals (BC5), 2-ch RM (BC5), and 1-ch opacity/roughness (BC4), while leaving
+  `< 128x128`, non-PoT, 1-ch greyscale sRGB, 3-ch uncorrelated ORM, packed RGBA cutouts, HDR
+  float16, and `BORDER` textures uncompressed."""
   _mock_cuda_uploader(monkeypatch)
   rng = np.random.default_rng(42)
   auto = TextureStorage(compression="auto")
@@ -119,10 +115,14 @@ def test_auto_host_texture_selection_and_size_threshold(monkeypatch: pytest.Monk
   assert ht_albedo.texels.compression == "bc7"
   assert ht_albedo.texels.srgb8 is True
 
-  # 2. >= 128x128 PoT tangent-space normal map -> BC5 + TEX_LAYOUT_BC5_NORMAL.
+  # 2. >= 128x128 PoT normal map: unit normals -> BC5 + TEX_LAYOUT_BC5_NORMAL; with its length
+  # (`test_normal_spread.py`: which is stored when) -> uncompressed.
   normal_img = rng.integers(0, 256, size=(128, 128, 4), dtype=np.uint8)
   normal_img[..., 3] = 255
-  ht_norm = tex_uploader.host_texture(normal_img, srgb=False, normal=True, storage=auto, device=CPU)
+  ht_length = tex_uploader.host_texture(normal_img, srgb=False, normal=True, storage=auto, device=CPU)
+  assert ht_length.texels.compression == "none"
+  wrap = (wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP)
+  ht_norm = tex_uploader.unit_normal_texture(tex_uploader.normal_map(normal_img, auto), address=wrap, device=CPU)
   assert ht_norm.texels.compression == "bc5"
   assert (ht_norm.layout & TEX_LAYOUT_BC5_NORMAL) != 0
 
@@ -181,13 +181,11 @@ def test_auto_host_texture_selection_and_size_threshold(monkeypatch: pytest.Monk
 
   # 11. BORDER address mode -> uncompressed.
   border = (wp.TextureAddressMode.BORDER, wp.TextureAddressMode.BORDER)
-  assert (
-    tex_uploader.host_texture(albedo, srgb=True, address=border, storage=auto, device=CPU).texels.compression == "none"
-  )
+  assert tex_uploader.host_texture(albedo, srgb=True, address=border, storage=auto, device=CPU).texels.compression == "none"
 
 
 def test_zero_silent_bypass_explicit_bc_fails_loudly_on_cpu() -> None:
-  """`"auto"` cleanly adapts to uncompressed on CPU, while explicit `"bc7"`/`"bc1"` raises
+  """`"auto"` cleanly adapts to uncompressed on CPU, while explicit `"bc7"` raises
   `ValueError` across `TextureStorage.on`, `host_texture`, and `rw.upload`."""
   # `"auto"` and `"none"` succeed cleanly on CPU.
   assert TextureStorage(compression="auto").on(srgb8=False).compression == "none"
@@ -199,13 +197,12 @@ def test_zero_silent_bypass_explicit_bc_fails_loudly_on_cpu() -> None:
   ht_auto = tex_uploader.host_texture(img, srgb=True, storage=TextureStorage(compression="auto"), device=CPU)
   assert ht_auto.texels.compression == "none"
 
-  # Explicit GPU compression modes MUST fail loudly on CPU.
-  for mode in ("bc7", "bc1"):
-    ts = TextureStorage(compression=mode)
-    with pytest.raises(ValueError, match="requires a CUDA device"):
-      ts.on(srgb8=False)
-    with pytest.raises(ValueError, match="requires a CUDA device"):
-      tex_uploader.host_texture(img, srgb=True, storage=ts, device=CPU)
+  # Explicit GPU compression MUST fail loudly on CPU.
+  ts = TextureStorage(compression="bc7")
+  with pytest.raises(ValueError, match="requires a CUDA device"):
+    ts.on(srgb8=False)
+  with pytest.raises(ValueError, match="requires a CUDA device"):
+    tex_uploader.host_texture(img, srgb=True, storage=ts, device=CPU)
 
   # `rw.upload` on CPU fails loudly even on a 0-texture scene when explicit BC is requested.
   b = rw.SceneBuilder()
@@ -307,7 +304,7 @@ def test_texture_uploader_bounds_pending_device_blocks(monkeypatch: pytest.Monke
   monkeypatch.setattr(wp, "get_stream", lambda _d: fake_stream)
   monkeypatch.setattr(wp, "synchronize_event", _spy_sync_event)
   monkeypatch.setattr(wp, "synchronize_stream", lambda _s: None)
-  monkeypatch.setattr(tex_uploader, "_texture", lambda levels, texels, dev: SimpleNamespace(levels=levels, texels=texels))
+  monkeypatch.setattr(tex_uploader, "_texture", lambda host, dev: SimpleNamespace(host=host))
   monkeypatch.setattr(tex_uploader.bake_cache, "register_texture", lambda tex, _digest: tex)
   # Set a tight budget so 2 textures stay in-flight and the 3rd drains the 1st.
   per_tex_bytes = tex_cache.compressed_chain_bytes("bc7", 16, 16)  # 336 B
@@ -345,31 +342,3 @@ def test_texture_uploader_bounds_pending_device_blocks(monkeypatch: pytest.Monke
   uploader.finish()
   assert len(uploader._pending_device) == 0  # noqa: SLF001
   assert uploader._pending_device_bytes == 0  # noqa: SLF001
-
-
-def test_mujoco_entry_code_includes_compressed_py(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`mujoco.textures._entry_code()` hashes `compressed.py` so codec changes invalidate stale
-  MuJoCo disk cache entries."""
-  mj_textures._entry_code.cache_clear()  # noqa: SLF001
-  baseline = mj_textures._entry_code()  # noqa: SLF001
-
-  orig_read_bytes = Path.read_bytes
-  seen_compressed = False
-
-  def _perturbed_read_bytes(self: Path) -> bytes:
-    nonlocal seen_compressed
-    data = orig_read_bytes(self)
-    if self.name == "compressed.py":
-      seen_compressed = True
-      return data + b"\n_CODEC_BUMP = 1\n"
-    return data
-
-  monkeypatch.setattr(Path, "read_bytes", _perturbed_read_bytes)
-  mj_textures._entry_code.cache_clear()  # noqa: SLF001
-  try:
-    bumped = mj_textures._entry_code()  # noqa: SLF001
-  finally:
-    mj_textures._entry_code.cache_clear()  # noqa: SLF001
-
-  assert seen_compressed, "mujoco._entry_code() must read compressed.py"
-  assert bumped != baseline

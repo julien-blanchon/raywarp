@@ -1,0 +1,16 @@
+title = "Titration bench: a windowless teaching lab full of glassware, four ceiling panels, one task lamp, a Franka arm"
+licence = "own scene; CC0 assets and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data"
+source = "raywarp"
+data = "hf://buckets/blanchon/raywarp-build-cache/scenes/titration_bench"
+original = "usd"
+ev100 = 6.166
+
+[files]
+usd = "hero/titration_bench.usdc"
+usd_batch = "batch/titration_bench.usdc"
+blend = "hero/titration_bench.blend"
+
+[camera]  # the scene's "hero" camera; a square image is the middle of its 16:9 frame
+eye = [1.1, -1.98, 1.6]
+target = [-0.3979, 0.5736, 1.1149]
+fovy = 30.68

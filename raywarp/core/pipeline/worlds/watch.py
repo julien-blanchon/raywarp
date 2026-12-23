@@ -58,16 +58,23 @@ def watched(scene: GpuScene, layout: Layout, binding_slots: Slots, per_world_fie
   hfields = meshes.hfield_bvh_id
   live_mesh = "instance.mesh" in binding_slots or bool(layout.groups["mesh"].any())
   live_size = "instance.size" in binding_slots or bool(layout.groups["size"].any())
+  table = scene.tables.get("instance.material")
+  # Materials the simulator owns (MuJoCo's) hold no glass.
+  authored = np.full(scene.ninstance, -1) if table is None else host_copy(table)[0]
+  known = (authored >= 0) & (authored < scene.nmaterial)
+  groups = np.append(scene.material_optics, 0).astype(np.int32)  # the last: no material
   return Watched(
     shared_ids=layout.shared_ids,
     live_shapes=live_size or live_mesh,
     env_ids="env.id" in per_world_fields,
     mesh_ids=live_mesh,
     material_ids="instance.material" in binding_slots or "instance.material" in per_world_fields,
+    material_optics=scene.material_optics,
+    instance_optics=groups[np.where(known, authored, -1)],
     texture_ids="material.texture" in binding_slots or "material.texture" in per_world_fields,
     exposure="exposure" in per_world_fields,
     colors=any(f in per_world_fields or f in binding_slots for f in COLOR_FIELDS),
-    nenv=int(scene.environment.maps.radiance.shape[0]),
+    nenv=int(scene.environment.maps.table.shape[0]),
     nmesh=meshes.nmesh,
     nhfield=int(hfields.shape[0]) if hfields is not None else 0,
     nmaterial=scene.nmaterial,
@@ -117,6 +124,11 @@ def _raise_errors(flags: Flags, w: Watched, ranges: list[Range]) -> None:
       flags.texture_id,
       f"material.texture ids (MuJoCo: m.mat_texid) must be -1 or in [0, {w.ntexture}); out-of-range ids render "
       "with the last texture",
+    ),
+    (
+      flags.material_optics,
+      "instance.material: a world gives an instance a see-through material it was not made with (or takes one away); "
+      "every world has the same glass: add a second instance and choose with PerWorld(visible=[...])",
     ),
     (flags.exposure, "a per-world exposure must be finite and > 0; invalid values render with exposure 1"),
     (

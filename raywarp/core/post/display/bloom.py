@@ -651,6 +651,7 @@ class Bloom:
   def extract_source(  # noqa: PLR0913  # the frame's source inputs
     self,
     src: Source,
+    size: tuple[int, int],
     scale: wp.array[float, [int, int]],
     cam: int,
     nunit: int,
@@ -660,8 +661,9 @@ class Bloom:
     radius: float = 1.0,
     karis: bool = True,
   ) -> wp.array[wp.vec4h, [int, int, int]]:
-    """Extracts exposed linear HDR from `src` for camera `cam` (or `-ncam` uniform-resolution
-    cameras when `self.nworld == nworld * ncam`) into `self.mips[0]` and runs the pyramid."""
+    """Extracts exposed linear HDR from `src` (images of `size`) for camera `cam`
+    (or `-ncam` uniform-resolution cameras when `self.nworld == nworld * ncam`) into
+    `self.mips[0]` and runs the pyramid."""
     mip0 = self.mips[0]
     n_rows = nunit * (-cam) if cam <= -2 else nunit
     self._launch_rows(
@@ -669,7 +671,7 @@ class Bloom:
       n_rows,
       mip0.shape[1],
       mip0.shape[2],
-      [src, scale, cam, self.width, self.height, float(threshold), float(knee), int(karis)],
+      [src, scale, cam, *size, float(threshold), float(knee), int(karis)],
       [mip0],
     )
     self._run_pyramid(radius, src.worlds, n_rows, src.lens, cam, world_skip=src.world_skip)

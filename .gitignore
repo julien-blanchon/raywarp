@@ -8,6 +8,7 @@ __pycache__/
 # Local run outputs (reports, renders, timings). Durable evidence goes to the HF bucket; the
 # formerly tracked tree is archived at hf://buckets/blanchon/mujoco-warp-pbr/archive/repo-results-2026-11-02/.
 /results/
+/benchmarks/results/
 /internal/
 .claude/worktrees/
 MUJOCO_LOG.TXT
@@ -24,3 +25,5 @@ MUJOCO_LOG.TXT
 
 # Read-only reference repos
 context/
+# Compiled OptiX programs of a release (tools/release/optix_programs.py).
+raywarp/data/optix/

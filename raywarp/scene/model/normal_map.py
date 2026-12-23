@@ -24,8 +24,7 @@ normal, so it composes into the binding's scale / bias and needs no other record
   - UsdUVTexture scale / bias on a normal input (scale (2, -2, 2, 1), bias (-1, 1, -1, 0): a
     +Y-down map), taken as authored;
   - MaterialX `normalmap` scale (float or vector2; negative components flip an axis);
-  - glTF `normalTexture.scale` (folded by the glTF-to-USD conversion into the UsdUVTexture
-    scale / bias);
+  - glTF `normalTexture.scale` (x and y);
   - MDL: n = x T_u + y T_v + z N with T_u / T_v = +-state::texture_tangent_u / _v() (dp/du,
     dp/dv: the canonical T / B); a negated tangent is a negated axis, so OmniPBR-style
     `flip_tangent_u` / `flip_tangent_v` give sx / sy = -1 (`X_FLIPPED`, `Y_DOWN`) and the

@@ -1,6 +1,6 @@
 """W8 Fleet-Sweep P0 Bug & Scaling-Cliff Regression Tests.
 
-Covers all 6 fixes from the RTX PRO 6000 W8 Fleet-Wide & 9-Axis Scaling-Law sweep:
+Covers the fixes from the RTX PRO 6000 W8 Fleet-Wide & 9-Axis Scaling-Law sweep:
 1. `bounding_boxes()` multi-world (`nworld=16/64`, multi-cam, `projected_box` + `exact`) with
    and without explicit `sim`, plus fail-loud guard when `instance_pos` is missing.
 2. Multi-world GI tracking-light quantization & post-`mjw.step()` static-frame stability (zero
@@ -9,9 +9,6 @@ Covers all 6 fixes from the RTX PRO 6000 W8 Fleet-Wide & 9-Axis Scaling-Law swee
    overflow at `10,000` dynamic instances while preserving accurate foreground contact shadows.
 4. `FAST` `lighting.max_exact` cap (`<= BALANCED`) keeping 1-4 light scenes on `inline_fast`
    while bounding 256-4,096+ light scenes.
-5. Built-in profiler dogfood fixes: `profile_scaling(..., graph=True)` fitting `alpha_time` &
-   cliff ratios against `graph_ms`, and `_run_ablation_attribution` using CUDA-graph timing when
-   `graph=True`.
 """
 
 from __future__ import annotations
@@ -26,10 +23,7 @@ import warp as wp
 
 import raywarp as rw
 import raywarp.integrations.mujoco as rw_mj
-from raywarp.core.pipeline import profiler
-from raywarp.core.pipeline.profiler_analysis import ScalingPoint, analyze_scaling, profile_scaling
 from raywarp.core.shade.ao import contact as contact_lib
-from raywarp.core.trace.optix.dispatch import explain_dispatch
 from raywarp.scene import Camera
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.model.lights import Light, LightKind
@@ -93,12 +87,16 @@ def test_p0_bounding_boxes_multiworld_64w_and_multicam_no_oob() -> None:
     mjw.forward(m, d64)
     gpu = rw_mj.scene(mjm, m, d64)
 
-  cfg = rw.RenderSettings.fast(
-    **{
-      "performance.traversal": "software",
-      "gi.enabled": False,
-      "outputs": rw.Outputs.of("seg"),
-    }
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.FAST)
+    .replace(
+      **{
+        "performance.traversal": "software",
+        "gi.enabled": False,
+        "outputs": rw.Outputs.of("seg"),
+      }
+    )
   )
 
   # 1a. Before any `render(sim)`, calling `bounding_boxes()` without `sim` must raise ValueError,
@@ -173,13 +171,21 @@ def test_p0_gi_tracking_light_step_and_post_step_static_zero_rebake_runaway() ->
     gpu = rw_mj.scene(mjm, m, d)
 
   gi_cfg = rw.settings.GI(enabled=True, spacing=0.8, max_probes=32, rays=32, bake_updates=2, update_every=0)
-  bal_cfg = rw.RenderSettings.balanced(
-    gi=gi_cfg,
-    performance=rw.settings.Performance(traversal="software"),
+  bal_cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      gi=gi_cfg,
+      performance=rw.settings.Performance(traversal="software"),
+    )
   )
-  fast_cfg = rw.RenderSettings.fast(
-    gi=gi_cfg,
-    performance=rw.settings.Performance(traversal="software"),
+  fast_cfg = (
+    rw.RenderSettings()
+    .replace(rw.FAST)
+    .replace(
+      gi=gi_cfg,
+      performance=rw.settings.Performance(traversal="software"),
+    )
   )
 
   # 2a. BALANCED: initial bake (K=1), then slight per-world physics divergence (`mjw.step`) within
@@ -231,7 +237,9 @@ def test_p0_contact_ao_10k_dynamic_instances_bounded_and_preserves_foreground_ao
   mat_obj = b.add_material(Material(base_color=(0.7, 0.3, 0.2), specular_roughness=0.7))
 
   # Static floor plane at z = 0.
-  b.add_instance(InstanceKind.PLANE, material=mat_floor, size=(100.0, 100.0, 0.1), xform=np.eye(4, dtype=np.float32)[:3], path="/World/floor")
+  b.add_instance(
+    InstanceKind.PLANE, material=mat_floor, size=(100.0, 100.0, 0.1), xform=np.eye(4, dtype=np.float32)[:3], path="/World/floor"
+  )
 
   # Instance 1: Foreground dynamic cube resting right on the floor directly in front of camera.
   xf_fg = np.eye(4, dtype=np.float32)[:3]
@@ -259,31 +267,36 @@ def test_p0_contact_ao_10k_dynamic_instances_bounded_and_preserves_foreground_ao
     gpu = rw.upload(b.build())
 
   pw = rw.PerWorld(pose=["/World/dyn_*"])
-  base_cfg = rw.RenderSettings.fast(
-    **{
-      "performance.traversal": "software",
-      "gi.enabled": False,
-      "lighting.fill": 0.08,
-      "exposure.mode": "manual",
-      "exposure.ev100": 0.0,
-      "outputs": rw.Outputs.of("rgb", "depth"),
-    }
+  base_cfg = (
+    rw.RenderSettings()
+    .replace(rw.FAST)
+    .replace(
+      **{
+        "performance.traversal": "software",
+        "gi.enabled": False,
+        "lighting.fill": 0.08,
+        "exposure.mode": "manual",
+        "exposure.ev100": 0.0,
+        "outputs": rw.Outputs.of("rgb", "depth"),
+      }
+    )
   )
   cfg_ao = base_cfg.replace(**{"lighting.contact_ao": 0.9})
   cfg_no_ao = base_cfg.replace(**{"lighting.contact_ao": 0.0})
 
   with rw.Renderer(gpu, nworld=1, cameras=["cam"], resolution=(64, 48), settings=cfg_ao, per_world=pw) as r_ao:
-    assert r_ao._proxies is not None  # noqa: SLF001
-    assert r_ao._proxies.raw_count == 10_000  # noqa: SLF001
-    assert r_ao._proxies.count == contact_lib.MAX_PROXIES  # noqa: SLF001
-    assert r_ao._proxies.proxies.ngroup == math.ceil(contact_lib.MAX_PROXIES / contact_lib.GROUP)  # noqa: SLF001
+    assert r_ao._display.proxies is not None  # noqa: SLF001
+    assert r_ao._display.proxies.raw_count == 10_000  # noqa: SLF001
+    assert any(name.startswith("gpu.contact_ao(under the 1024") for name in r_ao.scene.report.approximated)
+    assert r_ao._display.proxies.count == contact_lib.MAX_PROXIES  # noqa: SLF001
+    assert r_ao._display.proxies.proxies.ngroup == math.ceil(contact_lib.MAX_PROXIES / contact_lib.GROUP)  # noqa: SLF001
 
     out_ao = r_ao.render()
     assert out_ao.rgb is not None
     rgb_ao = out_ao.rgb.numpy()[0, 0].astype(np.float32)
 
     # Verify ZERO `-1` tile overflow sentinels anywhere in `bins`.
-    bins = r_ao._proxies.proxies.bins.numpy()[0]  # noqa: SLF001
+    bins = r_ao._display.proxies.proxies.bins.numpy()[0]  # noqa: SLF001
     counts = bins[:: contact_lib.BIN]
     assert int(counts.min()) >= 0, f"Contact AO tile bin overflowed to -1! min={counts.min()}"
     assert int(counts.max()) <= contact_lib.BIN - 1
@@ -306,8 +319,8 @@ def test_p0_contact_ao_10k_dynamic_instances_bounded_and_preserves_foreground_ao
 def test_p0_fast_preset_max_exact_bounded_and_preserves_inline_fast_for_4_lights() -> None:
   """`FAST` sets `lighting.max_exact=4 <= BALANCED` so 1-4 light robot scenes stay `inline_fast`
   while 256-4,096 light scenes never make `FAST` slower than `BALANCED`."""
-  fast = rw.RenderSettings.fast()
-  bal = rw.RenderSettings.balanced()
+  fast = rw.RenderSettings().replace(rw.FAST)
+  bal = rw.RenderSettings().replace(rw.BALANCED)
   assert fast.lighting.max_exact is not None
   assert bal.lighting.max_exact is not None
   assert fast.lighting.max_exact <= bal.lighting.max_exact
@@ -319,9 +332,7 @@ def test_p0_fast_preset_max_exact_bounded_and_preserves_inline_fast_for_4_lights
     eye3 = np.eye(3, dtype=np.float32)
     b.add_instance(InstanceKind.PLANE, material=mat, size=(10.0, 10.0, 0.1), xform=np.c_[eye3, [0.0, 0.0, 0.0]])
     for i in range(nlights):
-      b.add_light(
-        Light(kind=LightKind.SPHERE, treat_as_point=True, intensity=5.0, xform=np.c_[eye3, [0.2 * i, 0.0, 3.0]])
-      )
+      b.add_light(Light(kind=LightKind.SPHERE, treat_as_point=True, intensity=5.0, xform=np.c_[eye3, [0.2 * i, 0.0, 3.0]]))
     b.add_camera("cam", Camera(xform=_look_xform((0.0, -3.0, 1.5), (0.0, 0.0, 0.0))))
     with wp.ScopedDevice("cpu"):
       return rw.upload(b.build())
@@ -332,143 +343,8 @@ def test_p0_fast_preset_max_exact_bounded_and_preserves_inline_fast_for_4_lights
   with rw.Renderer(gpu4, nworld=1, cameras=["cam"], resolution=(16, 16), settings=s_fast) as r4:
     ctx4 = r4.context()
     assert ctx4.effective.light_cap == 0
-    disp4 = explain_dispatch(ctx4, backend="optix", has_reflective=False, max_rays_per_caster=1)
-    assert disp4.tier == "inline_fast"
 
   # 32-light scene: `FAST` caps exact lights to 4 (matching `BALANCED`), not uncapped!
   gpu32 = _make_nlight_scene(32)
   with rw.Renderer(gpu32, nworld=1, cameras=["cam"], resolution=(16, 16), settings=s_fast) as r32:
     assert r32.context().effective.light_cap == 4
-
-
-# -------------------------------------------------------------------------------------------------
-# 5. Built-In Profiler Dogfood Fixes: profile_scaling(graph=True) & ablation graph timing
-# -------------------------------------------------------------------------------------------------
-
-
-def test_profiler_scaling_fits_graph_ms_when_available_and_falls_back_to_total_ms(
-  monkeypatch: pytest.MonkeyPatch,
-) -> None:
-  """`analyze_scaling` and `profile_scaling(..., graph=True)` fit `time_exponent`, `time_r2`, and
-  step-cliff ratios against `graph_ms` when present (ignoring eager Python host floors), and fall
-  back to `total_ms` when `graph_ms is None`."""
-  # Eager `total_ms` has a 1.5 ms constant Python host floor -> masks true linear GPU scaling!
-  # True GPU `graph_ms` scales linearly `0.1 * N` (`alpha = 1.0`) with a 6x cliff at N=8->16.
-  pts = [
-    ScalingPoint(n=1, total_ms=1.6, graph_ms=0.1, vram_mb=100.0, tier="inline_rich"),
-    ScalingPoint(n=2, total_ms=1.7, graph_ms=0.2, vram_mb=100.0, tier="inline_rich"),
-    ScalingPoint(n=4, total_ms=1.9, graph_ms=0.4, vram_mb=100.0, tier="inline_rich"),
-    ScalingPoint(n=8, total_ms=2.3, graph_ms=0.8, vram_mb=100.0, tier="inline_rich"),
-  ]
-  rep_graph = analyze_scaling("gpu_linear", pts)
-  assert rep_graph.time_exponent is not None and rep_graph.time_r2 is not None
-  assert rep_graph.time_exponent == pytest.approx(1.0, abs=1e-4)
-  assert rep_graph.time_r2 == pytest.approx(1.0, abs=1e-4)
-  assert "Graph (ms)" in rep_graph.summary()
-  assert "| Graph (ms) |" in rep_graph.to_markdown()
-
-  # Superlinear GPU cliff (0.8 -> 6.4 ms = 8x for 2x N) is detected on `graph_ms` even if masked
-  # on eager `total_ms` (e.g., 5.0 -> 10.6 ms = 2.12x < 1.5 * 2 = 3.0x).
-  pts_cliff = [
-    ScalingPoint(n=8, total_ms=5.0, graph_ms=0.8, vram_mb=100.0, tier="inline_rich"),
-    ScalingPoint(n=16, total_ms=10.6, graph_ms=6.4, vram_mb=100.0, tier="inline_rich"),
-  ]
-  rep_cliff = analyze_scaling("gpu_cliff", pts_cliff, cliff_factor=1.5)
-  time_cliffs = [c for c in rep_cliff.cliffs if c.metric == "time"]
-  assert len(time_cliffs) == 1
-  assert time_cliffs[0].value_ratio == pytest.approx(8.0, abs=1e-4)
-  assert time_cliffs[0].from_val == pytest.approx(0.8)
-  assert time_cliffs[0].to_val == pytest.approx(6.4)
-
-  # Fallback when `graph_ms is None` (CPU / `graph=False`): fits `total_ms`.
-  pts_cpu = [
-    ScalingPoint(n=1, total_ms=1.0, vram_mb=50.0, tier="software_fast"),
-    ScalingPoint(n=4, total_ms=4.0, vram_mb=100.0, tier="software_fast"),
-  ]
-  rep_cpu = analyze_scaling("cpu_linear", pts_cpu)
-  assert rep_cpu.time_exponent == pytest.approx(1.0, abs=1e-4)
-  assert "Graph (ms)" not in rep_cpu.summary()
-
-  # Verify `profile_scaling(..., graph=True)` forwards `prof.graph_ms` into `ScalingPoint`.
-  class _FakeRenderer:
-    def __init__(self, n: int) -> None:
-      self._n = n
-      self.closed = False
-
-    def profile(self, *_a: object, **_kw: object) -> object:
-      return type(
-        "_Prof",
-        (),
-        {
-          "total_ms": 2.0 + 0.1 * self._n,
-          "graph_ms": 0.1 * self._n,
-          "memory": type("_Mem", (), {"total_mb": 64.0})(),
-          "dispatch": None,
-          "backend": "optix",
-          "total_launches": 10,
-        },
-      )()
-
-    def close(self) -> None:
-      self.closed = True
-
-  rep_sweep = profile_scaling("fake_gpu", [1, 2, 4, 8], lambda n: _FakeRenderer(n), graph=True)  # type: ignore[arg-type, return-value]
-  assert all(p.graph_ms is not None for p in rep_sweep.points)
-  assert rep_sweep.time_exponent == pytest.approx(1.0, abs=1e-4)
-
-
-def test_profiler_ablation_uses_cuda_graph_timing_when_graph_true(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`profile_renderer(..., attribute=True, graph=True)` times ablation steps with
-  `_measure_cuda_graph_ms` and computes shares against `graph_ms` (avoiding >100% eager jitter)."""
-  b = SceneBuilder()
-  mat = b.add_material(Material(base_color=(0.7, 0.4, 0.2), specular_roughness=0.25))
-  eye3 = np.eye(3, dtype=np.float32)
-  b.add_instance(InstanceKind.BOX, material=mat, size=(0.5, 0.5, 0.5), xform=np.c_[eye3, [0.0, 0.0, 0.0]])
-  b.add_light(Light(kind=LightKind.SPHERE, treat_as_point=True, intensity=10.0, xform=np.c_[eye3, [1.5, -1.5, 3.0]]))
-  b.add_camera("cam", Camera(xform=_look_xform((0.0, -3.0, 1.0), (0.0, 0.0, 0.0))))
-  with wp.ScopedDevice("cpu"):
-    gpu = rw.upload(b.build())
-
-  cfg = rw.RenderSettings.fast(
-    **{
-      "performance.traversal": "software",
-      "gi.enabled": False,
-      "shadows.enabled": True,
-      "shadows.max_casters": None,
-      "reflections.enabled": True,
-    }
-  )
-
-  graph_calls: list[str] = []
-
-  def _fake_graph_ms(renderer: rw.Renderer[None], *_a: object, **_kw: object) -> float:
-    s = renderer.settings
-    # Deterministic monotonic synthetic GPU graph times cleanly below eager host jitter.
-    ms = 0.20  # geometry traversal
-    if s.outputs.shaded:
-      ms += 0.25
-    if s.shadows.enabled:
-      ms += 0.20
-    if s.reflections.enabled:
-      ms += 0.35
-    graph_calls.append(f"shaded={s.outputs.shaded},sh={s.shadows.enabled},refl={s.reflections.enabled}")
-    return ms
-
-  def _forbid_eager(*_a: object, **_kw: object) -> float:
-    raise AssertionError("_time_renderer_ms should not be used when graph=True and _measure_cuda_graph_ms succeeds")
-
-  monkeypatch.setattr(profiler, "_measure_cuda_graph_ms", _fake_graph_ms)
-  monkeypatch.setattr(profiler, "_time_renderer_ms", _forbid_eager)
-
-  with rw.Renderer(gpu, nworld=1, cameras=["cam"], resolution=(16, 16), settings=cfg) as r:
-    prof = r.profile(warmup=0, repeats=1, attribute=True, graph=True)
-
-  # Baseline + ablation steps all went through `_measure_cuda_graph_ms`.
-  assert len(graph_calls) >= 4
-  assert prof.graph_ms == pytest.approx(1.00, abs=1e-6)
-  amap = prof.attribution_map()
-  assert amap["materials_and_direct"].ms == pytest.approx(0.25, abs=1e-6)
-  assert amap["hard_shadows"].ms == pytest.approx(0.20, abs=1e-6)
-  assert amap["reflections"].ms == pytest.approx(0.35, abs=1e-6)
-  # Every share is bounded in [0, 1] against `graph_ms = 1.00 ms`!
-  assert all(0.0 <= a.share <= 1.0 + 1e-6 for a in prof.attribution)

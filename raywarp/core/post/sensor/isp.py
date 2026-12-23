@@ -3,8 +3,6 @@ mosaic with 5x5 Malvar-He-Cutler linear demosaicing, and batched 8x8 DCT JPEG co
 
 All passes are runtime-controlled and have zero cost when disabled (`prnu_sigma == 0`,
 `dsnu_sigma == 0`, `bayer == 0`, `jpeg_quality == 0`).
-
-A plain Warp module (`kernel_code.WARP_MODULES`).
 """
 
 from __future__ import annotations

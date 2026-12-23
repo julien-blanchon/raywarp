@@ -1,0 +1,21 @@
+title = "Franka Panda over a plain floor with three cubes: the common robot-learning view"
+licence = "Apache-2.0 (robot: MuJoCo Menagerie, franka_emika_panda)"
+source = "https://github.com/google-deepmind/mujoco_menagerie"
+data = "hf://buckets/blanchon/raywarp-build-cache/scenes/franka"
+original = "mjcf"
+ev100 = 15.0  # any value gives the same image: MuJoCo lights are relative to the exposure
+
+[files]
+mjcf = "scene.xml"
+usd = "export/scene.usdc"
+
+[camera]
+eye = [1.6, -1.2, 0.9]
+target = [0.3, 0.0, 0.35]
+fovy = 45.0
+
+[motion]  # in the temporal check
+joints = { joint1 = 35.0, joint2 = 15.0, joint4 = 25.0, joint6 = 30.0 }
+
+[lamp]
+light = 0

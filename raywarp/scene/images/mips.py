@@ -21,6 +21,8 @@ SRGB_KNEE: Final = 0.04045
 _LINEAR_KNEE: Final = 0.0031308
 # Channel counts whose last channel is not alpha (grey, RGB).
 _NO_ALPHA: Final = (1, 3)
+# The alpha channel of RGBA.
+_ALPHA: Final = 3
 # Source texels per row strip of `reduce_u8` (a few MB of float32 at a time).
 _REDUCE_STRIP_TEXELS: Final = 1 << 20
 
@@ -232,6 +234,23 @@ def downsample(image: Texels, *, transfer: Transfer) -> Texels:
     fh, fw = (2 if h > 1 else 1), (2 if w > 1 else 1)
     out = src[: nh * fh, : nw * fw].reshape(nh, fh, nw, fw, c).mean(axis=(1, 3))
   return out.astype(image.dtype) if image.dtype != np.uint8 else encode_u8(out, transfer=transfer)
+
+
+def is_cutout(texels: Texels, channel: int, scale: float, bias: float) -> bool:
+  """Whether an opacity texture is a cut-out (leaves, a wire fence): `texel * scale + bias` is
+  transparent (<= 0.05) on at least 1% of the texels, opaque (>= 0.95) on at least 1%, and in
+  between (anti-aliased edges) on at most 15%.
+
+  `channel` is an RGBA channel; the alpha of an image without one is 1.
+  """
+  stored = texels.shape[2]
+  if channel == _ALPHA and stored in (1, 3):
+    return False
+  raw = texels[..., min(channel, stored - 1)]
+  top = np.iinfo(raw.dtype).max if np.issubdtype(raw.dtype, np.integer) else 1.0
+  opacity = raw.astype(np.float32) * (scale / top) + bias
+  clear, solid = float(np.mean(opacity <= 0.05)), float(np.mean(opacity >= 0.95))
+  return min(clear, solid) >= 0.01 and clear + solid >= 0.85
 
 
 def mip_count(width: int, height: int) -> int:

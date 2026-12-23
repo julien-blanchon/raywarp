@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, Final, Literal, cast, final
 
 import warp as wp
 
-from raywarp.core.kernels.abi.structs import OutputCore, PlanesView, View, buffer_view, planes_view
+from raywarp.core.kernels.abi.structs import OutputCore, PlanesView, View, buffer_view, planes_view, vec3hs, vec3s
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.settings.fields import LAYOUTS, MISS_DEPTHS
 from raywarp.settings.outputs import (
@@ -170,8 +170,8 @@ class FlowStatus(enum.IntEnum):
   """Per-pixel status of the "motion" output: `RenderOutputs.flow_status` (uint8), written with
   `MotionOutput(status=True)`.
 
-  UNKNOWN: no reprojection (the first frame after a reset, a deformable (flex) hit, a moving
-    ray-bundle camera); the motion is 0.
+  UNKNOWN: no reprojection (the first frame after a reset, a moving ray-bundle camera: the
+    motion is 0) or a deformable (flex) hit (the motion is the camera's alone, not the surface's).
   VALID: the first hit was visible at the motion's target in the previous frame.
   MISS: the pixel sees the background (no surface).
   OUT_OF_FRAME: the previous position is outside the previous image or beyond its far plane.
@@ -212,11 +212,6 @@ class OutputLayout:
     """The element dtype of buffer `kind` (`DTYPES`)."""
     full, half = DTYPES[kind]
     return half if self.is_half(kind) else full
-
-  def field(self, kind: BufferKind) -> str:
-    """The `structs.OutputTable` field holding buffer `kind`: its float16 variant's ("depth16",
-    ...) when stored as float16."""
-    return kind + "16" if self.is_half(kind) else kind
 
   @property
   def word(self) -> int:
@@ -298,8 +293,7 @@ def _make_put1(half: type):
     out: O,
     # In:
     half: bool,
-    full: wp.uint64,
-    half_buffer: wp.uint64,
+    buffer: wp.uint64,
     worldid: int,
     adr: int,
     v: float,
@@ -307,9 +301,9 @@ def _make_put1(half: type):
     """Stores `v`."""
     if half:
       clamped = wp.where(wp.isfinite(v), wp.clamp(v, wp.static(-65504.0), wp.static(65504.0)), v)
-      one(out, half_buffer, 1)[worldid, adr] = half_type(clamped)
+      one(out, buffer, 1)[worldid, adr] = half_type(clamped)
     else:
-      full_view(out, full)[worldid, adr] = v
+      full_view(out, buffer)[worldid, adr] = v
 
   return put
 
@@ -328,22 +322,21 @@ def _make_put2(half: type):
     out: O,
     # In:
     half: bool,
-    full: wp.uint64,
-    half_buffer: wp.uint64,
+    buffer: wp.uint64,
     worldid: int,
     adr: int,
     v: wp.vec2,
   ):
     """Stores `v`."""
     if half:
-      two(out, half_buffer)[worldid, adr] = half_type(
+      two(out, buffer)[worldid, adr] = half_type(
         wp.vec2(
           wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
           wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
         )
       )
     else:
-      full_view(out, full)[worldid, adr] = v
+      full_view(out, buffer)[worldid, adr] = v
 
   return put
 
@@ -362,15 +355,14 @@ def _make_put3(half: type):
     out: O,
     # In:
     half: bool,
-    full: wp.uint64,
-    half_buffer: wp.uint64,
+    buffer: wp.uint64,
     worldid: int,
     adr: int,
     v: wp.vec3,
   ):
     """Stores `v`."""
     if half:
-      two(out, half_buffer)[worldid, adr] = half_type(
+      two(out, buffer)[worldid, adr] = half_type(
         wp.vec3(
           wp.where(wp.isfinite(v[0]), wp.clamp(v[0], wp.static(-65504.0), wp.static(65504.0)), v[0]),
           wp.where(wp.isfinite(v[1]), wp.clamp(v[1], wp.static(-65504.0), wp.static(65504.0)), v[1]),
@@ -378,9 +370,18 @@ def _make_put3(half: type):
         )
       )
     else:
-      full_view(out, full)[worldid, adr] = v
+      full_view(out, buffer)[worldid, adr] = v
 
   return put
+
+
+@wp.func
+@device_generic
+def get3[O: OutputCore](out: O, half: bool, buffer: wp.uint64, worldid: int, adr: int) -> wp.vec3:
+  """The value `put3` stored."""
+  if half:
+    return wp.vec3(vec3hs(out, buffer)[worldid, adr])
+  return vec3s(out, buffer)[worldid, adr]
 
 
 put3: Final = _make_put3(wp.vec3h)

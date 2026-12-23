@@ -15,7 +15,6 @@ import functools
 
 import warp as wp
 
-from raywarp._base.types import LayerFlag
 from raywarp.core.kernels import first_hit, layer, surface
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
@@ -41,7 +40,7 @@ from raywarp.core.kernels.abi.output_layout import (
 )
 from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, no_hit, offset_floor, ray_offset
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, u32s
-from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at, material_id, table_row
+from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import coverage as display_coverage
 from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
@@ -49,7 +48,6 @@ from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
   LAYER_FLAG_WRITE_OBS,
-  SH_FLAG_BASE_REFL,
   SH_FLAG_DIRECT,
   SH_FLAG_INDIRECT,
   SH_FLAG_SHADOW_AOV,
@@ -69,7 +67,6 @@ from raywarp.core.kernels.wf_common import (
   _apply_rolling_shutter,
   _clear_direct_shadow_slot,
   _emit_light_shadows_linked,
-  _optics_hit,
   _push_layer_ray,
   _push_reflect_ray,
   _wf_blend_smooth,
@@ -90,14 +87,13 @@ from raywarp.core.kernels.wf_common import (
 )
 from raywarp.core.post.grading.transform import make_display
 from raywarp.core.shade.environment.background import make_background
-from raywarp.core.shade.lights import area as area_lights
-from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.core.shade.lights import punctual
+from raywarp.core.shade.lights import ranking as light_ranking
 from raywarp.core.shade.lights import visible as visible_lights
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
-from raywarp.core.shade.materials.material import LayeredMaterials, Materials, SurfaceExt
+from raywarp.core.shade.materials.material import LayeredMaterials, Materials
 from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.rays import camera, primary, seeds
@@ -122,17 +118,15 @@ def _clear_primary_surface_aovs(
   bits, half = out.bits, out.half
   zero3 = wp.vec3(0.0)
   if out_on(bits, wp.static(OUT_ALBEDO)):
-    put3(out, out_half(half, wp.static(OUT_ALBEDO)), out.table.albedo, out.table.albedo16, worldid, adr, zero3)
+    put3(out, out_half(half, wp.static(OUT_ALBEDO)), out.table.albedo, worldid, adr, zero3)
   if out_on(bits, wp.static(first_hit.OUT_NORMAL)):
-    put3(out, out_half(half, wp.static(first_hit.OUT_NORMAL)), out.table.normal, out.table.normal16, worldid, adr, zero3)
+    put3(out, out_half(half, wp.static(first_hit.OUT_NORMAL)), out.table.normal, worldid, adr, zero3)
   if out_on(bits, wp.static(OUT_ROUGHNESS)):
-    put1(out, out_half(half, wp.static(OUT_ROUGHNESS)), out.table.roughness, out.table.roughness16, worldid, adr, 0.0)
+    put1(out, out_half(half, wp.static(OUT_ROUGHNESS)), out.table.roughness, worldid, adr, 0.0)
   if out_on(bits, wp.static(OUT_METALLIC)):
-    put1(out, out_half(half, wp.static(OUT_METALLIC)), out.table.metallic, out.table.metallic16, worldid, adr, 0.0)
+    put1(out, out_half(half, wp.static(OUT_METALLIC)), out.table.metallic, worldid, adr, 0.0)
   if out_on(bits, wp.static(OUT_EMISSION)):
-    put3(
-      out, out_half(half, wp.static(OUT_EMISSION)), out.table.emission, out.table.emission16, worldid, adr, emitted
-    )
+    put3(out, out_half(half, wp.static(OUT_EMISSION)), out.table.emission, worldid, adr, emitted)
 
 
 @wp.func
@@ -154,30 +148,9 @@ def _emit_shadow_aov(
 ):
   """Computes or queues visibility for the `OUT_SHADOW` AOV matching `first_hit.make_shadow`."""
   light = punctual.fetch(lit, worldid, li)
-  if not light.active:
+  if not light_ranking.light_reaches(lit, light, point, normal):
     sq.shadow_aov[pix_idx] = 0.0
     return
-  is_area = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE)
-  if is_area:
-    al = area_lights.area_of(light)
-    win = area_lights._emitter_range_window(al, point)
-    if win <= 0.0 or wp.length_sq(al.radiance) == 0.0 or not area_lights.above_horizon(al, point, normal):
-      sq.shadow_aov[pix_idx] = 0.0
-      return
-    if (lit.bits & wp.static(toggles.CLASS_IES)) != 0 and light.ies != 0:
-      to_c = al.center - point
-      d_c = wp.length(to_c)
-      if d_c > 1.0e-6 and ies_lib.factor(lit.ies, light, to_c / d_c) <= 0.0:
-        sq.shadow_aov[pix_idx] = 0.0
-        return
-  else:
-    spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
-    l, _dist, scale = punctual.eval_light(light, spotted, point, lit.falloff_floor)
-    if (lit.bits & wp.static(toggles.CLASS_IES)) != 0:
-      scale = scale * ies_lib.factor(lit.ies, light, l)
-    if wp.dot(normal, l) <= 0.0 or wp.length_sq(scale) == 0.0:
-      sq.shadow_aov[pix_idx] = 0.0
-      return
   shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
   if not (light.cast_shadow and shadowed):
     sq.shadow_aov[pix_idx] = 1.0
@@ -200,44 +173,6 @@ def _emit_shadow_aov(
     pix_idx,
     wp.static(SH_FLAG_SHADOW_AOV),
   )
-
-
-@wp.func(inline=True)
-def _encode_sss_weight(w: float) -> wp.uint8:
-  """Encodes SSS weight in `[0, 1]` into 1 byte (exact 0 for <= 0; [1, 255] for > 0)."""
-  if w <= 0.0:
-    return wp.uint8(0)
-  q = int(wp.clamp(w, 0.0, 1.0) * 255.0 + 0.5)
-  return wp.uint8(wp.min(wp.max(q, 1), 255))
-
-
-@wp.func(inline=True)
-def _hit_sss_mask(
-  geo: WavefrontGeo,
-  surface_ext: wp.array2d[SurfaceExt],
-  mat_sss_weight: wp.array1d[float],
-  worldid: int,
-  hit: Hit,
-) -> wp.uint8:
-  """Encoded per-material SSS mask byte for `hit` (0 on miss or non-SSS material)."""
-  gi = hit.instance_id
-  mat = int(-1)
-  if gi >= 0:
-    mat = material_id(geo.instance_material, geo.material_base_color.shape[1], worldid, gi)
-  elif gi == wp.static(FLEX_HIT):
-    mat = geo.flex_part[hit.mesh_id].material
-  if mat < 0:
-    return wp.uint8(0)
-  w = float(0.0)
-  if mat < mat_sss_weight.shape[0]:
-    w = mat_sss_weight[mat]
-  if surface_ext.shape[0] > 0 and mat < surface_ext.shape[1]:
-    ext = surface_ext[table_row(worldid, surface_ext.shape[0]), mat]
-    if (ext.flags & wp.static(int(LayerFlag.THIN_WALLED))) != 0:
-      return wp.uint8(0)
-    if ext.subsurface_weight > 0.0:
-      w = ext.subsurface_weight
-  return _encode_sss_weight(w)
 
 
 @wp.func(inline=True)
@@ -281,14 +216,12 @@ def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2
     seed: wp.array1d[wp.int32],
     chunk: WavefrontChunk,
     vis: VisBuffer,
-    mat_sss_weight: wp.array1d[float],
     start_offset: int,
     # Out:
     out: OutputArrays,
     sq: ShadowBatch,
     rq: ReflectQueue,
     refl_cb: ClosestBatch,
-    sss_mask: wp.array2d[wp.uint8],
   ):
     """Shades one primary sample slot `i = start_offset + wp.tid()` (0-idiv `mul.hi.u32`)."""
     i = start_offset + wp.tid()
@@ -353,8 +286,6 @@ def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2
       adr = camera.buffer_index(pix)
       primary.write_geometry(out, worldid, pix, hit, depth_axis)
       write_hit(geo, out, worldid, adr, hit, origin, direction)
-      if sss_mask.shape[0] > 0:
-        sss_mask[worldid, adr] = wp.uint8(0)
       if chunk.fused_display == 0:
         sq.accum_hdr[i] = wp.vec3(0.0)
       if chunk.direct_shadow != 0:
@@ -404,8 +335,6 @@ def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2
         primary.write_geometry(out, worldid, pix, miss_h, depth_axis)
         write_hit(geo, out, worldid, adr, miss_h, origin, direction)
         _clear_primary_surface_aovs(out, worldid, adr, wp.vec3(0.0))
-        if sss_mask.shape[0] > 0:
-          sss_mask[worldid, adr] = wp.uint8(0)
         if out_on(out.bits, wp.static(OUT_SHADOW)):
           sq.shadow_aov[pix_idx] = 1.0
       return
@@ -456,9 +385,7 @@ def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2
       coat_spread,
       coat_unoccluded,
       coat_weight,
-      _diff_irrad_ind,
-      _diff_albedo,
-    ) = deferred_indirect(env, p, worldid, lobes, surf, point, normal, view, nov, spread, pixel_seed, stream + 1)
+    ) = deferred_indirect(env, p, worldid, lobes, surf, point, normal, view, nov, spread)
 
     # Emit reflection rays before `shade_direct_fast` so reflection registers die early.
     want_direct = obs_here and out_on(out.bits, wp.static(OUT_DIRECT))
@@ -502,29 +429,31 @@ def make_shade_primary_fast() -> wp.Kernel:  # noqa: C901, PLR0915 (lean Stage 2
       )
 
     # Flush optional geometry/surface AOVs before `shade_direct_fast` (skip on RGB-only frames).
-    if obs_here and (
-      out.bits
-      & wp.static(
-        OUT_DEPTH
-        | OUT_SEG
-        | OUT_ALBEDO
-        | OUT_NORMAL
-        | OUT_GEOMETRIC
-        | OUT_SEMANTIC
-        | OUT_POSITION
-        | OUT_UV
-        | OUT_MATERIAL
-        | OUT_ROUGHNESS
-        | OUT_METALLIC
-        | OUT_EMISSION
+    if (
+      obs_here
+      and (
+        out.bits
+        & wp.static(
+          OUT_DEPTH
+          | OUT_SEG
+          | OUT_ALBEDO
+          | OUT_NORMAL
+          | OUT_GEOMETRIC
+          | OUT_SEMANTIC
+          | OUT_POSITION
+          | OUT_UV
+          | OUT_MATERIAL
+          | OUT_ROUGHNESS
+          | OUT_METALLIC
+          | OUT_EMISSION
+        )
       )
-    ) != 0:
+      != 0
+    ):
       adr = camera.buffer_index(pix)
       primary.write_geometry(out, worldid, pix, hit, depth_axis)
       write_hit(geo, out, worldid, adr, hit, origin, direction)
       _write_primary_surface_aovs(out, worldid, adr, surf.base_color, normal, surf, emitted)
-    if obs_here and sss_mask.shape[0] > 0:
-      sss_mask[worldid, camera.buffer_index(pix)] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
 
     head = wp.vec3(0.0)
     if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
@@ -611,7 +540,6 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
     seed: wp.array1d[wp.int32],
     chunk: WavefrontChunk,
     vis: VisBuffer,
-    mat_sss_weight: wp.array1d[float],
     start_offset: int,
     # Out:
     out: OutputArrays,
@@ -621,7 +549,6 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
     lq: LayerQueue,
     layer_cb: ClosestBatch,
     bq: BudgetQueue,
-    sss_mask: wp.array2d[wp.uint8],
   ):
     """Shades one primary sample slot `i = start_offset + wp.tid()` (0-idiv `mul.hi.u32`)."""
     i = start_offset + wp.tid()
@@ -663,8 +590,6 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       return
     pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
     pix = _apply_jitter(pix, chunk.jitter, worldid)
-    if chunk.need_svgf != 0:
-      chunk.svgf_refl_dist_slot[i] = 0.0
 
     # Single 128-bit coalesced load of packed 16 B VisBuffer slot.
     v_cur = load_vis_raw(vis, i)
@@ -694,8 +619,6 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       adr = camera.buffer_index(pix)
       primary.write_geometry(out, worldid, pix, hit, depth_axis)
       write_hit(geo, out, worldid, adr, hit, origin, direction)
-      if sss_mask.shape[0] > 0:
-        sss_mask[worldid, adr] = wp.uint8(0)
       if chunk.fused_display == 0:
         sq.accum_hdr[i] = wp.vec3(0.0)
       if chunk.direct_shadow != 0:
@@ -723,9 +646,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       vis_hit = False
       miss_rad = wp.vec3(0.0)
       if has_vis_lights:
-        s_res = visible_lights.closest_textured(
-          lit.lights, lit.visible, lit.nvisible, lit.extras, worldid, origin, direction, max_dist
-        )
+        s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, origin, direction, max_dist)
         if s_res[3] > 0.0:
           miss_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
           store_vis_t(vis, i, v_cur, s_res[3])
@@ -760,11 +681,6 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
         primary.write_geometry(out, worldid, pix, miss_h, depth_axis)
         write_hit(geo, out, worldid, adr, miss_h, origin, direction)
         _clear_primary_surface_aovs(out, worldid, adr, wp.where(vis_hit, miss_rad, wp.vec3(0.0)))
-        if sss_mask.shape[0] > 0:
-          sss_mask[worldid, adr] = wp.uint8(0)
-        if chunk.need_svgf != 0:
-          chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
-          chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
         if out_on(out.bits, wp.static(OUT_SHADOW)):
           sq.shadow_aov[pix_idx] = 1.0
       return
@@ -773,9 +689,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
 
     # Visible area light in front of primary hit.
     if has_vis_lights:
-      s_res = visible_lights.closest_textured(
-        lit.lights, lit.visible, lit.nvisible, lit.extras, worldid, origin, direction, hit.dist
-      )
+      s_res = visible_lights.closest(lit.lights, lit.visible, lit.nvisible, worldid, origin, direction, hit.dist)
       if s_res[3] > 0.0:
         vl_rad = wp.vec3(s_res[0], s_res[1], s_res[2])
         if chunk.fused_display != 0:
@@ -808,11 +722,6 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           primary.write_geometry(out, worldid, pix, miss_h, depth_axis)
           write_hit(geo, out, worldid, adr, miss_h, origin, direction)
           _clear_primary_surface_aovs(out, worldid, adr, vl_rad)
-          if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = wp.uint8(0)
-          if chunk.need_svgf != 0:
-            chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
-            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
           if out_on(out.bits, wp.static(OUT_SHADOW)):
             sq.shadow_aov[pix_idx] = 1.0
         return
@@ -828,8 +737,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
     point = origin + direction * hit.dist
     cone = width + spread * hit.dist
     surf, normal = eval_surface(geo, mats, worldid, hit, point, direction, cone)
-    opt_hit = _optics_hit(geo, worldid, hit)
-    cover = cover_fn(geo, env, surf, normal, direction, opt_hit)
+    cover = cover_fn(geo, env, surf, normal, direction, hit)
     invisible_blend = (
       (p.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0
       and (geo.bits2 & wp.static(toggles.TRANSPARENCY)) != 0
@@ -849,7 +757,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
       wp.vec3(1.0),
       cover,
       direction,
-      opt_hit,
+      hit,
       spread,
       medium0,
       prio,
@@ -891,22 +799,12 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           primary.write_geometry(out, worldid, pix, miss_h, depth_axis)
           write_hit(geo, out, worldid, adr, miss_h, origin, direction)
           _clear_primary_surface_aovs(out, worldid, adr, wp.vec3(0.0))
-          if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = wp.uint8(0)
-          if chunk.need_svgf != 0:
-            chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
-            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
         else:
           primary.write_geometry(out, worldid, pix, hit, depth_axis)
           write_hit(geo, out, worldid, adr, hit, origin, direction)
-          if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
           rel_u = relative_emission(p.relative_emission, surf)
           em_u = emission_radiance(surf.emissive, exposure_at(env.exposure, worldid), rel_u)
           _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, em_u)
-          if chunk.need_svgf != 0:
-            chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
-            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
     elif wp.length_sq(layer_scale) <= 0.0:
       # Zero-contribution primary hit (e.g. alpha=0 invisible layer or skipped exit): bypass full
       # BSDF, GI, shadow, and reflection work while keeping primary AOVs and continuation layers.
@@ -921,8 +819,8 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
       else:
         sq.accum_hdr[i] = wp.vec3(0.0)
-        want_direct = obs_here and (out_on(out.bits, wp.static(OUT_DIRECT)) or chunk.need_svgf != 0)
-        want_indirect = obs_here and (out_on(out.bits, wp.static(OUT_INDIRECT)) or chunk.need_svgf != 0)
+        want_direct = obs_here and out_on(out.bits, wp.static(OUT_DIRECT))
+        want_indirect = obs_here and out_on(out.bits, wp.static(OUT_INDIRECT))
         if want_direct or want_indirect:
           sq.primary_scale[pix_idx] = 1.0
         if want_direct:
@@ -938,22 +836,12 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           primary.write_geometry(out, worldid, pix, miss_h, depth_axis)
           write_hit(geo, out, worldid, adr, miss_h, origin, direction)
           _clear_primary_surface_aovs(out, worldid, adr, wp.vec3(0.0))
-          if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = wp.uint8(0)
-          if chunk.need_svgf != 0:
-            chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
-            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
           if out_on(out.bits, wp.static(OUT_SHADOW)):
             sq.shadow_aov[pix_idx] = 1.0
         else:
           primary.write_geometry(out, worldid, pix, hit, depth_axis)
           write_hit(geo, out, worldid, adr, hit, origin, direction)
           _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, wp.vec3(0.0))
-          if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
-          if chunk.need_svgf != 0:
-            chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
-            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
           if out_on(out.bits, wp.static(OUT_SHADOW)):
             sq.shadow_aov[pix_idx] = 1.0
     else:
@@ -999,26 +887,19 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
         coat_spread,
         coat_unoccluded,
         coat_weight,
-        diff_irrad_ind,
-        diff_albedo,
-      ) = deferred_indirect(env, p, worldid, lobes, surf, point, normal, view, nov, spread, pixel_seed, stream + 1)
+      ) = deferred_indirect(env, p, worldid, lobes, surf, point, normal, view, nov, spread)
 
       head = wp.vec3(0.0)
       if (geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0:
         head = p.headlight_color * (p.headlight_intensity / world_exp)
 
-      want_direct = obs_here and (out_on(out.bits, wp.static(OUT_DIRECT)) or chunk.need_svgf != 0)
-      want_indirect = obs_here and (out_on(out.bits, wp.static(OUT_INDIRECT)) or chunk.need_svgf != 0)
+      want_direct = obs_here and out_on(out.bits, wp.static(OUT_DIRECT))
+      want_indirect = obs_here and out_on(out.bits, wp.static(OUT_INDIRECT))
       sh_aov_flags = int(0)
       if want_direct:
         sh_aov_flags = sh_aov_flags | wp.static(SH_FLAG_DIRECT)
 
-      if (
-        chunk.soft_filter != 0
-        and n_aa == 1
-        and layer.throughput_below_min(next_t, next_tint)
-        and layer_scale[0] >= 0.999
-      ):
+      if chunk.soft_filter != 0 and n_aa == 1 and layer.throughput_below_min(next_t, next_tint) and layer_scale[0] >= 0.999:
         tf_s = (chunk.temporal_frame[worldid] if chunk.temporal_frame.shape[0] > 0 else 0) + seed[0]
         sq.soft_geom[i] = shadow_penumbra.pack_geom_meta(normal, hit.dist) | wp.uint32(1 << 22)
         sq.soft_pix_info[i] = wp.vec4(float(pix.px), float(pix.py), float(tf_s & 1023), cone)
@@ -1099,7 +980,6 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           sq.accum_indirect[i] = wp.cw_mul(indirect_env, layer_scale) if layer_scale[0] > 0.0 else indirect_env
 
       refl_flags = wp.static(SH_FLAG_INDIRECT) if want_indirect else 0
-      base_refl_flags = refl_flags | (wp.static(SH_FLAG_BASE_REFL) if chunk.need_svgf != 0 and obs_here else 0)
       if base_w > 0.0:
         w_base = wp.cw_mul(base_weight, layer_scale)
         if wp.length_sq(w_base) > 0.0:
@@ -1113,7 +993,7 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
             cone,
             base_spread,
             worldid,
-            base_refl_flags,
+            refl_flags,
             i,
             normal,
             headlight_dir,
@@ -1148,22 +1028,12 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
           primary.write_geometry(out, worldid, pix, miss_h, depth_axis)
           write_hit(geo, out, worldid, adr, miss_h, origin, direction)
           _clear_primary_surface_aovs(out, worldid, adr, wp.vec3(0.0))
-          if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = wp.uint8(0)
-          if chunk.need_svgf != 0:
-            chunk.svgf_diff_irrad[worldid, adr] = wp.vec3(0.0)
-            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(0.0)
           if out_on(out.bits, wp.static(OUT_SHADOW)):
             sq.shadow_aov[pix_idx] = 1.0
         else:
           primary.write_geometry(out, worldid, pix, hit, depth_axis)
           write_hit(geo, out, worldid, adr, hit, origin, direction)
           _write_primary_surface_aovs(out, worldid, adr, cover.base_color, normal, surf, emitted)
-          if sss_mask.shape[0] > 0:
-            sss_mask[worldid, adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, hit)
-          if chunk.need_svgf != 0:
-            chunk.svgf_diff_irrad[worldid, adr] = diff_irrad_ind
-            chunk.svgf_diff_albedo[worldid, adr] = wp.vec3h(wp.max(diff_albedo, wp.vec3(0.0)))
           if out_on(out.bits, wp.static(OUT_SHADOW)):
             _emit_shadow_aov(
               geo,
@@ -1181,8 +1051,8 @@ def _build_shade_primary() -> wp.Kernel:  # noqa: C901, PLR0915 (Stage 2 unified
 
     # Enqueue translucent continuation layer if remaining tinted throughput >= MIN_THROUGHPUT.
     if not layer.throughput_below_min(next_t, next_tint) and _wf_layer_count(p, mats.bits, geo.bits2) > 1:
-      offset_sign = wp.where(wp.dot(next_dir, opt_hit.normal) >= 0.0, 1.0, -1.0)
-      next_origin = point + opt_hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
+      offset_sign = wp.where(wp.dot(next_dir, hit.normal) >= 0.0, 1.0, -1.0)
+      next_origin = point + hit.normal * (offset_sign * ray_offset(point, offset_floor(geo, hit.instance_id)))
       inside = _wf_track_inside(geo, worldid, -1, hit, next_dir, next_medium)
       remaining = wp.where(counted == p.max_layers, 0.0, max_dist - hit.dist)
       layer_flags = wp.where(obs_here and invisible_blend, wp.static(LAYER_FLAG_WRITE_OBS), 0)
@@ -1243,14 +1113,12 @@ def make_shade_center_obs() -> wp.Kernel:
     seed: wp.array1d[wp.int32],
     chunk: WavefrontChunk,
     center_vis: VisBuffer,
-    mat_sss_weight: wp.array1d[float],
     start_offset: int,
     # Out:
     out: OutputArrays,
     sq: ShadowBatch,
-    sss_mask: wp.array2d[wp.uint8],
   ):
-    """Writes pixel-center geometry, surface AOVs, SSS mask, and optional shadow AOV (0-idiv)."""
+    """Writes pixel-center geometry, surface AOVs, and optional shadow AOV (0-idiv)."""
     pix_idx = start_offset + wp.tid()
     if chunk.chunk_worlds <= 1:
       w_local = 0
@@ -1276,15 +1144,11 @@ def make_shade_center_obs() -> wp.Kernel:
     c_adr = camera.buffer_index(pix)
     primary.write_geometry(out, worldid, pix, c_hit, c_axis)
     write_hit(geo, out, worldid, c_adr, c_hit, c_org, c_dir)
-    if sss_mask.shape[0] > 0:
-      sss_mask[worldid, c_adr] = _hit_sss_mask(geo, mats.surface_ext, mat_sss_weight, worldid, c_hit)
     if out_on(out.bits, wp.static(OUT_ALBEDO | OUT_NORMAL | OUT_ROUGHNESS | OUT_METALLIC | OUT_EMISSION | OUT_SHADOW)):
       if c_hit.instance_id != -1:
         pixel_spread, pixel_width = eval_pixel_cone(cams, chunk.cam_model, pix)
         c_pt = c_org + c_dir * c_hit.dist
-        c_surf, c_normal = eval_surface(
-          geo, mats, worldid, c_hit, c_pt, c_dir, pixel_width + pixel_spread * c_hit.dist
-        )
+        c_surf, c_normal = eval_surface(geo, mats, worldid, c_hit, c_pt, c_dir, pixel_width + pixel_spread * c_hit.dist)
         c_rel = relative_emission(p.relative_emission, c_surf)
         c_emitted = first_hit.emission_term(c_surf, exposure_at(env.exposure, worldid), c_rel)
         _write_primary_surface_aovs(out, worldid, c_adr, c_surf.base_color, c_normal, c_surf, c_emitted)

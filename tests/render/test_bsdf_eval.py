@@ -269,9 +269,7 @@ def _eon_under_coat(
   out[2] = wp.vec3(lobes.coat_albedo)
 
 
-_rough_coat_lobes = material.make_shading_lobes(
-  clearcoat=True, specular_layers=False, diffuse_roughness=True
-)
+_rough_coat_lobes = material.make_shading_lobes(clearcoat=True, specular_layers=False, diffuse_roughness=True)
 _frame = ltc.make_frame_func(clearcoat=True)
 _coated_area = area.make_eval_area_light(clearcoat=True)
 

@@ -11,27 +11,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Targeted unit tests for Wave-4 Lane A core fixes, LightBVH bugs, and compile-time slashing."""
+"""Targeted unit tests for Wave-4 Lane A core fixes and compile-time slashing."""
 
 from __future__ import annotations
 
 import inspect
-from typing import cast
 
 import numpy as np
 import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp._base.records import record_field
-from raywarp.core.kernels import wf_common, wf_primary, wf_secondary
+from raywarp.core.kernels import wf_primary, wf_secondary
 from raywarp.core.shade.gi import kernels as gi_kernels
-from raywarp.core.shade.lights import bvh as light_bvh
-from raywarp.core.shade.lights import punctual as light_punctual
-from raywarp.core.shade.lights import sources as light_sources
-from raywarp.core.shade.shadows import compaction as shadow_compaction
-from raywarp.core.trace.optix import dispatch as optix_dispatch
-from raywarp.core.trace.optix import thin_fast_software as tfs
 from raywarp.core.trace.optix import thin_optix
 from raywarp.core.trace.optix.device import params as optix_params
 from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs
@@ -104,243 +96,21 @@ def test_store_words_preserves_nonzero_base_offset_for_worlds_64_to_128() -> Non
 
 
 # ---------------------------------------------------------------------------
-# 2. All 5 W3-7 LightBVH Cut Bugs
-# ---------------------------------------------------------------------------
-
-
-def test_light_bvh_spotlight_cluster_no_90deg_leak() -> None:
-  """Bug 2: `cluster_irradiance` must return 0 strictly outside a spotlight cluster's cone
-  (`cos_e <= ax_len`), never leaking light across the full 90-degree hemisphere."""
-  b = SceneBuilder()
-  m = b.add_material(Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.6))
-  b.add_instance(InstanceKind.PLANE, xform=_tx(), size=(20.0, 20.0, 0.1), material=m)
-  # 20 narrow downward spotlights near (0, 0, 2) with 15-degree cutoff (cos ~ 0.966).
-  for i in range(20):
-    b.add_light(
-      Light.spot(
-        (0.05 * (i % 4), 0.05 * (i // 4), 2.0),
-        (0.0, 0.0, -1.0),
-        cone_angle=15.0,
-        intensity=25.0,
-      )
-    )
-  b.add_camera("main", Camera(xform=_tx((0.0, -4.0, 2.0)), focal_length=24.0))
-  sc = b.build()
-
-  with wp.ScopedDevice(CPU):
-    gpu = rw.upload(sc, device=CPU)
-    cfg = rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace(
-      {"lighting.max_exact": 4, "lighting.light_grid": False, "lighting.light_bvh": True}
-    )
-    r = rw.Renderer(gpu, nworld=1, resolution=(8, 8), settings=cfg)
-    try:
-      r.render(None)
-      ctx = r.context()
-      assert ctx.light_bvh is not None
-      lit = optix_dispatch.build_wavefront_structs(ctx, r.debug.frame(None), None)[2]
-
-      @wp.kernel(enable_backward=False)
-      def _eval_spot_cluster(
-        extras_arr: wp.array1d[light_bvh.LightExtras],
-        pts: wp.array1d[wp.vec3],
-        out: wp.array1d[wp.vec3],
-      ):
-        i = wp.tid()
-        out[i] = light_bvh.cluster_irradiance(extras_arr[0], 0, pts[i], wp.vec3(0.0, 0.0, 1.0), 1.0e-4)
-
-      pts_np = np.array(
-        [
-          [0.05, 0.05, 0.0],  # inside 15 deg cone -> lit!
-          [4.0, 0.0, 0.0],  # 63 deg off axis -> MUST be 0!
-          [12.0, 0.0, 0.0],  # 80 deg off axis -> MUST be 0!
-        ],
-        dtype=np.float32,
-      )
-      out = wp.empty(3, dtype=wp.vec3, device=CPU)
-      wp.launch(
-        _eval_spot_cluster,
-        dim=3,
-        inputs=[lit.extras, wp.array(pts_np, dtype=wp.vec3, device=CPU)],
-        outputs=[out],
-        device=CPU,
-      )
-      res = out.numpy()
-      assert float(np.sum(res[0])) > 0.1, f"Expected lit inside spotlight cone, got {res[0]}"
-      assert float(np.max(np.abs(res[1]))) == 0.0, f"Spotlight leaked at 63 deg: {res[1]}"
-      assert float(np.max(np.abs(res[2]))) == 0.0, f"Spotlight leaked at 80 deg: {res[2]}"
-    finally:
-      r.close()
-
-
-def test_light_bvh_mixed_bounded_unbounded_and_classic_partition() -> None:
-  """Bugs 3 & P2: mixed bounded + unbounded lights must NOT be extinguished, and a single classic-
-  attenuation light must NOT poison clustering of physical lights."""
-  n = 12
-  pos = np.array([[float(i) * 1.5, 0.0, 3.0] for i in range(n)], dtype=np.float32)
-  direction = np.tile(np.array([[0.0, 0.0, -1.0]], dtype=np.float32), (n, 1))
-  flux = np.full(n, 10.0, dtype=np.float32)
-  flux_rgb = np.full((n, 3), 10.0, dtype=np.float32)
-  cos_outer = np.full(n, -1.0, dtype=np.float32)
-  from raywarp.core.shade.lights import punctual
-
-  light_types = np.full(n, punctual.LIGHT_POINT, dtype=np.int32)
-  inv_range_sq = np.zeros(n, dtype=np.float32)
-  inv_range_sq[:8] = 1.0 / (8.0 * 8.0)  # bounded physical
-  inv_range_sq[8:10] = 0.0  # unbounded physical
-  inv_range_sq[10:12] = -1.0  # classic attenuation
-
-  bvh = light_bvh.LightBVH(
-    pos=pos,
-    direction=direction,
-    flux=flux,
-    cos_outer=cos_outer,
-    light_types=light_types,
-    flux_rgb=flux_rgb,
-    inv_range_sq=inv_range_sq,
-    device=wp.get_device(CPU),
-  )
-  assert bvh.nnode > 0
-  # `node_range[node][0]` stores avg_inv_range_sq (0=unbounded, >0=bounded, -1=unclusterable/mixed).
-  nrange = bvh.node_range.numpy()
-  nodes = bvh.nodes.numpy()
-  right_or_count = record_field(nodes, "right_or_count")
-  internal_clusterable = [
-    i for i in range(bvh.nnode) if int(right_or_count[i]) > 0 and float(nrange[i, 0]) >= 0.0
-  ]
-  assert len(internal_clusterable) >= 2, f"Classic/unbounded lights poisoned all internal nodes: nr={nrange[:, 0]}"
-
-
-def test_light_bvh_kcap_zero_and_right_subtree_bright_light() -> None:
-  """Bugs 1, 4, 5: `k_cap == 0` never truncates to 4 lights, `(d - R)^2` bound + symmetric DFS
-  never starve a bright light in the right subtree, and `make_exact_test` agrees with `LightBVH`."""
-  b = SceneBuilder()
-  m_floor = b.add_material(Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.7))
-  b.add_instance(InstanceKind.PLANE, xform=_tx(), size=(30.0, 30.0, 0.1), material=m_floor)
-  for i in range(47):
-    x = -12.0 + 0.5 * i
-    b.add_light(Light.point((x, 0.0, 3.0), intensity=0.5))
-  # Bright light on the far right (index 47) right over the origin!
-  b.add_light(Light.point((0.2, 0.0, 2.0), intensity=50.0))
-  b.add_camera("main", Camera(xform=_tx((0.0, -4.0, 2.0)), focal_length=24.0))
-  sc = b.build()
-
-  with wp.ScopedDevice(CPU):
-    gpu = rw.upload(sc, device=CPU)
-    cfg = rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace(
-      {"lighting.max_exact": 4, "lighting.light_grid": False, "lighting.light_bvh": True}
-    )
-    r = rw.Renderer(gpu, nworld=1, resolution=(8, 8), settings=cfg)
-    try:
-      r.render(None)
-      ctx = r.context()
-      assert ctx.light_bvh is not None
-      frame = r.debug.frame(None)
-      geo, _mats, lit, _cams, _env, _out = optix_dispatch.build_wavefront_structs(ctx, frame, None)
-
-      exact_fn = light_sources.make_exact_test(
-        nlight=48,
-        culling=False,
-        cap=4,
-        has_spot=False,
-      )
-      src = light_sources.make_source(
-        nlight=48,
-        culling=False,
-        cap=4,
-        has_spot=False,
-        counts=light_sources.Counts(toggle=light_sources.CAMERA_CAP, dual=True, run=True),
-      )
-      def _make_check_bvh[S](s: light_sources.Source[S]) -> wp.Kernel:
-        begin_fn = s.begin
-        light_of_fn = s.light_of
-        is_capped_fn = s.is_capped
-        assert is_capped_fn is not None
-
-        @wp.kernel(enable_backward=False)
-        def _check_bvh(
-          g: wf_common.WavefrontGeo,
-          l: light_punctual.Lights,
-          out_ids: wp.array1d[int],
-          out_flags: wp.array1d[int],
-        ):
-          pt = wp.vec3(0.0, 0.0, 0.0)
-          n = wp.vec3(0.0, 0.0, 1.0)
-          top, first, last, _rem = begin_fn(g, l, 0, pt, n)
-          for k in range(4):
-            out_ids[k] = light_of_fn(l, top, first + k) if first + k < last else -1
-          out_flags[0] = 1 if exact_fn(g, l, 0, 47, pt, n) else 0
-          out_flags[1] = 1 if is_capped_fn(top) else 0
-          out_flags[2] = last - first
-
-        return _check_bvh
-
-      _check_bvh = _make_check_bvh(cast("light_sources.Source[wp.vec4i]", src))
-
-      out_ids = wp.zeros(4, dtype=int, device=CPU)
-      out_flags = wp.zeros(3, dtype=int, device=CPU)
-      wp.launch(_check_bvh, dim=1, inputs=[geo, lit], outputs=[out_ids, out_flags], device=CPU)
-      chosen = list(out_ids.numpy())
-      flags = list(out_flags.numpy())
-      assert 47 in chosen, f"Bright right-subtree light 47 starved by asymmetric DFS! top-4={chosen}"
-      assert flags[0] == 1, "make_exact_test disagreed with LightBVH top-4 cut!"
-      assert flags[1] == 1, "dual is_capped returned False when light_cap=4!"
-
-      # Bug 1: `geo.rt.light_cap == 0` must NOT truncate to 4 and `is_capped` must be False!
-      geo.rt.light_cap = 0
-      wp.launch(_check_bvh, dim=1, inputs=[geo, lit], outputs=[out_ids, out_flags], device=CPU)
-      flags0 = list(out_flags.numpy())
-      assert flags0[1] == 0, f"dual is_capped returned True when k_cap==0! flags={flags0}"
-      assert flags0[2] == 48, f"k_cap==0 silently truncated 48 lights to {flags0[2]}!"
-    finally:
-      r.close()
-
-
-# ---------------------------------------------------------------------------
 # 3. Compile-Time Slashing & ABI Ceilings
 # ---------------------------------------------------------------------------
 
 
 def test_params_abi_ceilings_and_lazy_compiles() -> None:
-  """`FastLaunchParams <= 7680 B`, `RichLaunchParams <= 7550 B <= 7680 B`, `FAST_ALPHA_TAIL`
-  isolated from core `FAST`, `OptixThinTracer.__init__` does NOT eagerly compile wavefront PTX,
+  """`FastLaunchParams <= 7680 B`, `RichLaunchParams <= 7550 B <= 7680 B`,
+  `OptixThinTracer.__init__` does NOT eagerly compile wavefront PTX,
   and duplicate `shade_*_budgeted` factories are removed."""
   assert thin_fast_programs.fast_params_size() <= 7680
   assert thin_fast_rich_programs.rich_params_size() <= 7550 <= 7680
-  assert thin_fast_programs.FAST_ALPHA_TAIL not in thin_fast_programs.FAST_CORE_RAYGENS
-  assert hasattr(thin_fast_programs, "build_thin_fast_alpha")
   assert not hasattr(wf_primary, "make_shade_primary_budgeted")
   assert not hasattr(wf_secondary, "make_shade_layer_budgeted")
 
   init_src = inspect.getsource(thin_optix.OptixThinTracer.__init__)
-  assert "start_thin_ptx_compile" not in init_src
-
-
-def test_sw_rich_uber_variant_explosion_collapsed() -> None:
-  """`thin_fast_software_rich` factories take at most 2 boolean axes (<= 3 uber-variants/family)
-  instead of the 15-boolean (2^15) compile explosion."""
-  from raywarp.core.trace.optix import thin_fast_software_rich as rich
-
-  assert set(inspect.signature(rich.make_sw_fast_pbr_aov).parameters) == {"aniso"}
-  assert set(inspect.signature(rich.make_sw_fast_pbr_refl).parameters) == {"textures", "aniso"}
-  assert set(inspect.signature(rich.make_sw_fast_pbr_refl_bounce).parameters) == {"textures", "glass"}
-  assert set(inspect.signature(rich.make_sw_fast_pbr_glass).parameters) == {"textures"}
-  assert set(tfs._sw_aov_spec(None)) == {"aniso"}
-  assert set(tfs._sw_refl_spec(None)) == {"textures", "aniso"}
-  assert set(tfs._sw_bounce_spec(None, glass=False, use_accum=False)) == {"textures", "glass"}
-  assert set(tfs._sw_glass_spec(None)) == {"textures"}
-
-
-def test_can_use_sw_inline_fast_rejects_temporal_compaction() -> None:
-  """`can_use_sw_inline_fast` rejects `shadows.temporal_compaction=True` (OptiX-only)."""
-  sc = _simple_scene()
-  with wp.ScopedDevice(CPU):
-    gpu = rw.upload(sc, device=CPU)
-    cfg_comp = rw.RenderSettings.balanced().replace({"shadows.temporal_compaction": True})
-    r = rw.Renderer(gpu, nworld=1, resolution=(16, 16), settings=cfg_comp)
-    try:
-      assert optix_dispatch.can_use_sw_inline_fast(r.context()) is False
-    finally:
-      r.close()
+  assert "ptx." not in init_src
 
 
 # ---------------------------------------------------------------------------
@@ -351,6 +121,7 @@ def test_can_use_sw_inline_fast_rejects_temporal_compaction() -> None:
 def test_ddgi_adaptive_hysteresis_softened_knee_and_floor() -> None:
   """Issue B: `_adaptive_ddgi_blend` stays at `h_max` (0.93) for `rel <= 0.45` and floors at
   `h_min = 0.35` for `rel >= 0.85` (eliminating bottom-wall 1-SPP GI flicker)."""
+
   # `rel = |new - old| / max(old, new)`: `new = 1 / (1 - target_rel)` achieves exact `target_rel`!
   @wp.kernel(enable_backward=False)
   def _eval_h(target_rels: wp.array1d[float], out: wp.array1d[float]):
@@ -377,20 +148,9 @@ def test_ddgi_adaptive_hysteresis_softened_knee_and_floor() -> None:
   assert got[5] == pytest.approx(0.35, abs=1e-5)
 
 
-def test_shadow_compaction_requires_3_consecutive_unanimous_frames() -> None:
-  """P2: `shadow_compaction` uses `vec2ui` `(u1, u2)` history so settling requires 3 consecutive
-  unanimous frames (`u1 -> u2 -> u3`), preventing premature settling on outer penumbra tails."""
-  src = inspect.getsource(shadow_compaction._classify_shadow_settled.func)
-  assert "prev_u2" in src and "vec2ui" in src
-
-
-def test_k030_split_contract_and_soft_filter_edge_only() -> None:
-  """K030 (2-launch opaque-first glass split) ABI contract + tangent plane-distance
+def test_soft_filter_edge_only() -> None:
+  """Tangent plane-distance
   `filter_soft_shadows` modifies only shadow-edge pixels while skipping unanimous tiles."""
-  assert thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE in thin_fast_rich_programs.RICH_KINDS
-  assert thin_fast_rich_programs.GQ_PTRS_LEN >= 3
-  assert thin_fast_rich_programs.AUX_GLASS_QUEUE_PTR < thin_fast_rich_programs.AUX_PTRS_LEN
-  assert thin_fast_rich_programs.RICH_GLASS_OPAQUE == "__raygen__fast_glass_opaque"
   assert not hasattr(thin_fast_rich_programs, "make_filter_soft_shadows_tiled")
 
   sc = _simple_scene()
@@ -419,7 +179,7 @@ def test_k030_split_contract_and_soft_filter_edge_only() -> None:
 
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
-    cfg = rw.RenderSettings.fast(outputs=rw.Outputs.of("rgb", "hdr"))
+    cfg = rw.RenderSettings().replace(rw.FAST).replace(outputs=rw.Outputs.of("rgb", "hdr"))
     r1 = rw.Renderer(gpu, nworld=1, resolution=(w, h), settings=cfg)
     try:
       ctx1 = r1.context()

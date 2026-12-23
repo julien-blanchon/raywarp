@@ -51,10 +51,10 @@ def test_maps_beyond_float16_are_stored_scaled():
   """The stored maps peak at MAX_STORED_RADIANCE; their SH times the scale is the map's SH."""
   image = _sun_sky()
   envs = envmap.build_environments([image, np.full((32, 64, 3), 0.5, np.float32)], device=wp.get_device("cpu"))
-  scale = envs.scale.numpy()
+  scale = [m.scale for m in envs.maps]
   assert scale[0] == pytest.approx(SUN / envmap.MAX_STORED_RADIANCE, rel=1e-6)
   assert scale[1] == 1.0
-  sh = envs.sh.numpy()
+  sh = np.stack([m.sh for m in envs.maps])
   assert np.all(np.isfinite(sh))
   np.testing.assert_allclose(sh[0] * scale[0], envmap.fold_sh9(envmap._sh9_irradiance(image)), rtol=1e-4, atol=1e-2)
 
@@ -88,7 +88,7 @@ def test_host_array_environment_beyond_float16():
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(b.build())
     assert gpu.environment.intensity == 1.0
-    assert gpu.environment.maps.scale.numpy()[0] > 1.0
+    assert gpu.environment.maps.maps[0].scale > 1.0
     settings = rw.RenderSettings(
       gi=NO_GI,
       outputs=rw.Outputs.of("hdr"),

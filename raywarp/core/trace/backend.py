@@ -22,7 +22,6 @@ traversal's structures into its `SoftwareScene`). The contract, in frame order:
   `software_meshes(ctx)` make its BVH and mesh BLASes current where the backend does not trace
   with them itself; `grid_tracer(ctx, frame, see_through)` and `gi_tracer(ctx, frame)` may run
   the light grid's visibility test and the GI bake's rays on the backend's own hardware instead;
-- `area_shadows(ctx, frame, launch)` traces the soft area shadows' pass after the frame's launch;
 - `close()` releases what the backend holds.
 
 `BACKENDS` lists the registered backends in traversal="auto" order and `select` resolves the
@@ -36,6 +35,7 @@ backend implements the Protocol and is added to `BACKENDS`.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Callable
 from typing import TYPE_CHECKING, ClassVar, Final, Protocol
 
@@ -54,7 +54,6 @@ if TYPE_CHECKING:
   from raywarp.core.shade.gi.volume import GiRays
   from raywarp.core.shade.lights.flood import Pass
   from raywarp.core.shade.lights.punctual import Lights
-  from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.context import FrameContext
   from raywarp.core.trace.frame_structs import Inputs
   from raywarp.core.trace.optix.wavefront import WavefrontRenderer
@@ -147,11 +146,6 @@ class TraceBackend(Protocol):
     or None (the software kernels)."""
     ...
 
-  def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
-    """Traces the soft area shadows' pass of the frame just rendered (`shade/shadows/area.py`:
-    one unit per pixel of every world) with the render's shadow rays."""
-    ...
-
   def wavefront_renderer(self, ctx: FrameContext, frame: Frame) -> WavefrontRenderer:
     """Returns the backend's active `WavefrontRenderer` ready to trace against `frame` (zero
     recompiles; refreshes OptiX structures when needed)."""
@@ -159,6 +153,11 @@ class TraceBackend(Protocol):
 
   def launch(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> Inputs | None:
     """Renders the frame into the renderer's outputs; the launch's Inputs (software) or None."""
+    ...
+
+  def launch_geometry(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
+    """A second trace of the frame just rendered, for the geometry outputs of `ctx` alone
+    (`stages/geometry.py`)."""
     ...
 
   def join_background(self) -> None:
@@ -193,7 +192,8 @@ def select(traversal: str, scene: GpuScene, caps: DeviceCaps) -> type[TraceBacke
 
   "auto": the first registered backend the device prefers (`preferred`) that can trace the scene
   (a scene the preferred backend cannot trace goes to the next one: the software traversal traces
-  everything); it must then run on the device. A named backend renders the scene or raises.
+  everything, and a warning names the geometry); it must then run on the device. A named backend
+  renders the scene or raises.
 
   Raises:
     ValueError: a named backend that cannot run on the device or trace the scene; "auto" whose
@@ -208,7 +208,14 @@ def select(traversal: str, scene: GpuScene, caps: DeviceCaps) -> type[TraceBacke
       raise ValueError(f'traversal="{traversal}" cannot trace this scene: {reason}')
     return backend
   for backend in BACKENDS:
-    if not backend.preferred(caps) or backend.scene_reason(scene) is not None:
+    if not backend.preferred(caps):
+      continue
+    if (reason := backend.scene_reason(scene)) is not None:
+      warnings.warn(
+        f"raywarp: {reason}, which {backend.name} cannot trace, so the whole scene uses the slower software tracer. "
+        'Remove it, or set performance.traversal="software" to accept this.',
+        stacklevel=2,
+      )
       continue
     reason = backend.device_reason(caps)
     if reason is not None:

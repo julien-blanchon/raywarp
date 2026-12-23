@@ -166,7 +166,7 @@ def test_uniform_texture_is_stored_1x1_and_samples_alike(value, srgb):
   rgba[3, 5, 0] ^= 1
   assert pool._uniform(textures.host_texture(rgba, srgb=srgb, device=DEVICE)) is None
   # Through the pool (with constant-to-scalar folding disabled): two images of one value are one
-  # 1 x 1 texture sampled at their own sizes.
+  # 1 x 1 texture.
   with wp.ScopedDevice(DEVICE):
     gpu = rw.upload(
       _quad_scene([np.full((8, 8, 4), 77, np.uint8), np.full((4, 16, 4), 77, np.uint8)]),
@@ -174,7 +174,6 @@ def test_uniform_texture_is_stored_1x1_and_samples_alike(value, srgb):
     )
   texid = gpu.tables["material.texture"].numpy()[0, :, int(TexRole.RGB)]
   assert gpu.textures[int(texid[0])] is gpu.textures[int(texid[1])] and gpu.textures[int(texid[0])].width == 1
-  assert gpu.tex_size.numpy()[texid].tolist() == [[8.0, 8.0], [16.0, 4.0]]
 
 
 @pytest.mark.parametrize("coverage", [False, True])
@@ -186,7 +185,7 @@ def test_grey_srgb8_color_is_one_channel_with_the_rgba_levels(coverage):
   a = rng.integers(0, 256, (16, 32), dtype=np.uint8)
   rgba = np.stack([a, a, a, np.full_like(a, 255)], -1)
   weights = (rng.random(a.shape) * (np.arange(32) % 3 != 0)).astype(np.float32) if coverage else None
-  packed = pack_channels(rgba, alpha_apart=True)
+  packed = pack_channels(rgba, apart=frozenset({3}))
   assert packed.kept == (0,)
   one, _ = textures._host_levels(rgba[..., :1].copy(), srgb=True, srgb8=True, ncolor=1, coverage=weights)
   four, _ = textures._host_levels(rgba, srgb=True, srgb8=True, ncolor=3, coverage=weights)

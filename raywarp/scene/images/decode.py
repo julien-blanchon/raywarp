@@ -23,7 +23,6 @@ import numpy as np
 
 from raywarp.scene.images import exr, files, hdr, mips
 from raywarp.scene.images.mips import Transfer, ceil_div, decode_lut
-from raywarp.scene.model.rayw import Dependency
 from raywarp.scene.model.types import PIXEL_DTYPES, Array, LinearRGBA, PixelType, Texels, pixel_itemsize
 
 # Extensions decoded with Pillow, Radiance HDR (hdr.py) and OpenEXR (exr.py).
@@ -64,7 +63,7 @@ class Derived:
   """
 
   sources: tuple[ImageSource, ...]
-  fn: Callable[[list[LinearRGBA]], Array] = dataclasses.field(compare=False, hash=False)
+  fn: Callable[[list[LinearRGBA]], Array] = dataclasses.field(compare=False, hash=False, repr=False)
   channels: int
   encoding: Encoding
   key: tuple[Hashable, ...]
@@ -224,28 +223,12 @@ def _scaled(  # noqa: PLR0913 (keyword-only layout values)
   )
 
 
-def _file_bytes(path: str, data: bytes | None) -> int:
-  """Size of an image file [bytes] (of `data` when read already; 0 when it cannot be stat-ed: the
-  probe reports the file)."""
-  if data is not None:
-    return len(data)
+def _file_bytes(path: str) -> int:
+  """Size of an image file [bytes] (0 when it cannot be stat-ed: the probe reports the file)."""
   try:
     return files.size(path)
   except OSError:
     return 0
-
-
-def probe_bytes(source: ImageSource) -> int:
-  """Encoded file bytes a read or probe of `source` may hold, to reserve before reading (a derived
-  image: its largest source's, as they are probed one at a time; 0 for an array). An estimate from
-  the file's size: a file that changes during the build is not accounted for."""
-  if source.derived is not None:
-    return max((probe_bytes(s) for s in source.derived.sources), default=0)
-  if source.udim is not None:  # the first tile's header
-    return _file_bytes(source.udim.tiles[0][1], None)
-  if not source.path:
-    return 0
-  return _file_bytes(source.path, None)
 
 
 # Pillow grey modes wider than 8 bits -> the scale of their values to [0, 1] (16-bit PNGs open as
@@ -341,11 +324,11 @@ def _probe_derived(d: Derived) -> ImageInfo:
   )
 
 
-def _probe_file(source: ImageSource, data: bytes | None) -> ImageInfo:
-  """The layout of an image file from its header (of `data` when given; raises when unreadable)."""
+def _probe_file(source: ImageSource) -> ImageInfo:
+  """The layout of an image file from its header (raises when unreadable)."""
   path = source.path
   suffix = files.suffix(path)
-  size = _file_bytes(path, data)
+  size = _file_bytes(path)
   if suffix in HDR_EXTENSIONS:
     h, w = hdr.size(path)
     return _scaled(w, h, 4, pixel=PixelType.F32, max_size=source.max_size, work_per_texel=_HDR_WORK, file_bytes=size)
@@ -356,9 +339,8 @@ def _probe_file(source: ImageSource, data: bytes | None) -> ImageInfo:
     return _scaled(w, h, n, pixel=pixel, max_size=source.max_size, work_per_texel=_EXR_WORK, file_bytes=size)
   from PIL import Image  # noqa: PLC0415 (optional dependency: the usd / newton extras)
 
-  if data is None and files.is_packaged(path):
-    data = files.read(path)  # Pillow opens file paths only
-  with Image.open(io.BytesIO(data) if data is not None else path) as im:
+  # Pillow opens file paths only.
+  with Image.open(io.BytesIO(files.read(path)) if files.is_packaged(path) else path) as im:
     w, h = im.size
     has_trns = "transparency" in im.info
     channels, _ = _pil_channels(im.mode, has_trns)
@@ -374,7 +356,7 @@ def _probe_file(source: ImageSource, data: bytes | None) -> ImageInfo:
 def _probe_udim(source: ImageSource, udim: UdimSet) -> ImageInfo:
   """The layout of a UDIM atlas from its first tile's header: the grid of tiles at that tile's
   size, downscaled by the power of two that fits the atlas within `source.max_size`."""
-  first = _probe_file(ImageSource(path=udim.tiles[0][1], transfer=source.transfer), None)
+  first = _probe_file(ImageSource(path=udim.tiles[0][1], transfer=source.transfer))
   cols, rows = udim.grid
   factor = _reduction(cols * first.width, rows * first.height, source.max_size)
   reduce_work = (
@@ -391,9 +373,8 @@ def _probe_udim(source: ImageSource, udim: UdimSet) -> ImageInfo:
   )
 
 
-def probe(source: ImageSource, data: bytes | None = None) -> ImageInfo:
-  """The decoded layout of `source`, reading only the file header (of `data`, the file's bytes,
-  when given: a Pillow format is then not opened again). An unreadable file is a 1 x 1
+def probe(source: ImageSource) -> ImageInfo:
+  """The decoded layout of `source`, reading only the file header. An unreadable file is a 1 x 1
   fallback with its error."""
   if source.array is not None:
     return _probe_array(source, np.asarray(source.array))
@@ -402,7 +383,7 @@ def probe(source: ImageSource, data: bytes | None = None) -> ImageInfo:
   try:
     if source.udim is not None:
       return _probe_udim(source, source.udim)
-    return _probe_file(source, data)
+    return _probe_file(source)
   except ImportError:
     raise
   except Exception as e:  # noqa: BLE001 (any unreadable file becomes a reported 1x1 fallback)
@@ -436,11 +417,10 @@ def decode_linear(source: ImageSource, width: int, height: int) -> LinearRGBA:
 
   As `linear_rgba`; resampled by box / nearest.
   """
-  data = read_file(source)[0]
-  info = probe(source, data)
+  info = probe(source)
   if info.error:
     raise ValueError(info.error)
-  f = linear_rgba(_decode_pixels(source, info, data), transfer=source.transfer)
+  f = linear_rgba(_decode_pixels(source, info), transfer=source.transfer)
   h, w = f.shape[:2]
   factor = h // height
   if factor > 1 and (h, w) == (factor * height, factor * width):  # the same integer factor on both axes
@@ -462,22 +442,9 @@ def encode(values: Array, encoding: Encoding, channels: int) -> Array:
   return mips.encode_u8(v, transfer="srgb" if encoding == "srgb" else "linear")
 
 
-def read_file(source: ImageSource) -> tuple[bytes | None, Dependency | None]:
-  """(the bytes of a Pillow-decoded image file, its state: `files.read_stat`), read once
-  (probed and decoded from memory); (None, None) for arrays, derived images, the float formats
-  (read by their own decoders) and unreadable files (`probe` reports them)."""
-  if not source.path or files.suffix(source.path) not in PIL_EXTENSIONS:
-    return None, None
-  try:
-    data, holder, st = files.read_stat(source.path)
-  except OSError:
-    return None, None
-  return data, Dependency(path=holder, mtime_ns=st.st_mtime_ns, size=st.st_size)
-
-
-def _decode_pixels(source: ImageSource, info: ImageInfo, data: bytes | None = None) -> Array:
-  """Decoded (height, width, channels) pixels in the stored type of `info` (from `data`, the
-  file's bytes, when given); RGB stays RGB (`_stored` pads it)."""
+def _decode_pixels(source: ImageSource, info: ImageInfo) -> Array:
+  """Decoded (height, width, channels) pixels in the stored type of `info`; RGB stays RGB
+  (`_stored` pads it)."""
   if source.derived is not None:
     d = source.derived
     inputs = [decode_linear(src, info.width, info.height) for src in d.sources]
@@ -495,7 +462,7 @@ def _decode_pixels(source: ImageSource, info: ImageInfo, data: bytes | None = No
     return mips.box_reduce(hdr.read_hdr(source.path), info.factor)
   if suffix in EXR_EXTENSIONS:
     return mips.box_reduce(exr.decode(source.path), info.factor)
-  return _decode_pil(info, data if data is not None else (read_file(source)[0] or b""), transfer=source.transfer)
+  return _decode_pil(info, files.read(source.path), transfer=source.transfer)
 
 
 def _decode_udim(source: ImageSource, udim: UdimSet, info: ImageInfo) -> Array:
@@ -512,9 +479,7 @@ def _decode_udim(source: ImageSource, udim: UdimSet, info: ImageInfo) -> Array:
   out[:] = np.clip(np.round(fill * 255.0), 0, 255) if dtype == np.uint8 else fill
   for (u, v), path in udim.tiles:
     tile_source = ImageSource(path=path, max_size=max(tw, th), transfer=source.transfer)
-    data = read_file(tile_source)[0]
-    tile_info = _probe_file(tile_source, data)
-    tile = _decode_pixels(tile_source, tile_info, data)
+    tile = _decode_pixels(tile_source, _probe_file(tile_source))
     if tile.shape[:2] != (th, tw):
       tile = _resize_bilinear(tile, tw, th)
     top = (rows - 1 - v) * th
@@ -633,16 +598,16 @@ def _stored(pixels: Array, shape: tuple[int, int, int], dtype: np.dtype) -> Texe
   return np.ascontiguousarray(pixels, dtype=dtype)
 
 
-def decode_base(source: ImageSource, info: ImageInfo, data: bytes | None = None) -> tuple[Texels, str]:
+def decode_base(source: ImageSource, info: ImageInfo) -> tuple[Texels, str]:
   """(the stored top level of `source`, "" or the error message: mid-grey when it cannot be
-  decoded); from `data`, the file's bytes, when given."""
+  decoded)."""
   dtype = PIXEL_DTYPES[info.pixel]
   shape = (info.height, info.width, info.channels)
   base = None
   error = info.error
   if not error:
     try:
-      base = _stored(_decode_pixels(source, info, data), shape, dtype)
+      base = _stored(_decode_pixels(source, info), shape, dtype)
     except ImportError:
       raise
     except Exception as e:  # noqa: BLE001 (any decode failure becomes a reported mid-grey image)

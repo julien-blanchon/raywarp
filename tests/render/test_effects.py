@@ -145,12 +145,10 @@ def test_soft_shadows_have_penumbra(scene):
 
 
 def test_translucent_layers_composite_front_to_back(scene):
-  """The layer loop (a dynamic loop since PX) composites `max_layers` surfaces front to back, the
-  last one closing the ray with the background behind it (untraced): two black alpha-0.5 panes
-  over a white wall under ambient light, each pane's sheen s (its shading times its alpha 0.5).
-  One layer: the first pane's sheen alone; two: both sheens plus the background (not the wall)
-  through both panes; three: both sheens plus the wall through both panes at 0.5 x 0.5 = 1/4 of
-  its radiance."""
+  """Two black alpha-0.5 panes over a white wall under ambient light, each with a faint sheen s.
+  The first `max_layers` - 1 surfaces and the one the ray ends on are lit. One layer or two: the
+  first pane's sheen, and the wall through both panes at 0.5 x 0.5 = 1/4 of its radiance; three:
+  the second pane's sheen too."""
   xml = """<mujoco>
     <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
     <worldbody>
@@ -168,15 +166,16 @@ def test_translucent_layers_composite_front_to_back(scene):
   wall = scene(xml.replace('rgba="0 0 0 0.5"', 'rgba="0 0 0 0"'), outputs=rw.Outputs.of("rgb", "hdr")).render()
   white = wall.hdr()[0, 16, 16] * wall.exposure
   one, two, three = centre(1), centre(2), centre(3)
+  sheen = one - 0.25 * white
   # A pane shows only its dielectric sheen (F0 0.04 of the ambient).
-  assert 0.0 < one.max() < 0.03 * white.max()
-  np.testing.assert_allclose(three, 1.5 * one + 0.25 * white, rtol=0.02)  # s + 0.5 s + wall / 4
-  assert np.all(two >= 1.5 * one * 0.99) and np.all(two < three)  # + the (darker) background / 4
+  assert 0.0 < sheen.max() < 0.03 * white.max()
+  np.testing.assert_allclose(two, one, rtol=1e-4)
+  np.testing.assert_allclose(three, 1.5 * sheen + 0.25 * white, rtol=0.02)  # s + 0.5 s + wall / 4
 
 
 # (recipe_name, panes): its layer budget covers every pane, then the floor (fast 2: one pane;
 # balanced 4: three), when a closed pane's two faces are one layer.
-_WITHIN_BUDGET = [("fast", 1), ("default", 3)]
+_WITHIN_BUDGET = [("fast", 1), ("balanced", 3)]
 
 
 @pytest.mark.parametrize(("recipe_name", "npane"), _WITHIN_BUDGET)
@@ -211,7 +210,7 @@ PANES = """<mujoco>
 _LOOKS = [pytest.param(p, marks=pytest.mark.slow) for p in ("rtx_look", "reference")]
 
 
-@pytest.mark.parametrize("recipe_name", ["fast", "default", "quality", *_LOOKS])
+@pytest.mark.parametrize("recipe_name", ["fast", "balanced", "quality", *_LOOKS])
 def test_stacked_panes_stay_see_through_in_every_tier(recipe_name):
   """Three stacked 0.2-opacity box panes in front of a red wall, at every recipe's layer budget:
   never opaque (the user's "glass opaque"). A box's two faces are one layer; with the budget past
@@ -240,3 +239,30 @@ def test_stacked_panes_stay_see_through_in_every_tier(recipe_name):
   assert np.abs(seen - opaque).max() > 0.1, centre  # see-through, not the opaque pane
   if budget >= 3:  # one layer per pane (its two faces), then the wall
     assert seen[0] > seen[1], centre  # the red wall through the blue / green panes
+
+
+@pytest.mark.parametrize("nfilm", [4, 5, 8])
+def test_the_wall_shows_through_more_films_than_layers(scene, nfilm):
+  """Clear films in front of a brown wall, as many as the lit layers or more: a ray ends on the wall
+  and the wall is lit, whatever the samples per pixel and with the motion output or without."""
+  films = "".join(f'<geom type="box" pos="0 0 {0.2 * (k + 1)}" size="1 1 0.005" rgba="1 1 1 0.02"/>' for k in range(nfilm))
+  xml = """<mujoco>
+    <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
+    <worldbody>
+      <geom type="box" pos="0 0 0" size="1 1 0.01" rgba="0.5 0.25 0.1 1"/>
+      {films}
+      <camera name="top" pos="0 0 3" xyaxes="1 0 0 0 1 0" fovy="10"/>
+    </worldbody>
+  </mujoco>"""
+
+  def centre(films: str, samples: int, *, motion: bool = False) -> np.ndarray:
+    aa = rw.settings.AntiAliasing(mode="none", spp=samples)
+    outputs = rw.Outputs.of("rgb", "hdr", "motion") if motion else rw.Outputs.of("rgb", "hdr")
+    s = scene(xml.format(films=films), outputs=outputs, aa=aa).render()
+    return s.hdr()[0, 16, 16] * s.exposure
+
+  wall = centre("", 1)
+  one = centre(films, 1)
+  np.testing.assert_allclose(one, wall, atol=0.25 * float(wall.max()))
+  for samples, motion in ((8, False), (1, True), (8, True)):
+    np.testing.assert_allclose(centre(films, samples, motion=motion), one, rtol=0.02)

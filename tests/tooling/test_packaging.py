@@ -91,5 +91,5 @@ def test_only_the_library_ships() -> None:
 
   listed = subprocess.run(["git", "archive", "HEAD"], cwd=ROOT, capture_output=True, check=True).stdout
   names = tarfile.open(fileobj=io.BytesIO(listed)).getnames()
-  assert "raywarp/__init__.py" in names and "benchmarks/run.py" in names
+  assert "raywarp/__init__.py" in names and "benchmarks/__main__.py" in names
   assert not any(n.startswith("internal") for n in names)

@@ -1,12 +1,11 @@
 """Tier 2 Track 3 (Lighting & GI) CPU unit & render verification suite:
-1. LaunchParams <= 8192 B & LightBVHNode == 48 B ABI checks.
-2. Linear Light-Group Basis GI (dark-to-lit + red->blue hue DR with 0 relight rays).
+1. LaunchParams <= 8192 B.
+2. Per-world light power and colour (dark-to-lit, red against blue) on one shared GI bake.
 3. Multi-bounce diffuse AO & directional specular occlusion (`ao_micro` vs `ao_macro`).
 5. Multi-lobe HDRI extraction (`extract_lobes`, `SceneOptions(env_lobes=3)`, multi-disc redraw).
 6. Window-glass GI barrier & `UsdLuxPortalLight` import + 25% MIS portal sampling.
 7. Local box-projected reflection probes (Lagarde parallax + `128x64x6` GGX prefilter + render).
-8. 1,000-light SAOH Light BVH + Conty-Kulla RIS (bypasses `grid.py` OOM, fast build & render).
-9. Textured `RectLight` (Heitz-Hill LTC) & `SpotLight` gobo projection (`Features.textured_lights`).
+8. A light grid over 1,000 lights.
 10. `UsdLux` `lightLink` & `shadowLink` 64-bit masks (`Features.light_linking`).
 """
 
@@ -25,7 +24,6 @@ import raywarp as rw
 from raywarp._base.warp_structs import warp_struct
 from raywarp.core.kernels import ambient as ambient_lib
 from raywarp.core.pipeline.upload.options import SceneOptions
-from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import portals as portals_lib
 from raywarp.core.trace.optix.device import params as optix_params
 from raywarp.scene.images import latlong as latlong_img
@@ -52,8 +50,10 @@ def _set_pose(r: rw.Renderer, eye: tuple[float, float, float], target: tuple[flo
   r.camera_pose.assign(np.broadcast_to(p[None, None, :], (r.nworld, 1, 7)).copy())
 
 
-def _closed_box_room(nlights: int = 1) -> rw.Scene:
-  """Closed 2 x 2 x 2 m white room with `nlights` interior point lights."""
+def _closed_box_room(
+  nlights: int = 1, *, intensity: float = 50.0, color: tuple[float, float, float] = (1.0, 1.0, 1.0)
+) -> rw.Scene:
+  """Closed 2 x 2 x 2 m white room with `nlights` interior sphere lights."""
   b = rw.SceneBuilder()
   white = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.9))
   boxes = [
@@ -71,9 +71,9 @@ def _closed_box_room(nlights: int = 1) -> rw.Scene:
     b.add_light(
       rw.Light(
         kind=rw.scene.LightKind.SPHERE,
-        intensity=50.0,
+        intensity=intensity,
         radius=0.05,
-        color=(1.0, 1.0, 1.0),
+        color=color,
         xform=np.c_[np.eye(3), [x, 0.0, 1.2]],
       )
     )
@@ -85,11 +85,10 @@ def _closed_box_room(nlights: int = 1) -> rw.Scene:
 # -------------------------------------------------------------------------------------------------
 
 
-def test_launch_params_under_limit_and_bvh_node_48b() -> None:
-  """OptiX `ThinLaunchParams` stays <= `THIN_PARAMS_LIMIT` and `LightBVHNode` is exactly 48 B."""
+def test_launch_params_under_limit() -> None:
+  """OptiX `ThinLaunchParams` stays <= `THIN_PARAMS_LIMIT`."""
   from raywarp.core.trace.optix.device import thin_programs
 
-  assert ctypes.sizeof(warp_struct(bvh_lib.LightBVHNode).ctype) == 48
   sz = ctypes.sizeof(warp_struct(thin_programs.ThinLaunchParams).ctype)
   assert sz <= thin_programs.THIN_PARAMS_LIMIT <= optix_params.PARAMS_LIMIT, (
     f"ThinLaunchParams {sz} B > {thin_programs.THIN_PARAMS_LIMIT} B"
@@ -97,17 +96,16 @@ def test_launch_params_under_limit_and_bvh_node_48b() -> None:
 
 
 # -------------------------------------------------------------------------------------------------
-# 2. Linear Light-Group Basis GI
+# 2. Per-world light power and colour
 # -------------------------------------------------------------------------------------------------
 
 
-def test_basis_gi_dark_to_lit_and_hue_rotation() -> None:
-  """Linear Light-Group Basis GI (`GI(basis=True)`) evaluates exact per-world linear combinations
-  with 0 relight rays (`vol.relight is None`), matching dark-to-lit and red->blue hue DR."""
+def test_gi_follows_each_worlds_light_power_and_colour() -> None:
+  """A world whose light is off gets no indirect light; a red and a blue one get theirs."""
   host = _closed_box_room(nlights=1)
   scene = rw.upload(host, device="cpu")
   settings = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=True, basis=True, spacing=0.5, max_probes=128, rays=64, bake_updates=3),
+    gi=rw.settings.GI(enabled=True, spacing=0.5, max_probes=128, rays=64, bake_updates=3),
     outputs=rw.Outputs.of("hdr", "indirect"),
     environment=rw.settings.Environment(enabled=False),
     reflections=rw.settings.Reflections(enabled=False),
@@ -115,7 +113,9 @@ def test_basis_gi_dark_to_lit_and_hue_rotation() -> None:
   )
   per_world = rw.PerWorld(light=["strength", "color"])
   with wp.ScopedDevice("cpu"):
-    r = rw.Renderer(scene, nworld=3, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), per_world=per_world, settings=settings)
+    r = rw.Renderer(
+      scene, nworld=3, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), per_world=per_world, settings=settings
+    )
     _set_pose(r, (0.0, -0.8, 1.0), (0.0, 1.0, 1.0))
     # World 0: dark at bake; World 1: pure red; World 2: pure blue.
     whole_table(r.per_world["light.strength"]).assign(np.array([[0.0], [60.0], [60.0]], np.float32))
@@ -125,18 +125,54 @@ def test_basis_gi_dark_to_lit_and_hue_rotation() -> None:
     r.render()
     vol = r.debug.gi_volume
     assert vol is not None
-    assert vol.basis is not None
-    assert vol.relight is None  # 0 relight rays for pure linear lighting DR!
     ind = required(r.outputs.indirect).numpy()
   assert np.isfinite(ind).all()
   w0 = ind[0].mean(axis=(0, 1, 2))
   w1 = ind[1].mean(axis=(0, 1, 2))
   w2 = ind[2].mean(axis=(0, 1, 2))
   assert float(w0.mean()) < 1e-4, f"dark world leaked light: {w0}"
-  assert w1[0] > 0.05 and w1[2] < 1e-3, f"red basis world wrong: {w1}"
-  assert w2[2] > 0.05 and w2[0] < 1e-3, f"blue basis world wrong: {w2}"
+  assert w1[0] > 0.05 and w1[2] < 1e-3, f"red world wrong: {w1}"
+  assert w2[2] > 0.05 and w2[0] < 1e-3, f"blue world wrong: {w2}"
   # Symmetry: white room + identical strength => R in w1 matches B in w2 closely.
   assert abs(float(w1[0] - w2[2])) / max(float(w1[0]), 1e-6) < 0.05
+
+
+def test_a_lamp_authored_off_lights_the_worlds_that_switch_it_on() -> None:
+  """A lamp of intensity 0 keeps its color: its strength alone gives a world the direct light of the
+  same lamp authored on and indirect light of the same hue; the other world stays black. The shared
+  bake never saw the lamp, so its light bounces twice only: less than authored on."""
+  settings = rw.RenderSettings(
+    gi=rw.settings.GI(enabled=True, spacing=0.5, max_probes=128, rays=256, bake_updates=3),
+    outputs=rw.Outputs.of("hdr", "indirect"),
+    environment=rw.settings.Environment(enabled=False),
+    reflections=rw.settings.Reflections(enabled=False),
+    performance=rw.settings.Performance(traversal="software"),
+  )
+  amber = (1.0, 0.6, 0.2)
+  on = rw.upload(_closed_box_room(intensity=2.0e6, color=amber), device="cpu")
+  strength = float(on.tables["light.strength"].numpy()[0, 0])
+  images = []
+  with wp.ScopedDevice("cpu"):
+    for scene in (on, rw.upload(_closed_box_room(intensity=0.0, color=amber), device="cpu")):
+      r = rw.Renderer(
+        scene,
+        nworld=2,
+        cameras=[rw.CameraSpec(fovy=60.0)],
+        resolution=(16, 16),
+        per_world=rw.PerWorld(light=["strength"]),
+        settings=settings,
+      )
+      _set_pose(r, (0.0, -0.8, 1.0), (0.0, 1.0, 1.0))
+      whole_table(r.per_world["light.strength"]).assign(np.array([[0.0], [strength]], np.float32))
+      r.render()
+      hdr, indirect = (required(a).numpy().mean(axis=(1, 2, 3)) for a in (r.outputs.hdr, r.outputs.indirect))
+      images.append((hdr - indirect, indirect))
+  (direct_on, indirect_on), (direct_off, indirect_off) = images
+  assert max(direct_off[0].max(), indirect_off[0].max()) == 0.0
+  np.testing.assert_allclose(direct_off[1], direct_on[1], rtol=1e-3)
+  ratio = indirect_off[1] / indirect_on[1]
+  np.testing.assert_allclose(ratio, ratio[0], rtol=0.01)
+  assert 0.5 < ratio[0] <= 1.0
 
 
 # -------------------------------------------------------------------------------------------------
@@ -353,13 +389,12 @@ def test_usdlux_portal_light_import_and_mis_sampling(tmp_path: Path) -> None:
 
 
 # -------------------------------------------------------------------------------------------------
-# 7. 1,000-Light SAOH Light BVH + RIS (No OOM)
+# 7. A light grid over 1,000 lights
 # -------------------------------------------------------------------------------------------------
 
 
-def test_light_bvh_ris_1000_lights_no_oom() -> None:
-  """A 1,000-light scene auto-dispatches to the 48 B/node SAOH Light BVH + Conty-Kulla RIS,
-  bypasses `grid.py` (`light_grid is None`), builds fast, and renders finite non-zero RGB."""
+def test_a_thousand_lights_use_the_light_grid() -> None:
+  """A scene of 1,000 lights builds a light grid of a bounded size and renders."""
   b = rw.SceneBuilder()
   white = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.8))
   b.add_instance("box", size=(15.0, 15.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=white)
@@ -383,7 +418,7 @@ def test_light_bvh_ris_1000_lights_no_oom() -> None:
   settings = rw.RenderSettings(
     gi=rw.settings.GI(enabled=False),
     shadows=rw.settings.Shadows(enabled=False),
-    lighting=rw.settings.Lights(max_exact=8, light_bvh="auto"),
+    lighting=rw.settings.Lights(max_exact=8),
     environment=rw.settings.Environment(enabled=False),
     reflections=rw.settings.Reflections(enabled=False),
     outputs=rw.Outputs.of("hdr"),
@@ -396,95 +431,12 @@ def test_light_bvh_ris_1000_lights_no_oom() -> None:
     r.render()
     dt = time.perf_counter() - t0
     ctx = r.context()
-    assert ctx.light_grid is None  # bypassed `grid.py` completely!
-    assert ctx.light_bvh is not None
-    assert ctx.light_bvh.nlight == n_lights
-    assert ctx.light_bvh.vram_bytes < 256 * 1024  # tiny memory footprint!
+    grid = required(ctx.light_grid)
+    # Every cell sees every light here, the worst case: 81 MB, shared by all worlds.
+    assert grid.lights.shape[0] * 4 + grid.start.shape[0] * 4 < 96 * 1024 * 1024
     hdr = required(r.outputs.hdr).numpy()
   assert np.isfinite(hdr).all()
-  assert float(hdr.mean()) > 0.05, f"1000-light BVH render unexpectedly dark: mean={hdr.mean()} (took {dt:.2f}s)"
-
-
-# -------------------------------------------------------------------------------------------------
-# 9. Textured RectLight (Heitz-Hill LTC) & SpotLight Gobo
-# -------------------------------------------------------------------------------------------------
-
-
-def test_textured_rectlight_and_spotlight_gobo() -> None:
-  """Textured RectLight (red left / blue right) produces red-dominant reflection on left and
-  blue-dominant on right; SpotLight gobo (white left / black right) illuminates left half only."""
-  # --- Part A: Textured RectLight (Heitz-Hill LTC) ---
-  b = rw.SceneBuilder()
-  glossy = b.add_material(rw.Material(base_color=(0.9, 0.9, 0.9), base_metalness=0.9, specular_roughness=0.12))
-  b.add_instance("box", size=(4.0, 4.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=glossy)
-  tex_img = np.zeros((16, 16, 3), dtype=np.float32)
-  tex_img[:, :8] = (1.0, 0.0, 0.0)  # -X side red
-  tex_img[:, 8:] = (0.0, 0.0, 1.0)  # +X side blue
-  tid = b.add_texture(tex_img, colorspace=ColorSpace.LIN_REC709, wrap=(Wrap.CLAMP, Wrap.CLAMP))
-  # Overhead RectLight at z=2 emitting straight down (-Z), axis_x=+X, width=4 m.
-  b.add_light(
-    rw.Light(
-      kind=rw.scene.LightKind.RECT,
-      intensity=20.0,
-      width=4.0,
-      height=2.0,
-      texture=tid,
-      shadow_enable=False,
-      xform=np.c_[np.eye(3), [0.0, 0.0, 2.0]],
-    )
-  )
-  gpu_rect = rw.upload(b.build(), device="cpu")
-  assert gpu_rect.capabilities.has_textured_lights
-  s_rect = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=False),
-    shadows=rw.settings.Shadows(enabled=False),
-    lighting=rw.settings.Lights(area_lights="ltc"),
-    environment=rw.settings.Environment(enabled=False),
-    reflections=rw.settings.Reflections(enabled=False),
-    outputs=rw.Outputs.of("hdr"),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  with wp.ScopedDevice("cpu"):
-    r = rw.Renderer(gpu_rect, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(32, 16), settings=s_rect)
-    _set_pose(r, (0.0, -2.5, 1.5), (0.0, 0.0, 0.0))
-    r.render()
-    hdr = required(r.outputs.hdr).numpy()[0, 0]
-  assert np.isfinite(hdr).all()
-  left = hdr[:, :12].mean(axis=(0, 1))
-  right = hdr[:, 20:].mean(axis=(0, 1))
-  assert left[0] > 1.5 * left[2], f"textured RectLight left side not red: {left}"
-  assert right[2] > 1.5 * right[0], f"textured RectLight right side not blue: {right}"
-
-  # --- Part B: SpotLight Gobo ---
-  b2 = rw.SceneBuilder()
-  matte = b2.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.9))
-  b2.add_instance("box", size=(4.0, 4.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=matte)
-  gobo = np.zeros((16, 16, 3), dtype=np.float32)
-  gobo[:, :8] = 1.0  # -X side bright, +X side masked to 0
-  gtid = b2.add_texture(gobo, colorspace=ColorSpace.LIN_REC709, wrap=(Wrap.CLAMP, Wrap.CLAMP))
-  b2.add_light(
-    rw.Light(
-      kind=rw.scene.LightKind.SPHERE,
-      intensity=100.0,
-      radius=0.0,
-      treat_as_point=True,
-      texture=gtid,
-      shaping=rw.scene.Shaping(cone_angle=45.0, cone_softness=0.0),
-      shadow_enable=False,
-      xform=np.c_[np.eye(3), [0.0, 0.0, 2.0]],
-    )
-  )
-  gpu_gobo = rw.upload(b2.build(), device="cpu")
-  assert gpu_gobo.capabilities.has_textured_lights
-  with wp.ScopedDevice("cpu"):
-    r2 = rw.Renderer(gpu_gobo, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(32, 16), settings=s_rect)
-    _set_pose(r2, (0.0, -2.5, 2.0), (0.0, 0.0, 0.0))
-    r2.render()
-    hdr2 = required(r2.outputs.hdr).numpy()[0, 0]
-  assert np.isfinite(hdr2).all()
-  left_lum = float(hdr2[:, 4:14].mean())
-  right_lum = float(hdr2[:, 18:28].mean())
-  assert left_lum > 0.2 and left_lum > 10.0 * right_lum, f"SpotLight gobo failed: left={left_lum}, right={right_lum}"
+  assert float(hdr.mean()) > 0.05, f"1000-light render unexpectedly dark: mean={hdr.mean()} (took {dt:.2f}s)"
 
 
 # -------------------------------------------------------------------------------------------------

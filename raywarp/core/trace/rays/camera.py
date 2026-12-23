@@ -396,13 +396,14 @@ def thin_lens_ray(
   sx: wp.int32,
   sy: wp.int32,
 ) -> tuple[wp.vec3, wp.vec3]:
-  """Perturbs a perspective camera-frame ray `(ray_dir_cam, ray_offset_cam)` across a thin-lens
-  circular aperture of radius `pix.lens.aperture_radius` focused at `pix.lens.focus_distance`.
+  """Perturbs a camera-frame ray `(ray_dir_cam, ray_offset_cam)` across a thin-lens
+  circular aperture of radius `pix.lens.aperture_radius` focused at `pix.lens.focus_distance`
+  (an orthographic camera's: a telecentric lens, the aperture around each parallel ray).
 
   Zero cost when `pix.lens.aperture_radius <= 0.0` (returns inputs unchanged).
   """
   aperture = pix.lens.aperture_radius
-  if aperture <= 0.0 or pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)):
+  if aperture <= 0.0:
     return ray_dir_cam, ray_offset_cam
   temporal_key = wp.uint32(0)
   if pix.jitter[0] != 0.0 or pix.jitter[1] != 0.0:
@@ -695,10 +696,7 @@ def frustum(
   lens = pix.lens
   if lens.projection == wp.static(int(ProjectionType.DOUBLE_SPHERE)):
     return double_sphere_window(pix)
-  if (
-    lens.projection == wp.static(int(ProjectionType.FISHEYE))
-    or lens.projection == wp.static(int(ProjectionType.FTHETA))
-  ):
+  if lens.projection == wp.static(int(ProjectionType.FISHEYE)) or lens.projection == wp.static(int(ProjectionType.FTHETA)):
     return fisheye_window(pix)
   plane = image_plane(lens)
   return camera_window(lens.projection, pix.fovy, lens.sensorsize, pix.intrinsics, pix.width, pix.height, plane)
@@ -1076,12 +1074,7 @@ def ftheta_unproject_theta(
       break
   tol = wp.static(_FISHEYE_RESIDUAL) * wp.max(1.0, r_d)
   residual = wp.abs(ftheta_poly(k, theta) - r_d)
-  ok = (
-    residual <= tol
-    and theta >= 0.0
-    and theta <= max_ang
-    and ftheta_increasing(k, theta)
-  )
+  ok = residual <= tol and theta >= 0.0 and theta <= max_ang and ftheta_increasing(k, theta)
   return wp.clamp(theta, 0.0, max_ang), ok
 
 

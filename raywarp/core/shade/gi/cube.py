@@ -95,10 +95,13 @@ FILTER_STEPS: Final = 256
 # centre lies inside a closed solid; bit COMPACT_BIT it lies inside a compact solid (an object in a
 # room: `kernels.compact_solids`); bit SOLID_SHIFT + d (d = 2 a + (0: +a, 1: -a)) the neighbour
 # along direction d is inside a compact solid. A compact solid's texels hold the space around it
-# (`dilate`): a footprint may reach them without a leak.
+# (`dilate`): a footprint may reach them without a leak. Until `kernels.compact_neighbours` runs,
+# the first neighbour bit is FILLED_BIT: some axis through the texel centre leaves a solid both
+# ways.
 INSIDE_BIT: Final = 8
 SIGHT_MASK: Final = (1 << INSIDE_BIT) - 1
 SOLID_SHIFT: Final = 9
+FILLED_BIT: Final = SOLID_SHIFT
 COMPACT_BIT: Final = 15
 
 
@@ -1531,30 +1534,15 @@ class CubeTexture:
     budget: int = MAX_TEXELS,
     cell: float | None = None,
     passes: tuple[int, int] = (DILATE_PASSES, 0),
-    shared_walls: Cube | None = None,
-    slab_budget: int | None = None,
   ) -> None:
-    """Allocates the staging texels, the walls (no wall anywhere, or reused from `shared_walls`
-    without allocating duplicate walls/ao textures) and the textures; `struct` is the lookup's
-    `Cube`. The staging arrays are what the bake writes; a frozen volume releases them (`release`)
-    and keeps the textures only."""
+    """Allocates the staging texels, the walls (no wall anywhere) and the textures;
+    `struct` is the lookup's `Cube`. The staging arrays are what the bake writes; a frozen volume
+    releases them (`release`) and keeps the textures only."""
     self.device = device
     self.nslab = nslab
-    self._shared_walls = shared_walls is not None
-    if shared_walls is not None:
-      nx, ny, nz = shared_walls.counts[0], shared_walls.counts[1], shared_walls.counts[2]
-      self.subdiv = max(1, nx // max(probes[0], 1))
-      tiles, height, depth = layout((nx, ny, nz), nslab)
-      if nx * ny * nz * nslab > budget or max(nx, height, depth) > MAX_SIDE:
-        raise ValueError(
-          f"shared-walls ambient cube ({nx}x{ny}x{nz} x {nslab} slabs -> {nx}x{height}x{depth}) "
-          f"exceeds budget {budget} texels or side limit {MAX_SIDE}: lower gi.max_probes"
-        )
-    else:
-      budget_slabs = max(nslab, slab_budget) if slab_budget is not None else nslab
-      self.subdiv = subdivision(probes, spacing, budget_slabs, budget, cell)
-      nx, ny, nz = (p * self.subdiv for p in probes)
-      tiles, height, depth = layout((nx, ny, nz), nslab)
+    self.subdiv = subdivision(probes, spacing, nslab, budget, cell)
+    nx, ny, nz = (p * self.subdiv for p in probes)
+    tiles, height, depth = layout((nx, ny, nz), nslab)
     self._texel_shape = (depth, height, nx, 4)
     self._walls_shape = (nz, ny, nx, 4)
     self.texels: wp.array[wp.float16, [int, int, int, 4]] | None = wp.zeros(self._texel_shape, dtype=wp.float16, device=device)
@@ -1563,49 +1551,38 @@ class CubeTexture:
     # Derived from the maps and the placement (hashed as arrays by the bake keys): named by
     # their layout only.
     cube.texture = bake_cache.register_texture(texture3d(self.staging(), linear=True), f"gi-cube:{self._texel_shape}")
-    if shared_walls is not None:
-      self.walls: wp.array[wp.uint16, [int, int, int, 4]] | None = None
-      self.svopp: wp.array[wp.uint32, [int, int, int]] = shared_walls.svopp
-      self.ao: wp.array[wp.uint8, [int, int, int, 8]] = wp.empty((0, 0, 0, 8), dtype=wp.uint8, device=device)
-      self._ao_pos: wp.array[wp.uint8, [int, int, int, 4]] | None = None
-      self._ao_neg: wp.array[wp.uint8, [int, int, int, 4]] | None = None
-      cube.walls = shared_walls.walls
-      cube.svopp = shared_walls.svopp
-      cube.ao_pos = shared_walls.ao_pos
-      cube.ao_neg = shared_walls.ao_neg
-      cube.has_ao_tex = shared_walls.has_ao_tex
-      cube.origin = shared_walls.origin
-      cube.inv_cell = shared_walls.inv_cell
-      cube.counts = shared_walls.counts
-      cube.tiles = tiles
-      cube.bias = shared_walls.bias
-    else:
-      self.walls = wp.full(self._walls_shape, 0xFFFF, dtype=wp.uint16, device=device)
-      self.svopp = wp.full(self._walls_shape[:3], wp.uint32(0x00000FFF), dtype=wp.uint32, device=device)
-      # Contact occlusion per texel face (`kernels.ao_kernel`, open until the placement writes it;
-      # six faces, padded to 8 bytes): what every resample reads, so a release keeps it.
-      self.ao = wp.full((*self._walls_shape[:3], 8), 255, dtype=wp.uint8, device=device)
-      self._ao_pos = wp.full((*self._walls_shape[:3], 4), 255, dtype=wp.uint8, device=device)
-      self._ao_neg = wp.full((*self._walls_shape[:3], 4), 255, dtype=wp.uint8, device=device)
-      cube.walls = bake_cache.register_texture(texture3d(self.wall_array(), linear=False), f"gi-walls:{self._walls_shape}")
-      cube.svopp = self.svopp
-      cube.ao_pos = bake_cache.register_texture(texture3d(self._ao_pos, linear=True), f"gi-ao-pos:{self._walls_shape[:3]}")
-      cube.ao_neg = bake_cache.register_texture(texture3d(self._ao_neg, linear=True), f"gi-ao-neg:{self._walls_shape[:3]}")
-      cube.has_ao_tex = 0
-      texel = [s / self.subdiv for s in spacing]
-      cube.origin = wp.vec3(*lo)
-      cube.inv_cell = wp.vec3(*(1.0 / t for t in texel))
-      cube.counts = wp.vec3i(nx, ny, nz)
-      cube.tiles = tiles
-      cube.bias = float(max(texel))
+    self.walls: wp.array[wp.uint16, [int, int, int, 4]] | None = wp.full(
+      self._walls_shape, 0xFFFF, dtype=wp.uint16, device=device
+    )
+    self.svopp = wp.full(self._walls_shape[:3], wp.uint32(0x00000FFF), dtype=wp.uint32, device=device)
+    # Contact occlusion per texel face (`kernels.ao_kernel`, open until the placement writes it;
+    # six faces, padded to 8 bytes): what every resample reads, so a release keeps it.
+    self.ao = wp.full((*self._walls_shape[:3], 8), 255, dtype=wp.uint8, device=device)
+    self._ao_pos: wp.array[wp.uint8, [int, int, int, 4]] | None = wp.full(
+      (*self._walls_shape[:3], 4), 255, dtype=wp.uint8, device=device
+    )
+    self._ao_neg: wp.array[wp.uint8, [int, int, int, 4]] | None = wp.full(
+      (*self._walls_shape[:3], 4), 255, dtype=wp.uint8, device=device
+    )
+    cube.walls = bake_cache.register_texture(texture3d(self.wall_array(), linear=False), f"gi-walls:{self._walls_shape}")
+    cube.svopp = self.svopp
+    cube.ao_pos = bake_cache.register_texture(texture3d(self._ao_pos, linear=True), f"gi-ao-pos:{self._walls_shape[:3]}")
+    cube.ao_neg = bake_cache.register_texture(texture3d(self._ao_neg, linear=True), f"gi-ao-neg:{self._walls_shape[:3]}")
+    cube.has_ao_tex = 0
+    texel = [s / self.subdiv for s in spacing]
+    cube.origin = wp.vec3(*lo)
+    cube.inv_cell = wp.vec3(*(1.0 / t for t in texel))
+    cube.counts = wp.vec3i(nx, ny, nz)
+    cube.tiles = tiles
+    cube.bias = float(max(texel))
     self.struct = cube
 
   @property
   def nbytes(self) -> int:
     """Device memory of the textures and of the staging arrays still held."""
-    walls_tex = 0 if self._shared_walls else 16 * math.prod(self._walls_shape[:3])
+    walls_tex = 16 * math.prod(self._walls_shape[:3])
     textures = 8 * math.prod(self._texel_shape[:3]) + walls_tex
-    arrays = (self.texels, self.walls, self.ao, None if self._shared_walls else self.svopp, self._ao_pos, self._ao_neg)
+    arrays = (self.texels, self.walls, self.ao, self.svopp, self._ao_pos, self._ao_neg)
     return textures + sum(int(a.capacity) for a in arrays if a is not None)
 
   def staging(self) -> wp.array[wp.float16, [int, int, int, 4]]:
@@ -1640,8 +1617,6 @@ class CubeTexture:
 
   def set_ao(self) -> None:
     """Packs `self.ao` into the two hardware-filtered RGBA8 3D textures (`ao_pos`, `ao_neg`)."""
-    if self._shared_walls:
-      return
     if self._ao_pos is None:
       self._ao_pos = wp.empty((*self._walls_shape[:3], 4), dtype=wp.uint8, device=self.device)
     if self._ao_neg is None:

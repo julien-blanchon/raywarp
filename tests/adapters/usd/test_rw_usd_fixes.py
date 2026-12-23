@@ -16,7 +16,7 @@ from pxr import Sdf, UsdGeom, UsdLux, UsdShade
 
 import raywarp as rw
 import raywarp.formats.usd
-from raywarp.core.pipeline.upload.lights import derive_lights
+from raywarp.scene.lighting.derive import derive_lights
 
 S = rw.scene.Slot
 
@@ -391,7 +391,10 @@ def test_stronger_than_descendants_wins_across_native_instances_and_point_instan
   pi.CreatePositionsAttr([(0.0, 0.0, 0.0)])
   UsdShade.MaterialBindingAPI.Apply(pi.GetPrim()).Bind(m_strong, bindingStrength=UsdShade.Tokens.strongerThanDescendants)
   s = rw.formats.usd.read(stage).build()
-  by_path = {s.instances.paths[int(s.instances.prim[i])]: tuple(s.materials.base_color[int(s.instances.material[i])]) for i in range(s.ninstance)}
+  by_path = {
+    s.instances.paths[int(s.instances.prim[i])]: tuple(s.materials.base_color[int(s.instances.material[i])])
+    for i in range(s.ninstance)
+  }
   assert by_path["/InstWeak/Q"] == pytest.approx((0.1, 0.2, 0.9), abs=1e-5)
   assert by_path["/StrongGroup/InstStrong/Q"] == pytest.approx((0.9, 0.1, 0.1), abs=1e-5)
   assert by_path["/PI[0]"] == pytest.approx((0.9, 0.1, 0.1), abs=1e-5)
@@ -412,7 +415,10 @@ def test_material_binding_preview_fallback(tmp_path):
   api2.Bind(m_prev, materialPurpose=UsdShade.Tokens.preview)
   api2.Bind(m_full, materialPurpose=UsdShade.Tokens.full)
   s = rw.formats.usd.read(stage).build()
-  by_path = {s.instances.paths[int(s.instances.prim[i])]: tuple(s.materials.base_color[int(s.instances.material[i])]) for i in range(s.ninstance)}
+  by_path = {
+    s.instances.paths[int(s.instances.prim[i])]: tuple(s.materials.base_color[int(s.instances.material[i])])
+    for i in range(s.ninstance)
+  }
   assert by_path["/PreviewOnly"] == pytest.approx((0.2, 0.8, 0.3), abs=1e-5)
   assert by_path["/Both"] == pytest.approx((0.8, 0.2, 0.1), abs=1e-5)
 
@@ -545,7 +551,7 @@ def test_mdl_failure_returns_visible_error_material_without_silent_fallback(tmp_
   MDL parameter guesses."""
   from pxr import UsdShade
 
-  from raywarp.formats.usd.materials.mdl.baker import ERROR as MDL_ERROR
+  from raywarp.formats.usd.materials.mdl.converter import ERROR as MDL_ERROR
 
   stage = new_stage(tmp_path)
   # Case 1: broken MDL + sibling UsdPreviewSurface -> visible ERROR (not silently masked).
@@ -570,7 +576,8 @@ def test_mdl_failure_returns_visible_error_material_without_silent_fallback(tmp_
   m2.CreateSurfaceOutput("mdl").ConnectToSource(mdl2.ConnectableAPI(), "out")
   bind(quad(stage, "/Q2"), m2)
 
-  s = rw.formats.usd.read(stage).build()
+  s = rw.formats.usd.read(stage, options=rw.SceneOptions(missing_files="report")).build()
+  assert list(s.report.missing) == ["nonexistent_broken.mdl"]
   by_path = {
     s.instances.paths[int(s.instances.prim[i])]: s.materials.base_color[int(s.instances.material[i])]
     for i in range(s.ninstance)
@@ -584,14 +591,14 @@ def test_mdl_failure_returns_visible_error_material_without_silent_fallback(tmp_
 def test_mdl_under_allows_hyphenated_dirs_and_sdk_messages_joins_all_errors(tmp_path):
   """MDL `_under()` resolves modules under hyphenated directories and `sdk.messages()` joins all
   unique error messages from the execution context."""
-  from raywarp.formats.usd.materials.mdl import load as mdl_load
+  from raywarp.formats.usd.materials.mdl import modules as mdl_modules
   from raywarp.formats.usd.materials.mdl import sdk as mdl_sdk
 
   sub = tmp_path / "Aperdata-SimReady-Kitchen-01"
   sub.mkdir()
   mdl_file = sub / "TestMat.mdl"
   mdl_file.write_text("mdl 1.7;")
-  ref = mdl_load._under(mdl_file, tmp_path)
+  ref = mdl_modules._under(mdl_file, tmp_path)
   assert ref is not None and ref.name == "::Aperdata-SimReady-Kitchen-01::TestMat"
 
   from typing import TYPE_CHECKING, cast

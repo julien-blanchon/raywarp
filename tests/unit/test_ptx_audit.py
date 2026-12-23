@@ -65,9 +65,7 @@ def test_check_violations_flags_regressions() -> None:
   spec_optix = ptx_audit.TargetSpec(
     name="optix_thin", kind="ptx_only", loader=lambda: dummy_mod, max_local_bytes=0, require_zero_local=True
   )
-  spec_wf = ptx_audit.TargetSpec(
-    name="wf_finalize_fast", kind="cubin+ptx", loader=lambda: dummy_mod, max_registers=64
-  )
+  spec_wf = ptx_audit.TargetSpec(name="wf_finalize_fast", kind="cubin+ptx", loader=lambda: dummy_mod, max_registers=64)
   specs = {"optix_thin": spec_optix, "wf_finalize_fast": spec_wf}
 
   bad_optix = ptx_audit.ModuleAuditResult(
@@ -125,7 +123,7 @@ def test_offline_aot_audit_wf_and_optix_thin(tmp_path: Path) -> None:
   targets = ["wf_common", "wf_finalize_fast"]
   has_optix = intrinsics.include_dir() is not None
   if has_optix:
-    targets.append("optix_thin")
+    targets += ptx_audit.OPTIX_TARGETS
 
   out_json = tmp_path / "audit.json"
   rc = ptx_audit.main(["--arch", "89", "--targets", ",".join(targets), "--workers", "1", "--json", str(out_json)])
@@ -151,8 +149,9 @@ def test_offline_aot_audit_wf_and_optix_thin(tmp_path: Path) -> None:
   assert len(wc["cubin_kernels"]) >= 1
 
   if has_optix:
-    thin = by_target["optix_thin"]
-    assert thin["vprintf_calls"] == 0
-    assert thin["max_local_bytes"] == 0
-    assert thin["ptx"]["total_local_bytes"] == 0
-    assert len(thin["ptx"]["entries"]) == 24
+    for name in ptx_audit.OPTIX_TARGETS:
+      thin = by_target[name]
+      assert thin["vprintf_calls"] == 0
+      assert thin["max_local_bytes"] == 0
+      assert thin["ptx"]["total_local_bytes"] == 0
+    assert sum(len(by_target[name]["ptx"]["entries"]) for name in ptx_audit.OPTIX_TARGETS) == 24

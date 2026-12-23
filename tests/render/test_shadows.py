@@ -102,11 +102,16 @@ ZERO_RADIUS_XML = """
 
 def test_zero_radius_light_matches_single_shadow_sample(scene):
   """P6: a point light without a bulb radius produces the same hard shadow whatever
-  `shadow_samples` (its rays would all be the same)."""
+  `shadow_samples` (its rays would all be the same). Exposed for the lamp: a shadow too dark to be
+  seen may be left out (`shadow_budget.imperceptible`)."""
 
   def render(n: int) -> np.ndarray:
     s = scene(
-      ZERO_RADIUS_XML, cam_res=(32, 32), shadows=rw.settings.Shadows(samples=n), outputs=rw.Outputs.of("hdr")
+      ZERO_RADIUS_XML,
+      cam_res=(32, 32),
+      shadows=rw.settings.Shadows(samples=n),
+      outputs=rw.Outputs.of("hdr"),
+      **{"exposure.ev100": 0.0},
     ).render()
     return s.hdr().copy()
 
@@ -422,12 +427,41 @@ def test_tinted_glass_casts_colored_soft_and_area_shadows(area_lights: str):
   )
   b.add_instance("box", size=(6.0, 6.0, 0.05), material=floor, xform=_xform((0.0, 0.0, -0.05)))
   b.add_instance("box", size=(4.0, 4.0, 0.01), material=red_glass, xform=_xform((0.0, 0.0, 1.0)))
-  b.add_light(
-    rw.Light(kind=rw.scene.LightKind.RECT, intensity=50.0, width=0.6, height=0.6, xform=_xform((0.0, 0.0, 2.5)))
-  )
+  b.add_light(rw.Light(kind=rw.scene.LightKind.RECT, intensity=50.0, width=0.6, height=0.6, xform=_xform((0.0, 0.0, 2.5))))
   s = {
     "lighting": rw.settings.Lights(area_lights=area_lights),  # pyrefly: ignore[bad-argument-type]
     "shadows": rw.settings.Shadows(samples=4, translucent="transmittance"),
   }
   rgb = _render(b.build(), (0.0, 0.0, 0.5), s, res=8).reshape(-1, 3).mean(0)
   assert rgb[0] > 3.0 * rgb[1] and rgb[0] > 3.0 * rgb[2], (area_lights, rgb)
+
+
+def _lamp_ring(n: int) -> rw.Scene:
+  """A floor and a box above it, under a ring of `n` large rect lights of unequal strength."""
+  b = rw.SceneBuilder()
+  m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=1.0))
+  b.add_instance("box", size=(6.0, 6.0, 0.05), material=m, xform=_xform((0.0, 0.0, -0.05)))
+  b.add_instance("box", size=(0.35, 0.35, 0.35), material=m, xform=_xform((0.0, 0.0, 0.6)))
+  for i in range(n):
+    a = 2.0 * math.pi * i / n
+    where = _xform((1.2 * math.cos(a), 1.2 * math.sin(a), 2.6))
+    b.add_light(rw.Light(kind=rw.scene.LightKind.RECT, intensity=30.0 + 9.0 * i, width=0.6, height=0.6, xform=where))
+  return b.build()
+
+
+@pytest.mark.parametrize("casters", [2, 4, 8])
+@pytest.mark.parametrize("samples", [1, 2])
+def test_penumbra_filter_softens_the_shadow_of_every_traced_light(samples: int, casters: int):
+  """Six lamps, `max_casters` of them traced: the filtered image is close to that of 8 rays per
+  lamp. With fewer casters than lamps the shadows were hard, and at one sample all but the
+  strongest lamp's were."""
+  scene = _lamp_ring(6)
+
+  def image(shadows: rw.settings.Shadows) -> np.ndarray:
+    r = render_host(scene, (0.0, 0.0, 2.4), fovy=80.0, res=192, settings={"shadows": shadows})
+    return required(r.outputs.hdr).numpy()[0, 0, ..., :3].copy()
+
+  many = image(rw.settings.Shadows(max_casters=casters, samples=8))
+  hard = np.abs(image(rw.settings.Shadows(max_casters=casters, samples=1)) - many).mean()
+  filtered = np.abs(image(rw.settings.Shadows(max_casters=casters, samples=samples, filter="penumbra")) - many).mean()
+  assert filtered < 0.75 * hard, (filtered, hard)

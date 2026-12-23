@@ -5,23 +5,21 @@ zero-soft-light bypass, Top-1 key-light penumbra, and 8x4 warp-uniform temporal 
 
 from __future__ import annotations
 
-import math
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import warp as wp
-from warp._src.context import ModuleBuilder
+from fixtures.optix_codegen import cuda_source
 
 import raywarp as rw
-from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
-from raywarp.core.shade.shadows import compaction as shadow_compaction
 from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.optix import dispatch, rich_post, thin_optix
 from raywarp.core.trace.optix.device import intrinsics, thin_fast_programs, thin_fast_rich_programs, thin_programs
+from raywarp.core.trace.optix.device.program_module import HIT_PROGRAMS
 from raywarp.core.trace.optix.wavefront import WavefrontRenderer
-from raywarp.scene import AlphaMode, Camera, InstanceKind, Light, Material, RaywarpExt, SceneBuilder
+from raywarp.scene import Camera, InstanceKind, Light, Material, SceneBuilder
 
 CPU = wp.get_device("cpu")
 
@@ -142,7 +140,7 @@ def test_dead_prim_rad_absent_on_glass_and_exact_vram_budget():
   tracer = thin_optix.OptixThinTracer(SimpleNamespace(), CPU)  # type: ignore[arg-type]
   cap = 1024
   rq_glass = tracer._ensure_refl_queue(
-    needed_rays=cap, needed_res=cap, coated=False, glass=True, glass_accum_floats=cap * 4
+    needed_rays=cap, needed_res=cap, coated=False, glass=True, glass_accum_floats=cap * 4, layers=0, split=False
   )
   assert rq_glass.has_prim_rad is False
   assert int(rq_glass.prim_rad.shape[0]) == 1
@@ -162,7 +160,7 @@ def test_dead_prim_rad_absent_on_glass_and_exact_vram_budget():
 
   # Switching glass=True -> glass=False lazily upgrades `prim_rad` to `cap * 8 B` (`60 B/ray`).
   rq_opaque = tracer._ensure_refl_queue(
-    needed_rays=cap, needed_res=cap, coated=True, glass=False, glass_accum_floats=4
+    needed_rays=cap, needed_res=cap, coated=True, glass=False, glass_accum_floats=4, layers=0, split=False
   )
   assert rq_opaque.has_prim_rad is True
   assert int(rq_opaque.prim_rad.shape[0]) == cap
@@ -171,14 +169,14 @@ def test_dead_prim_rad_absent_on_glass_and_exact_vram_budget():
   assert coat_bytes == cap * 16  # 52 + 16 = 68 B/ray coated+glass
 
   # Exact AR-1 C3 VRAM model on Franka 512^2 x 512w (134.2M px, 4M chunk = 16 worlds/chunk,
-  # has_reflective_translucent=False -> 1.0x ray cap, _rich_vis_t = 0 B via out.depth):
+  # one ray per pixel, _rich_vis_t = 0 B via out.depth):
   chunk_pix = thin_optix.OPTIX_REFL_CHUNK_THREADS
   mib = 1024 * 1024
-  rq_mib = (chunk_pix * (52 + 8 + 16 + 4 + 4)) / mib  # queue + resolve + gacc + k030 + vis_inst
+  rq_mib = (chunk_pix * (52 + 8 + 16 + 4)) / mib  # queue + resolve + gacc + vis_inst
   pen_mib = (chunk_pix * 12) / mib  # chunked penumbra
   baseline_other_mib = 12_220.0 - 6_144.0 - 1_536.0  # outputs/TAA/scene/BVH unchanged
   new_total_gib = (baseline_other_mib + rq_mib + pen_mib) / 1024.0
-  assert rq_mib == pytest.approx(336.0, abs=0.5)
+  assert rq_mib == pytest.approx(320.0, abs=0.5)
   assert pen_mib == pytest.approx(48.0, abs=0.5)
   assert new_total_gib <= 5.2, f"Franka 512w total VRAM {new_total_gib:.2f} GiB exceeded 5.2 GiB!"
 
@@ -189,7 +187,7 @@ def test_rslot_glass_resolve_coalesced_and_self_zero():
   sc = _simple_sun_scene()
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
-    cfg = rw.RenderSettings.fast(outputs=rw.Outputs.of("rgb", "hdr"))
+    cfg = rw.RenderSettings().replace(rw.FAST).replace(outputs=rw.Outputs.of("rgb", "hdr"))
     r = rw.Renderer(gpu, nworld=2, resolution=(16, 12), settings=cfg)
     try:
       r.render(None)
@@ -220,7 +218,7 @@ def test_rslot_glass_resolve_coalesced_and_self_zero():
       wp.launch(
         rich_post.make_resolve_glass_refl(),
         dim=res_cap,
-        inputs=[cams, env, count, res_pix, gacc, res_cap],
+        inputs=[cams, env, count, res_pix, gacc, res_cap, wp.empty(0, dtype=wp.vec4, device=CPU), 0, 1],
         outputs=[out],
         device=CPU,
       )
@@ -257,7 +255,7 @@ def test_chunked_penumbra_matches_unchunked_bit_exact():
   nray = w * h
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
-    cfg = rw.RenderSettings.fast(outputs=rw.Outputs.of("rgb", "hdr"))
+    cfg = rw.RenderSettings().replace(rw.FAST).replace(outputs=rw.Outputs.of("rgb", "hdr"))
     r = rw.Renderer(gpu, nworld=nworld, resolution=(w, h), settings=cfg)
     try:
       ctx = r.context()
@@ -320,9 +318,12 @@ def test_write_rich_motion_recovers_depth_without_vis_t():
   nray = w * h
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
-    cfg = rw.RenderSettings.balanced(outputs=rw.Outputs.of("rgb", "depth", "motion"))
+    cfg = rw.RenderSettings().replace(rw.BALANCED).replace(outputs=rw.Outputs.of("rgb", "depth", "motion"))
     r = rw.Renderer(gpu, nworld=nworld, resolution=(w, h), settings=cfg, cameras=[rw.CameraSpec(fovy=50.0)])
     try:
+      # The kernel serves the image's shifted rays, before the pixel-centre ray writes over their
+      # depth and motion: without that ray, the buffers keep the kernel's input and result.
+      r._centres = None  # noqa: SLF001
       p1 = np.tile(np.array([[[0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0]]], dtype=np.float32), (nworld, 1, 1))
       r.camera_pose.assign(p1)
       r.render(None)
@@ -387,22 +388,25 @@ def test_optix_traverse_shadow_queries_and_zero_closesthit_shadow_t():
   """All shadow/occlusion queries in `intrinsics.py` emit OptiX 9.0 `optixTraverse` +
   `optixHitObjectIsHit()` + `optixHitObjectGetRayTmax()`, and `__closesthit__shadow_t` is gone
   from every OptiX module."""
-  pre = intrinsics._PREAMBLE
+  pre = intrinsics.PREAMBLE
   assert "optixTraverse(" in pre
   assert "optixHitObjectIsHit()" in pre
   assert "optixHitObjectGetRayTmax()" in pre
   assert "closesthit_shadow_t" not in pre
 
-  if intrinsics.include_dir() is not None:
-    for mod in (
-      thin_programs.build_thin(),
-      thin_fast_programs.build_thin_fast(),
-      thin_fast_rich_programs.build_thin_fast_rich_kind(thin_fast_rich_programs.RICH_KIND_GLASS_OPAQUE),
-    ):
-      src = ModuleBuilder(mod, mod.options).codegen("cuda")
-      assert "__closesthit__shadow_t" not in src
-      assert "optix_closesthit_shadow_t" not in src
-      assert "mjpbr_optix::trace_any" in src or "mjpbr_optix::trace_shadow" in src
+  for module in (
+    thin_programs.build_thin(thin_programs.THIN_SHADOW_BATCH),
+    thin_fast_programs.build_fast(thin_fast_programs.FAST_PBR_TEX),
+    thin_fast_rich_programs.build_rich(thin_fast_rich_programs.RICH_GLASS),
+  ):
+    src = cuda_source(module)
+    assert "mjpbr_optix::trace_any" in src or "mjpbr_optix::trace_shadow" in src
+  for module in (
+    thin_programs.build_thin(HIT_PROGRAMS),
+    thin_fast_programs.build_fast(HIT_PROGRAMS),
+    thin_fast_rich_programs.build_rich(HIT_PROGRAMS),
+  ):
+    assert "__closesthit__shadow_t" not in module.kernels
 
   assert thin_programs.thin_params_size() <= 4256
   assert thin_fast_programs.fast_params_size() <= 5500
@@ -420,7 +424,7 @@ def test_sun_only_balanced_bypasses_penumbra_and_quality_enables_it():
   sc = _simple_sun_scene()
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
-    r_bal = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=rw.RenderSettings.balanced())
+    r_bal = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=rw.RenderSettings().replace(rw.BALANCED))
     try:
       ctx = r_bal.context()
       assert not ctx.effective.sun_disc
@@ -429,13 +433,11 @@ def test_sun_only_balanced_bypasses_penumbra_and_quality_enables_it():
       r_bal.render(None)
       wf_bal = getattr(r_bal._backend, "_wavefront", None)  # noqa: SLF001
       assert isinstance(wf_bal, WavefrontRenderer)
-      sw_fast = wf_bal._sw_inline_fast  # noqa: SLF001
-      if sw_fast is not None:
-        assert sw_fast._soft_meta is None  # noqa: SLF001
+      assert wf_bal.pixels._soft_meta is None  # noqa: SLF001
     finally:
       r_bal.close()
 
-    r_qual = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=rw.RenderSettings.quality())
+    r_qual = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=rw.RenderSettings().replace(rw.QUALITY))
     try:
       ctx_q = r_qual.context()
       assert ctx_q.effective.sun_disc
@@ -443,74 +445,3 @@ def test_sun_only_balanced_bypasses_penumbra_and_quality_enables_it():
       assert caps_q.has_soft_casters is True
     finally:
       r_qual.close()
-
-
-def test_single_translucent_marker_decoupled_from_full_glass_and_uses_1x_cap():
-  """A single matte non-refractive translucent marker (`Franka` `mocap_target`-style `alpha=0.2`)
-  does NOT force `has_full_glass=True` and gets `has_reflective_translucent=False` (`1.0x` cap)."""
-  b = SceneBuilder()
-  matte_marker = b.add_material(
-    Material(
-      base_color=(0.2, 0.8, 0.2),
-      geometry_opacity=0.2,
-      specular_roughness=0.7,
-      ext=RaywarpExt(alpha_mode=AlphaMode.BLEND),
-    )
-  )
-  glossy_floor = b.add_material(Material(base_color=(0.6, 0.6, 0.6), specular_roughness=0.15))
-  b.add_instance(InstanceKind.PLANE, xform=_tx(), size=(10.0, 10.0, 0.1), material=glossy_floor)
-  b.add_instance(InstanceKind.SPHERE, xform=_tx((0.0, 0.0, 0.6)), size=(0.1, 0.1, 0.1), material=matte_marker)
-  b.add_light(Light.point((2.0, -2.0, 4.0), intensity=20.0, radius=0.1))
-  b.add_camera("main", Camera(xform=_tx((0.0, -3.0, 1.2)), focal_length=24.0))
-  sc = b.build()
-
-  with wp.ScopedDevice(CPU):
-    gpu = rw.upload(sc, device=CPU)
-    r = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=rw.RenderSettings.balanced())
-    try:
-      ctx = r.context()
-      eff = ctx.effective
-      assert not (eff.transmissive or eff.refraction or eff.glass_shapes or eff.world_optics)
-      caps = dispatch._derive_scene_caps(ctx, dispatch._cached_static_scene_caps(ctx))
-      assert caps.has_reflective is True
-      assert caps.has_reflective_translucent is False
-      reasons = dispatch._optix_rich_reasons(
-        ctx,
-        out_bits=ctx.buffers.layout.bits,
-        has_reflective=caps.has_reflective,
-        max_rays_per_caster=caps.max_rays_per_caster,
-      )
-      assert "glass_transmission" not in reasons
-    finally:
-      r.close()
-
-
-# ---------------------------------------------------------------------------------------------
-# 4. 8x4 Warp-Uniform Temporal Compaction Tile Phase (`AR-6` Phase 3 / B5)
-# ---------------------------------------------------------------------------------------------
-
-
-@wp.kernel
-def _eval_tile_phase_kernel(width: int, out_hash: wp.array2d[wp.int32]):
-  py, px = wp.tid()
-  out_hash[py, px] = shadow_compaction.tile_phase_hash(px, py)
-
-
-def test_temporal_compaction_8x4_warp_uniform_phase():
-  """All 32 pixels inside every 8x4 tile produce the exact same compaction validation hash
-  (0% SIMT warp divergence), while adjacent tiles scramble across frames."""
-  w, h = 64, 32
-  out = wp.zeros((h, w), dtype=wp.int32, device=CPU)
-  wp.launch(_eval_tile_phase_kernel, dim=(h, w), inputs=[w], outputs=[out], device=CPU)
-  arr = out.numpy()
-
-  tile_phases: set[int] = set()
-  for ty in range(h // 4):
-    for tx in range(w // 8):
-      block = arr[ty * 4 : (ty + 1) * 4, tx * 8 : (tx + 1) * 8]
-      assert block.shape == (4, 8)
-      assert np.all(block == block[0, 0]), f"Warp divergence in tile ({tx}, {ty})!"
-      tile_phases.add(int(block[0, 0]) & (shadow_compaction.SETTLED_INTERVAL - 1))
-
-  assert tile_phases == {0, 1, 2, 3}
-  assert math.isclose(OUT_DEPTH | OUT_HDR, OUT_DEPTH + OUT_HDR)

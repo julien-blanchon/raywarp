@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import math
 from pathlib import Path
 from types import SimpleNamespace
@@ -132,8 +133,10 @@ def test_gltf_msft_dds_missing_source_does_not_grab_last_image(tmp_path: Path) -
   out = tmp_path / "dds_missing.glb"
   doc.save_binary(str(out))
 
-  scene = rw.formats.gltf.load(out, cache=None)
-  assert "texture.missing_file" in scene.report.dropped
+  with pytest.raises(FileNotFoundError, match=r"missing\.png"):
+    rw.formats.gltf.load(out, cache=None)
+  scene = rw.formats.gltf.load(out, cache=None, options=rw.SceneOptions(missing_files="report"))
+  assert list(scene.report.missing) == [str(tmp_path / "missing.png")]
 
 
 def test_gltf_bufferviewless_accessor_returns_zeros(tmp_path: Path) -> None:
@@ -457,9 +460,9 @@ def test_usd_invisible_instanceable_point_instancer_prototype_pruned(tmp_path: P
 # ---------------------------------------------------------------------------
 
 
-def test_emissive_mirrored_mesh_flips_winding_and_fit_key_includes_boxes() -> None:
+def test_emissive_mirrored_mesh_flips_winding_and_a_box_over_it_hides_it() -> None:
   """Mirrored emissive mesh panel faces outward (+Z after X-reflection of CCW quad), and
-  _fit_key changes when a non-emissive BOX moves."""
+  a box moved over the panel hides its light, though the fit is remembered."""
   b = rw.SceneBuilder()
   pts = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32)
   tris = np.array([[0, 1, 2], [0, 2, 3]], np.int32)  # CCW normal = +Z
@@ -478,19 +481,11 @@ def test_emissive_mirrored_mesh_flips_winding_and_fit_key_includes_boxes() -> No
   emit_dir = -with_lights.lights.xform[0, :, 2]
   assert emit_dir[2] > 0.99
 
-  # Moving the non-emissive box must change _fit_key.
-  b2 = rw.SceneBuilder()
-  m2 = b2.add_mesh(pts, tris)
-  em2 = b2.add_material(Material(emission_color=(1.0, 1.0, 1.0), emission_luminance=10.0))
-  dm2 = b2.add_material(Material(base_color=(0.5, 0.5, 0.5)))
-  b2.add_instance(InstanceKind.MESH, mesh=m2, material=em2, xform=mirror, path="/World/Panel")
-  b2.add_instance(InstanceKind.BOX, material=dm2, size=(1.0, 1.0, 1.0), xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
-  s2 = b2.build()
-
-  limits = emissive._Limits(min_radiance=1.0, max_thickness=0.02, min_fill=0.9, offset=2e-3)  # noqa: SLF001
-  k1 = emissive._fit_key(s1, emissive._lit_instances(s1, 1.0), limits)  # noqa: SLF001
-  k2 = emissive._fit_key(s2, emissive._lit_instances(s2, 1.0), limits)  # noqa: SLF001
-  assert k1 != k2
+  boxes = s1.instances
+  xform = boxes.xform.copy()
+  xform[1, :, 3] = 0.0
+  moved = dataclasses.replace(s1, instances=dataclasses.replace(boxes, xform=xform))
+  assert len(emissive.add_panel_lights(moved).lights) == 0
 
 
 def test_displacement_uses_channel_scale_bias_and_linear_transfer() -> None:

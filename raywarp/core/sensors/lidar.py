@@ -1,7 +1,7 @@
 """Batched GPU LiDAR sensor built on raywarp's geometry-only ray-bundle pipeline.
 
 `LidarSensor` wraps a geometry-only `Renderer` (`CameraModel.BUNDLE`, radial depth, optional
-geometric normal / material / seg, zero shading) plus a single graph-capturable post-processing
+geometric normal / base color / seg, zero shading) plus a single graph-capturable post-processing
 kernel computing:
   - radial range gated to `[min_range, max_range]` with deterministic additive + relative noise
   - boolean hit mask with random and grazing-angle dropout
@@ -24,12 +24,11 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
-from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, GpuScene
 from raywarp.core.pipeline.renderer import Renderer
 from raywarp.core.pipeline.worlds.sharing import PerWorld
 from raywarp.core.trace.rays import seeds
-from raywarp.settings import AntiAliasing, DepthOutput, IdOutput, NormalOutput, Outputs, RenderSettings, Sensor
+from raywarp.settings import AntiAliasing, DepthOutput, FloatOutput, IdOutput, NormalOutput, Outputs, RenderSettings, Sensor
 
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
@@ -244,11 +243,13 @@ class LidarConfig:
     min_range: minimum valid return distance [m].
     max_range: maximum valid return distance [m] (also the camera ray `zfar`).
     noise: range noise and dropout parameters (`LidarNoise`).
-    intensity: compute per-return geometric + material reflectance intensity in `[0, 1]`.
+    intensity: compute per-return geometric + material reflectance intensity in `[0, 1]` (the base
+      color with its textures and instance color, and the roughness).
     world_points: also write world-frame 3D points (`LidarOutputs.world_points`).
     segmentation: also write hit segment ids (`LidarOutputs.seg`).
     rolling_shutter: allocate per-world ray bundles (`Cameras.ray_world_stride > 0`) and distort
-      beams by per-world sensor motion over the scan interval.
+      beams by per-world sensor motion over the scan interval (every `scan` then needs `scan_dt` or
+      `use_end_pose`).
     mount: optional scene camera mount name (None: free pose written in `LidarSensor.pose`).
     local: optional `(pos, rot)` offset from `mount`.
   """
@@ -383,21 +384,15 @@ def _distort_rays_twist(  # noqa: PLR0913  # rolling-shutter twist integration i
 
 @wp.func
 def _return_intensity(
-  w: wp.int32,
   r: wp.float32,
   cos_inc: wp.float32,
-  mat_id: wp.int32,
-  has_mat: wp.int32,
-  mat_color: wp.array2d[wp.vec4],
-  mat_rough: wp.array2d[wp.float32],
+  albedo: wp.vec3,
+  rough: wp.float32,
 ) -> wp.float32:
-  """Lambertian geometric + material reflectance intensity in `[0, 1]`."""
-  refl = wp.float32(0.5)
-  if has_mat != 0 and mat_id >= 0 and mat_id < mat_color.shape[1]:
-    c = batched(mat_color, w, mat_id)
-    lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2]
-    rough = batched(mat_rough, w, mat_id) if mat_rough.shape[1] > mat_id else wp.float32(0.5)
-    refl = wp.clamp(lum * (0.65 + 0.35 * (1.0 - rough)), 0.05, 1.0)
+  """Lambertian geometric + material reflectance intensity in `[0, 1]`: of the surface's base color
+  and roughness as the renderer shades it (material, instance color, textures)."""
+  lum = 0.2126 * albedo[0] + 0.7152 * albedo[1] + 0.0722 * albedo[2]
+  refl = wp.clamp(lum * (0.65 + 0.35 * (1.0 - rough)), 0.05, 1.0)
   atten = wp.float32(1.0) / (1.0 + 0.002 * r * r)
   return wp.clamp(refl * cos_inc * atten, 0.0, 1.0)
 
@@ -436,10 +431,8 @@ def _lidar_post(  # noqa: PLR0913  # single fused post-processing kernel over al
   depth: wp.array4d[wp.float32],
   normal: wp.array4d[wp.vec3],
   has_normal: wp.int32,
-  mat_id: wp.array4d[wp.int32],
-  has_mat: wp.int32,
-  mat_color: wp.array2d[wp.vec4],
-  mat_rough: wp.array2d[wp.float32],
+  albedo: wp.array4d[wp.vec3],
+  roughness: wp.array4d[wp.float32],
   seg_in: wp.array4d[wp.int32],
   has_seg: wp.int32,
   ray_origins: wp.array1d[wp.vec3],
@@ -467,7 +460,7 @@ def _lidar_post(  # noqa: PLR0913  # single fused post-processing kernel over al
   intensity_out: wp.array3d[wp.float32],
   seg_out: wp.array3d[wp.int32],
 ) -> None:
-  """Converts raw radial depth / geometric normal / material id into LiDAR outputs."""
+  """Converts raw radial depth / geometric normal / base color into LiDAR outputs."""
   w, y, x = wp.tid()
   if skip[wp.min(w, skip.shape[0] - 1)]:
     return
@@ -514,8 +507,7 @@ def _lidar_post(  # noqa: PLR0913  # single fused post-processing kernel over al
   if want_world != 0:
     world_points_out[w, y, x] = cam_pos[w, 0] + cam_rot[w, 0] @ pt_s
   if want_intensity != 0:
-    m = mat_id[w, 0, y, x] if has_mat != 0 else -1
-    intensity_out[w, y, x] = _return_intensity(w, r, cos_inc, m, has_mat, mat_color, mat_rough)
+    intensity_out[w, y, x] = _return_intensity(r, cos_inc, albedo[w, 0, y, x], roughness[w, 0, y, x])
   if has_seg != 0:
     seg_out[w, y, x] = seg_in[w, 0, y, x]
 
@@ -556,13 +548,12 @@ class LidarSensor[S]:
     outputs = Outputs(
       depth=DepthOutput(convention="radial", miss="inf"),
       normal=NormalOutput(frame="geometric") if need_normal else None,
-      material=IdOutput() if config.intensity else None,
+      albedo=FloatOutput() if config.intensity else None,
+      roughness=FloatOutput() if config.intensity else None,
       seg=IdOutput() if config.segmentation else None,
     )
     base = RenderSettings() if settings is None else settings
-    lidar_settings = base.replace(
-      {"outputs": outputs, "sensor": Sensor(), "aa": AntiAliasing(), "post.dof_aperture": 0.0}
-    )
+    lidar_settings = base.replace({"outputs": outputs, "sensor": Sensor(), "aa": AntiAliasing(), "post.dof_aperture": 0.0})
     cam_spec = CameraSpec(
       rays=pat.to_ray_image(),
       znear=0.0,
@@ -624,8 +615,7 @@ class LidarSensor[S]:
     self._dummy_f32: wp.array[wp.float32, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.float32, device=self.device)
     self._dummy_i32: wp.array[wp.int32, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.int32, device=self.device)
     self._dummy_i32_4d: wp.array[wp.int32, [int, int, int, int]] = wp.zeros((1, 1, 1, 1), dtype=wp.int32, device=self.device)
-    self._dummy_mat_color: wp.array[wp.vec4, [int, int]] = wp.zeros((1, 0), dtype=wp.vec4, device=self.device)
-    self._dummy_mat_rough: wp.array[wp.float32, [int, int]] = wp.zeros((1, 0), dtype=wp.float32, device=self.device)
+    self._dummy_f32_4d: wp.array[wp.float32, [int, int, int, int]] = wp.zeros((1, 1, 1, 1), dtype=float, device=self.device)
 
     self.outputs: LidarOutputs[int, int, int] = LidarOutputs(
       ranges=wp.zeros(shape, dtype=float, device=self.device),
@@ -635,23 +625,12 @@ class LidarSensor[S]:
       intensity=wp.zeros(shape, dtype=float, device=self.device) if config.intensity else None,
       seg=wp.zeros(shape, dtype=int, device=self.device) if config.segmentation else None,
     )
-    self._frame_count: int = 0
     self._frame_dev: wp.array[wp.int32, [1]] = wp.zeros(1, dtype=wp.int32, device=self.device)
 
   @property
   def pose(self) -> wp.array[wp.transformf, [int, 1]]:
     """`(nworld, 1)` sensor start-of-scan transforms in world space, writable in place."""
     return self.renderer.camera_pose.reshape((-1, 1))
-
-  def _material_tables(self, sim: S | None = None) -> tuple[wp.array[wp.vec4, [int, int]], wp.array[wp.float32, [int, int]]]:
-    """Optional `(material.base_color, material.specular_roughness)` tables for intensity
-    (respects `PerWorld(material=...)` overrides, derived fields, and simulator bindings)."""
-    frame = self.renderer._frame(sim)  # noqa: SLF001
-    color = frame.material_base_color
-    rough = frame.material_specular_roughness
-    c_arr = color if isinstance(color, wp.array) and color.dtype == wp.vec4 and color.ndim == 2 else self._dummy_mat_color
-    r_arr = rough if isinstance(rough, wp.array) and rough.dtype == wp.float32 and rough.ndim == 2 else self._dummy_mat_rough
-    return c_arr, r_arr
 
   def scan(
     self,
@@ -667,11 +646,16 @@ class LidarSensor[S]:
     Args:
       sim: simulator state passed through to `Renderer.render(sim)`.
       frame_seed: explicit deterministic RNG seed (defaults to `config.noise.seed + frame_count`).
-      scan_dt: scan duration [s] when using `linear_vel` / `angular_vel` rolling shutter.
-      use_end_pose: when `rolling_shutter=True`, interpolate `pose -> end_pose` instead of
-        integrating `(linear_vel, angular_vel, scan_dt)`.
+      scan_dt: scan duration [s] of the rolling shutter: the sensor moves by `linear_vel` and
+        `angular_vel` during it.
+      use_end_pose: the rolling shutter's sensor moves from `pose` to `end_pose` instead.
       active: optional subset of worlds to update (`Renderer.render(active=...)`).
+
+    Raises:
+      ValueError: for a motion without `LidarConfig(rolling_shutter=True)`, a rolling shutter
+        without one, or both kinds of motion.
     """
+    self._check_motion(scan_dt, use_end_pose=use_end_pose)
     pat = self.config.pattern
     if self.config.rolling_shutter and self._batched_origins is not None and self._batched_dirs is not None:
       self.renderer._check_open("render")  # noqa: SLF001
@@ -728,12 +712,10 @@ class LidarSensor[S]:
       raise RuntimeError("LidarSensor underlying renderer is missing its ray bundle buffers")
 
     normal = ren_out.normal
-    mat_id = ren_out.material
+    albedo, roughness = ren_out.albedo, ren_out.roughness
     seg_in = ren_out.seg
-    mat_color, mat_rough = self._material_tables(sim)
     seed = self.config.noise.seed if frame_seed is None else frame_seed
     use_override = 0 if frame_seed is None else 1
-    self._frame_count += 1
 
     wp.launch(
       _lidar_post,
@@ -742,10 +724,8 @@ class LidarSensor[S]:
         depth,
         normal if normal is not None else self._dummy_vec3_4d,
         int(normal is not None),
-        mat_id if mat_id is not None else self._dummy_i32_4d,
-        int(mat_id is not None),
-        mat_color,
-        mat_rough,
+        albedo if albedo is not None else self._dummy_vec3_4d,
+        roughness if roughness is not None else self._dummy_f32_4d,
         seg_in if seg_in is not None else self._dummy_i32_4d,
         int(seg_in is not None and self.outputs.seg is not None),
         rays[0],
@@ -779,6 +759,21 @@ class LidarSensor[S]:
     if frame_seed is None:
       wp.launch(_bump_lidar_frame, dim=1, inputs=[self._frame_dev], device=self.device)
     return self.outputs
+
+  def _check_motion(self, scan_dt: float, *, use_end_pose: bool) -> None:
+    """Raises ValueError unless the scan has the one motion its rolling shutter needs."""
+    if not (math.isfinite(scan_dt) and scan_dt >= 0.0):
+      raise ValueError(f"LidarSensor.scan: scan_dt must be finite and >= 0, got {scan_dt}")
+    moves = scan_dt > 0.0 or use_end_pose
+    if moves and not self.config.rolling_shutter:
+      raise ValueError("LidarSensor.scan: scan_dt / use_end_pose distort nothing without LidarConfig(rolling_shutter=True)")
+    if self.config.rolling_shutter and not moves:
+      raise ValueError(
+        "LidarSensor.scan: rolling_shutter=True needs the motion of the scan: scan_dt > 0 (with linear_vel and"
+        " angular_vel) or use_end_pose=True (with end_pose)"
+      )
+    if use_end_pose and scan_dt > 0.0:
+      raise ValueError("LidarSensor.scan: give scan_dt or use_end_pose=True, not both")
 
   def close(self) -> None:
     """Releases the underlying `Renderer`."""

@@ -66,7 +66,7 @@ def main(
   with wp.ScopedDevice(device):
     stage = _common.Stage(rw.upload(host), turntable_view(host))
     resolution, cols = _common.tile(size, worlds)
-    r = _common.renderer(stage, worlds, resolution, rw.RenderSettings().replace({"aa.spp": 2}))
+    r = _common.renderer(stage, worlds, resolution, rw.RenderSettings().replace({"aa.mode": "none", "aa.spp": 2}))
     with _common.record(out, _common.rgb_of(r), cols) as rec:
       for f in range(frames):
         turns = [360.0 * (f / frames + w / worlds) for w in range(worlds)]

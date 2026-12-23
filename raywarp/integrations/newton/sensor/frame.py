@@ -45,15 +45,18 @@ def _flag(value: object) -> bool:
 
 def _mapped(config: RenderConfig, samples: int, *, env_background: bool) -> dict[str, object]:
   """The RenderConfig fields as RenderSettings keys."""
+  spp = max(1, math.ceil(math.sqrt(samples) - 1e-9))
   fields: dict[str, object] = {
     "surfaces.textures": "auto" if config.enable_textures else False,
     "surfaces.backface_culling": _flag(config.enable_backface_culling),
     "shadows.enabled": _flag(config.enable_shadows),
-    "aa.spp": max(1, math.ceil(math.sqrt(samples) - 1e-9)),
+    "aa.spp": spp,
     # Newton's sensor uses direct lights and hemispheric ambient per world. A shared GI bake is an
     # optional extension, not part of that ambient term.
     "gi.enabled": False,
   }
+  if spp > 1:
+    fields["aa.mode"] = "none"  # the caller asks for supersampling: no temporal anti-aliasing
   if not env_background:
     fields["environment.background"] = False  # the hemispheric ambient is not a background
   return fields

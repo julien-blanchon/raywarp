@@ -41,15 +41,16 @@ type LayerInputs = Callable[[MaterialTables, int, int, Surface], Surface]
 # coat_frame(mats, mat_id, unmapped, shading, local_dir, gmat, normal, direction, surface)
 # -> surface (`make_coat_frame`).
 type CoatFrame = Callable[[MaterialTables, int, wp.vec3, wp.vec3, wp.vec3, wp.mat33, wp.vec3, wp.vec3, Surface], Surface]
-# layer_frame(geo, mats, worldid, hit, gtype, is_mesh, local, local_normal, gmat, normal, nov,
-# surface) -> surface (`make_layer_frame`).
-type LayerFrame = Callable[
-  [GeometryFields, MaterialTables, int, Hit, int, bool, wp.vec3, wp.vec3, wp.mat33, wp.vec3, float, Surface], Surface
-]
+# shape_tangent(geo, mats, worldid, hit, gtype, is_mesh, local, local_normal) -> tangent along the
+# UV map's u, in the shape's frame (0: none; `make_shape_tangent`).
+type ShapeTangent = Callable[[GeometryFields, MaterialTables, int, Hit, int, bool, wp.vec3, wp.vec3], wp.vec3]
+# layer_frame(mats, tangent, local_normal, gmat, normal, nov, surface) -> surface
+# (`make_layer_frame`).
+type LayerFrame = Callable[[MaterialTables, wp.vec3, wp.vec3, wp.mat33, wp.vec3, float, Surface], Surface]
 
 
 @specialize
-def make_layer_inputs(f: Features):
+def make_layer_inputs(f: Features) -> LayerInputs:
   """layer_inputs(...) -> `surface` with the material's anisotropy, fuzz, coat and cloth values
   (each compiled in with its Features flag); a hit without a material keeps the zeros."""
   anisotropy = f.specular_anisotropy
@@ -58,9 +59,10 @@ def make_layer_inputs(f: Features):
   field = toggles.bound_on(f.bound, high=True)  # each lobe's field bit (`toggles.LAYER_*`)
 
   @wp.func
-  def layer_inputs(
+  @device_generic
+  def layer_inputs[M: LayeredMaterials](
     # Model:
-    mats: LayeredMaterials,
+    mats: M,
     # In:
     worldid: int,
     mat_id: int,
@@ -82,7 +84,6 @@ def make_layer_inputs(f: Features):
         surface.fuzz_color = batched(mats.material_fuzz_color, worldid, _row(mats.material_fuzz_color.shape[1], mat_id))
         constants = mats.material_layer[mat_id]
         surface.wrap = constants.wrap
-        surface.wrap_tint = constants.wrap_tint
     if wp.static(coat_layer):
       constants = mats.material_layer[mat_id]
       surface.coat_openpbr = (constants.flags & wp.static(_COAT_OPENPBR)) != 0
@@ -91,8 +92,7 @@ def make_layer_inputs(f: Features):
       surface.coat_ior = batched(mats.material_coat_ior, worldid, _row(mats.material_coat_ior.shape[1], mat_id))
     return surface
 
-  # The caller's carrier is `LayeredMaterials` under the same Features (`material_type`).
-  return cast(LayerInputs, layer_inputs)
+  return layer_inputs
 
 
 @wp.func
@@ -123,20 +123,16 @@ def _rotate_about(
 
 
 @specialize
-def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
-  """layer_frame(...) -> `surface` with its world tangent frame (Features.specular_anisotropy)
-  and the fuzz albedo E_fuzz(NoV) (Features.fuzz), at the final shading normal."""
-  anisotropy = f.specular_anisotropy
-  fuzz = f.fuzz
+def make_shape_tangent(f: Features, *, has_mesh: bool, has_primitive: bool) -> ShapeTangent:
+  """The tangent a brushed surface is stretched from: a mesh's own, or a primitive's UV map's."""
   primitive_uv = texture.make_primitive_uv(f.shape_types, f.bound)
-  field = toggles.bound_on(f.bound, high=True)  # each lobe's field bit (`toggles.LAYER_*`)
 
   @wp.func
   @device_generic
-  def layer_frame[G: GeometryFields](
+  def shape_tangent[G: GeometryFields, M: LayeredMaterials](
     # Model:
     geo: G,
-    mats: LayeredMaterials,
+    mats: M,
     # In:
     worldid: int,
     hit: Hit,
@@ -144,13 +140,57 @@ def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
     is_mesh: bool,
     local: wp.vec3,
     local_normal: wp.vec3,
+  ) -> wp.vec3:
+    """Tangent along u at `hit`, in the shape's frame (0: a mesh without tangents)."""
+    if is_mesh:
+      if wp.static(has_mesh):
+        if hit.mesh_id >= 0 and hit.face_id >= 0 and mats.mesh_tangent.shape[0] > 0:
+          mesh = mats.mesh_adr[hit.mesh_id]
+          if mesh.normal >= 0:
+            tri = mats.mesh_facenormal[mesh.face + hit.face_id]
+            packed = (
+              unpack_tangent(mats.mesh_tangent[mesh.normal + tri[0]]) * hit.bary_u
+              + unpack_tangent(mats.mesh_tangent[mesh.normal + tri[1]]) * hit.bary_v
+              + unpack_tangent(mats.mesh_tangent[mesh.normal + tri[2]]) * (1.0 - hit.bary_u - hit.bary_v)
+            )
+            return wp.vec3(packed[0], packed[1], packed[2])
+      return wp.vec3(0.0)
+    if wp.static(has_primitive):
+      size = batched(geo.instance_size, worldid, hit.instance_id)
+      t1, t2 = texture.orthonormal_basis(local_normal)
+      _uv, _rep, _offset, grad_u, grad_v = primitive_uv(mats.bits, gtype, local, local_normal, size, wp.vec2(1.0), False)
+      t, _b, _density = texture.frame_from_uv_jacobian(
+        t1, t2, wp.vec2(wp.dot(grad_u, t1), wp.dot(grad_u, t2)), wp.vec2(wp.dot(grad_v, t1), wp.dot(grad_v, t2))
+      )
+      return t
+    return wp.vec3(0.0)
+
+  return shape_tangent
+
+
+@specialize
+def make_layer_frame(f: Features) -> LayerFrame:
+  """layer_frame(...) -> `surface` with the world frame its anisotropy stretches the highlight in
+  (Features.specular_anisotropy) and its fuzz albedo (Features.fuzz), at the shading normal."""
+  anisotropy = f.specular_anisotropy
+  fuzz = f.fuzz
+  field = toggles.bound_on(f.bound, high=True)  # each lobe's field bit (`toggles.LAYER_*`)
+
+  @wp.func
+  @device_generic
+  def layer_frame[M: LayeredMaterials](
+    # Model:
+    mats: M,
+    # In:
+    tangent: wp.vec3,
+    local_normal: wp.vec3,
     gmat: wp.mat33,
     normal: wp.vec3,
     nov: float,
     surface: Surface,
   ) -> Surface:
-    """`surface` with the tangent frame of its anisotropy (world, orthogonal to the world
-    shading normal `normal`) and its fuzz albedo at `nov`."""
+    """`surface` with the frame of its anisotropy, from the shape-frame `tangent` (0: none, a fixed
+    one is made; `gmat`: shape to world), about the world shading normal `normal`."""
     if wp.static(fuzz):
       if field(surface.bits2, wp.static(toggles.LAYER_FUZZ)) and surface.fuzz_weight > 0.0:
         fuzz_alpha = wp.max(surface.fuzz_alpha, wp.static(brdf.MIN_CHARLIE_ALPHA))
@@ -164,29 +204,7 @@ def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
           a = -a
           rotation = rotation + wp.static(0.5 * wp.pi)
         surface.anisotropy = wp.min(a, 1.0)
-        t = wp.vec3(0.0)
-        if wp.static(has_mesh):
-          if is_mesh and hit.mesh_id >= 0 and hit.face_id >= 0 and mats.mesh_tangent.shape[0] > 0:
-            mesh = mats.mesh_adr[hit.mesh_id]
-            nadr = mesh.normal
-            if nadr >= 0:
-              tri = mats.mesh_facenormal[mesh.face + hit.face_id]
-              b2 = 1.0 - hit.bary_u - hit.bary_v
-              t4 = (
-                unpack_tangent(mats.mesh_tangent[nadr + tri[0]]) * hit.bary_u
-                + unpack_tangent(mats.mesh_tangent[nadr + tri[1]]) * hit.bary_v
-                + unpack_tangent(mats.mesh_tangent[nadr + tri[2]]) * b2
-              )
-              t = wp.vec3(t4[0], t4[1], t4[2])
-        if wp.static(has_primitive):
-          if not is_mesh:
-            size = batched(geo.instance_size, worldid, hit.instance_id)
-            t1, t2 = texture.orthonormal_basis(local_normal)
-            _uv, _rep, _offset, grad_u, grad_v = primitive_uv(mats.bits, gtype, local, local_normal, size, wp.vec2(1.0), False)
-            t, _b, _density = texture.frame_from_uv_jacobian(
-              t1, t2, wp.vec2(wp.dot(grad_u, t1), wp.dot(grad_u, t2)), wp.vec2(wp.dot(grad_v, t1), wp.dot(grad_v, t2))
-            )
-        world = gmat @ t
+        world = gmat @ tangent
         world = world - normal * wp.dot(normal, world)
         if wp.length_sq(world) <= 1.0e-12:
           # No UVs / a degenerate frame (a pole): a fixed basis of the shape-frame normal.
@@ -205,8 +223,7 @@ def make_layer_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
         surface.bitangent = wp.cross(normal, t)
     return surface
 
-  # The caller's carrier is `LayeredMaterials` under the same Features (`material_type`).
-  return cast(LayerFrame, layer_frame)
+  return layer_frame
 
 
 @specialize

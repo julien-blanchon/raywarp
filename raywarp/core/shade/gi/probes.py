@@ -1,19 +1,21 @@
 """The GI probe grid as the shading reads it: the probes' maps and the irradiance lookup at a
 surface point (device side of the GI feature; package doc: `shade/gi/__init__.py`).
 
-Each probe stores, in octahedral maps (written by the blends as (row, texel) arrays, sampled
-by the lookup from bilinear texture atlases with one-texel borders: `atlas.py`):
-- `irradiance` (IRR_TEXELS² texels): rgb = cosine-weighted mean incoming radiance around the
-  texel's direction (E / pi: the units of the split-sum diffuse ambient, so the diffuse term is
-  `diffuse_color * E / pi`), a = the fraction of that cosine lobe that reaches the sky
-  (environment / ambient fill; used to occlude the environment's specular term);
-- `distance` (DIST_TEXELS² texels): mean and mean² of the hit distance around the texel
-  (power-50 cosine lobe), for the Chebyshev visibility test of the lookup.
+Each probe stores:
+- `irradiance`, for the six axis directions of the ambient cube (`face_axis`), the only ones ever
+  read: rgb = cosine-weighted mean incoming radiance around the direction (E / pi: the units of the
+  split-sum diffuse ambient, so the diffuse term is `diffuse_color * E / pi`), a = the fraction of
+  that cosine lobe that reaches the sky (environment / ambient fill; used to occlude the
+  environment's specular term);
+- `distance`, an octahedral map (DIST_TEXELS² texels, written by the blends as a (row, texel) array,
+  sampled by the lookup from a bilinear texture atlas with one-texel borders: `atlas.py`): mean and
+  mean² of the hit distance around the texel (power-50 cosine lobe), for the Chebyshev visibility
+  test of the lookup.
 
-Lookup of the probes (`lookup`: the resample of the ambient cube; `irradiance_at`, the debug views):
+Lookup of the probes (`lookup`: the resample of the ambient cube):
 trilinear weights over the 8 probes of the cell around the point offset by the normal / view
 biases, times the wrap-shading backface weight and the Chebyshev visibility weight (RTXGI's
-`DDGIGetVolumeIrradiance`; distance moments and irradiance bilinear: nearest distance texels made
+`DDGIGetVolumeIrradiance`; distance moments bilinear: nearest distance texels made
 the visibility weight a step function of the direction, sharp leak patches at coarse spacing).
 The resample also drops the probes its static sight test found hidden from the texel and reports
 the visible weight (the cube's validity). Camera, reflection and probe-ray hits read `irradiance`:
@@ -40,12 +42,11 @@ from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade.gi import cube as cube_lib
 from raywarp.core.shade.gi.atlas import Atlas, tile_uv
 from raywarp.core.shade.materials.octahedral import oct_decode, oct_encode
-from raywarp.core.shade.materials.texture import tex2d_f2, tex2d_f4, tex3d_f4
+from raywarp.core.shade.materials.texture import tex2d_f2, tex3d_f4
 
 wp.set_module_options({"enable_backward": False, "max_unroll": 0})
 
-# Octahedral map resolutions (interior texels per side; RTXGI: 6 and 14).
-IRR_TEXELS: Final = 6
+# Octahedral distance map resolution (interior texels per side; RTXGI: 14).
 DIST_TEXELS: Final = 12
 # Exponent of the cosine lobe of the distance maps (RTXGI's probeDistanceExponent).
 DISTANCE_EXPONENT: Final = 50.0
@@ -180,34 +181,17 @@ class GiExtras:
     ao: (nz, ny, nx, 8) uint8 directional contact occlusion per cube face (`cube.ao`), sampled
       along reflection vector `R` for macro specular occlusion.
     has_ao: 1 when `ao` holds valid directional occlusion data.
-    basis_texture: linear-filtered 3D texture of `nbasis` x 6 ambient-cube basis slabs sharing
-      `Volume.cube.walls` (`gi/basis.py`).
-    basis_tiles: slabs per texture depth row of `basis_texture`.
-    basis_weights: (1 or nworld, nbasis) per-world linear RGB weights `c_{w,k}`.
-    nbasis: number of basis groups (0..8).
-    basis_active: 1 when linear basis GI is active (exact linear combination, 0 relight rays).
   """
 
   ao: wp.array4d[wp.uint8]
   has_ao: int
-  basis_texture: wp.Texture3D
-  basis_tiles: int
-  basis_weights: wp.array2d[wp.vec3]
-  nbasis: int
-  basis_active: int
 
 
 def no_extras(device: wp.Device) -> wp.array[GiExtras, [int]]:
-  """Placeholder 1-element `GiExtras` array on `device` (no macro AO, no basis GI)."""
+  """Placeholder 1-element `GiExtras` array on `device` (no macro AO)."""
   ex = GiExtras()
   ex.ao = wp.full((1, 1, 1, 8), 255, dtype=wp.uint8, device=device)
   ex.has_ao = 0
-  texels = wp.zeros((1, 1, 1, 4), dtype=wp.float16, device=device)
-  ex.basis_texture = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-basis:none")
-  ex.basis_tiles = 1
-  ex.basis_weights = wp.zeros((1, 1), dtype=wp.vec3, device=device)
-  ex.nbasis = 0
-  ex.basis_active = 0
   return wp.array([ex], dtype=GiExtras, device=device)
 
 
@@ -225,14 +209,13 @@ class Volume:
     nprobe: probes of the grid (one group's rows of `irradiance`).
     world_group: (1 or nworld,) the irradiance group of each world (row `world % len`): group g's
       maps are rows [g nprobe, (g + 1) nprobe) of `irradiance` (`groups.py`).
-    irradiance: (ngroup nprobe, IRR_TEXELS²) rgb: E / pi times `scale`, a: sky visibility.
+    irradiance: (ngroup nprobe, FACES) rgb: E / pi times `scale`, a: sky visibility.
     distance: (nprobe, DIST_TEXELS²) mean and mean² of the hit distance in units of max_distance
       (float16: squares in metres overflow past 256 m; geometry only: shared by the groups).
     offset: (nprobe,) relocation offset of each probe.
     active: (nprobe,) 1 for probes used by the lookup.
-    irradiance_atlas, distance_atlas: the maps as bilinear texture atlases (`atlas.Atlas`: what
-      the lookup samples, unnormalised texel coordinates); irradiance_tiles / distance_tiles:
-      tiles per atlas row.
+    distance_atlas: the distance maps as a bilinear texture atlas (`atlas.Atlas`: what the lookup
+      samples, unnormalised texel coordinates); distance_tiles: tiles per atlas row.
     cube: the groups' irradiance resampled into ambient cubes (`cube.Cube`: what camera and
       reflection hits read).
     relight: the per-world tint of a relit volume (`RelightField`; `rows` 0: none).
@@ -250,9 +233,7 @@ class Volume:
   distance: wp.array2d[wp.vec2h]
   offset: wp.array1d[wp.vec3]
   active: wp.array1d[wp.int32]
-  irradiance_atlas: wp.Texture2D
   distance_atlas: wp.Texture2D
-  irradiance_tiles: int
   distance_tiles: int
   cube: cube_lib.Cube
   relight: RelightField
@@ -292,9 +273,8 @@ def render_volume_from(vol: Volume) -> RenderVolume:
   return rv
 
 
-def attach(vol: Volume, irradiance: Atlas, distance: Atlas) -> None:
-  """Points `vol`'s atlas fields at these atlases."""
-  vol.irradiance_atlas, vol.irradiance_tiles = irradiance.texture, irradiance.tiles
+def attach(vol: Volume, distance: Atlas) -> None:
+  """Points `vol`'s atlas fields at this atlas."""
   vol.distance_atlas, vol.distance_tiles = distance.texture, distance.tiles
 
 
@@ -314,11 +294,22 @@ def empty_volume(device: wp.Device) -> Volume:
   vol.distance = wp.zeros((1, 1), dtype=wp.vec2h, device=device)
   vol.offset = wp.zeros(1, dtype=wp.vec3, device=device)
   vol.active = wp.zeros(1, dtype=wp.int32, device=device)
-  attach(vol, Atlas(1, 1, 4, device), Atlas(1, 1, 2, device))
+  attach(vol, Atlas(1, 1, device))
   vol.cube = cube_lib.CubeTexture((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (1, 1, 1), 1, device).struct
   vol.relight = no_relight(device)
   vol.extras = no_extras(device)
   return vol
+
+
+@wp.func
+def face_axis(
+  # In:
+  face: int,
+) -> wp.vec3:
+  """Unit axis of direction `face` (2 a: +axis a, 2 a + 1: -axis a)."""
+  axis = wp.vec3(0.0)
+  axis[face // 2] = wp.where(face % 2 == 0, 1.0, -1.0)
+  return axis
 
 
 @wp.func
@@ -332,20 +323,6 @@ def texel_direction(
   ty = texel // n
   inv = 2.0 / float(n)
   return oct_decode(wp.vec2((float(tx) + 0.5) * inv - 1.0, (float(ty) + 0.5) * inv - 1.0))
-
-
-@wp.func(inline=True)
-def _sample_irradiance(
-  # Model:
-  vol: Volume,
-  # In:
-  row: int,
-  uv: wp.vec2,
-) -> wp.vec4:
-  """Bilinear irradiance of map row `row` at octahedral coordinates `uv` (map units; one atlas
-  fetch)."""
-  at = tile_uv(uv, row, wp.static(IRR_TEXELS), vol.irradiance_tiles)
-  return tex2d_f4(vol.irradiance_atlas, at[0], at[1])
 
 
 @wp.func(inline=True)
@@ -528,42 +505,6 @@ def group_row(
 
 
 @wp.func
-def _basis_irradiance(
-  # Model:
-  cube: cube_lib.Cube,
-  scale: float,
-  ex: GiExtras,
-  # In:
-  worldid: int,
-  point: wp.vec3,
-  normal: wp.vec3,
-  outward: wp.vec3,
-) -> wp.vec4:
-  """Exact per-world linear combination of up to 8 basis ambient-cube slabs sharing
-  `vol.cube.walls` and `vol.cube.svopp`: sum_k c_{w,k} * B_k(x, n) with 0 fetches for inactive
-  basis groups."""
-  c0, t, mask = cube_lib.svopp_prepare(cube, point, outward)
-  wrow = table_row(worldid, ex.basis_weights.shape[0])
-  rgb = wp.vec3(0.0)
-  sky = float(0.0)
-  sky_read = bool(False)
-  for k in range(ex.nbasis):
-    w = ex.basis_weights[wrow, k]
-    is_last = k == ex.nbasis - 1
-    if w[0] == 0.0 and w[1] == 0.0 and w[2] == 0.0 and not (is_last and not sky_read):
-      continue
-    b = cube_lib.ambient_from_texture(
-      ex.basis_texture, ex.basis_tiles, cube, k * wp.static(cube_lib.FACES), c0, t, mask, normal
-    )
-    rgb += wp.cw_mul(w, wp.vec3(b[0], b[1], b[2]))
-    if not sky_read or is_last:
-      sky = b[3]
-      sky_read = True
-  inv = 1.0 / scale
-  return wp.vec4(rgb[0] * inv, rgb[1] * inv, rgb[2] * inv, sky)
-
-
-@wp.func
 def irradiance(
   # Model:
   vol: Volume,
@@ -575,14 +516,10 @@ def irradiance(
 ) -> wp.vec4:
   """(E / pi, sky visibility) at `point` of world `worldid` for the hemisphere around unit
   `normal` (the shading normal; `outward`: the geometric normal the lookup is offset along), from
-  the ambient-cube texture (or linear basis slabs when active), times the world's tint (`relit`).
+  the ambient-cube texture, times the world's tint (`relit`).
 
   E / pi multiplies a Lambertian albedo directly (the split-sum diffuse ambient's units).
   """
-  if vol.extras.shape[0] > 0:
-    ex = vol.extras[0]
-    if ex.basis_active != 0 and vol.relight.rows == 0:
-      return _basis_irradiance(vol.cube, vol.scale, ex, worldid, point, normal, outward)
   group = vol.world_group[table_row(worldid, vol.world_group.shape[0])]
   e = _unscale(vol, cube_lib.ambient(vol.cube, group, point, normal, outward))
   k, d = relit_pair(vol, worldid, point, normal, outward)
@@ -705,13 +642,13 @@ def lookup(
   point: wp.vec3,
   biased: wp.vec3,
   cell_point: wp.vec3,
-  normal: wp.vec3,
+  face: int,
   sight: int,
 ) -> tuple[wp.vec4, float]:
-  """(probe lookup in map units (rgb times `Volume.scale`), visible weight) of the group whose
-  maps start at row `first_row`, looked up at an explicitly offset point `biased` (no bias
-  added), over the probe cell around `cell_point` (`biased` itself, but the texel centre for the
-  ambient cube's resample, whose `sight` is of that cell).
+  """(probe irradiance towards `face_axis(face)` in map units (rgb times `Volume.scale`), visible
+  weight) of the group whose maps start at row `first_row`, looked up at an explicitly
+  offset point `biased` (no bias added), over the probe cell around `cell_point` (`biased` itself,
+  but the texel centre for the ambient cube's resample, whose `sight` is of that cell).
 
   `sight`: bit k clear for a cell corner hidden from the point (all set: unknown; the ambient
   cube's resample knows them: `cube.Cube.walls`). The visible weight (0-1) is the share of the
@@ -722,47 +659,17 @@ def lookup(
   wsum = float(0.0)
   visible = float(0.0)
   base, alpha = probe_cell(vol, cell_point)
-  # Every probe's irradiance is read towards the normal: one octahedral encoding for the 8 probes.
-  uv = oct_encode(normal)
+  normal = face_axis(face)
   ncorners = int(8)
   for k in range(ncorners):
     probe, w, seen = _weight(vol, point, normal, biased, base, alpha, k, sight)
     if w > 0.0:
-      total += _sample_irradiance(vol, first_row + probe, uv) * w
+      total += wp.vec4(vol.irradiance[first_row + probe, face]) * w
       wsum += w
       visible += seen
   if wsum <= 0.0:
     return wp.vec4(0.0), 0.0
   return total / wsum, visible
-
-
-@wp.func
-def maps_at(
-  # Model:
-  vol: Volume,
-  # In:
-  first_row: int,
-  point: wp.vec3,
-  biased: wp.vec3,
-  normal: wp.vec3,
-) -> wp.vec4:
-  """The value of `lookup` with every probe of the cell possibly visible."""
-  value, _visible = lookup(vol, first_row, point, biased, biased, normal, 255)
-  return value
-
-
-@wp.func
-def irradiance_at(
-  # Model:
-  vol: Volume,
-  # In:
-  first_row: int,
-  point: wp.vec3,
-  biased: wp.vec3,
-  normal: wp.vec3,
-) -> wp.vec4:
-  """`maps_at` as (E / pi, sky visibility)."""
-  return _unscale(vol, maps_at(vol, first_row, point, biased, normal))
 
 
 @wp.func

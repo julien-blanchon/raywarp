@@ -510,10 +510,9 @@ def test_output_struct_follows_rebound_buffers() -> None:
     shadow_light=LightId(0),
   )
   buffers = Buffers(rw.Outputs(rgb=RGB3), nworld=2, sizes=[(4, 3)], device=cpu)
-  field = buffers.layout.field("rgb_hwc")
   for _ in range(3):
     caller = wp.zeros((2, 12), dtype=wp.vec3ub, device=cpu)
     buffers.bind({"rgb": caller})
-    assert getattr(buffers.struct(tables).table, field) == caller.ptr
+    assert buffers.struct(tables).table.rgb_hwc == caller.ptr
   buffers.bind({})
-  assert getattr(buffers.struct(tables).table, field) == buffers.flat["rgb_hwc"].ptr
+  assert buffers.struct(tables).table.rgb_hwc == buffers.flat["rgb_hwc"].ptr

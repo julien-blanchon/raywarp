@@ -18,11 +18,12 @@ import threading
 from typing import Final, Literal, final
 
 import numpy as np
-from pxr import Sdf, Usd, UsdShade
+from pxr import Usd, UsdShade
 
 from raywarp.formats.usd import util
 from raywarp.formats.usd.materials import udim
 from raywarp.formats.usd.materials.context import (
+  IDENTITY_UV,
   MeshNeeds,
   ShadeContext,
   UvMatrix,
@@ -60,6 +61,8 @@ PREVIEW_DEFAULT: Final = Material(
 )
 # The dielectric F0 of specular weight 1 at IOR 1.5 (the specular workflow's weight unit).
 _DIELECTRIC_F0: Final = 0.04
+# A diffuse reflectance below this is none.
+_BLACK: Final = 1e-3
 # The inputs UsdPreviewSurface defines (others are reported).
 _PREVIEW_INPUTS: Final = frozenset(
   (
@@ -73,7 +76,6 @@ _SCALARS: Final = (
   ("roughness", Slot.SPECULAR_ROUGHNESS, "specular_roughness"),
   ("opacity", Slot.GEOMETRY_OPACITY, "geometry_opacity"),
 )
-_IDENTITY_UV: Final = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]])
 # Longest UsdTransform2d chain followed from a UsdUVTexture's `st` (guards a connection cycle).
 _MAX_ST_CHAIN: Final = 8
 type Vec4 = tuple[float, float, float, float]
@@ -120,7 +122,7 @@ def _vec4(inputs: dict[str, UsdShade.Input], name: str, default: Vec4) -> Vec4:
 
 def _st(ctx: ShadeContext, inputs: dict[str, UsdShade.Input]) -> tuple[UvMatrix, str]:
   """(UV transform, primvar name) of the `st` chain of a UsdUVTexture (UsdTransform2d nodes)."""
-  uv = _IDENTITY_UV
+  uv = IDENTITY_UV
   st_attr = util.connected_output(inputs["st"]) if "st" in inputs else None
   for _ in range(_MAX_ST_CHAIN):
     if st_attr is None:
@@ -146,60 +148,30 @@ def texture_node(ctx: ShadeContext, attr: Usd.Attribute) -> UvTexture | None:
     ctx.report.drop(f"preview.connected_node:{node.GetShaderId()}", prim)
     return None
   inputs = util.shader_inputs(prim)
-  path, file_attr = "", None
   fallback = _vec4(inputs, "fallback", (0.0, 0.0, 0.0, 1.0))
-  tiles = None
-  if "file" in inputs:
-    v, file_attr = util.producing(inputs["file"])
-    path = util.asset_path(v)
-    if isinstance(v, Sdf.AssetPath) and file_attr is not None and udim.is_template(v.path):
-      tiles = _udim(ctx, prim, v.path, file_attr, fallback)
-      path = tiles.template if tiles is not None else ""
-    elif isinstance(v, Sdf.AssetPath) and v.path and not path:
-      ctx.report.drop("UsdUVTexture.file.unresolved(fallback used)", prim)
+  image = udim.image_file(ctx, node, fallback, ctx.report, "UsdUVTexture")
   ws, wt = (_WRAPS.get(str(util.input_value(inputs, n)), Wrap.REPEAT) for n in ("wrapS", "wrapT"))
   scale, bias = _vec4(inputs, "scale", (1.0, 1.0, 1.0, 1.0)), _vec4(inputs, "bias", (0.0, 0.0, 0.0, 0.0))
   space = util.input_value(inputs, "sourceColorSpace")
-  colorspace = util.colorspace_of(file_attr, "auto" if space is None else str(space), report=ctx.report, where=prim)
+  colorspace = util.colorspace_of(image.attribute, "auto" if space is None else str(space), report=ctx.report, where=prim)
   uv, varname = _st(ctx, inputs)
-  if tiles is not None:
-    cols, rows = tiles.grid
-    uv = compose_uv(uv_matrix((1.0 / cols, 1.0 / rows)), uv)
   channel = CHANNELS.get(attr.GetBaseName(), CHANNEL_RGB)
   if channel >= 0:
     # outputs:r / g / b / a = texel.c * scale.c + bias.c, broadcast to the slot's components.
     s, b = scale[channel], bias[channel]
     scale, bias = (s, s, s, s), (b, b, b, b)
   return UvTexture(
-    path=path,
+    path=image.path,
     channel=channel,
     scale=scale,
     bias=bias,
     wrap=(ws, wt),
     colorspace=colorspace,
-    uv=uv,
+    uv=image.place(uv),
     varname=varname,
     fallback=fallback,
-    tiles=tiles,
+    tiles=image.tiles,
   )
-
-
-def _udim(ctx: ShadeContext, prim: Usd.Prim, template: str, file_attr: Usd.Attribute, fallback: Vec4) -> UdimSet | None:
-  """The tiles of a UDIM file value (`udim`; found once per read: `ctx.udims`), the empty cells
-  at the `fallback` of the first node reading the set; None, reported, when no tile resolves."""
-  layer = udim.template_layer(file_attr)
-  if layer is None:
-    tiles = None
-  else:
-    key = (layer.identifier, template)
-    if key not in ctx.udims:
-      ctx.udims[key] = udim.tile_set(template, layer, fallback)
-    tiles = ctx.udims[key]
-  if tiles is None:
-    ctx.report.drop("UsdUVTexture.udim.no_tile", prim)
-    return None
-  ctx.report.count("UsdUVTexture.udim")
-  return tiles
 
 
 def specular_to_metallic_arrays(diffuse: Colors, specular: Colors) -> tuple[Scalars, Colors]:
@@ -326,42 +298,6 @@ def bake_specular_workflow(
   return base_tex, metal_tex, ref
 
 
-def _is_binary_opacity_mask(tex: UvTexture, factor: float) -> bool:
-  """Whether `tex` (bound to `Slot.GEOMETRY_OPACITY` with scalar `factor`) is a binary alpha-cutout
-  mask (e.g., Blender wire fence or foliage card exported without `opacityThreshold`): has both
-  transparent (`<= 0.05`) and opaque (`>= 0.95`) texels with at most 15% anti-aliased edge
-  texels in between."""
-  if not tex.path or tex.tiles is not None:
-    return False
-  source = imaging.ImageSource(path=tex.path, max_size=None, transfer="linear")
-  info = imaging.probe(source)
-  if info.error or info.width <= 0 or info.height <= 0:
-    return False
-  pixels, err = imaging.decode_base(source, info)
-  if err or pixels.size == 0 or pixels.ndim != 3:
-    return False
-  req_ch = tex.channel if tex.channel >= 0 else 0
-  if req_ch == 3:
-    if pixels.shape[2] in (1, 3):
-      # USD `outputs:a` on 1-ch greyscale / 3-ch RGB (no alpha channel) is constant 1.0.
-      return False
-    ch = 1 if pixels.shape[2] == 2 else 3
-  else:
-    ch = min(req_ch, pixels.shape[2] - 1)
-  raw = pixels[..., ch]
-  if np.issubdtype(raw.dtype, np.integer):
-    alpha = raw.astype(np.float32) * (1.0 / float(np.iinfo(raw.dtype).max))
-  else:
-    alpha = raw.astype(np.float32)
-  scale_c = tex.scale[req_ch] if req_ch < len(tex.scale) else 1.0
-  bias_c = tex.bias[req_ch] if req_ch < len(tex.bias) else 0.0
-  alpha = np.clip(alpha * scale_c + bias_c, 0.0, 1.0) * factor
-  frac_zero = float(np.mean(alpha <= 0.05))
-  frac_one = float(np.mean(alpha >= 0.95))
-  frac_mid = 1.0 - frac_zero - frac_one
-  return frac_zero >= 0.01 and frac_one >= 0.01 and frac_mid <= 0.15
-
-
 @final
 class _Preview:
   """Builds the Material of one UsdPreviewSurface shader (`preview_surface`)."""
@@ -374,7 +310,6 @@ class _Preview:
     self.mat = PREVIEW_DEFAULT
     self.uv_names: list[str] = []
     self.bound: dict[Slot, UvTexture] = {}
-    self._diffuse_authored = False
 
   def set(self, **fields: float | tuple[float, ...]) -> None:
     """Sets Material fields."""
@@ -450,7 +385,6 @@ class _Preview:
     """
     color_primvar = self.primvar_reader("diffuseColor")
     v, tex = (None, None) if color_primvar else self.read("diffuseColor")
-    self._diffuse_authored = bool(color_primvar or tex is not None or v is not None)
     if color_primvar:
       self.set(base_color=(1.0, 1.0, 1.0))
       self.mat = with_flags(self.mat, MaterialFlags.VERTEX_COLOR)
@@ -528,12 +462,12 @@ class _Preview:
   def opacity(self) -> None:
     """Alpha mode from opacity, opacityThreshold and opacityMode.
 
-    opacityThreshold > 0: a cut-out in either mode (opaque where opacity >= threshold). Otherwise
-    opacity < 1 is "presence" (coverage: every lobe attenuated, the core's blending) or
-    "transparent" (the default: glass-like, the specular reflection kept at full strength).
-    For a smooth untextured dielectric (`metallic == 0`, `ior > 1.01`, `roughness < 0.5`) in
-    `"transparent"` mode, `opacity < 1` maps to physical OpenPBR transmission so Fresnel specular
-    reflection stays at full strength instead of rendering as milky coverage.
+    opacityThreshold > 0: a cut-out in either mode (opaque where opacity >= threshold). An opacity
+    texture without one is a cut-out or blended by its texels (`AlphaMode.AUTO`). A constant opacity
+    below 1 mixes the diffuse with what is behind, untinted: coverage (`AlphaMode.BLEND`), which
+    attenuates the specular reflection too. "presence" means that; "transparent" (the default)
+    keeps the reflection at full strength: exact for a dielectric without a diffuse share (clear
+    glass: a thin wall transmitting 1 - opacity), reported for the others.
     """
     threshold, _ = self.read("opacityThreshold")
     mode_value, _ = self.read("opacityMode")
@@ -541,59 +475,28 @@ class _Preview:
     if mode not in ("transparent", "presence"):
       self.ctx.report.drop(f"UsdPreviewSurface.opacityMode.{mode}(transparent used)", self.prim)
       mode = "transparent"
+    mat = self.mat
     if threshold is not None and util.as_float(threshold) > 0.0:
-      self.mat = set_ext(self.mat, alpha_mode=AlphaMode.MASK, alpha_cutoff=util.as_float(threshold))
-    elif self.mat.geometry_opacity < 1.0 or self.mat.texture(Slot.GEOMETRY_OPACITY) is not None:
-      op_tex = self.bound.get(Slot.GEOMETRY_OPACITY) if self.mat.texture(Slot.GEOMETRY_OPACITY) is not None else None
-      dielectric_glass = (
-        mode == "transparent"
-        and self.mat.geometry_opacity < 1.0
-        and op_tex is None
-        and self.mat.base_metalness == 0.0
-        and self.mat.texture(Slot.BASE_METALNESS) is None
-        and self.mat.specular_ior > 1.01
-        and self.mat.specular_roughness < 0.5
-        and self.mat.texture(Slot.SPECULAR_ROUGHNESS) is None
-      )
-      if dielectric_glass:
-        has_base_tex = self.mat.texture(Slot.BASE_COLOR) is not None
-        base = self.mat.base_color
-        tint = (1.0, 1.0, 1.0) if (not self._diffuse_authored or (not has_base_tex and max(base) < 1e-3)) else base
-        authored_opacity = self.mat.geometry_opacity
-        if authored_opacity <= 0.5:
-          # Low opacity smooth dielectric -> full solid refractive glass.
-          self.mat = dataclasses.replace(
-            self.mat,
-            transmission_weight=1.0,
-            transmission_color=tint,
-            geometry_opacity=1.0,
-            geometry_thin_walled=False,
-          )
-        else:
-          # Semi-opaque smooth dielectric (0.5 < opacity < 1.0) -> proportional thin-walled
-          # transmission preserving specular reflection without turning plastic into solid glass.
-          self.mat = dataclasses.replace(
-            self.mat,
-            transmission_weight=1.0 - authored_opacity,
-            transmission_color=tint,
-            geometry_opacity=1.0,
-            geometry_thin_walled=True,
-          )
-        self.mat = set_ext(self.mat, alpha_mode=AlphaMode.OPAQUE)
-        if has_base_tex:
-          self.mat = with_flags(self.mat, MaterialFlags.TRANSMISSION_TINT)
-      elif (
-        mode == "transparent"
-        and op_tex is not None
-        and self.mat.geometry_opacity >= 0.99
-        and _is_binary_opacity_mask(op_tex, self.mat.geometry_opacity)
-      ):
-        self.mat = set_ext(self.mat, alpha_mode=AlphaMode.MASK, alpha_cutoff=0.5)
-        self.ctx.report.approx("UsdPreviewSurface.opacity.binary_mask(alpha_cutoff=0.5)", self.prim)
+      self.mat = set_ext(mat, alpha_mode=AlphaMode.MASK, alpha_cutoff=util.as_float(threshold))
+    elif mat.texture(Slot.GEOMETRY_OPACITY) is not None:
+      self.mat = set_ext(mat, alpha_mode=AlphaMode.AUTO)
+    elif mat.geometry_opacity < 1.0:
+      if mode == "presence":
+        self.mat = set_ext(mat, alpha_mode=AlphaMode.BLEND)
+      elif self._clear():
+        white = (1.0, 1.0, 1.0)
+        weight = 1.0 - mat.geometry_opacity
+        self.set(transmission_weight=weight, transmission_color=white, geometry_opacity=1.0, geometry_thin_walled=True)
       else:
-        self.mat = set_ext(self.mat, alpha_mode=AlphaMode.BLEND)
-        if mode == "transparent":
-          self.ctx.report.approx("UsdPreviewSurface.opacityMode.transparent(as presence: specular attenuated too)", self.prim)
+        self.mat = set_ext(mat, alpha_mode=AlphaMode.BLEND)
+        self.ctx.report.approx("UsdPreviewSurface.opacityMode.transparent(as presence: specular attenuated too)", self.prim)
+
+  def _clear(self) -> bool:
+    """Whether the surface is a dielectric that reflects no diffuse light through its opacity."""
+    mat = self.mat
+    dielectric = mat.base_metalness == 0.0 and mat.texture(Slot.BASE_METALNESS) is None
+    diffuse = 1.0 if mat.texture(Slot.BASE_COLOR) is not None else max(mat.base_color)
+    return dielectric and mat.geometry_opacity * diffuse < _BLACK
 
   def displacement(self) -> None:
     """Reads scalar displacement, even when the material omits its displacement terminal."""
@@ -606,12 +509,8 @@ class _Preview:
       if tex.scale[0] == 0.0:
         amount = tex.bias[0]
       else:
-        texture = self.ctx.builder.add_texture(
-          tex.path if tex.tiles is None else tex.tiles,
-          colorspace=tex.colorspace or ColorSpace.DATA,
-          wrap=tex.wrap,
-          max_size=self.ctx.max_texture_size,
-        )
+        space = tex.colorspace or ColorSpace.DATA
+        texture = self.ctx.texture(tex.path, Slot.OCCLUSION, space, tex.wrap, image=tex.tiles)
         if texture < 0:
           amount = tex.scale[0] * tex.fallback_value(1)[0] + tex.bias[0]
         else:

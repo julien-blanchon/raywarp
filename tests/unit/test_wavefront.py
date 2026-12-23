@@ -15,7 +15,8 @@ from raywarp.core.kernels import wf_common, wf_finalize, wf_primary, wf_secondar
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.trace.optix import launch
-from raywarp.core.trace.optix.device import intrinsics, thin_programs
+from raywarp.core.trace.optix.device import thin_programs
+from raywarp.core.trace.optix.device.program_module import HIT_PROGRAMS
 from raywarp.core.trace.optix.wavefront import WavefrontScratch
 from raywarp.core.trace.rays import primary
 from raywarp.scene import (
@@ -170,23 +171,15 @@ def test_tuning_chunk_validation():
 
 
 # ---------------------------------------------------------------------------
-# 2. ThinLaunchParams ABI size, fixed single PTX/ModuleRecord, O(1) VRAM
+# 2. ThinLaunchParams ABI size, raygens and hit programs, O(1) VRAM
 # ---------------------------------------------------------------------------
 
 
-def test_thin_launch_params_abi_and_single_fixed_module_record():
-  """`ThinLaunchParams` fits within 4 KB (and <= 8192 B), and the thin OptiX module record,
-  PTX cache key, and camera-model raygens are invariant to scenes, settings, and `aa.spp`."""
+def test_thin_launch_params_size_and_camera_raygens():
+  """`ThinLaunchParams` fits OptiX's constant memory, and each camera model has its raygen."""
   size = thin_programs.thin_params_size()
   assert 0 < size <= thin_programs.THIN_PARAMS_LIMIT <= 8192
 
-  rec = thin_programs.thin_module_record()
-  assert rec.bound == ()
-  assert rec.has_curves is True
-  assert rec.has_custom is True
-  assert rec.opacity_micromaps is True
-
-  # All 3 camera models map to entrypoints in the ONE fixed thin module.
   assert thin_programs.thin_raygen_name(primary.PINHOLE) == thin_programs.THIN_PRIMARY
   assert thin_programs.thin_raygen_name(primary.DISTORTION) == thin_programs.THIN_PRIMARY_DISTORTION
   assert thin_programs.thin_raygen_name(primary.BUNDLE) == thin_programs.THIN_PRIMARY_BUNDLE
@@ -194,19 +187,11 @@ def test_thin_launch_params_abi_and_single_fixed_module_record():
     set(thin_programs.THIN_RAYGENS)
   )
 
-  # Single PTX cache key per SM architecture regardless of scene/settings/spp.
-  assert thin_programs.thin_ptx_key(89) == thin_programs.thin_ptx_key(89)
-  assert thin_programs.thin_ptx_key(89) != thin_programs.thin_ptx_key(80)
 
-
-def test_thin_module_definition_contains_all_24_entrypoints(monkeypatch: pytest.MonkeyPatch):
-  """Building the thin Warp module registers all 24 OptiX entrypoints (5 raygens + miss +
-  triangle/curve/custom hit/anyhit/IS programs) in ONE single Warp module."""
-  if intrinsics.include_dir() is None:
-    monkeypatch.setattr(intrinsics, "build_options", wp.ModuleBuildOptions)
-  mod = thin_programs.build_thin()
-  names = set(mod.kernels.keys())
-  expected = set(thin_programs.THIN_RAYGENS) | {
+def test_thin_hit_module_holds_every_hit_program():
+  """The thin hit module holds the miss, closest-hit, any-hit and intersection programs."""
+  names = set(thin_programs.build_thin(HIT_PROGRAMS).kernels)
+  expected = {
     "__miss__render",
     "__closesthit__triangle",
     "__closesthit__custom",
@@ -505,9 +490,7 @@ def test_wavefront_direct_shadow_and_launch_count_le_5(monkeypatch: pytest.Monke
   finally:
     r.close()
   wf_launches = [
-    n
-    for n in launches
-    if any(k in n for k in ("sw_trace", "shade_", "finalize_chunk", "reset_", "zero_", "resolve_budget"))
+    n for n in launches if any(k in n for k in ("sw_trace", "shade_", "finalize_chunk", "reset_", "zero_", "resolve_budget"))
   ]
   assert len(wf_launches) <= 5, f"expected <= 5 wavefront launches/chunk, got {len(wf_launches)}: {wf_launches}"
 
@@ -545,40 +528,6 @@ def test_wavefront_outputs_motion():
   assert np.isfinite(motion).all()
   assert np.abs(motion).max() > 0.5, "scene must exhibit non-zero motion"
   assert (flow > 0).any()
-
-
-def test_wavefront_area_shadows():
-  """`shadows.area_rays` soft penumbra pass softens area-light shadows cleanly."""
-  b = SceneBuilder()
-  m_floor = b.add_material(Material(base_color=(0.75, 0.75, 0.72), specular_roughness=0.8))
-  m_box = b.add_material(Material(base_color=(0.8, 0.25, 0.2), specular_roughness=0.6))
-  b.add_instance(InstanceKind.PLANE, xform=_tx((0.0, 0.0, 0.0)), size=(10.0, 10.0, 0.1), material=m_floor)
-  b.add_instance(InstanceKind.BOX, xform=_tx((0.0, 0.0, 0.45)), size=(0.35, 0.35, 0.45), material=m_box)
-  b.add_light(
-    Light.rect(
-      (0.8, -0.4, 2.2),
-      direction=(-0.3, 0.15, -1.0),
-      width=1.4,
-      height=1.4,
-      intensity=60.0,
-      color=(1.0, 0.98, 0.95),
-    )
-  )
-  b.add_camera("main", Camera(xform=_look_xform((0.0, -3.2, 1.8), (0.0, 0.0, 0.3)), focal_length=22.0))
-  sc = b.build()
-
-  hard_cfg = rw.RenderSettings(
-    outputs=rw.Outputs.of("rgb", "hdr"),
-    shadows=rw.settings.Shadows(enabled=True, area_rays=0),
-    reflections=rw.settings.Reflections(enabled=False),
-    transparency=rw.settings.Transparency(enabled=False),
-    gi=rw.settings.GI(enabled=False),
-  )
-  soft_cfg = dataclasses.replace(hard_cfg, shadows=rw.settings.Shadows(enabled=True, area_rays=4))
-  hard = _render_wf(sc, hard_cfg, resolution=(24, 18), outputs=("hdr", "rgb"))
-  soft = _render_wf(sc, soft_cfg, resolution=(24, 18), outputs=("hdr", "rgb"))
-  assert soft["hdr"].max() > 0.2 and np.isfinite(soft["hdr"]).all()
-  assert np.abs(soft["hdr"] - hard["hdr"]).max() > 1e-3
 
 
 def test_wavefront_height_fog_primary_and_reflection():
@@ -623,9 +572,7 @@ def test_wavefront_high_light_count_no_shadow_overflow():
   b.add_instance(InstanceKind.BOX, xform=_tx((0.0, 0.0, 0.4)), size=(0.4, 0.4, 0.4), material=m_box)
   for k in range(12):
     ang = 2.0 * math.pi * k / 12.0
-    b.add_light(
-      Light.point((2.0 * math.cos(ang), 2.0 * math.sin(ang), 1.8), intensity=6.0, color=(1.0, 0.95, 0.9))
-    )
+    b.add_light(Light.point((2.0 * math.cos(ang), 2.0 * math.sin(ang), 1.8), intensity=6.0, color=(1.0, 0.95, 0.9)))
   b.add_camera("main", Camera(xform=_look_xform((0.0, -3.2, 1.6), (0.0, 0.0, 0.3)), focal_length=22.0))
   sc = b.build()
 
@@ -694,20 +641,18 @@ def test_wavefront_r3_module_options_and_register_caps():
     wf_secondary.make_shade_layer(),
   ]
   regs_96 = [
-    wf_secondary.make_area_shade_emit(),
-    wf_gi.make_probe_shade_step(),
-    wf_gi.make_relight_shade_step(),
+    wf_gi.make_shade_layer(),
+    wf_gi.make_relight_shade(shared_shadows=False),
+    wf_gi.make_relight_shade(shared_shadows=True),
   ]
   regs_64 = [
     wf_secondary.make_resolve_budget(),
-    wf_secondary.make_area_primary_emit(),
-    wf_secondary.make_area_reduce(),
     wf_finalize.make_finalize_chunk_fast(),
     wf_finalize.make_finalize_chunk(),
     wf_finalize.make_write_motion(),
-    wf_gi.make_relight_init(),
-    wf_gi.make_relight_emit(),
-    wf_gi.make_relight_reduce(),
+    wf_gi.make_relight_start(),
+    wf_gi.make_relight_base_emit(),
+    wf_gi.make_relight_finish(),
   ]
   all_k = [*regs_128, *regs_uncapped, *regs_96, *regs_64]
   assert len({k.module for k in all_k}) == len(all_k)
@@ -729,6 +674,7 @@ def test_wavefront_fast_full_budgeted_primary_and_finalize_parity(monkeypatch: p
   """`shade_primary_fast` + `finalize_chunk_fast` matches full `shade_primary` + `finalize_chunk`
   within `<= 1e-4` HDR, and `shade_primary_budgeted` + `shade_layer_budgeted` matches across
   chunking."""
+  monkeypatch.setattr("raywarp.core.trace.optix.wavefront.inline_fast_tier", lambda *_a, **_kw: "none")
   # 1. Standard opaque PBR scene -> selects `shade_primary_fast` + `finalize_chunk_fast`.
   sc_fast = _opaque_flat_scene()
   cfg_fast = rw.RenderSettings(
@@ -808,7 +754,7 @@ def test_wavefront_caps_hard_shadows_and_no_dir_refl_shadow_skip(monkeypatch: py
   from raywarp.core.trace.optix import wavefront as wf_mod
 
   # Exercise Wavefront Stage 3A/3B shadow batching directly (bypassing inline software fast path).
-  monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
+  monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
   b = SceneBuilder()
   m_metal = b.add_material(Material(base_color=(0.9, 0.85, 0.8), base_metalness=1.0, specular_roughness=0.05))
   m_wall = b.add_material(Material(base_color=(0.8, 0.25, 0.2), specular_roughness=0.7))
@@ -858,7 +804,7 @@ def test_wavefront_caps_hard_shadows_and_no_dir_refl_shadow_skip(monkeypatch: py
 
 
 def test_wavefront_gi_relight_dr_and_no_legacy_compile():
-  """`gi.relight` routes through `WavefrontGiRays.relight_tracer`, updating indirect lighting
+  """`gi.relight` routes through `ProbeTracer.relight_tracer`, updating indirect lighting
   across dynamic per-world DR."""
   from raywarp.core.pipeline import warmup
   from raywarp.core.trace.optix_backend import OptixBackend
@@ -1002,7 +948,7 @@ def test_wavefront_r4_fused_display_2_launches_and_parity(monkeypatch: pytest.Mo
   from raywarp.core.trace.optix import wavefront as wf_mod
 
   # Exercise Wavefront's fused-display path directly (bypassing the inline software fast path).
-  monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
+  monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
   sc = _opaque_flat_scene()
   fast_cfg = rw.RenderSettings(
     outputs=rw.Outputs.of("rgb", "hdr", "depth"),
@@ -1036,9 +982,7 @@ def test_wavefront_r4_fused_display_2_launches_and_parity(monkeypatch: pytest.Mo
   finally:
     r.close()
   wf_launches = [
-    n
-    for n in launched
-    if any(k in n for k in ("sw_trace", "shade_", "finalize_chunk", "reset_", "zero_", "resolve_budget"))
+    n for n in launched if any(k in n for k in ("sw_trace", "shade_", "finalize_chunk", "reset_", "zero_", "resolve_budget"))
   ]
   assert len(wf_launches) == 2, f"expected exactly 2 wavefront launches (fused display), got {wf_launches}"
   assert any("shade_primary_fast" in n for n in wf_launches)
@@ -1053,6 +997,7 @@ def test_wavefront_r4_fused_display_2_launches_and_parity(monkeypatch: pytest.Mo
 def test_wavefront_r5_shade_reflection_fast_parity(monkeypatch: pytest.MonkeyPatch):
   """Opaque standard-PBR reflective scenes dispatch lean `shade_reflection_fast` (`Materials`,
   `WAVEFRONT_FAST_FEATURES`) and match full `shade_reflection` within `1e-5`."""
+  monkeypatch.setattr("raywarp.core.trace.optix.wavefront.inline_fast_tier", lambda *_a, **_kw: "none")
   b = SceneBuilder()
   m_metal = b.add_material(Material(base_color=(0.92, 0.86, 0.78), base_metalness=1.0, specular_roughness=0.06))
   m_gloss = b.add_material(Material(base_color=(0.25, 0.55, 0.85), specular_roughness=0.18))
@@ -1121,8 +1066,6 @@ def test_wavefront_r5_grid_stride_batch_tracing_and_thin_abi(monkeypatch: pytest
   assert "launch_stride" in warp_struct(thin_programs.ThinLaunchParams).vars
   assert not hasattr(wf_mod, "OptixFastRenderer")
   assert not hasattr(wf_mod, "can_use_fast_optix")
-  wf_mod.reset_thin_compile_count()
-  assert wf_mod.thin_compile_count() == 0
 
   # 2. Full rich scene with budget shadows, reflections, sun reflection shadows, and glass layers
   # exercises every grid-stride batch kernel (sw_trace_closest_batch, sw_trace_shadow_batch,
@@ -1195,7 +1138,7 @@ def test_wavefront_r5_vram_aware_auto_chunk_sizing(monkeypatch: pytest.MonkeyPat
 
 
 def test_software_thin_tracer_zero_recompile_across_scenes_and_settings(monkeypatch: pytest.MonkeyPatch):
-  """Universal `SoftwareThinTracer` compiles at most once per `(alpha_cutout, world_optics)` and
+  """Universal `SoftwareThinTracer` compiles at most once per `alpha_cutout` and
   triggers 0 recompiles when switching across scenes, lights, materials, GI, AA, outputs, and
   culling; on CUDA it performs zero D2H syncs and launches with `block_dim=64`."""
   from raywarp.core.trace.optix import thin_software
@@ -1275,11 +1218,9 @@ def test_software_thin_tracer_zero_recompile_across_scenes_and_settings(monkeypa
   tracer = thin_software.SoftwareThinTracer(wp.get_device("cpu"))
   tracer._is_cpu = False
   launched: list[tuple[int, int | None]] = []
-  monkeypatch.setattr(
-    wp, "launch", lambda _k, *, dim, block_dim=None, **_kw: launched.append((int(dim), block_dim))
-  )
+  monkeypatch.setattr(wp, "launch", lambda _k, *, dim, block_dim=None, **_kw: launched.append((int(dim), block_dim)))
   monkeypatch.setattr(tracer, "_sw_geo", lambda *_a, **_kw: SimpleNamespace())
-  fake_ctx = SimpleNamespace(effective=SimpleNamespace(world_optics=False))
+  fake_ctx = SimpleNamespace(effective=SimpleNamespace())
   fake_chunk = SimpleNamespace(trace_flags=0)
   fake_cb = SimpleNamespace(count=_NoD2H(), capacity=1024)
   fake_sq = SimpleNamespace(count=_NoD2H(), capacity=2048)
@@ -1408,7 +1349,7 @@ def test_wavefront_geometry_only_lidar_fast_path(monkeypatch: pytest.MonkeyPatch
   from raywarp.core.trace.optix import wavefront as wf_mod
 
   # Exercise Wavefront's `shade_geometry_only` path directly (bypassing inline software fast path).
-  monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
+  monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
 
   sc = _opaque_flat_scene()
   cfg = rw.RenderSettings(
@@ -1461,7 +1402,7 @@ def test_wavefront_clearcoat_uses_fast_primary_and_matches_full(monkeypatch: pyt
   from raywarp.core.trace.optix import wavefront as wf_mod
 
   # Exercise Wavefront's `shade_primary_fast` path directly (bypassing inline software fast path).
-  monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
+  monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
   b = SceneBuilder()
   m_floor = b.add_material(Material(base_color=(0.55, 0.58, 0.62), specular_roughness=0.6))
   m_coat = b.add_material(
@@ -1519,7 +1460,7 @@ def test_wavefront_fused_display_on_full_primary(monkeypatch: pytest.MonkeyPatch
   from raywarp.core.trace.optix import wavefront as wf_mod
 
   # Exercise Wavefront's full `shade_primary` fused-display path directly (bypass inline SW).
-  monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
+  monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
   b = SceneBuilder()
   m_floor = b.add_material(Material(base_color=(0.6, 0.6, 0.55), specular_weight=0.5, specular_roughness=0.8))
   m_box = b.add_material(Material(base_color=(0.8, 0.3, 0.25), specular_weight=0.5, specular_roughness=0.7))

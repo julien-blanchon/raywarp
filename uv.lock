@@ -2,6 +2,13 @@ version = 1
 revision = 5
 requires-python = ">=3.12"
 
+[options]
+exclude-newer = "0001-01-01T00:00:00Z" # This has no effect and is included for backwards compatibility when using relative exclude-newer values.
+exclude-newer-span = "P7D"
+
+[options.exclude-newer-package]
+warp-lang = false
+
 [[package]]
 name = "absl-py"
 version = "2.5.1"
@@ -2005,18 +2012,15 @@ dependencies = [
 
 [package.optional-dependencies]
 all = [
-    { name = "fast-simplification" },
     { name = "materialx" },
     { name = "mujoco" },
     { name = "mujoco-warp" },
     { name = "newton", extra = ["sim"] },
+    { name = "newton-usd-schemas" },
     { name = "openexr" },
     { name = "pyglet" },
     { name = "pynvvideocodec", marker = "sys_platform != 'darwin'" },
     { name = "usd-core" },
-]
-meshopt = [
-    { name = "fast-simplification" },
 ]
 mujoco = [
     { name = "mujoco" },
@@ -2024,6 +2028,7 @@ mujoco = [
 ]
 newton = [
     { name = "newton", extra = ["sim"] },
+    { name = "newton-usd-schemas" },
     { name = "pyglet" },
 ]
 typing = [
@@ -2081,12 +2086,12 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "fast-simplification", marker = "extra == 'meshopt'", specifier = ">=0.1.7" },
     { name = "materialx", marker = "extra == 'usd'", specifier = "==1.39.5" },
-    { name = "mujoco", marker = "extra == 'mujoco'", specifier = ">=3.17" },
+    { name = "mujoco", marker = "extra == 'mujoco'", specifier = ">=3.11,<4.1" },
     { name = "mujoco-stubs", marker = "extra == 'typing'", specifier = ">=3.13" },
-    { name = "mujoco-warp", marker = "extra == 'mujoco'", specifier = ">=3.17" },
+    { name = "mujoco-warp", marker = "extra == 'mujoco'", specifier = ">=3.11,<4.1" },
     { name = "newton", extras = ["sim"], marker = "extra == 'newton'", specifier = ">=1.8" },
+    { name = "newton-usd-schemas", marker = "extra == 'newton'", specifier = ">=0.6" },
     { name = "numpy" },
     { name = "openexr", marker = "extra == 'usd'", specifier = ">=3.3" },
     { name = "pillow" },
@@ -2094,11 +2099,11 @@ requires-dist = [
     { name = "pynvvideocodec", marker = "sys_platform != 'darwin' and extra == 'video'" },
     { name = "pyrefly-numpy-stubs", marker = "extra == 'typing'", specifier = ">=1.4" },
     { name = "pyrefly-warp-stubs", marker = "extra == 'typing'", specifier = ">=0.1.3" },
-    { name = "raywarp", extras = ["mujoco", "newton", "usd", "gltf", "viewer", "video", "meshopt"], marker = "extra == 'all'" },
+    { name = "raywarp", extras = ["mujoco", "newton", "usd", "video"], marker = "extra == 'all'" },
     { name = "usd-core", marker = "extra == 'usd'" },
     { name = "warp-lang", specifier = ">=1.18,<1.21", index = "https://pypi.nvidia.com/" },
 ]
-provides-extras = ["typing", "mujoco", "newton", "usd", "gltf", "viewer", "video", "meshopt", "all"]
+provides-extras = ["typing", "mujoco", "newton", "usd", "video", "all"]
 
 [package.metadata.requires-dev]
 bench = [

@@ -35,6 +35,7 @@ class Build:
 class FakeContext:
   """A device context recording acceleration-structure builds (handles count up from 1)."""
 
+  handle: int = 0
   builds: list[Build] = field(default_factory=list)
   _handles: itertools.count = field(default_factory=lambda: itertools.count(1))
 

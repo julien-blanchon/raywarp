@@ -194,13 +194,19 @@ class Ray:
     max_dist: any-hit queries ignore hits at or beyond this distance; closest-hit queries keep
       those within its tie window (`instances.closer`: RAY_TOL_REL x max(max_dist, 1) beyond).
     cull: drop back-facing hits (except instances flagged two-sided, `Features.two_sided`).
+    links: a shadow ray's light, as the link groups whose instances it can be blocked by
+      (`blocks_light`; EVERY_GROUP: all).
   """
 
   origin: wp.vec3
   direction: wp.vec3
   max_dist: float
   cull: bool
+  links: wp.uint64
 
+
+# `Ray.links` of a ray every instance may block.
+EVERY_GROUP: Final = wp.uint64(0xFFFFFFFFFFFFFFFF)
 
 # `Hit.instance_id` of a deformable (flex) hit (-1: a miss).
 FLEX_HIT: Final = -2
@@ -258,6 +264,7 @@ def new_ray(
   ray.direction = direction
   ray.max_dist = max_dist
   ray.cull = cull
+  ray.links = EVERY_GROUP
   return ray
 
 
@@ -380,10 +387,9 @@ class GeometryFields(Protocol):
   # else at column i.
   instance_pos: wp.array2d[wp.vec3]
   instance_rot: wp.array2d[wp.mat33]
-  # Shadow-ray RGB transmittance of each instance (translucent shadows; 0: opaque); with
-  # Features.world_optics world-major per (world, instance) (`world_entry`).
+  # Shadow-ray RGB transmittance of each instance (translucent shadows; 0: opaque).
   instance_shadow_transmit: wp.array1d[wp.vec3]
-  # Per instance (per world as `instance_shadow_transmit`): `TWO_SIDED` never back-face culled (USD
+  # Per instance: `TWO_SIDED` never back-face culled (USD
   # doubleSided, Features.two_sided), `CLOSED_PANE` for a closed see-through pane, `NO_SHADOW` for
   # one casting no shadow. Every occlusion and shadow query reads it at each hit (`casts_shadow`):
   # one entry per instance at least, in every geometry the queries trace.
@@ -460,6 +466,8 @@ class SoftwareFields(GeometryFields, Protocol):
   shared_bvh_id: wp.uint64
   shared_root: int
   shared_ids: wp.array1d[int]
+  # The link groups each instance blocks the light of (`blocks_light`).
+  instance_shadow_links: wp.array1d[wp.uint64]
 
 
 @struct_schema
@@ -468,7 +476,6 @@ class OptixFields(GeometryFields, Protocol):
 
   rt_handle: wp.uint64  # OptiX instance acceleration structure over all worlds
   rt_cell: wp.array1d[wp.vec3]  # per-world cells (`trace/optix/device/trace.py` CELL_*), then the shared IAS's box (SHARED_BOX)
-  rt_grid: wp.vec3i  # world cells per axis
   rt_shared: wp.uint64  # OptiX IAS of the shared instances (untranslated, every world)
 
 
@@ -561,68 +568,29 @@ type BodyLeave = Callable[[GeometryFields, int, int, wp.vec3, wp.vec3, Hit], Hit
 
 
 @wp.func(inline=True)
-def world_entry(
-  # In:
-  ninstance: int,
-  worldid: int,
-  gi: int,
-) -> int:
-  """Instance gi's entry of world `worldid` in the per-world optics tables (Features.world_optics,
-  `core/pipeline/worlds/optics.py`: world-major, `ninstance` entries a world, the length of
-  `GeometryFields.instance_type`)."""
-  return gi + worldid * ninstance
-
-
-@wp.func(inline=True)
-@device_generic
-def world_twosided[G: GeometryFields](
-  # In:
-  geo: G,
-  worldid: int,
-  gi: int,
-) -> int:
-  """Instance gi's two-sided / closed-pane bits in world `worldid` (Features.world_optics)."""
-  return geo.instance_twosided[world_entry(geo.instance_type.shape[0], worldid, gi)]
-
-
-@wp.func(inline=True)
 @device_generic
 def casts_shadow[G: GeometryFields](
   # In:
   geo: G,
   gi: int,
 ) -> bool:
-  """Whether instance gi stops shadow rays: not `NO_SHADOW` (its first entry: the bit is the same
-  in every world); a deformable (gi < 0) does."""
+  """Whether instance gi stops shadow rays: not `NO_SHADOW`; a deformable (gi < 0) does."""
   return gi < 0 or (geo.instance_twosided[gi] & wp.static(NO_SHADOW)) == 0
 
 
 @wp.func(inline=True)
 @device_generic
-def world_transmit[G: GeometryFields](
+def blocks_light[G: SoftwareFields](
   # In:
   geo: G,
-  worldid: int,
   gi: int,
-) -> wp.vec3:
-  """Instance gi's shadow transmittance in world `worldid` (Features.world_optics)."""
-  return geo.instance_shadow_transmit[world_entry(geo.instance_type.shape[0], worldid, gi)]
-
-
-@wp.func
-def world_hit(
-  # In:
-  hit: Hit,
-  ninstance: int,
-  worldid: int,
-) -> Hit:
-  """`hit` whose instance id is its entry of world `worldid` in the per-world optics tables
-  (`world_entry`; no instance, < 0, stays): what a layer's coverage and blend read the instance id
-  for (`layer.make_coverage`, `pixel._make_blend`) with Features.world_optics."""
-  entry = hit
-  if hit.instance_id >= 0:
-    entry.instance_id = world_entry(ninstance, worldid, hit.instance_id)
-  return entry
+  links: wp.uint64,
+) -> bool:
+  """Whether instance gi stops the shadow rays of a light of link groups `links`: `casts_shadow`,
+  and one of its own groups (shadow linking) is among them; a deformable (gi < 0) does."""
+  if not casts_shadow(geo, gi):
+    return False
+  return gi < 0 or links == EVERY_GROUP or (geo.instance_shadow_links[gi] & links) != wp.uint64(0)
 
 
 # The one factory with a declared return: Pyrefly 1.4 infers the scalars of a tuple of Warp vectors
@@ -729,11 +697,6 @@ class TraceFeatures(Protocol):
     ...
 
   @property
-  def world_optics(self) -> bool:
-    """The two-sided bits and shadow transmittance are read per world (`world_entry`)."""
-    ...
-
-  @property
   def glass_shapes(self) -> bool:
     """Camera rays leave solid glass spheres and boxes through their analytic exit
     (`Tracer.leave`, OptiX)."""
@@ -780,7 +743,6 @@ class ProbeFeatures:
   ordered_traversal: bool = False
   two_sided: bool = False
   translucent_shadows: bool = False
-  world_optics: bool = False
   glass_shapes: bool = False
   alpha_cutout: bool = False
   live_material_uv: bool = False

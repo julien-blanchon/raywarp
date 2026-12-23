@@ -14,7 +14,7 @@ import warp as wp
 
 from raywarp.core.kernels import probe
 from raywarp.core.kernels.abi.features import Features, software_view
-from raywarp.core.pipeline.frame import Frame
+from raywarp.core.pipeline.frame import Frame, fields_changing
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade.gi import cube as gi_cube
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
   from raywarp.core.kernels.abi import rays
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.shade import gi as gi_lib
+  from raywarp.core.shade.lights.punctual import Lights
   from raywarp.core.trace.context import FrameContext
 
 
@@ -43,9 +44,11 @@ WORLD_ROWS: Final = frozenset(f.name for f in dataclasses.fields(Frame)) - _SHAR
 # handles (derived from hashed arrays; world 0's root index depends on the world count, the
 # handles exist only once built) and the light-cost counters (an output: their contents change
 # every frame), the lights' hot records (derived from `lights`), and the user's ambient fill
-# (`Params.ambient`: added at camera and reflection hits only, the probes do not see it), and the
-# build word copies (`bits`, `bits2`: the serving build's, whose probe-relevant part the host key
-# holds, `probe_features`: a tier build and the settings' own bake alike).
+# (`Params.ambient`: added at camera and reflection hits only, the probes do not see it), the
+# tables of addresses (`Volume.extras`, `Lights.links`: new ones every run; `gi_key` hashes the
+# link masks), and the build word copies (`bits`, `bits2`: the serving build's, whose
+# probe-relevant part the host key holds, `probe_features`: a tier build and the settings' own bake
+# alike).
 UNHASHED: Final = frozenset(
   {
     "group_root",
@@ -57,6 +60,7 @@ UNHASHED: Final = frozenset(
     "bits",
     "bits2",
     "extras",
+    "links",
   }
 )
 
@@ -86,10 +90,12 @@ def _key_rows(name: str, value: AnyDeviceArray) -> AnyDeviceArray | None:
 
 def shapes(ctx: FrameContext) -> tuple[AnyHostArray | AnyDeviceArray, ...]:
   """The geometry behind the BVH handles of the geometry struct, for bake keys (the struct holds
-  the BLAS ids, not the vertices): the meshes' vertices, faces, addresses and frames, the
-  height fields' vertices and triangles."""
+  every instance, drawn or not, and the BLAS ids, not the vertices): the instances drawn
+  (`GpuScene.rendered`), the meshes' vertices, faces, addresses and frames, the height fields'
+  vertices and triangles."""
   m = ctx.scene.meshes
   out = [
+    ctx.scene.rendered,
     m.vert,  # device arrays: hashed by their registered digests when the upload made them
     m.face,
     m.vertadr,
@@ -115,13 +121,10 @@ def grid_key(ctx: FrameContext) -> tuple[object, ...]:
     f.alpha_cutout,
     ctx.settings.lighting.emissive_lights,
     ctx.dynamic_lights,
+    ctx.carried_lights,
     ctx.emission_varies,
     *ctx.settings.rebuild_inputs("light_grid"),
   )
-
-
-# The light/env fields whose writes can light a lamp or sun the grid was baked dark.
-EMISSION_FIELDS: Final = frozenset({"light.strength", "light.color", "light.active", "env.id"})
 
 
 def emission_varies(scene: GpuScene, per_world_fields: Set[str]) -> bool:
@@ -129,7 +132,7 @@ def emission_varies(scene: GpuScene, per_world_fields: Set[str]) -> bool:
   (a simulator's light intensity) or declared per world (randomised): the grid then floods the
   lights dark at the bake too (`light_grid.build`), so lighting one keeps its world culled. Fixed
   for a renderer (`FrameContext.emission_varies`)."""
-  return not EMISSION_FIELDS.isdisjoint((*scene.binding.slots(None), *per_world_fields))
+  return not fields_changing("light_power").isdisjoint((*scene.binding.slots(None), *per_world_fields))
 
 
 def probe_key(ctx: FrameContext) -> tuple[object, ...]:
@@ -145,25 +148,28 @@ def probe_features(ctx: FrameContext) -> Features:
   """The Features the baked radiance depends on: the settings' own, specialised on the scene
   (`ctx.effective`), without the camera-ray / output / launch fields (`probe.probe_features`).
   Not the build serving them (a tier's or the settings' own, which shade the probe rays alike): a
-  camera-only change that moves the settings onto another build keeps the bake."""
-  return probe.probe_features(ctx.effective)
+  camera-only change that moves the settings onto another build keeps the bake. With the tracer: the
+  hits of the two are not the same to the last ray, so neither reads the other's bake."""
+  return dataclasses.replace(probe.probe_features(ctx.effective), traversal=ctx.effective.traversal)
 
 
 def gi_key(
   ctx: FrameContext,
   source: Frame,
+  lit: Lights,
   groups: gi_lib.Groups,
   *,
   see_host: np.ndarray[[int], np.dtype[np.int32]],
   hidden: np.ndarray[[int], np.dtype[np.bool_]],
 ) -> bake_cache.Digest | None:
-  """The bake cache key of a GI volume baked from frame `source` over `groups` (`bake_cache.key`):
+  """The bake cache key of a GI volume baked from frame `source` and its lights `lit` over `groups`
+  (`bake_cache.key`):
   every input of the placement and of the bake (world 0's frame before the volume exists;
   `see_host`, `hidden`: the instances the probe rays pass and do not see)."""
   inputs = (
     frame_structs.probe_materials(ctx, source),
     frame_structs.probe_environment(ctx, source),
-    frame_structs.lights_struct(ctx, None),
+    lit,
   )
   scene = ctx.scene
   host = (
@@ -172,6 +178,8 @@ def gi_key(
     cube_layout(),
     exposure_from_ev100(ctx.settings.exposure.render_ev100()),
     ctx.settings.lighting.light_grid_cell,
+    # How the probe hits find their lights: all of them, or a cell's.
+    ctx.light_grid is not None,
     see_host,
     hidden,
     groups.group_digest_host,
@@ -180,7 +188,6 @@ def gi_key(
     scene.shadow_link_mask,
     scene.inst_light_link_mask,
     scene.inst_shadow_link_mask,
-    scene.light_tex_id,
     scene.texture_version,
     *shapes(ctx),
   )

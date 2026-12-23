@@ -3,7 +3,6 @@ pass's runtime parameters (`SensorParams`) and the display they read (`decode_di
 display color decoded to display-linear, by table for the 8-bit layouts), with the bilinear
 lookup's corner.
 
-A plain Warp module (`kernel_code.WARP_MODULES`).
 """
 
 from __future__ import annotations
@@ -176,10 +175,10 @@ def read_hdr(
   """Pixel `adr`'s unexposed scene-linear HDR radiance from the "hdr" output (float32, float16 or
   float16 sqrt)."""
   if out_on(out.bits, wp.static(OUT_HDR_SQRT)):
-    s = wp.vec3(vec3hs(out, out.table.hdr16)[worldid, adr])
+    s = wp.vec3(vec3hs(out, out.table.hdr)[worldid, adr])
     return wp.cw_mul(s, s)
   if out_half(out.half, wp.static(OUT_HDR)):
-    return wp.vec3(vec3hs(out, out.table.hdr16)[worldid, adr])
+    return wp.vec3(vec3hs(out, out.table.hdr)[worldid, adr])
   return vec3s(out, out.table.hdr)[worldid, adr]
 
 
@@ -216,7 +215,7 @@ def motion_depth_at(
   d = float(0.0)
   half = out_half(out.half, wp.static(OUT_DEPTH))
   if half:
-    d = float(f16s(out, out.table.depth16, 1)[worldid, adr + y * width + x])
+    d = float(f16s(out, out.table.depth, 1)[worldid, adr + y * width + x])
   else:
     d = f32s(out, out.table.depth)[worldid, adr + y * width + x]
   if camera.is_depth_miss(d, lens, params.radial, params.miss == wp.static(MISS_DEPTHS["far"]), half):

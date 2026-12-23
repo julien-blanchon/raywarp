@@ -11,9 +11,10 @@ import dataclasses
 import math
 
 import numpy as np
+import pytest
 
 import raywarp as rw
-from raywarp.core.pipeline.upload import lights as host_lights
+from raywarp.scene.lighting import derive as host_lights
 from raywarp.scene.lighting import emissive
 from raywarp.scene.lighting import emitter_fixture as fixtures
 from raywarp.scene.lighting import emitter_shapes as shapes
@@ -91,6 +92,52 @@ def test_round_diffuser_is_a_disk_light():
   np.testing.assert_allclose(lit.xform[0][:, 3], [0, 0, 2.9 - 2e-3], atol=1e-6)
   # Point-light equivalent: radiance x pi r^2.
   np.testing.assert_allclose(lit.intensity[0], 100.0 * math.pi * 0.01, rtol=1e-5)
+
+
+def _bulb(radius, stretch, n=24):
+  """(points, tris) of a closed ellipsoid `stretch` x longer along z, facing outwards."""
+  t, p = np.linspace(0.0, np.pi, n + 1), 2.0 * np.pi * np.arange(n) / n
+  ring = np.stack([np.outer(np.sin(t), np.cos(p)), np.outer(np.sin(t), np.sin(p)), np.outer(np.cos(t), np.ones(n))], 2)
+  i, j = (a.ravel() for a in np.meshgrid(np.arange(n), np.arange(n), indexing="ij"))
+  a, b, c, d = i * n + j, (i + 1) * n + j, (i + 1) * n + (j + 1) % n, i * n + (j + 1) % n
+  points = ring.reshape(-1, 3) * np.array([radius, radius, radius * stretch])
+  return points, np.concatenate([np.stack(q, 1) for q in ((a, b, c), (a, c, d))])
+
+
+def test_a_light_bulb_is_a_sphere_light_of_its_power():
+  """A round bulb lit nothing: only flat emitters and tubes became lights. Its light is the sphere
+  around it (shadow rays end before the bulb), with the bulb's power."""
+  points, tris = _bulb(0.03, 1.0)
+  b = rw.SceneBuilder()
+  glow = b.add_material(rw.Material(emission_luminance=1000.0, emission_color=(1, 1, 1)))
+  bulb = b.add_instance("mesh", mesh=b.add_mesh(points, tris), xform=np.c_[2.0 * np.eye(3), [1, 2, 3]], material=glow)
+  ball = b.add_instance("sphere", size=(0.1, 0, 0), xform=np.c_[np.eye(3), [0, 0, 1]], material=glow)
+  lit = _panel_lights(b.build())
+  assert lit.instance.tolist() == [bulb, ball]
+  assert set(lit.kind.tolist()) == {LightKind.SPHERE}
+  np.testing.assert_allclose(lit.xform[:, :, 3], [[1, 2, 3], [0, 0, 1]], atol=1e-6)
+  np.testing.assert_allclose(lit.radius, [2.0 * 0.03 + 2e-3, 0.1 + 2e-3], rtol=1e-5)
+  areas = [4.0 * shapes.face_areas(points, tris).sum(), 4.0 * np.pi * 0.1**2]
+  np.testing.assert_allclose(lit.radiance[:, 0] * 4.0 * np.pi * lit.radius**2, 1000.0 * np.array(areas), rtol=1e-5)
+
+
+def test_only_closed_round_meshes_are_balls():
+  points, tris = _bulb(0.03, 1.0)
+  assert shapes.mesh_ball(points, tris, offset=0.0) is not None
+  assert shapes.mesh_ball(points, tris[:, ::-1], offset=0.0) is None  # emits inwards
+  assert shapes.mesh_ball(points, tris[points[tris].mean(1)[:, 2] > 0], offset=0.0) is None  # an open dome
+  assert shapes.mesh_ball(*_closed_box_mesh(1.0, 1.0, 1.0), offset=0.0) is None
+  assert shapes.mesh_ball(*_bulb(0.03, 4.0), offset=0.0) is None
+
+
+def test_the_ball_of_a_bulb_is_its_globe():
+  """The sphere around a bulb's neck too would reach through the lamp's socket and shade."""
+  points, tris = _bulb(0.03, 1.0)
+  points[points[:, 2] > 0.028, 2] += 0.02  # the cap pulled out: a neck to z = 0.05
+  ball = shapes.mesh_ball(points, tris, offset=0.0)
+  assert ball is not None
+  assert 0.029 < ball.radius < 0.036
+  assert ball.centre[2] < 0.005
 
 
 def test_shapes_reject_bars_and_split_parts():
@@ -312,7 +359,7 @@ def test_open_sides_of_a_million_triangle_fixture_stays_small():
     peak = tracemalloc.get_traced_memory()[1]
   finally:
     tracemalloc.stop()
-  assert lit.side == -1
+  assert isinstance(lit, shapes.Panel) and lit.side == -1
   assert peak < 200e6, peak
 
 
@@ -446,3 +493,131 @@ def test_closed_emissive_mesh_box_extracts_panel_lights_and_rejects_open_housing
   assert len(lit.kind) == 4
   assert set(lit.kind.tolist()) == {LightKind.RECT}
   np.testing.assert_allclose(lit.radiance[:, 0], 500.0, rtol=1e-5)
+
+
+def _strip_lights(cover: rw.Material, z: float, mirror: float = 1.0) -> list[float]:
+  """The z of the emission of each light of a two-sided LED strip (its top at 1.0025) with a closed
+  mesh box over it, 12 mm high, its lower face at `z`."""
+  b = rw.SceneBuilder()
+  glow = b.add_material(rw.Material(emission_luminance=1000.0, emission_color=(1, 1, 1)))
+  strip = b.add_mesh(*_closed_box_mesh(0.45, 0.008, 0.00125))
+  b.add_instance("mesh", mesh=strip, xform=np.c_[np.eye(3), [0, 0, 1.00125]], material=glow)
+  channel = b.add_mesh(*_closed_box_mesh(0.46, 0.012, 0.006))
+  b.add_instance(
+    "mesh", mesh=channel, xform=np.c_[np.diag(np.array([mirror, 1.0, 1.0])), [0, 0, z + 0.006]], material=b.add_material(cover)
+  )
+  scene = emissive.add_panel_lights(b.build())
+  assert scene.report.counts["lights.emissive_panels"] == len(scene.lights)
+  return sorted((-scene.lights.xform[:, 2, 2]).tolist())
+
+
+def test_a_panel_light_hidden_by_another_mesh_is_dropped():
+  """The back light of an LED strip was placed inside the channel the strip is fixed to: it lit
+  nothing and cost a light. It stays when the cover is above the light, below the face, or glass."""
+  aluminium, glass = rw.Material(base_metalness=1.0), rw.Material(transmission_weight=1.0)
+  assert _strip_lights(aluminium, 1.0025) == [-1.0]
+  assert _strip_lights(aluminium, 1.0025, mirror=-1.0) == [-1.0]  # a mirrored copy
+  assert _strip_lights(aluminium, 1.0035) == [-1.0]  # 1 mm above the strip, below the light
+  assert _strip_lights(aluminium, 1.05) == [-1.0, 1.0]
+  assert _strip_lights(aluminium, 1.0025 - 0.012) == [-1.0, 1.0]  # its top in the plane of the strip's
+  assert _strip_lights(glass, 1.0025) == [-1.0, 1.0]
+
+
+def _power(lit: host_lights.DerivedLights) -> float:
+  """The lights' emitted power over pi (radiance x emitting area), red."""
+  tube, ball, disk = (lit.kind == k for k in (LightKind.CYLINDER, LightKind.SPHERE, LightKind.DISK))
+  area = lit.width * lit.height + disk * np.pi * lit.radius**2 + ball * 4.0 * np.pi * lit.radius**2
+  return float((lit.radiance[:, 0] * (area + tube * 2.0 * np.pi * lit.radius * lit.length)).sum())
+
+
+def _glowing(add, **material) -> tuple[host_lights.DerivedLights, rw.Scene]:
+  """The lights of the scene whose glowing (1000 nits) instances `add(builder, material)` adds."""
+  b = rw.SceneBuilder()
+  add(b, b.add_material(rw.Material(emission_luminance=1000.0, emission_color=(1, 1, 1), **material)))
+  host = b.build()
+  return _panel_lights(host), host
+
+
+@pytest.mark.parametrize(
+  ("kind", "size", "kinds", "area"),
+  [
+    ("capsule", (0.02, 0.3, 0.0), [LightKind.CYLINDER], 4 * math.pi * 0.02 * 0.32),
+    ("capsule", (0.05, 0.02, 0.0), [LightKind.SPHERE], 4 * math.pi * 0.05 * 0.07),
+    ("cylinder", (0.02, 0.8, 0.0), [LightKind.CYLINDER], 4 * math.pi * 0.02 * 0.8),
+    ("cylinder", (0.1, 0.1, 0.0), [LightKind.CYLINDER, LightKind.DISK, LightKind.DISK], 6 * math.pi * 0.01),
+    ("cylinder", (0.2, 0.001, 0.0), [LightKind.DISK, LightKind.DISK], 2 * math.pi * 0.04),
+    ("ellipsoid", (0.05, 0.06, 0.07), [LightKind.SPHERE], 0.0452),
+    ("ellipsoid", (0.02, 0.02, 0.2), [LightKind.CYLINDER], 0.0397),
+    ("ellipsoid", (0.2, 0.2, 0.01), [LightKind.DISK, LightKind.DISK], 0.2536),
+  ],
+)
+def test_a_round_primitive_lights_with_its_power(kind, size, kinds, area):
+  """Glowing capsules, cylinders and ellipsoids lit nothing, and nothing said so."""
+  turned = np.array([[2.0, 0, 0], [0, 0, 2.0], [0, -2.0, 0]])  # twice as large, its axis along y
+  lit, host = _glowing(lambda b, m: b.add_instance(kind, size=size, xform=np.c_[turned, [1, 2, 3]], material=m))
+  assert sorted(lit.kind.tolist()) == sorted(kinds)
+  assert _power(lit) == pytest.approx(1000.0 * 4.0 * area, rel=0.012)
+  tubes = lit.xform[lit.kind == LightKind.CYLINDER]
+  np.testing.assert_allclose(np.abs(tubes[:, :, 0]), np.tile([0.0, 1.0, 0.0], (len(tubes), 1)), atol=1e-6)
+  assert not host.report.dropped
+
+
+def _card(x: float, y: float, z: float, side: float):
+  """(points, tris) of a square facing -z."""
+  corners = np.array([[x, y, z], [x, y + side, z], [x + side, y + side, z], [x + side, y, z]])
+  return corners, np.array([[0, 1, 2], [0, 2, 3]])
+
+
+def _joined(parts):
+  """One mesh of (points, tris) `parts`."""
+  start = np.cumsum([0, *(len(p) for p, _ in parts)])
+  return np.concatenate([p for p, _ in parts]), np.concatenate([t + k for (_, t), k in zip(parts, start, strict=False)])
+
+
+@pytest.mark.parametrize("parts", ["led array", "bulbs"])
+def test_a_fixture_of_many_parts_keeps_its_power(parts):
+  """More than MAX_PARTS emitting parts gave no light at all: groups of them are lights now."""
+  if parts == "led array":
+    points, tris = _joined([_card(0.3 * i, 0.3 * j, 0.0, 0.02) for i in range(12) for j in range(9)])
+  else:
+    ring = [(math.cos(a), math.sin(a), 0.2 * math.sin(3 * a)) for a in np.linspace(0, 2 * math.pi, 20, endpoint=False)]
+    points, tris = _joined([(_bulb(0.03, 1.0)[0] + np.array(c), _bulb(0.03, 1.0)[1]) for c in ring])
+  lit, host = _glowing(lambda b, m: b.add_instance("mesh", mesh=b.add_mesh(points, tris), material=m))
+  assert len(lit.kind) == emissive.MAX_PARTS
+  assert _power(lit) == pytest.approx(1000.0 * shapes.face_areas(points, tris).sum(), rel=1e-4)
+  assert set(lit.kind.tolist()) == {LightKind.RECT if parts == "led array" else LightKind.SPHERE}
+  if parts == "led array":
+    np.testing.assert_allclose(-lit.xform[:, :, 2], np.tile([0.0, 0.0, -1.0], (len(lit.kind), 1)), atol=1e-6)
+  assert not host.report.dropped
+
+
+def test_a_bare_tube_and_a_letter_light_with_their_power():
+  """A tube open all around is a tube light; a flat part of any outline the rectangle around it."""
+  for mesh, kind in ((_tube((0, 0, 0), 0.02, 1.0, sides=32), LightKind.CYLINDER), (_letter(), LightKind.RECT)):
+    lit, host = _glowing(lambda b, m, mesh=mesh: b.add_instance("mesh", mesh=b.add_mesh(*mesh), material=m))
+    assert lit.kind.tolist() == [kind]
+    assert _power(lit) == pytest.approx(1000.0 * shapes.face_areas(*mesh).sum(), rel=1e-4)
+    assert not host.report.dropped
+
+
+def _letter():
+  """(points, tris) of an L facing -z, one connected part."""
+  points = np.array([[0, 0, 0], [0, 3, 0], [1, 3, 0], [1, 1, 0], [2, 1, 0], [2, 0, 0]], np.float64) * 0.1
+  return points, np.array([[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]])
+
+
+def test_an_emitter_without_a_light_is_reported():
+  """An open dome fits no shape, a stretched sphere neither: each is a dropped entry."""
+  points, tris = _bulb(0.03, 1.0)
+  dome = tris[points[tris].mean(1)[:, 2] > 0]
+
+  def add(b, m):
+    b.add_instance("mesh", mesh=b.add_mesh(points, dome), material=m, path="/dome")
+    b.add_instance(
+      "sphere", size=(0.1, 0, 0), xform=np.c_[np.diag(np.array([1.0, 1.0, 3.0])), [0, 0, 1]], material=m, path="/egg"
+    )
+
+  lit, host = _glowing(add)
+  assert not len(lit.kind)
+  assert host.report.dropped["emissive_light(no shape fits)"] == 2
+  assert host.report.examples["emissive_light(no shape fits)"] == "/dome"

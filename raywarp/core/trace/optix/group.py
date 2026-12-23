@@ -67,8 +67,7 @@ class InstanceTables:
     hfield_half: (max(nhfield, 1),) each height field's box half extents
       (`Meshes.hfield_bounds_size`).
     flags: (max(ninstance, 1),) OptixInstance flags (any-hit on cut-out instances and shared ones
-      with a per-world visibility, face culling); with per-world optics (`world_flags`) each
-      world's, world-major (nworld x max(ninstance, 1): `accel.write_world_flags`).
+      with a per-world visibility, face culling).
     handle: (max(ninstance, 1),) GAS of an instance with its own (a cut-out mesh with opacity
       micromaps, `omm/micromaps.py`), 0: its mesh's.
     mask: (max(ninstance, 1),) visibility mask bits (`trace.WORLD_BITS` / `SHARED_BITS`).
@@ -78,7 +77,6 @@ class InstanceTables:
       scale, centre, offset, the world's reference position; `trace.CELL_*`), then the shared
       IAS's box (`trace.shared_span`).
     grid: world cells per axis.
-    world_flags: `flags` are per world (Features.world_optics).
   """
 
   instance_type: wp.array[int, [int]]
@@ -92,7 +90,6 @@ class InstanceTables:
   visible_slot: wp.array[int, [int]]
   cell: wp.array[wp.vec3, [int]]
   grid: wp.vec3i
-  world_flags: bool
   reach_limits: wp.vec3
 
 
@@ -293,7 +290,7 @@ class InstanceGroup:
         t.mask,
       ]
       wp.launch(
-        ops.write_instances(shared=self.shared, world_optics=t.world_flags),
+        ops.write_instances(shared=self.shared),
         dim=(self.rows, len(self.tri_ids)),
         inputs=[*model, *data(self.tri_instance, self.tri_cols)],
         outputs=[self.instances],
@@ -324,6 +321,7 @@ class InstanceGroup:
             slot.index,
           ],
           outputs=[self.instances],
+          block_dim=ops.BOUNDS_BLOCK,
           stream=stream,
         )
         slot.written = slot.accel.handle

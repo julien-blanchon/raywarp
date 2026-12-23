@@ -13,9 +13,10 @@ Its side is the largest texture read times its tiling (`PROCEDURAL_SIZE` without
 one), at most `PROCEDURAL_SIZE` (the 512-1024 px training target) and the texture size limit.
 An expression with nothing varying below it (no varying state, no valid texture's lookup) is
 a constant, baked as one texel. Bakes are cached in `<cache>/mdl/<sha256>.npy` by the SDK
-version, the expression's structure (full signatures), the domain, the kind and the stats of the
-texture files below it and of the material's module closure (the bodies of its non-inlined
-functions), and looked up before the SDK compiles a baker (the costly step).
+version, the code that makes them (`shading.CODE`), the expression's structure (full signatures),
+the domain, the kind and the stats of the texture files below it and of the material's module
+closure (the bodies of its non-inlined functions), and looked up before
+the SDK compiles a baker (the costly step).
 """
 
 from __future__ import annotations
@@ -24,28 +25,31 @@ import dataclasses
 import hashlib
 import json
 import math
+import uuid
 import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, Literal, final
 
 import numpy as np
 
+from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import write_atomic
 from raywarp.formats.usd.materials.context import ShadeContext, StageFrame, UvRows
 from raywarp.formats.usd.materials.mdl import keys, sdk
 from raywarp.formats.usd.materials.mdl.dag import Dag
 from raywarp.formats.usd.materials.mdl.keys import Lookups
+from raywarp.formats.usd.materials.mdl.memo import Stats, bake_file
+from raywarp.formats.usd.materials.mdl.shading import CODE
 from raywarp.formats.usd.materials.mdl.values import WORLD_SET, UnsupportedError, UvMap
-from raywarp.scene.images import colorspace, files
+from raywarp.scene.images import colorspace
 from raywarp.scene.images import decode as imaging
 from raywarp.scene.images.mips import linear_to_srgb_u8
-from raywarp.scene.model.types import UV_SET_WORLD, ImageId, Json
+from raywarp.scene.model.types import UV_SET_WORLD
 
 if TYPE_CHECKING:
   from concurrent.futures import Executor
 
   from raywarp.formats.usd.materials.mdl import sdk_types as st
-  from raywarp.scene.build.builder import SceneBuilder
 
 type Texels = np.ndarray[tuple[int, int, int], np.dtype[np.float32]]
 # Texels as stored: 8-bit, float16 / float32 (emission), or one float64 texel (a constant).
@@ -53,18 +57,15 @@ type Stored = np.ndarray[tuple[int, int, int], np.dtype[np.generic]]
 # What a bake holds: colors (sRGB), scalars, roughness (the perceptual sqrt of the GGX alpha the
 # distiller writes), normals ([0, 1]-packed tangent-space vectors) or emission (float).
 type Kind = Literal["color", "scalar", "roughness", "normal", "emission"]
-# Bumped when the bake's arithmetic or encoding changes (part of the disk-cache key).
-BAKE_VERSION: Final = 1
 # Side of a bake that reads the texture coordinates (a procedural) or tiles a lookup [texels]:
 # the top of the 512-1024 px range policies train at, capped by the bake size limit.
 PROCEDURAL_SIZE: Final = 1024
 # The probe of a mean [texels per side: prime, so that no integer tiling of a texture aliases
-# to one phase]; the 16-bit sRGB table; the key's version.
+# to one phase].
 _PROBE: Final = 13
 # Texels per period the finest world lookup keeps at least in a world-window bake: a quarter of
 # the 1024 training target, the density of a 256 px texture tiled at its own period.
 MIN_FINE_TEXELS: Final = 256
-_KEY_VERSION: Final = "sdk1"
 _EPS: Final = 1e-6
 _IDENTITY_ROWS: Final = ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
 
@@ -95,8 +96,8 @@ class Domain:
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class Baked:
   """A bake: its texels and domain (`const`: the value of a constant, no texels; `binary`: every
-  texel 0 or 1, a cut-out; `peak`: an emission's largest texel, divided out of the texels;
-  `key`: its cache key; `file`: its disk cache file)."""
+  texel 0 or 1, a cut-out; `peak`: an emission's largest texel, not divided out of the texels;
+  `key`: its cache key, a disk cache file's stem when `stored`)."""
 
   domain: Domain
   key: str
@@ -104,42 +105,23 @@ class Baked:
   const: tuple[float, ...] | None = None
   binary: bool = False
   peak: float = 1.0
-  file: Path | None = None
+  stored: bool = False
   gamuts: tuple[str, ...] = ()  # the non-Rec.709 primaries of the textures it reads (kept as is)
 
 
 @final
 @dataclasses.dataclass
 class Bakes:
-  """A stage read's bakes: the disk cache directory (None: off), the bakes made and the ones
-  that failed, by key; the builder images of the bakes bound (an image is added when a slot
-  binds it: a prefetched bake no slot binds adds none); the jobs planned (their keys walk the
-  SDK expression: computed once)."""
+  """The bakes of a conversion: the disk cache directory (None: off), the bakes made and the ones
+  that failed, by key; the jobs planned (their keys walk the SDK expression: computed once)."""
 
   directory: Path | None
+  stats: Stats = dataclasses.field(default_factory=Stats)
   made: dict[str, Baked] = dataclasses.field(default_factory=dict)
   failed: set[str] = dataclasses.field(default_factory=set)
-  images: dict[str, ImageId] = dataclasses.field(default_factory=dict)
   jobs: dict[tuple[Dag, str, str, bool], _Job] = dataclasses.field(default_factory=dict)
   # The bakes whose SDK texels held NaN / inf (stored as 0; the field reports them).
   nonfinite: set[str] = dataclasses.field(default_factory=set)
-  # Optional shared file-stat cache (`memo.Stats.taken`) reused across `_key()` calls.
-  stat_cache: dict[str, list[Json]] | None = None
-
-  def forget(self, dag: Dag) -> None:
-    """Drops the jobs of a mapped material's reader (they keep it alive)."""
-    for k in [k for k in self.jobs if k[0] is dag]:
-      del self.jobs[k]
-
-  def image(self, builder: SceneBuilder, baked: Baked, kind: Kind) -> ImageId | None:
-    """The builder image of a bake (added once; None when the builder rejects its texels)."""
-    if baked.key not in self.images and baked.texels is not None:
-      try:
-        self.images[baked.key] = builder.add_image(baked.texels, transfer="srgb" if encoding(kind) == "srgb" else "linear")
-      except (ValueError, TypeError):  # non-finite texels
-        return None
-      self.made[baked.key] = dataclasses.replace(baked, texels=None)  # the builder holds them now
-    return self.images.get(baked.key)
 
 
 def rows_of(uv: UvMap, frame: StageFrame) -> tuple[int, UvRows] | None:
@@ -352,10 +334,10 @@ def _job(ctx: ShadeContext, dag: Dag, path: str, kind: Kind, bakes: Bakes, *, me
     lookups = keys.lookups(dag, path)
     dom = domain(lookups, ctx.frame, ctx.max_texture_size)
     gamuts = tuple(sorted(sp.value for sp in lookups.spaces if not colorspace.rec709_primaries(sp)))
-    key = _key(dag, path, dom, kind, mean=mean, stat_cache=bakes.stat_cache)
-    cached = None if bakes.directory is None or key is None else bakes.directory / "mdl" / f"{key}.npy"
+    key = _key(dag, path, dom, kind, mean=mean, stats=bakes.stats)
+    cached = None if bakes.directory is None or key is None else bake_file(bakes.directory, key)
     # An expression too large to key is baked once per read under a key of its own.
-    unkeyed = f"unkeyed:{len(bakes.jobs)}"
+    unkeyed = f"unkeyed:{uuid.uuid4().hex}"
     bakes.jobs[memo] = _Job(path, dom, kind, mean, dag.varies(path), key or unkeyed, cached, gamuts)
   return bakes.jobs[memo]
 
@@ -398,7 +380,7 @@ def _texels(api: sdk.Api, material: st.ICompiled_material, job: _Job, nonfinite:
 
 def _finish(job: _Job, data: Stored) -> Baked:
   """The bake of a job's texels: a constant (one float64 texel), else texels (an emission's
-  divided by their peak)."""
+  to divide by their peak)."""
   if data.dtype == np.float64:
     vals = tuple(float(x) for x in data.reshape(-1))
     if job.kind == "emission":
@@ -410,10 +392,9 @@ def _finish(job: _Job, data: Stored) -> Baked:
     return Baked(domain=job.domain, key=job.key, const=vals, gamuts=job.gamuts)
   binary = job.kind == "scalar" and data.dtype == np.uint8 and not bool(((data > 0) & (data < 255)).any())
   peak = float(data.max()) if job.kind == "emission" else 1.0
-  if peak > 0.0 and peak != 1.0:
-    data = np.asarray(data / peak, np.float32)
   peak = peak if peak > 0.0 else 1.0
-  return Baked(domain=job.domain, key=job.key, texels=data, binary=binary, peak=peak, file=job.cached, gamuts=job.gamuts)
+  kept = job.cached is not None
+  return Baked(domain=job.domain, key=job.key, texels=data, binary=binary, peak=peak, stored=kept, gamuts=job.gamuts)
 
 
 def _encode(values: Texels, kind: Kind) -> Stored:
@@ -424,33 +405,16 @@ def _encode(values: Texels, kind: Kind) -> Stored:
   return np.asarray(linear_to_srgb_u8(values), np.uint8).reshape(values.shape)
 
 
-def _key(
-  dag: Dag, path: str, dom: Domain, kind: Kind, *, mean: bool, stat_cache: dict[str, list[Json]] | None = None
-) -> str | None:
+def _key(dag: Dag, path: str, dom: Domain, kind: Kind, *, mean: bool, stats: Stats) -> str | None:  # noqa: PLR0913  # a bake's inputs
   """The cache key of a bake: the expression's structure (constants, compounds and resources
   included), the domain, the kind and the stats of every texture file below it, read or not
   (None: an expression too large to key, a texture file that is missing)."""
   structure = keys.key(dag, path)
-  stats: list[list[Json]] = []
-  for file in sorted(keys.files(dag, path) | dag.modules):
-    if stat_cache is not None and file in stat_cache:
-      cached_stat = stat_cache[file]
-      if cached_stat[1] == -1:
-        return None
-      stats.append(cached_stat)
-      continue
-    try:
-      st_ = Path(files.container(file)).stat()  # a packaged texture: its package's
-    except OSError:
-      if stat_cache is not None:
-        stat_cache[file] = [file, -1, -1]
-      return None
-    entry: list[Json] = [file, st_.st_mtime_ns, st_.st_size]
-    if stat_cache is not None:
-      stat_cache[file] = entry
-    stats.append(entry)
-  text = json.dumps([BAKE_VERSION, _KEY_VERSION, sdk.version(), structure, dom.window, dom.size, kind, mean, stats])
-  return hashlib.sha256(text.encode()).hexdigest() if structure else None
+  found = [stats.of(file) for file in sorted(keys.files(dag, path) | dag.modules)]
+  if not structure or any(size == -1 for _, _, size in found):
+    return None
+  text = json.dumps([code_version(*CODE), sdk.version(), structure, dom.window, dom.size, kind, mean, found])
+  return hashlib.sha256(text.encode()).hexdigest()
 
 
 def _nonfinite_marker(cached: Path) -> Path:

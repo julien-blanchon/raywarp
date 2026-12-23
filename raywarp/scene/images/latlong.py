@@ -164,9 +164,7 @@ def _extract_one(  # noqa: PLR0913  # map buffers and lobe thresholds
   max_angle: float,
   min_share: float,
   facing_total_rgb: np.ndarray[[int, int, 3], np.dtype[np.float64]] | None = None,
-) -> (
-  tuple[np.ndarray[[int, int], np.dtype[np.bool_]], np.ndarray[[3], np.dtype[np.float64]] | None, MapSun | None] | None
-):
+) -> tuple[np.ndarray[[int, int], np.dtype[np.bool_]], np.ndarray[[3], np.dtype[np.float64]] | None, MapSun | None] | None:
   """Inspects the single brightest remaining peak outside `excluded | searched`.
 
   Returns `(region, fill, sun)` on a qualifying lobe, `(rejected_region, None, None)` when the peak

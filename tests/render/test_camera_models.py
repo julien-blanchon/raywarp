@@ -42,6 +42,8 @@ ROOM = """
 </mujoco>
 """
 RES = (48, 40)
+# Rounding of a hit seen by two programs: measured 2 units in the last place, twice that allowed.
+ROUNDING = 4.0 * 2.0**-23
 # OpenCV fisheye calibration (pixels) of a RES image: a wide lens with mild Kannala-Brandt terms.
 K_FISHEYE = np.array([[14.0, 0.0, 23.2], [0.0, 13.5, 19.6], [0.0, 0.0, 1.0]])
 D_FISHEYE = (0.05, -0.01, 0.002, -0.0003)
@@ -300,7 +302,7 @@ def test_fisheye_and_pinhole_cameras_mix(scene):
   """One Renderer with a pinhole, a 360-degree f-theta and an OpenCV fisheye camera: each fisheye
   pixel sees the room along its model's ray (read back from the hit position), its depth is the
   distance along the ray whatever the depth convention, the pixels outside the image circle are
-  misses, and the pinhole camera's outputs are bit-identical to a Renderer without fisheye."""
+  misses, and the pinhole camera's image is bit-identical to a Renderer without fisheye."""
   outputs = rw.Outputs.of("rgb", "seg", "position", depth=rw.settings.DepthOutput(convention="planar"))
   s = scene(ROOM, cam_res=RES, outputs=outputs, **{"gi.enabled": False})
   base = s.scene.cameras["cam"]
@@ -331,16 +333,15 @@ def test_fisheye_and_pinhole_cameras_mix(scene):
   _angle_close(azimuth[theta > 0.05], azimuth_cv[theta > 0.05], 2e-4)
   np.testing.assert_allclose(depth[2], dist, rtol=1e-5)
   assert theta.max() > np.pi / 2 and np.all(seg[2] >= 0)
-  # The pinhole camera: what a Renderer without the fisheye cameras renders, bit for bit.
+  # The pinhole camera: what a Renderer without the fisheye cameras renders; the geometry up to
+  # rounding (another program makes the rays).
   alone = rw.Renderer(s.scene, nworld=1, cameras=[base], resolution=RES, settings=s.r.settings)
   alone.render(s.d)
   assert alone.context().camera_model == PINHOLE
-  for a, b in (
-    (r.outputs.rgb, alone.outputs.rgb),
-    (r.outputs.depth, alone.outputs.depth),
-    (r.outputs.position, alone.outputs.position),
-  ):
-    np.testing.assert_array_equal(required(a).numpy()[0, 0], required(b).numpy()[0, 0])
+  np.testing.assert_array_equal(rgb[0], required(alone.outputs.rgb).numpy()[0, 0])
+  np.testing.assert_allclose(depth[0], required(alone.outputs.depth).numpy()[0, 0], rtol=ROUNDING)
+  far = np.abs(position[0] - eye).max()
+  np.testing.assert_allclose(position[0], required(alone.outputs.position).numpy()[0, 0], atol=ROUNDING * far)
   assert rgb[1][inside].mean() > 0 and np.all(rgb[2][..., 3] > 0)
 
 
@@ -442,7 +443,7 @@ def test_per_camera_outputs(scene):
   r.render(s.d)
   seg = required(r.outputs.seg).numpy()[0]
   assert np.all(seg[1] == 0) and np.any(seg[0] != 0)
-  np.testing.assert_array_equal(required(r.outputs.depth).numpy()[0, 1], depth[0, 0])
+  np.testing.assert_allclose(required(r.outputs.depth).numpy()[0, 1], depth[0, 0], rtol=ROUNDING)  # another program
 
 
 def _project_fisheye(
@@ -510,7 +511,7 @@ def test_fisheye_motion_vectors_reproject_through_the_previous_lens(scene):
 
 @pytest.mark.parametrize(
   "post",
-  [{}, {"grading.enabled": True, "grading.lift": (0.2, 0.2, 0.2)}],
+  [{}, {"grading.lift": (0.2, 0.2, 0.2)}],
   ids=["deferred", "deferred-grading"],
 )
 def test_masked_camera_outputs_survive_the_post_passes(scene, post):
@@ -756,9 +757,7 @@ K_DS = np.array([[15.0, 0.0, 22.7], [0.0, 14.2, 18.9], [0.0, 0.0, 1.0]])
 K_DS_WIDE = np.array([[11.5, 0.0, 31.2], [0.0, 10.8, 17.4], [0.0, 0.0, 1.0]])
 
 
-def _ds_unproject_np(
-  k_matrix: np.ndarray, xi: float, alpha: float, res: tuple[int, int]
-) -> tuple[np.ndarray, np.ndarray]:
+def _ds_unproject_np(k_matrix: np.ndarray, xi: float, alpha: float, res: tuple[int, int]) -> tuple[np.ndarray, np.ndarray]:
   """Closed-form float64 Double Sphere unprojection in OpenGL frame (+X right, +Y up, -Z fwd)."""
   u, v = np.meshgrid(np.arange(res[0]).astype(np.float64), np.arange(res[1]).astype(np.float64))
   mx = (u - k_matrix[0, 2]) / k_matrix[0, 0]

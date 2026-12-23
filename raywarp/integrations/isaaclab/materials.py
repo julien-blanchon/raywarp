@@ -204,8 +204,8 @@ class MaterialLayout:
             arrays[col] = np.concatenate([arr, appended], axis=0)
           host.material_extras = MaterialExtras.from_arrays(arrays)
     volume = material_optics(host).volume
-    scale, bias = base_color_affine(host.materials, host.material_extras, volume)
-    ts, tb = base_color_affine(host.materials, host.material_extras, volume, field="transmission_color")
+    scale, bias = base_color_affine(host.materials, volume)
+    ts, tb = base_color_affine(host.materials, volume, field="transmission_color")
     return cls(
       paths=tuple(tuple(row) for row in paths),
       scale=scale.astype(np.float32),

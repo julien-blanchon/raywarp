@@ -72,12 +72,8 @@ def _intrinsics(
     right = top * w / h
     window = wp.vec4(-right, right, top, -top)
   elif (
-    (
-      lens.projection == wp.static(int(ProjectionType.FISHEYE))
-      or lens.projection == wp.static(int(ProjectionType.FTHETA))
-    )
-    and lens.sensorsize[1] == 0.0
-  ):
+    lens.projection == wp.static(int(ProjectionType.FISHEYE)) or lens.projection == wp.static(int(ProjectionType.FTHETA))
+  ) and lens.sensorsize[1] == 0.0:
     top = fovy * wp.static(wp.pi / 360.0)
     right = top * w / h
     window = wp.vec4(-right, right, top, -top)

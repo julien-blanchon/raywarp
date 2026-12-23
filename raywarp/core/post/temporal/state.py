@@ -34,64 +34,44 @@ HALF_MAX: Final = 65504.0
 # Motion status: relative depth precision of the occlusion test, 2 x the float16 rounding of the
 # stored previous depth (2^-11 relative): equal depths never read as occluded.
 OCCLUSION_TOLERANCE: Final = 2.0**-10
-# `Temporal.flags` bits: write SVGF demodulated channels; apply TAA jitter;
-# write TSR dynamic-instance mask (`not instance_static`); store internal motion in FP16 (`vec2h`).
-TEMPORAL_SVGF: Final = 1
+# `Temporal.flags` bits: apply TAA jitter; store internal motion in FP16 (`vec2h`).
 TEMPORAL_TAA: Final = 2
-TEMPORAL_TSR: Final = 8
 TEMPORAL_MOTION16: Final = 16
-# 16-tap Halton(2, 3) sub-pixel jitter sequence (1-indexed, centered in [-0.5, 0.5)).
-_HALTON_LEN: Final = 16
-_HALTON_X: Final = wp.constant(
-  wp.types.vector(_HALTON_LEN, wp.float32)(
-    0.5 - 0.5,
-    0.25 - 0.5,
-    0.75 - 0.5,
-    0.125 - 0.5,
-    0.625 - 0.5,
-    0.375 - 0.5,
-    0.875 - 0.5,
-    0.0625 - 0.5,
-    0.5625 - 0.5,
-    0.3125 - 0.5,
-    0.8125 - 0.5,
-    0.1875 - 0.5,
-    0.6875 - 0.5,
-    0.4375 - 0.5,
-    0.9375 - 0.5,
-    0.03125 - 0.5,
-  )
-)
-_HALTON_Y: Final = wp.constant(
-  wp.types.vector(_HALTON_LEN, wp.float32)(
-    1.0 / 3.0 - 0.5,
-    2.0 / 3.0 - 0.5,
-    1.0 / 9.0 - 0.5,
-    4.0 / 9.0 - 0.5,
-    7.0 / 9.0 - 0.5,
-    2.0 / 9.0 - 0.5,
-    5.0 / 9.0 - 0.5,
-    8.0 / 9.0 - 0.5,
-    1.0 / 27.0 - 0.5,
-    10.0 / 27.0 - 0.5,
-    19.0 / 27.0 - 0.5,
-    4.0 / 27.0 - 0.5,
-    13.0 / 27.0 - 0.5,
-    22.0 / 27.0 - 0.5,
-    7.0 / 27.0 - 0.5,
-    16.0 / 27.0 - 0.5,
-  )
-)
+# Positions of TAA's jitter within an output pixel. A smaller traced image needs as many for each
+# output pixel that a traced one covers (`jitter_phases`).
+_JITTER_PHASES: Final = 16
+
+
+def jitter_phases(scale: float) -> int:
+  """Frames before the jitter repeats, for an image traced at `scale` times the output's size."""
+  return round(_JITTER_PHASES / (scale * scale))
+
+
+@wp.func
+def _radical_inverse(
+  # In:
+  i: int,
+  base: int,
+) -> float:
+  """The digits of `i` in `base`, mirrored behind the point: evenly spread values in [0, 1)."""
+  mirrored = int(0)
+  size = int(1)
+  while i > 0:
+    mirrored = mirrored * base + i % base
+    size *= base
+    i = i // base
+  return float(mirrored) / float(size)
 
 
 @wp.func
 def halton_jitter(
   # In:
-  frame_idx: int,
+  frame: int,
+  phases: int,
 ) -> wp.vec2:
-  """16-tap Halton(2, 3) sub-pixel jitter offset in [-0.5, 0.5) pixels for `frame_idx`."""
-  i = frame_idx & wp.static(_HALTON_LEN - 1)
-  return wp.vec2(_HALTON_X[i], _HALTON_Y[i])
+  """Frame `frame`'s offset within the traced pixel, in (-0.5, 0.5): Halton(2, 3), `phases` long."""
+  i = (frame + phases) % phases + 1
+  return wp.vec2(_radical_inverse(i, 2) - 0.5, _radical_inverse(i, 3) - 0.5)
 
 
 @wp.struct
@@ -121,14 +101,10 @@ class Temporal:
     prev_instance_pos: (nworld, ncolumn) per-world pose columns of the previous frame.
     prev_instance_rot: (nworld, ncolumn) the same frames.
     reset_history: (nworld,) per-world RL episode reset flag (1 = reset this frame, 0 = normal).
+    new_light: (nworld,) a lamp or the sky of the world was switched since the last frame.
     jitter: (nworld,) per-world Halton(2, 3) sub-pixel jitter in [-0.5, 0.5) pixels (0 off).
-    diffuse_irrad: (nworld, npix) demodulated diffuse irradiance E_diff for SVGF (placeholder off).
-    specular_rad: (nworld, npix) separate specular radiance E_spec for SVGF (placeholder off).
-    diffuse_albedo: (nworld, npix) coupled diffuse albedo for SVGF remodulation (placeholder off).
-    refl_dist: (nworld, npix) glossy reflection hit distance t_refl [m] (placeholder off).
-    dynamic_mask: (nworld, npix) uint8 flag (`1` when `not instance_static` or flex hit, `0` static;
-      allocated only when `TEMPORAL_TSR` is active, placeholder off).
-    flags: bitmask of `TEMPORAL_SVGF`, `TEMPORAL_TAA`, `TEMPORAL_TSR`, and `TEMPORAL_MOTION16`.
+    jitter_phases: frames before the jitter repeats.
+    flags: bitmask of `TEMPORAL_TAA` and `TEMPORAL_MOTION16`.
   """
 
   frame: wp.array1d[int]
@@ -140,13 +116,22 @@ class Temporal:
   prev_instance_pos: wp.array2d[wp.vec3]
   prev_instance_rot: wp.array2d[wp.mat33]
   reset_history: wp.array1d[wp.uint8]
+  new_light: wp.array1d[bool]
   jitter: wp.array1d[wp.vec2]
-  diffuse_irrad: wp.array2d[wp.vec3]
-  specular_rad: wp.array2d[wp.vec3]
-  diffuse_albedo: wp.array2d[wp.vec3h]
-  refl_dist: wp.array2d[wp.float16]
-  dynamic_mask: wp.array2d[wp.uint8]
+  jitter_phases: int
   flags: int
+
+
+@wp.func(inline=True)
+def colors_restart(
+  # In:
+  tmp: Temporal,
+  w: int,
+  c: int,
+) -> bool:
+  """Whether the past colors of camera `c` in world `w` say nothing about this frame: a reset, a
+  camera cut or a switched light."""
+  return tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c] == 0 or tmp.new_light[w]
 
 
 @wp.func(inline=True)
@@ -241,8 +226,8 @@ def make_reproject(f: Features, model: primary.CameraModel):
   test) of a first hit.
 
   Exact motion: the previous instance pose of the hit point and the previous camera (pose and
-  projection, `previous_pixel`); flex hits reproject their world hit point through the previous
-  camera (exact camera motion, marked dynamic); moving ray bundles have no reprojection (-1,
+  projection, `previous_pixel`); a flex hit's is the camera's part alone, since its previous
+  vertices are not kept (UNKNOWN); moving ray bundles have no reprojection (-1,
   UNKNOWN). A point behind the previous camera's near plane has no motion (-1, BEHIND); one
   outside its image keeps its motion (OUT_OF_FRAME). The projection is camera model `model`'s.
   """
@@ -269,37 +254,36 @@ def make_reproject(f: Features, model: primary.CameraModel):
     origin: wp.vec3,
     direction: wp.vec3,
     depth: float,
-  ) -> tuple[wp.vec2, float, int, int]:
+  ) -> tuple[wp.vec2, float, int]:
     """(motion [px], planar depth in the previous frame: 0 miss, -1 invalid, `FlowStatus`
-    without the occlusion test, `is_dynamic`: 1 when `not instance_static` or flex hit)."""
+    without the occlusion test)."""
     # A reset view has no previous frame: stale poses must not affect its motion.
     if tmp.count[worldid, pix.camid] == 0 or tmp.reset_history[worldid] != wp.uint8(0):
-      return wp.vec2(0.0), -1.0, wp.static(unknown), 0
+      return wp.vec2(0.0), -1.0, wp.static(unknown)
     prev = previous_pixel(tmp, pix, worldid)
     camera_static = prev.pos == pix.pos and prev.rot == pix.rot and prev.fovy == pix.fovy and prev.intrinsics == pix.intrinsics
     camera_static = camera_static and prev.distortion == pix.distortion
     g = hit.instance_id
     if g == -1:
       if camera_static:
-        return wp.vec2(0.0), 0.0, wp.static(miss), 0
+        return wp.vec2(0.0), 0.0, wp.static(miss)
       if wp.static(bundle) or wp.length_sq(direction) == 0.0:
-        return wp.vec2(0.0), -1.0, wp.static(miss), 0
+        return wp.vec2(0.0), -1.0, wp.static(miss)
       if pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)):
-        return wp.vec2(0.0), -1.0, wp.static(miss), 0
+        return wp.vec2(0.0), -1.0, wp.static(miss)
       # Background at infinity: the direction seen by both cameras (rotation and projection).
       uv, ok = project(pix, wp.transpose(pix.rot) @ direction)
       uv_prev, ok_prev = project(prev, wp.transpose(prev.rot) @ direction)
       if ok and ok_prev:
-        return uv_prev - uv, 0.0, wp.static(miss), 0
-      return wp.vec2(0.0), -1.0, wp.static(int(FlowStatus.OUT_OF_FRAME)), 0
+        return uv_prev - uv, 0.0, wp.static(miss)
+      return wp.vec2(0.0), -1.0, wp.static(int(FlowStatus.OUT_OF_FRAME))
     point = origin + direction * hit.dist
     prev_point = point
-    is_dyn = int(1)
-    # Deformable geometry (`FLEX_HIT`): reproject the world hit point through the previous camera
-    # so camera pan/orbit yields accurate motion vectors (eliminating rolling-shutter / motion-blur
-    # silhouette tearing while keeping `is_dyn = 1` for temporal responsiveness).
+    # A deformable (`FLEX_HIT`) moved by an amount nobody recorded: its motion is the camera's
+    # alone, which the temporal filters and motion blur use, and its status says so.
     point_static = True
-    if g != wp.static(trace.FLEX_HIT):
+    is_flex = g == wp.static(trace.FLEX_HIT)
+    if not is_flex:
       gpos, gmat = pose(geo, worldid, g)
       # Shared instances of a compact layout are static (no previous pose column).
       ppos = gpos
@@ -309,26 +293,25 @@ def make_reproject(f: Features, model: primary.CameraModel):
         ppos = tmp.prev_instance_pos[worldid % tmp.prev_instance_pos.shape[0], col]
         pmat = tmp.prev_instance_rot[worldid % tmp.prev_instance_rot.shape[0], col]
       point_static = ppos == gpos and pmat == gmat
-      is_dyn = wp.where(point_static, 0, 1)
       if not point_static:
         prev_point = pmat @ (trace.frame_inverse(gmat) @ (point - gpos)) + ppos
     if camera_static and point_static:
-      return wp.vec2(0.0), depth, wp.static(valid), is_dyn
+      return wp.vec2(0.0), depth, wp.where(is_flex, wp.static(unknown), wp.static(valid))
     if wp.static(bundle):
-      return wp.vec2(0.0), -1.0, wp.static(unknown), is_dyn
+      return wp.vec2(0.0), -1.0, wp.static(unknown)
     uv, ok = project(pix, wp.transpose(pix.rot) @ (point - pix.pos))
     # The previous position through the previous frame's camera pose and projection.
     pc = wp.transpose(prev.rot) @ (prev_point - prev.pos)
     uv_prev, ok_prev = project(prev, pc)
     if not ok:
-      return wp.vec2(0.0), -1.0, wp.static(unknown), is_dyn
+      return wp.vec2(0.0), -1.0, wp.static(unknown)
     zprev = camera.view_depth(prev.lens, pc)
     status = _previous_status(prev, uv_prev, ok_prev, zprev)
     # No motion where the previous camera did not image the point (behind it, or outside a
     # fisheye's model, where `project`'s position is meaningless).
     if status == wp.static(int(FlowStatus.BEHIND)) or not ok_prev:
-      return wp.vec2(0.0), -1.0, status, is_dyn
-    return uv_prev - uv, zprev, status, is_dyn
+      return wp.vec2(0.0), -1.0, status
+    return uv_prev - uv, zprev, wp.where(is_flex, wp.static(unknown), status)
 
   return reproject
 
@@ -408,12 +391,8 @@ def occluded(
   slanted surfaces without widening disocclusion tolerance on moving edges.
   """
   jitter_delta = wp.vec2(0.0, 0.0)
-  if (
-    (tmp.flags & wp.static(TEMPORAL_TAA)) != 0
-    and (pix.jitter[0] != 0.0 or pix.jitter[1] != 0.0)
-    and tmp.frame.shape[0] > 0
-  ):
-    jitter_delta = pix.jitter - halton_jitter(tmp.frame[worldid] - 1)
+  if (tmp.flags & wp.static(TEMPORAL_TAA)) != 0 and (pix.jitter[0] != 0.0 or pix.jitter[1] != 0.0) and tmp.frame.shape[0] > 0:
+    jitter_delta = pix.jitter - halton_jitter(tmp.frame[worldid] - 1, tmp.jitter_phases)
   p = wp.vec2(float(pix.px) + 0.5, float(pix.py) + 0.5) + mv + jitter_delta
   r = _previous_depth_range(tmp, worldid, slot, pix.lens.adr, pix.width, pix.height, p)
   z = wp.min(zexp, wp.static(HALF_MAX))
@@ -456,10 +435,8 @@ def make_write_history(f: Features, model: primary.CameraModel) -> WriteHistory:
           depth = camera.view_depth(pix.lens, pc)
       # Depth slots by frame parity: this frame writes one, reads the other.
       dslot = tmp.frame[worldid] % 2
-      mv, zexp, status, is_dyn = reproject(geo, tmp, pix, worldid, hit, origin, direction, depth)
+      mv, zexp, status = reproject(geo, tmp, pix, worldid, hit, origin, direction, depth)
       write_motion(tmp, worldid, adr, mv)
-      if (tmp.flags & wp.static(TEMPORAL_TSR)) != 0:
-        tmp.dynamic_mask[worldid, adr] = wp.uint8(is_dyn)
       if out_on(out.bits, wp.static(OUT_FLOW_STATUS)):
         if status == wp.static(int(FlowStatus.VALID)) and occluded(tmp, pix, worldid, 1 - dslot, mv, zexp):
           status = wp.static(int(FlowStatus.OCCLUDED))

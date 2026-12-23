@@ -215,7 +215,6 @@ def make_ordered_cast(
   two_sided: bool,
   cut_away: CutAway | None,
   bound: int = 0,
-  world_optics: bool = False,
 ):
   """cast_ray(geo, worldid, ray) -> closest Hit in nearest-first order; the arguments of
   `cast.make_cast_ray` (closest hits only: any-hit queries walk unordered, `query.make_trace`).
@@ -232,7 +231,6 @@ def make_ordered_cast(
     two_sided=two_sided,
     cut_away=cut_away,
     bound=bound,
-    world_optics=world_optics,
   )
   tree_on = make_tree_on(bound=bound)
 

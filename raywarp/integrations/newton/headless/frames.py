@@ -299,7 +299,7 @@ class PbrFrames:
     """Writes the visibility mask into a renderer (one small copy, on a change only)."""
     if self._mask is not None:
       r.per_world["instance.visible"].assign(self._mask[None])
-      r.reset_history()
+      r.reset_worlds()
 
   def _settings(self) -> RenderSettings:
     """RenderSettings of the viewer's renderers: look, render options and the outputs it needs."""

@@ -18,8 +18,8 @@ from pxr import Sdf, Usd, UsdGeom, UsdShade
 import raywarp as rw
 import raywarp.formats.usd
 from raywarp.core.pipeline.textures import formats
-from raywarp.formats.usd.materials.mdl.baker import ERROR
-from raywarp.formats.usd.materials.mdl.load import LIBRARY
+from raywarp.formats.usd.materials.mdl.converter import ERROR
+from raywarp.formats.usd.materials.mdl.modules import LIBRARY
 from raywarp.scene.images import colorspace
 
 S = rw.scene.Slot
@@ -544,7 +544,7 @@ def test_a_uv_texture_inside_a_usdz_decodes_from_the_package(tmp_path):
     writer.AddFile(str(src / name), name)
   writer.Save()
   builder = rw.formats.usd.read(Usd.Stage.Open(str(package)))
-  assert "texture.missing_file" not in builder.report.dropped
+  assert not builder.report.missing
   images = builder.build().images
   assert list(images.paths) == [f"{package}[tex/c.png]"]
   assert images.data[int(images.offset[0]) : int(images.offset[0]) + 4].tolist() == [0, 255, 0, 255]
@@ -651,7 +651,7 @@ def test_unresolved_uv_texture_file_is_reported_and_takes_its_fallback(tmp_path)
   m = material_of(builder, "/Looks/M")
   assert m.texture(S.BASE_COLOR) is None
   assert m.base_color == pytest.approx((0.25, 0.5, 0.75))
-  assert builder.report.dropped["UsdUVTexture.file.unresolved(fallback used)"] == 1
+  assert builder.report.missing == {"textures/missing.png": "/Looks/M/Tex"}
 
 
 def test_surface_wrapped_in_a_node_graph_is_its_shader(tmp_path):

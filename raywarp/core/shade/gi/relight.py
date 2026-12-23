@@ -3,16 +3,16 @@
 When the worlds' radiance inputs (materials, lights, environment) are mostly distinct, one probe
 volume per world would cost its maps and ambient cube per world (0.8-2.7 GB at 512 worlds) and a
 full re-bake per reset world (about a frame per world). Instead every world reads the shared
-volume, baked once with world 0's inputs, times its own tint (`probes.RelightField`): an RGB
-ratio per coarse cell of the probe box (cells of at least CELL_PROBES probe spacings, at most
+volume, baked once with the scene's authored inputs, times its own tint (`probes.RelightField`):
+an RGB ratio per coarse cell of the probe box (cells of at least CELL_PROBES probe spacings, at most
 MAX_CELLS of them) and axis direction (an ambient cube of ratios, blended by the squared shading
 normal), interpolated trilinearly at the shading point.
 
 A world's ratio in a cell and direction is the sum of its radiance along SAMPLES x RAYS fixed
 probe rays of the cell (SAMPLES probes at the cell's 2 x 2 x 2 sub-positions, RAYS fixed
 spherical Fibonacci directions, fixed seeds), weighted by the direction's cosine lobe, over the
-same sum of the shared bake's (the authored inputs: world 0's at the first GI bake, stored as the
-reference). Directional: a surface facing away from a wall whose colour changed is not tinted by
+same sum of the shared bake's (the authored inputs: the values before any per-world write, stored as
+the reference). Directional: a surface facing away from a wall whose colour changed is not tinted by
 it (an isotropic ratio has twice the error of no tint on a swapped-walls room). The rays are
 shaded like the probe updates (direct light, emission, the environment on a miss, and the bounce
 read from the shared cube times the world's own tint at the hit, so PASSES passes converge the
@@ -24,8 +24,8 @@ shared volume is baked with the authored inputs whenever it is (re-)baked
 state of earlier episodes.
 
 Change detection: the worlds' input digests (`groups.digest`) every frame; a world whose digest
-changed (a reset) gets its ratio recomputed in that frame (PASSES passes of its rays, from ratio
-1: a world reset to earlier inputs renders as before), unless only its lights' colours,
+changed (a reset) gets its ratio recomputed in that frame (PASSES passes of its rays: a
+world reset to earlier inputs renders as before), unless only its lights' colours,
 intensities, activity or its environment intensity changed since the bake or since its last
 re-light by rays (`slots`: a recombination, no rays). gi.relight="on_request" holds the re-lights
 by rays until the world is requested (`Relight.request`, e.g. at an episode reset): the world
@@ -87,8 +87,8 @@ MAX_CELLS: Final = 128
 # Sample probes per cell (its 2 x 2 x 2 sub-positions) and fixed rays per sample probe.
 SAMPLES: Final = 8
 RAYS: Final = 32
-# Passes of a world's ratio: the first bounces the shared volume's light off the world's
-# surfaces, the second its own tint once more.
+# Passes of a world's ratio: the first compares the light without its bounce, the second bounces
+# the shared volume's light in that ratio.
 PASSES: Final = 2
 # Largest ratio: a cell the reference barely lights cannot multiply the shared light without bound.
 RATIO_MAX: Final = 16.0
@@ -279,8 +279,8 @@ def restart(
   texels: wp.array4d[wp.float16],
   delta_texels: wp.array4d[wp.float16],
 ):
-  """Ratio 1 and delta 0 for the worlds that recompute theirs (the first pass bounces the shared
-  light)."""
+  """Ratio 1 and delta 0 for the worlds that recompute theirs (the shared
+  light untinted)."""
   w, i = wp.tid()
   if gate[0] != 0 or changed[w] != 0:
     _store(field, w, i, wp.vec3(0.0), texels)
@@ -294,16 +294,17 @@ def _restart_dirty(
   # In:
   dirty_worlds: wp.array1d[wp.int32],
   dirty_count: wp.array1d[wp.int32],
+  ratio: float,
   # Out:
   texels: wp.array4d[wp.float16],
   delta_texels: wp.array4d[wp.float16],
 ):
-  """Ratio 1 and delta 0 over only the compacted dirty worlds `[0, dirty_count[0])`."""
+  """`ratio` everywhere and delta 0 over only the compacted dirty worlds `[0, dirty_count[0])`."""
   row, i = wp.tid()
   if row >= dirty_count[0]:
     return
   w = dirty_worlds[row]
-  _store(field, w, i, wp.vec3(0.0), texels)
+  _store(field, w, i, wp.vec3(ratio - 1.0), texels)
   _store(field, w, i, wp.vec3(0.0), delta_texels)
 
 
@@ -684,6 +685,7 @@ class Relight:
     self.quantum = POSITION_QUANTUM * float(np.min(step))
     vol.struct.relight = field
     self.reference = wp.zeros((1, self.ncell, SAMPLES * FACES), dtype=wp.vec3, device=dev)
+    self.direct_reference = wp.zeros_like(self.reference)  # without the bounce
     self.sums = wp.zeros((self.nworld, self.ncell, SAMPLES * FACES), dtype=wp.vec3, device=dev)
     self.world_digest = wp.array(digests, dtype=wp.uint32, device=dev)
     self.digests = wp.zeros((self.nworld, 2), dtype=wp.uint32, device=dev)
@@ -756,6 +758,7 @@ class Relight:
       self.texels,
       self.delta_texels,
       self.reference,
+      self.direct_reference,
       self.sums,
       self.samples,
       self.sample_weights,
@@ -792,7 +795,7 @@ class Relight:
     per-world tables but `slots.LINEAR_INPUTS` (the inputs the slots' shares were baked with); and
     marks the worlds at those inputs as recombined (`track`)."""
     digest(frame, self.nworld, skips, self.world_digest, self.quantum)
-    names = {name for name, a in per_world_inputs(frame) if a.shape[0] == self.nworld}
+    names = {name for name, a in per_world_inputs(frame, skips.declared) if a.shape[0] == self.nworld}
     self._linear_names = frozenset(names & slots_lib.LINEAR_INPUTS)
     self._has_linear_per_world = bool(self._linear_names)
     self.nonlinear_names = frozenset(names - slots_lib.LINEAR_INPUTS)
@@ -982,12 +985,12 @@ class Relight:
     *,
     tracer: RelightTracer | None = None,
   ) -> None:
-    """Recomputes the ratios and additive deltas of the changed worlds: ratio 1 / delta 0, then
-    PASSES passes of their rays, each resolved into the ratios and deltas the next one bounces.
-    With `gate` open (the bake, an update of the shared maps): first the reference, world 0's sums
-    untinted, then every world.
+    """Recomputes the ratios and additive deltas of the changed worlds: PASSES passes of
+    their rays, the first without the bounce, each resolved into the ratios and deltas the next one
+    bounces. With `gate` open (the bake, an update of the shared maps): first the references, world
+    0's sums untinted and without the bounce, then every world.
 
-    Fast paths (PC-1):
+    Fast paths:
     - Under `gi.relight="on_request"` with no pending request and a closed gate (e.g. static GI or
       `gi.update_every <= 0`), returns immediately with zero launches, zero IAS rebuilds, and zero
       3D texture copies when no linear per-world inputs exist (or runs only linear recombination
@@ -1065,18 +1068,25 @@ class Relight:
         return
       rows_run = n if need_gate else int(host_copy(self.dirty_count)[0])
 
-    wp.launch(
-      _restart_dirty,
-      dim=(rows_run, self.ncell * FACES),
-      inputs=[field, self.dirty_worlds, self.dirty_count],
-      outputs=[texels, delta_texels],
-      device=dev,
-    )
-    field.texture.copy_from(texels)
-    field.delta.copy_from(delta_texels)
+    def start(ratio: float) -> None:
+      """The dirty worlds' ratio back to `ratio` (0: their rays bounce nothing)."""
+      wp.launch(
+        _restart_dirty,
+        dim=(rows_run, self.ncell * FACES),
+        inputs=[field, self.dirty_worlds, self.dirty_count, ratio],
+        outputs=[texels, delta_texels],
+        device=dev,
+      )
+      field.texture.copy_from(texels)
+      field.delta.copy_from(delta_texels)
+
     if need_gate:
-      self._trace(inputs, inputs.lights(), gate, rows=1, fixed_world=0, out=self.reference, tracer=tracer)
-    for _ in range(PASSES):
+      for ratio, reference in ((1.0, self.reference), (0.0, self.direct_reference)):
+        start(ratio)
+        self._trace(inputs, inputs.lights(), gate, rows=1, fixed_world=0, out=reference, tracer=tracer)
+    else:
+      start(0.0)
+    for reference in (self.direct_reference, *[self.reference] * (PASSES - 1)):
       self._trace(worlds, lit, gate, rows=rows_run, fixed_world=-1, out=self.sums, tracer=tracer)
       wp.launch(
         _resolve_dirty,
@@ -1084,7 +1094,7 @@ class Relight:
         inputs=[
           field,
           self.sums,
-          self.reference,
+          reference,
           self.sample_weights,
           self.face_weights,
           vol_scale,

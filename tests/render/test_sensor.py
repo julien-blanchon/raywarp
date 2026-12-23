@@ -57,15 +57,15 @@ def _sensor(**fields: object) -> rw.settings.Sensor:
 
 def test_off_runs_no_pass_and_on_off_never_recompiles(scene: MakeScene):
   s = scene(XML, cam_res=(16, 12), outputs=rw.Outputs.of(rgb=_PLANAR), **_UNLIT)
-  assert s.r._sensor is None
+  assert s.r._display.sensor is None
   clean = _color(s.render())
   key = s.r.features
   s.r.update_settings(**{"sensor.noise": True})
-  assert s.r.features == key and s.r._sensor is not None
+  assert s.r.features == key and s.r._display.sensor is not None
   assert not np.array_equal(_color(s.render()), clean)
   with module_loads() as loads:  # the sensor pass is loaded: switching it off and on loads nothing
     s.r.update_settings(**{"sensor.noise": False})
-    assert s.r._sensor is None
+    assert s.r._display.sensor is None
     np.testing.assert_array_equal(_color(s.render()), clean)
     s.r.update_settings(**{"sensor.noise": True})
     assert not np.array_equal(_color(s.render()), clean)
@@ -90,7 +90,7 @@ def test_shot_and_read_noise_statistics(scene: MakeScene):
 
 def test_noise_is_per_world_seeded_temporal_and_restarts(scene: MakeScene):
   """World 0's noise is the same in a batch of 1 and of 3; it changes per frame and per seed;
-  reset_history restarts its sequence."""
+  reset_worlds restarts its sequence."""
   kw = {"cam_res": (16, 12), "outputs": rw.Outputs.of(rgb=_PLANAR), "sensor": _sensor(noise=True, full_well=100.0)}
   one = scene(XML, **kw, **_UNLIT)
   three = scene(XML, nworld=3, **kw, **_UNLIT)
@@ -99,7 +99,7 @@ def test_noise_is_per_world_seeded_temporal_and_restarts(scene: MakeScene):
   assert not np.array_equal(_color(three.render(seed=7), 1), first)  # worlds differ
   second = _color(one.render(seed=7))
   assert not np.array_equal(second, first)
-  one.r.reset_history()
+  one.r.reset_worlds()
   np.testing.assert_array_equal(_color(one.render(seed=7)), first)
 
 

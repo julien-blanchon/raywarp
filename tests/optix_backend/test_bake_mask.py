@@ -84,5 +84,6 @@ def test_thin_programs_apply_bake_ray_mask():
   src = inspect.getsource(thin_programs.build_thin)
   assert "THIN_BAKE_MASK" in src and "BAKE_RAY_MASK" in src
   with wp.ScopedDevice("cpu"):
-    cu = cuda_source(thin_programs.build_thin())
-  assert "mjpbr_optix::trace_closest(" in cu and "mjpbr_optix::trace_shadow(" in cu
+    closest = cuda_source(thin_programs.build_thin(thin_programs.THIN_CLOSEST_BATCH))
+    shadow = cuda_source(thin_programs.build_thin(thin_programs.THIN_SHADOW_BATCH))
+  assert "mjpbr_optix::trace_closest(" in closest and "mjpbr_optix::trace_shadow(" in shadow

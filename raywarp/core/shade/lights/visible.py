@@ -34,8 +34,7 @@ import warp as wp
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.shade.lights import area, punctual
 from raywarp.core.shade.lights.pack import area_radiance
-from raywarp.core.shade.lights.punctual import Light, LightExtras
-from raywarp.core.shade.materials.texture import tex2d_f4
+from raywarp.core.shade.lights.punctual import Light
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -185,45 +184,4 @@ def closest(
         best = t
         seen = t
         radiance = _emitted_radiance(light, entry[1], direction)
-  return wp.vec4(radiance[0], radiance[1], radiance[2], seen)
-
-
-@wp.func
-def closest_textured(
-  # Model:
-  table: wp.array2d[Light],
-  visible: wp.array[wp.vec2i],
-  nvisible: int,
-  extras: wp.array1d[LightExtras],
-  # In:
-  worldid: int,
-  origin: wp.vec3,
-  direction: wp.vec3,
-  max_dist: float,
-) -> wp.vec4:
-  """`closest` with `RectLight` texture sampling (`light.tex_id >= 0` in `extras[0].textures`) on
-  primary camera rays."""
-  best = max_dist
-  seen = float(0.0)
-  radiance = wp.vec3(0.0)
-  has_extras = extras.shape[0] > 0
-  for k in range(nvisible):
-    entry = visible[k]
-    light = batched(table, worldid, entry[0])
-    if light.active:
-      shape = entry[1]
-      t = _distance(light, shape, origin, direction)
-      if t > 0.0 and t < best:
-        best = t
-        seen = t
-        rad = _emitted_radiance(light, shape, direction)
-        if shape == wp.static(area.SHAPE_RECT) and light.tex_id >= 0 and has_extras:
-          textures = extras[0].textures
-          if light.tex_id < textures.shape[0]:
-            q = origin + direction * t - light.pos
-            u = wp.clamp(0.5 + wp.dot(q, light.axis_x) / wp.max(2.0 * light.half[0], 1.0e-5), 0.0, 1.0)
-            v = wp.clamp(0.5 + wp.dot(q, light.axis_y) / wp.max(2.0 * light.half[1], 1.0e-5), 0.0, 1.0)
-            c = tex2d_f4(textures[light.tex_id], u, v)
-            rad = wp.cw_mul(rad, wp.vec3(c[0], c[1], c[2]))
-        radiance = rad
   return wp.vec4(radiance[0], radiance[1], radiance[2], seen)

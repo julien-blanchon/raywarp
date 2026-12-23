@@ -111,7 +111,8 @@ class RenderOutputs[NWorld: IntVar, NCam: IntVar, H: IntVar, W: IntVar]:
     luminance: uint8 / float16 sRGB-encoded Rec. 709 luminance of the display color.
     motion: vec2 image motion of the first hit to the previous frame [pixels, x right, y down]:
       exact for rigid instances (previous instance and camera poses), zero on the first frame and
-      for flex, ray-bundle cameras or misses seen by a moving orthographic camera.
+      for moving ray-bundle cameras or misses seen by a moving orthographic camera. On flex hits it
+      is the camera's motion alone (`flow_status` UNKNOWN).
     flow_status: uint8 `FlowStatus` of each pixel's motion (`MotionOutput(status=True)`): VALID
       (the point was visible at the motion's target in the previous frame), MISS (background),
       OUT_OF_FRAME (outside the previous image or beyond its far plane), BEHIND (behind the
@@ -368,10 +369,13 @@ class Buffers[NWorld: IntVar]:
     device: wp.Device,
     arrays: Mapping[str, AnyDeviceArray] | None = None,
     skip_rgb: bool = False,
+    requested: Outputs | None = None,
   ) -> None:
     """Allocates (or binds, `arrays`) the buffers of `outputs` for cameras of `sizes`
     ((width, height) each) on `device`, and the kernels' table of them (`skip_rgb`: drop dead LR
-    `rgb` allocation when deferred display writes HR display outputs directly)."""
+    `rgb` allocation when deferred display writes HR display outputs directly). `requested`: the
+    outputs shown to the user (default: all): the others are internal images (TAA's jittered depth
+    and motion, the deferred display's hdr), never a view, bindable or found by `flat_of`."""
     layout = layout_of(outputs)
     if skip_rgb:
       layout = OutputLayout(bits=layout.bits & ~OUT_RGBA, half=layout.half)
@@ -390,9 +394,12 @@ class Buffers[NWorld: IntVar]:
       rgb_spec = specs["rgb"]
       specs["rgb"] = dataclasses.replace(rgb_spec, on=False, view=None)
     self._specs = specs
-    self._bindable = self.bindable(outputs)
+    shown = outputs if requested is None else requested
+    self._shown = frozenset(b.view for b in buffer_specs(shown) if b.on and b.view is not None)
+    self._shows_motion = shown.motion is not None
+    self._bindable = self.bindable(shown)
     self._own: dict[str, AnyDeviceArray] = {}
-    self._struct: tuple[tuple[object, ...], kernel_structs.OutputArrays] | None = None
+    self._struct: tuple[tuple[object, ...], kernel_structs.OutputArrays, OutputTables] | None = None
     self._has_motion = outputs.motion is not None
     self._motion_half = outputs.motion is not None and outputs.motion.half
     self._motion_dtype: type = wp.vec2h if self._motion_half else wp.vec2
@@ -490,7 +497,7 @@ class Buffers[NWorld: IntVar]:
     buffer; "semantic": the seg buffer when the semantic ids are written alone), None when
     `view` is not requested."""
     for name, spec in self._specs.items():
-      if spec.on and spec.view == view:
+      if spec.on and spec.view == view and view in self._shown:
         return name, self.flat[name]
     return None
 
@@ -498,10 +505,10 @@ class Buffers[NWorld: IntVar]:
     """(flat buffer, channels) of each requested output, by `RenderOutputs` field."""
     flat: dict[str, tuple[AnyDeviceArray, int]] = {}
     for name, spec in self._specs.items():
-      if spec.on and spec.view is not None:
+      if spec.on and spec.view is not None and spec.view in self._shown:
         buffer = self.flat[name]
         flat[spec.view] = (buffer.view(wp.vec4ub) if name == "rgb" else buffer, spec.channels)
-    if self.motion is not None:
+    if self.motion is not None and self._shows_motion:
       flat["motion"] = (self.motion, 1)
     return flat
 
@@ -523,8 +530,8 @@ class Buffers[NWorld: IntVar]:
     and output word. The last one while the buffers and tables are the same objects (several calls
     per frame)."""
     # The buffers by address (the table holds their addresses only: a re-bound buffer's view is a
-    # new object whose id may be a freed view's), the tables' arrays by identity (the cached struct
-    # holds them: no id is reused while it is cached), the other fields by value.
+    # new object whose id may be a freed view's), the tables' arrays by identity (cached
+    # with the struct: no id is reused meanwhile), the other fields by value.
     fields = [getattr(tables, f.name) for f in dataclasses.fields(tables)]
     key = (*(b.ptr for b in self.flat.values()), *(id(v) if isinstance(v, wp.array) else v for v in fields))
     cached = self._struct
@@ -536,7 +543,7 @@ class Buffers[NWorld: IntVar]:
     bits = self.layout.bits & ~(OUT_HDR | OUT_HDR_SQRT) if tables.skip_hdr else self.layout.bits
     out.bits, out.half = bits, self.layout.half
     # The buffers the table points to stay referenced by their owners (`flat`, the bound arrays).
-    self._struct = (key, out)
+    self._struct = (key, out, tables)
     return out
 
   def _table_of(self, tables: OutputTables) -> kernel_structs.OutputTable:
@@ -551,13 +558,16 @@ class Buffers[NWorld: IntVar]:
     for name, buffer in self.flat.items():
       if buffer.ptr is None:
         raise ValueError(f"output buffer {name!r} has no device memory")
-      setattr(t, self.layout.field(name), wp.uint64(buffer.ptr))
+      setattr(t, name, wp.uint64(buffer.ptr))
     t.world_skip = tables.world_skip
     t.segment_id = tables.segment_id
     t.flex_segment = tables.flex_segment
     t.semantic_id = tables.semantic_id
     t.semantic_flex = tables.semantic_flex
     t.shadow_light = tables.shadow_light
+    for name in ("left", "frame", "before_pos", "before_rot"):
+      table = getattr(tables, name)
+      setattr(t, name, wp.uint64(0 if table is None else table.ptr or 0))
     return t
 
 
@@ -573,6 +583,8 @@ class OutputTables:
     world_skip: worlds left untouched.
     semantic_id, semantic_flex: the class id table and the deformables' class (semantic buffer).
     shadow_light: the shadow output's light.
+    left, frame, before_pos, before_rot: TAA's marks and what they are found with
+      (`post/temporal/left.py`; None without TAA).
     skip_hdr: True when locked inline auto-exposure (`skip_display == 2`) bypasses internal HDR
       writes (masks `OUT_HDR | OUT_HDR_SQRT` off `OutputArrays.bits`).
   """
@@ -583,6 +595,10 @@ class OutputTables:
   semantic_id: wp.array[int, [int, int]]
   semantic_flex: int
   shadow_light: LightId
+  left: wp.array[wp.uint8, [int, int, int]] | None = None
+  frame: wp.array[int, [int]] | None = None
+  before_pos: wp.array[wp.vec3, [int, int]] | None = None
+  before_rot: wp.array[wp.mat33, [int, int]] | None = None
   skip_hdr: bool = False
 
 

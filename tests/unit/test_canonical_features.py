@@ -27,11 +27,9 @@ import raywarp.integrations.mujoco
 from raywarp._base.named import replace_named
 from raywarp.core.build.variants import resolve
 from raywarp.core.kernels.abi.features import PLANES_NONE, PLANES_SOME, Features, small_form
-from raywarp.core.pipeline.derive import fields as derived_fields
-from raywarp.core.pipeline.gpu_scene import binding
+from raywarp.core.pipeline.frame import FIELDS
 from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
 from raywarp.core.pipeline.platform import tuning
-from raywarp.core.pipeline.worlds import tables
 
 XML = """
 <mujoco>
@@ -61,7 +59,7 @@ EQUIVALENT = {
   "budget >= lights": [
     ({**SHADED, "shadows.max_casters": None}, None, None),
     ({**SHADED, "shadows.max_casters": 2}, None, None),
-    ({**SHADED, "shadows.max_casters": 9}, None, None),
+    ({**SHADED, "shadows.max_casters": 8}, None, None),
   ],
   "tone mapper": [({**SHADED, "post.tone_mapper": t}, None, None) for t in ("pbr_neutral", "aces", "clamp", "aces_rtx")],
   "depth / seg only": [
@@ -261,37 +259,37 @@ def test_declared_names_read_by_resolve_are_slots() -> None:
   renderer-level field names (a stale or misspelt name would silently never compile its feature
   in)."""
   names = set(re.findall(r'"([a-z_]+\.[a-z_]+)" (?:not )?in declared', inspect.getsource(resolve)))
-  known = set(binding.Slots.__annotations__) | set(derived_fields.DERIVED_FIELDS) | set(tables.RENDERER_FIELDS)
+  known = set(FIELDS)
   assert names and names <= known, names - known
 
 
 # Prints the module ids a software frame of the test scene loads (`warmup.first_frame`) and the
-# PTX key of its Features as an OptiX build's: one JSON line after "IDENTITY " (Warp logs too).
+# PTX key of an OptiX program: one JSON line after "IDENTITY " (Warp logs too).
 _IDENTITY_SCRIPT = """
-import dataclasses, json, sys
+import json, sys
 sys.path[:0] = ["tests", "tests/unit"]
 import mujoco, mujoco_warp as mjw, warp as wp, raywarp as rw, raywarp.integrations.mujoco
-from fixtures.optix_codegen import scene_flags
 from test_canonical_features import XML, _RICH
 from raywarp.core.pipeline import warmup
 from raywarp.core.trace.software_backend import SoftwareBackend
-from raywarp.core.trace.optix.device import programs
+from raywarp.core.trace.optix import ptx
+from raywarp.core.trace.optix.device.thin_fast_programs import FAST_PBR_TEX, FastPrograms
 m = mujoco.MjModel.from_xml_string(XML)
 with wp.ScopedDevice("cpu"):
   scene = rw.integrations.mujoco.scene(m, mjw.put_model(m))
   r = rw.Renderer(scene, nworld=2, cameras=["cam"], resolution=(24, 16), settings=rw.RenderSettings().replace(**_RICH))
   default, render = warmup.first_frame(r.context(), SoftwareBackend).modules()
   ids = sorted(module.get_module_identifier() for module in (*default, *render))
-  key = programs.ptx_key(dataclasses.replace(r.features, traversal="optix"), scene_flags(), supersampled=False, arch=89)
+key = ptx.key(FastPrograms(FAST_PBR_TEX).define())
 print("IDENTITY " + json.dumps({"modules": ids, "ptx": key}))
 """
 
 
 @pytest.mark.slow  # two fresh processes importing raywarp and hashing a rich frame's modules (~6 s each)
 def test_module_ids_and_ptx_keys_hold_across_processes() -> None:
-  """A frame's Warp module ids and its PTX key are the same in processes of different string-hash
-  seeds (`PYTHONHASHSEED`: set and dict iteration orders): a bundle filled in one process serves
-  another (no id or key depends on an iteration order, an object id or a path)."""
+  """A frame's Warp module ids and a program's PTX key are the same in processes of different
+  string-hash seeds (`PYTHONHASHSEED`: set and dict iteration orders), so one process can use what
+  another cached."""
   import json
   import os
   import subprocess

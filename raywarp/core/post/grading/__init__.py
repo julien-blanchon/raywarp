@@ -18,12 +18,6 @@ if TYPE_CHECKING:
     Lut3DPass as Lut3DPass,
   )
   from raywarp.core.post.grading.lut import (
-    apply_lut_3d_hdr as apply_lut_3d_hdr,
-  )
-  from raywarp.core.post.grading.lut import (
-    apply_lut_3d_u8 as apply_lut_3d_u8,
-  )
-  from raywarp.core.post.grading.lut import (
     load_cube_lut as load_cube_lut,
   )
   from raywarp.core.post.grading.lut import (
@@ -33,17 +27,17 @@ if TYPE_CHECKING:
     save_cube_lut as save_cube_lut,
   )
 
-_LUT_EXPORTS = frozenset({
-  "LUT_PRESETS",
-  "CubeLUT",
-  "Lut3DParams",
-  "Lut3DPass",
-  "apply_lut_3d_hdr",
-  "apply_lut_3d_u8",
-  "load_cube_lut",
-  "lut_preset",
-  "save_cube_lut",
-})
+_LUT_EXPORTS = frozenset(
+  {
+    "LUT_PRESETS",
+    "CubeLUT",
+    "Lut3DParams",
+    "Lut3DPass",
+    "load_cube_lut",
+    "lut_preset",
+    "save_cube_lut",
+  }
+)
 
 __all__ = sorted(_LUT_EXPORTS)
 

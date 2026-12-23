@@ -675,9 +675,7 @@ class DecalPass[NWorld: IntVar, H: IntVar, W: IntVar]:
     n_rows = nunit * ncam
     if n_rows < 1 or n_rows > self.nworld:
       raise ValueError(f"DecalPass.apply_batched_flat: n_rows={n_rows} out of range [1, {self.nworld}]")
-    wp.launch(
-      _clear_tiles, dim=(n_rows, self.ntile), inputs=[w_arr, ncam], outputs=[self.tile_counts], device=self.device
-    )
+    wp.launch(_clear_tiles, dim=(n_rows, self.ntile), inputs=[w_arr, ncam], outputs=[self.tile_counts], device=self.device)
     wp.launch(
       _bin_decals_batched,
       dim=(n_rows, ndecal),

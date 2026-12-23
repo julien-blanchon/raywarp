@@ -113,11 +113,9 @@ def cloth_diffuse(
   lobes: Lobes,
   nol: float,
 ) -> wp.vec3:
-  """Filament's cloth diffuse with NoL: the wrapped cosine (`brdf.wrap_diffuse`), tinted
-  saturate(tint + NoL), in place of Lambert's NoL."""
-  tint = lobes.wrap_tint + wp.vec3(nol)
-  tint = wp.vec3(wp.clamp(tint[0], 0.0, 1.0), wp.clamp(tint[1], 0.0, 1.0), wp.clamp(tint[2], 0.0, 1.0))
-  return wp.cw_mul(lobes.diffuse_color, tint) * (brdf.diffuse_lambert() * brdf.wrap_diffuse(nol, lobes.wrap))
+  """Filament's cloth diffuse with NoL: the wrapped cosine (`brdf.wrap_diffuse`) in place of
+  Lambert's NoL."""
+  return lobes.diffuse_color * (brdf.diffuse_lambert() * brdf.wrap_diffuse(nol, lobes.wrap))
 
 
 @specialize

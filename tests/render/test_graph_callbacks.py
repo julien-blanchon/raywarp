@@ -29,6 +29,9 @@ class _Renderer:
   def _check_open(self, call: str) -> None:
     Renderer._check_open(self, call)  # pyrefly: ignore[bad-argument-type]  # the stand-in has its state
 
+  def _prepare_capture(self) -> None:
+    pass
+
   def _graph_version(self) -> int:
     return 0
 

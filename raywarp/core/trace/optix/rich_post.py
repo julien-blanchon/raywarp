@@ -1,11 +1,8 @@
 """Plain Warp post-processing and auxiliary kernels for inline rich rendering.
 
-Lives in `kernel_code.WARP_MODULES` (outside `PTX_PACKAGES`), so editing any post/motion/queue
-kernel never invalidates cached OptiX PTX, and CPU/SW backends never import the OptiX device module:
-- `make_zero_optix_refl_queue`: 1-thread reset for reflection / K030 glass queues
+- `make_zero_optix_refl_queue`: 1-thread reset for the reflection and layer queues
 - `make_resolve_glass_refl`: compacted Pass 3 resolve for reflective glass pixels
 - `make_precompute_rolling_shutter`: per-scanline camera pose SLERP
-- `make_finalize_spp_accum`: multi-SPP accumulation finalize + self-zero
 - `make_write_rich_motion`: TAA motion/history pass from primary `(vis_inst, vis_t)`
 - `make_filter_soft_shadows` & `launch_filter_soft_shadows`: edge-only contact-hardening penumbra
   visibility filter.
@@ -20,14 +17,12 @@ from typing import TYPE_CHECKING
 import warp as wp
 
 from raywarp._base.types import ProjectionType
+from raywarp.core.kernels import display
 from raywarp.core.kernels.abi import structs as kernel_structs
-from raywarp.core.kernels.abi.output_layout import OUT_ALPHA, OUT_DEPTH, OUT_DEPTH_RADIAL, OUT_HDR
+from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DEPTH_RADIAL
 from raywarp.core.kernels.abi.rays import no_hit
-from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, f16s, f32s, u32s
-from raywarp.core.kernels.abi.tables import exposure_at
+from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays, f16s, f32s
 from raywarp.core.kernels.abi.toggles import out_half, out_on
-from raywarp.core.kernels.display import coverage as display_coverage
-from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import WAVEFRONT_FEATURES, WavefrontGeo, wf_kernel_options
 from raywarp.core.pipeline.platform.device import launch_bands
@@ -46,14 +41,12 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 @functools.cache
 def make_zero_optix_refl_queue() -> wp.Kernel:
-  """1-thread CUDA-graph-safe reset for OptiX reflection & K030 glass queues (`count[0..2]=0`)."""
+  """1-thread CUDA-graph-safe reset for OptiX reflection and layer queues (all counters)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=32))
   def zero_optix_refl_queue(count: wp.array1d[int]):
-    count[0] = 0
-    count[1] = 0
-    if count.shape[0] > 2:
-      count[2] = 0
+    for k in range(count.shape[0]):
+      count[k] = 0
 
   return zero_optix_refl_queue
 
@@ -62,9 +55,10 @@ def make_zero_optix_refl_queue() -> wp.Kernel:
 def make_resolve_glass_refl() -> wp.Kernel:
   """Compacted Pass 3 resolve kernel for reflective glass pixels: reads `(rad, covered)` from
   `r_slot`-indexed chunked `glass_accum` sequentially (100% coalesced) for ONLY the `count[1]`
-  reflective pixels emitted by `__raygen__fast_glass`/`__raygen__fast_glass_opaque`, writes
-  HDR/display, and self-zeroes each consumed slot."""
-  display_fn = make_display(graded=False)
+  reflective pixels emitted by `__raygen__fast_glass`, writes
+  HDR/display, and self-zeroes each consumed slot. With several samples per pixel it writes the
+  mean after the last one."""
+  show_pixel = display.make_show_pixel(make_display(graded=False))
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def resolve_glass_refl(
@@ -74,14 +68,15 @@ def make_resolve_glass_refl() -> wp.Kernel:
     resolve_pix: wp.array1d[wp.vec2ui],
     glass_accum: wp.array1d[wp.float32],
     res_cap: int,
+    sums: wp.array1d[wp.vec4],
+    sample: int,
+    samples: int,
     out: OutputArrays,
   ):
     n_res = wp.min(count[1], res_cap)
     idx = wp.tid()
     if idx >= n_res:
       return
-    ep = env.params
-    ncam = cams.lens.shape[0]
     pid = resolve_pix[idx]
     worldid = int(pid[0] & wp.uint32(0x3FFFFF))
     camid = int(pid[0] >> wp.uint32(22))
@@ -93,25 +88,14 @@ def make_resolve_glass_refl() -> wp.Kernel:
     glass_accum[base + wp.int64(1)] = 0.0
     glass_accum[base + wp.int64(2)] = 0.0
     glass_accum[base + wp.int64(3)] = 0.0
-    lens_c = cams.lens[camid]
-    res_c = cams.camera_res[camid]
-    if out_on(out.bits, wp.static(OUT_HDR)):
-      store_hdr(out, worldid, adr, rad)
-    if ep.skip_display != 1:
-      exposure = inline_exposure(
-        ep.skip_display,
-        env.view_exposure,
-        ncam,
-        worldid,
-        camid,
-        lens_c.exposure,
-        exposure_at(env.exposure, worldid) * lens_c.exposure,
-      )
-      shown = display_fn(env, worldid, rad * exposure)
-      write_display(out, worldid, adr, lens_c.adr, res_c[0] * res_c[1], shown, display_coverage(out, cov, 1.0))
-    elif out_on(out.bits, wp.static(OUT_ALPHA)):
-      alpha = display_coverage(out, cov, 1.0)
-      u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
+    if samples > 1:
+      mean = display.add_sample(sums, worldid * cams.nray + adr, sample, samples, rad, cov)
+      if sample + 1 < samples:
+        return
+      rad = wp.vec3(mean[0], mean[1], mean[2])
+      cov = mean[3]
+    res = cams.camera_res[camid]
+    show_pixel(cams, env, out, worldid, camid, adr, cams.lens[camid].adr, res[0] * res[1], rad, cov)
 
   return resolve_glass_refl
 
@@ -162,71 +146,6 @@ def make_precompute_rolling_shutter() -> wp.Kernel:
       rs_rot[slot] = curr_rot
 
   return precompute_rolling_shutter
-
-
-@functools.cache
-def make_finalize_spp_accum() -> wp.Kernel:
-  """Tiny Warp finalize kernel converting float32 `spp_accum` (written atomically by
-  `__raygen__fast_spp`) into `store_hdr` + `display_fn` + `write_display`, and self-zeroing each
-  consumed slot so the next frame needs zero memset."""
-  display_fn = make_display(graded=False)
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def finalize_spp_accum(
-    cams: Cameras,
-    env: EnvironmentArrays,
-    spp_accum: wp.array1d[wp.float32],
-    nray: int,
-    single_w: int,
-    single_h: int,
-    ncam: int,
-    out: OutputArrays,
-  ):
-    unit, rayid = wp.tid()
-    worldid = camera.launch_world(cams, unit)
-    if worldid < 0:
-      return
-    if single_w > 0:
-      npix_c = single_w * single_h
-      cam = 0 if ncam <= 1 else rayid // npix_c
-      rem = rayid - cam * npix_c
-      py = rem // single_w
-      px = rem - py * single_w
-      pix = camera.pixel_at(cams, out, True, worldid, cam, px, py)
-    else:
-      pix = camera.setup_pixel(cams, out, True, worldid, rayid)
-    if pix.camid == -1 or not pix.want_rgb:
-      return
-    adr = camera.buffer_index(pix)
-    base = (wp.int64(worldid) * wp.int64(nray) + wp.int64(adr)) * wp.int64(4)
-    rad = wp.vec3(spp_accum[base + wp.int64(0)], spp_accum[base + wp.int64(1)], spp_accum[base + wp.int64(2)])
-    cov = spp_accum[base + wp.int64(3)]
-    spp_accum[base + wp.int64(0)] = 0.0
-    spp_accum[base + wp.int64(1)] = 0.0
-    spp_accum[base + wp.int64(2)] = 0.0
-    spp_accum[base + wp.int64(3)] = 0.0
-    ep = env.params
-    if out_on(out.bits, wp.static(OUT_HDR)):
-      store_hdr(out, worldid, adr, rad)
-    if ep.skip_display != 1:
-      exposure = inline_exposure(
-        ep.skip_display,
-        env.view_exposure,
-        cams.lens.shape[0],
-        worldid,
-        pix.camid,
-        pix.lens.exposure,
-        exposure_at(env.exposure, worldid) * pix.lens.exposure,
-      )
-      shown = display_fn(env, worldid, rad * exposure)
-      write_display(
-        out, worldid, adr, pix.lens.adr, pix.width * pix.height, shown, display_coverage(out, cov, 1.0)
-      )
-    elif out_on(out.bits, wp.static(OUT_ALPHA)):
-      alpha = display_coverage(out, cov, 1.0)
-      u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
-
-  return finalize_spp_accum
 
 
 @functools.cache
@@ -301,7 +220,7 @@ def make_write_rich_motion() -> wp.Kernel:
       hit_dist = vis_t[slot]
     elif inst_id != -1 and out_on(out.bits, wp.static(OUT_DEPTH)):
       if out_half(out.half, wp.static(OUT_DEPTH)):
-        d_raw = float(f16s(out, out.table.depth16, 1)[worldid, adr])
+        d_raw = float(f16s(out, out.table.depth, 1)[worldid, adr])
       else:
         d_raw = f32s(out, out.table.depth)[worldid, adr]
       eye_d = d_raw if out_on(out.bits, wp.static(OUT_DEPTH_RADIAL)) else d_raw / wp.max(-depth_axis[2], 1.0e-6)
@@ -540,7 +459,7 @@ def make_filter_soft_shadows() -> wp.Kernel:  # noqa: C901, PLR0915 (edge-only p
       v0 = shadow_penumbra.unpack_vis_rgb8(soft_buf[w_base + i])
     hdr0 = _read_hdr(out, worldid, adr)
     hdr1 = wp.max(hdr0 + wp.cw_mul(unsh0, v_filt - v0) * blend_pen, wp.vec3(0.0))
-    store_hdr(out, worldid, adr, hdr1)
+    display.store_hdr(out, worldid, adr, hdr1)
 
   return filter_soft_shadows
 

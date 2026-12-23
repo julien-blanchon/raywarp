@@ -93,9 +93,7 @@ def test_standard_surface_metal_forces_specular_weight_to_one(tmp_path: Path) ->
   ("sheen_r", "expected"),
   [(None, 0.3**0.4), (0.0, 0.0), (0.25, 0.25**0.4), (0.5, 0.5**0.4), (1.0, 1.0)],
 )
-def test_standard_surface_sheen_roughness_maps_with_power_0_4(
-  tmp_path: Path, sheen_r: float | None, expected: float
-) -> None:
+def test_standard_surface_sheen_roughness_maps_with_power_0_4(tmp_path: Path, sheen_r: float | None, expected: float) -> None:
   """ASWF 1.39.4: `fuzz_roughness = pow(sheen_roughness, 0.4)` (default 0.3 -> 0.3^0.4)."""
   inputs: dict[str, tuple[Sdf.ValueTypeName, object]] = {"sheen": (Sdf.ValueTypeNames.Float, 1.0)}
   if sheen_r is not None:
@@ -136,9 +134,7 @@ def test_standard_surface_metallic_coat_preserves_clearcoat_lobe(tmp_path: Path)
   img = UsdShade.Shader.Define(stage_t, "/Looks/M/Img")
   img.CreateIdAttr("ND_image_float")
   img.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(str(tex_path))
-  shader_t.CreateInput("metalness", Sdf.ValueTypeNames.Float).ConnectToSource(
-    img.CreateOutput("out", Sdf.ValueTypeNames.Float)
-  )
+  shader_t.CreateInput("metalness", Sdf.ValueTypeNames.Float).ConnectToSource(img.CreateOutput("out", Sdf.ValueTypeNames.Float))
   res_t = mtlx_direct.convert(_ctx(), shader_t)
   assert res_t is not None
   mat_t, _ = res_t
@@ -241,9 +237,7 @@ def test_mtlx_138_to_139_utility_nodes_absval_atan2_swizzle_dot(tmp_path: Path) 
   at139.CreateIdAttr("ND_atan2_float")
   at139.CreateInput("iny", Sdf.ValueTypeNames.Float).Set(0.25)
   at139.CreateInput("inx", Sdf.ValueTypeNames.Float).Set(1.0)
-  surf.CreateInput("coat_weight", Sdf.ValueTypeNames.Float).ConnectToSource(
-    at139.CreateOutput("out", Sdf.ValueTypeNames.Float)
-  )
+  surf.CreateInput("coat_weight", Sdf.ValueTypeNames.Float).ConnectToSource(at139.CreateOutput("out", Sdf.ValueTypeNames.Float))
 
   # 4. ND_swizzle_color3_color3 on constant ("bg0") -> base_color
   sw_const = UsdShade.Shader.Define(stage, "/Looks/M/SwConst")
@@ -283,3 +277,137 @@ def test_mtlx_138_to_139_utility_nodes_absval_atan2_swizzle_dot(tmp_path: Path) 
   sw_perm.CreateInput("channels", Sdf.ValueTypeNames.String).Set("bgr")
   surf.GetInput("base_color").ConnectToSource(sw_perm.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
   assert mtlx_direct.convert(_ctx(), surf) is None
+
+
+@pytest.mark.parametrize("color", [False, True])
+def test_a_leaf_opacity_map_is_a_cutout(tmp_path: Path, color: bool) -> None:
+  """An opacity image of clear and solid texels cuts the surface out (leaves cast a leaf's shadow),
+  as a float or a color3; a missing image is its node's constant default, blended."""
+  stage = new_stage(tmp_path)
+  leaf = np.zeros((8, 8, 3), np.uint8)
+  leaf[:, 4:] = 255
+  kind, value = ("color3", Sdf.ValueTypeNames.Color3f) if color else ("float", Sdf.ValueTypeNames.Float)
+  modes = []
+  for name, path in (("Leaf", write_png(tmp_path / "leaf.png", leaf)), ("Missing", tmp_path / "missing.png")):
+    surface = UsdShade.Shader.Define(stage, f"/Looks/{name}/S")
+    surface.CreateIdAttr("ND_standard_surface_surfaceshader")
+    image = UsdShade.Shader.Define(stage, f"/Looks/{name}/Image")
+    image.CreateIdAttr(f"ND_image_{kind}")
+    image.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(str(path))
+    surface.CreateInput("opacity", value).ConnectToSource(image.CreateOutput("out", value))
+    ctx = _ctx()
+    converted = mtlx_direct.convert(ctx, surface)
+    assert converted is not None
+    ctx.builder.add_material(converted[0])
+    modes.append(ctx.builder.build().materials.ext_alpha_mode[0])
+  assert modes == [rw.scene.AlphaMode.MASK, rw.scene.AlphaMode.BLEND]
+
+
+def test_networks_not_covered_are_left_to_the_library(tmp_path: Path) -> None:
+  tex = write_png(tmp_path / "albedo.png", np.full((4, 4, 3), 180, np.uint8))
+  stage = Usd.Stage.CreateInMemory()
+
+  def converts(shader: UsdShade.Shader) -> bool:
+    return mtlx_direct.convert(_ctx(), shader) is not None
+
+  def _make_tex_shader(
+    name: str,
+    *,
+    uv_node_id: str | None = None,
+    uv_inputs: dict[str, tuple[Sdf.ValueTypeName, object]] | None = None,
+    img_inputs: dict[str, tuple[Sdf.ValueTypeName, object]] | None = None,
+    chain_place2d: int = 0,
+  ) -> UsdShade.Shader:
+    surf = UsdShade.Shader.Define(stage, f"/{name}/S")
+    surf.CreateIdAttr("ND_open_pbr_surface_surfaceshader")
+    img = UsdShade.Shader.Define(stage, f"/{name}/Img")
+    img.CreateIdAttr("ND_image_color3")
+    img.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath(str(tex)))
+    for k, (vt, val) in (img_inputs or {}).items():
+      img.CreateInput(k, vt).Set(val)
+    if chain_place2d > 0:
+      prev_out = None
+      for i in range(chain_place2d):
+        p = UsdShade.Shader.Define(stage, f"/{name}/P{i}")
+        p.CreateIdAttr("ND_place2d_vector2")
+        if prev_out is not None:
+          p.CreateInput("texcoord", Sdf.ValueTypeNames.Float2).ConnectToSource(prev_out)
+        prev_out = p.CreateOutput("out", Sdf.ValueTypeNames.Float2)
+      assert prev_out is not None
+      img.CreateInput("texcoord", Sdf.ValueTypeNames.Float2).ConnectToSource(prev_out)
+    elif uv_node_id is not None:
+      uv = UsdShade.Shader.Define(stage, f"/{name}/UV")
+      uv.CreateIdAttr(uv_node_id)
+      for k, (vt, val) in (uv_inputs or {}).items():
+        uv.CreateInput(k, vt).Set(val)
+      img.CreateInput("texcoord", Sdf.ValueTypeNames.Float2).ConnectToSource(uv.CreateOutput("out", Sdf.ValueTypeNames.Float2))
+    surf.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).ConnectToSource(
+      img.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
+    )
+    return surf
+
+  # 1. Valid UV cases remain directly convertible.
+  assert converts(_make_tex_shader("ok_tc0", uv_node_id="ND_texcoord_vector2"))
+  assert converts(
+    _make_tex_shader("ok_tc1", uv_node_id="ND_texcoord_vector2", uv_inputs={"index": (Sdf.ValueTypeNames.Int, 1)})
+  )
+  assert converts(_make_tex_shader("ok_wrap", img_inputs={"uaddressmode": (Sdf.ValueTypeNames.String, "clamp")}))
+
+  # 2. Exceeding _MAX_DEPTH returns False (never silently defaults to identity UV).
+  assert not converts(_make_tex_shader("deep_uv", chain_place2d=mtlx_direct._MAX_DEPTH + 1))
+
+  # 3. Unrecognized UV nodes return False.
+  for bad_uv in (
+    "ND_multiply_vector2",
+    "ND_add_vector2",
+    "ND_rotate2d_vector2",
+    "ND_position_vector3",
+    "ND_triplanarprojection_color3",
+  ):
+    assert not converts(_make_tex_shader(f"bad_{bad_uv}", uv_node_id=bad_uv)), bad_uv
+
+  # 4. ND_texcoord with index >= 2 or < 0 returns False.
+  assert not converts(
+    _make_tex_shader("tc2", uv_node_id="ND_texcoord_vector2", uv_inputs={"index": (Sdf.ValueTypeNames.Int, 2)})
+  )
+  assert not converts(
+    _make_tex_shader("tc_neg", uv_node_id="ND_texcoord_vector2", uv_inputs={"index": (Sdf.ValueTypeNames.Int, -1)})
+  )
+
+  # 5. Unrecognized geompropvalue returns False.
+  assert not converts(
+    _make_tex_shader(
+      "bad_gp", uv_node_id="ND_geompropvalue_vector2", uv_inputs={"geomprop": (Sdf.ValueTypeNames.String, "UV2")}
+    )
+  )
+
+  # 6. Unknown uaddressmode / vaddressmode returns False (never silently assumes REPEAT).
+  assert not converts(_make_tex_shader("bad_uaddr", img_inputs={"uaddressmode": (Sdf.ValueTypeNames.String, "border_invalid")}))
+  assert not converts(_make_tex_shader("bad_vaddr", img_inputs={"vaddressmode": (Sdf.ValueTypeNames.String, "decal")}))
+
+  # 7. Unhandled authored inputs on OpenPBR / Standard Surface / Unlit return False.
+  unhandled_cases = [
+    ("ND_open_pbr_surface_surfaceshader", "geometry_tangent", Sdf.ValueTypeNames.Float3, (1.0, 0.0, 0.0)),
+    ("ND_open_pbr_surface_surfaceshader", "coat_roughness_anisotropy", Sdf.ValueTypeNames.Float, 0.5),
+    ("ND_standard_surface_surfaceshader", "coat_anisotropy", Sdf.ValueTypeNames.Float, 0.5),
+    ("ND_standard_surface_surfaceshader", "coat_rotation", Sdf.ValueTypeNames.Float, 0.25),
+    ("ND_standard_surface_surfaceshader", "subsurface_type", Sdf.ValueTypeNames.String, "diffusion"),
+    ("ND_standard_surface_surfaceshader", "transmission_extra_roughness", Sdf.ValueTypeNames.Float, 0.2),
+    ("ND_surface_unlit", "transmission_color", Sdf.ValueTypeNames.Color3f, (0.5, 0.5, 0.5)),
+    ("ND_surface_unlit", "base_color", Sdf.ValueTypeNames.Color3f, (1.0, 0.0, 0.0)),
+  ]
+  for shader_id, inp_name, vt, val in unhandled_cases:
+    st = Usd.Stage.CreateInMemory()
+    sh = UsdShade.Shader.Define(st, "/S")
+    sh.CreateIdAttr(shader_id)
+    sh.CreateInput(inp_name, vt).Set(val)
+    assert not converts(sh), f"{shader_id}.{inp_name} must not be silently ignored"
+
+  # 8. Unauthored (declared-only) inputs and `ext:` still convert.
+  st_ok = Usd.Stage.CreateInMemory()
+  sh_ok = UsdShade.Shader.Define(st_ok, "/S")
+  sh_ok.CreateIdAttr("ND_open_pbr_surface_surfaceshader")
+  sh_ok.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).Set((0.5, 0.5, 0.5))
+  sh_ok.CreateInput("geometry_tangent", Sdf.ValueTypeNames.Float3)  # declared without value/connection
+  sh_ok.CreateInput("ext:wrap", Sdf.ValueTypeNames.Float).Set(0.25)
+  assert converts(sh_ok)

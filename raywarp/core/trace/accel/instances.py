@@ -44,7 +44,6 @@ from raywarp.core.kernels.abi.rays import (
   no_hit,
   offset_floor,
   ray_offset,
-  world_twosided,
 )
 from raywarp.core.kernels.abi.tables import (
   batched,
@@ -477,15 +476,9 @@ def make_blas_hit(*, types: tuple[int, ...], first_hit: bool, cut_mesh: CutMesh 
       mesh = in_table(raw, wp.min(geo.nmesh, ids.shape[0]))
     if mesh < 0 or ids[mesh] == wp.uint64(0):
       return d, n, bu, bv, face, mesh_id
-    # Any-hit queries take the unculled any-hit query of meshes; height fields always the closest
-    # one (culled as the ray asks).
-    any_query = False
+    # Any-hit queries cull no triangle: a surface casts a shadow whichever side the light is on.
     if wp.static(first_hit):
-      any_query = not is_hfield
-    if any_query:
-      any_hit = meshes.ray_mesh_with_bvh_anyhit(
-        ids, halves, mesh, pos, rot, ray.origin, ray.direction, max_t, wp.uint64(0)
-      )
+      any_hit = meshes.ray_mesh_with_bvh_anyhit(ids, halves, mesh, pos, rot, ray.origin, ray.direction, max_t, wp.uint64(0))
       d = wp.where(any_hit, 0.0, -1.0)
     else:
       d, n, bu, bv, face, mesh_id = meshes.ray_mesh_with_bvh(
@@ -515,15 +508,13 @@ def make_intersect(
   first_hit: bool,
   two_sided: bool,
   cut_away: CutAway | None,
-  world_optics: bool = False,
 ):
   """intersect(geo, worldid, instance, pos, rot, ray, max_t) -> Hit (distance -1: none).
 
   `types`: the instance types present (others compile out); `first_hit`: meshes use the any-hit
-  query (no surface data); `two_sided`: instances flagged in `instance_twosided` are never culled
-  (`world_optics`: the world's flags, Features.world_optics); `cut_away`: the
-  alpha test of cut-out instances (Features.alpha_cutout; None: none), applied to each candidate
-  surface where the traversal finds it (`make_cut_mesh`, `make_cut_analytic`).
+  query (no surface data); `two_sided`: instances flagged in `instance_twosided` are never culled;
+  `cut_away`: the alpha test of cut-out instances (Features.alpha_cutout; None: none), applied to
+  each candidate surface where the traversal finds it (`make_cut_mesh`, `make_cut_analytic`).
   """
   has_blas = any(t in _BLAS_TYPES and t != int(ShapeType.FLEX) for t in types)
   has_analytic = any(t not in _BLAS_TYPES for t in types)
@@ -553,10 +544,7 @@ def make_intersect(
     gtype = geo.instance_type[gi]
     cull = ray.cull
     if wp.static(two_sided):
-      if wp.static(world_optics):
-        cull = cull and (world_twosided(geo, worldid, gi) & wp.static(TWO_SIDED)) == 0
-      else:
-        cull = cull and (geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
+      cull = cull and (geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
     d = float(-1.0)
     n = wp.vec3(0.0)
     is_blas = False
@@ -706,20 +694,17 @@ def make_candidate(
   two_sided: bool,
   cut_away: CutAway | None,
   bound: int = 0,
-  world_optics: bool = False,
 ):
   """candidate(geo, worldid, tree, prim, ray, max_t) -> Hit of BVH primitive `prim` (distance -1:
-  none or skipped); `cut_away`, `world_optics`: the alpha test, the world's two-sided flags
-  (`make_intersect`); `bound` (Features.bound): the visibility table and compact poses compiled in,
-  read where the build word says so (`make_resolve`, `make_tree_pose`)."""
+  none or skipped); `cut_away`: the alpha test (`make_intersect`); `bound` (Features.bound): the
+  visibility table and compact poses compiled in, read where the build word says so
+  (`make_resolve`, `make_tree_pose`)."""
   _world_tree, shared_tree, compact, visibility = trees
   has_flex = int(ShapeType.FLEX) in types
   resolve = make_resolve(visibility=visibility, bound=bound)
   meshes = int(ShapeType.MESH) in types or int(ShapeType.SDF) in types
   tree_pose = make_tree_pose(shared_tree=shared_tree, compact=compact, meshes=meshes, bound=bound)
-  intersect = make_intersect(
-    types=types, first_hit=first_hit, two_sided=two_sided, cut_away=cut_away, world_optics=world_optics
-  )
+  intersect = make_intersect(types=types, first_hit=first_hit, two_sided=two_sided, cut_away=cut_away)
   intersect_flex = make_intersect_flex(first_hit=first_hit, alpha=cut_away is not None)
 
   @wp.func(inline=True)
@@ -776,9 +761,7 @@ def closer(
       best = hit
     return
   tol = RAY_TOL_REL * wp.max(best.dist, 1.0)
-  nearer = (hit.dist < best.dist - tol) or (
-    wp.abs(hit.dist - best.dist) <= tol and hit.instance_id > best.instance_id
-  )
+  nearer = (hit.dist < best.dist - tol) or (wp.abs(hit.dist - best.dist) <= tol and hit.instance_id > best.instance_id)
   if hit.dist >= 0.0 and nearer:
     best = hit
 

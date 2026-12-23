@@ -4,7 +4,7 @@ on the Newton adapter).
 ```python
 from raywarp.integrations.isaaclab.cfg import RaywarpRendererCfg
 
-camera = TiledCameraCfg(..., data_types=["rgb", "depth"], renderer_cfg=RaywarpRendererCfg())
+camera = CameraCfg(..., data_types=["rgb", "depth"], renderer_cfg=RaywarpRendererCfg())
 ```
 
 * Ingest + Bind: authored USD visuals/materials/lights through a private prototype stage view,

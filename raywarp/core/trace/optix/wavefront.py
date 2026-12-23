@@ -19,10 +19,8 @@ from __future__ import annotations
 
 import ctypes
 import sys
-import weakref
 from typing import TYPE_CHECKING, Final, Protocol, final
 
-import numpy as np
 import warp as wp
 
 from raywarp.core.kernels import layer, wf_common, wf_finalize, wf_gi, wf_primary, wf_secondary
@@ -58,12 +56,6 @@ from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials, Materials
 from raywarp.core.trace.optix import rich_post
 from raywarp.core.trace.optix.dispatch import (
-  _INLINE_SPLIT_AOV_BITS as _INLINE_SPLIT_AOV_BITS,
-)
-from raywarp.core.trace.optix.dispatch import (
-  _REFLECTIVE_FIELDS as _REFLECTIVE_FIELDS,
-)
-from raywarp.core.trace.optix.dispatch import (
   _RICH_EXTRA_AOV_BITS as _RICH_EXTRA_AOV_BITS,
 )
 from raywarp.core.trace.optix.dispatch import (
@@ -74,6 +66,9 @@ from raywarp.core.trace.optix.dispatch import (
 )
 from raywarp.core.trace.optix.dispatch import (
   _alloc_vis as _alloc_vis,
+)
+from raywarp.core.trace.optix.dispatch import (
+  _cached_static_scene_caps as _cached_static_scene_caps,
 )
 from raywarp.core.trace.optix.dispatch import (
   _camera_model_id as _camera_model_id,
@@ -115,12 +110,6 @@ from raywarp.core.trace.optix.dispatch import (
   _SceneCaps as _SceneCaps,
 )
 from raywarp.core.trace.optix.dispatch import (
-  _static_scene_caps as _static_scene_caps,
-)
-from raywarp.core.trace.optix.dispatch import (
-  _StaticSceneCaps as _StaticSceneCaps,
-)
-from raywarp.core.trace.optix.dispatch import (
   _wavefront_trace_flags as _wavefront_trace_flags,
 )
 from raywarp.core.trace.optix.dispatch import (
@@ -130,41 +119,22 @@ from raywarp.core.trace.optix.dispatch import (
   build_wavefront_structs as build_wavefront_structs,
 )
 from raywarp.core.trace.optix.dispatch import (
-  can_use_inline_fast as can_use_inline_fast,
-)
-from raywarp.core.trace.optix.dispatch import (
-  can_use_sw_inline_fast as can_use_sw_inline_fast,
-)
-from raywarp.core.trace.optix.dispatch import (
   inline_fast_tier as inline_fast_tier,
 )
+from raywarp.core.trace.optix.dispatch import pixel_raygens
 from raywarp.core.trace.optix.gi_rays import (
-  WavefrontGiRays as WavefrontGiRays,
+  BakeRays as BakeRays,
 )
 from raywarp.core.trace.optix.gi_rays import (
-  WavefrontPlacement as WavefrontPlacement,
+  PlacementTracer as PlacementTracer,
 )
 from raywarp.core.trace.optix.gi_rays import (
-  _GiScratch as _GiScratch,
+  ProbeTracer as ProbeTracer,
 )
 from raywarp.core.trace.optix.gi_rays import (
   _set_count_kernel as _set_count_kernel,
 )
-from raywarp.core.trace.optix.thin_fast_software import (
-  SoftwareInlineFastRenderer,
-  _is_lean_shared_core,
-  sw_fast_kernels_for_mode,
-  sw_fast_mode,
-)
-from raywarp.core.trace.optix.thin_fast_software import (
-  reset_sw_fast_compile_count as reset_sw_fast_compile_count,
-)
-from raywarp.core.trace.optix.thin_fast_software import (
-  sw_fast_compile_count as sw_fast_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  _THIN_COMPILE_COUNT as _THIN_COMPILE_COUNT,
-)
+from raywarp.core.trace.optix.software_pixels import SoftwarePixels, pixel_kernel
 from raywarp.core.trace.optix.thin_optix import (
   OptixThinFastPipeline as OptixThinFastPipeline,
 )
@@ -177,45 +147,7 @@ from raywarp.core.trace.optix.thin_optix import (
 from raywarp.core.trace.optix.thin_optix import (
   OptixThinTracer as OptixThinTracer,
 )
-from raywarp.core.trace.optix.thin_optix import (
-  _get_thin_fast_ptx_and_module as _get_thin_fast_ptx_and_module,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  _get_thin_ptx_and_module as _get_thin_ptx_and_module,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  precompile_ptx as precompile_ptx,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  reset_thin_compile_count as reset_thin_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  reset_thin_fast_compile_count as reset_thin_fast_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  reset_thin_fast_ptx_compile_count as reset_thin_fast_ptx_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  reset_thin_fast_rich_compile_count as reset_thin_fast_rich_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  reset_thin_fast_rich_ptx_compile_count as reset_thin_fast_rich_ptx_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  thin_compile_count as thin_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  thin_fast_compile_count as thin_fast_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  thin_fast_ptx_compile_count as thin_fast_ptx_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  thin_fast_rich_compile_count as thin_fast_rich_compile_count,
-)
-from raywarp.core.trace.optix.thin_optix import (
-  thin_fast_rich_ptx_compile_count as thin_fast_rich_ptx_compile_count,
-)
+from raywarp.core.trace.optix.thin_optix import PixelRenderer
 from raywarp.core.trace.optix.thin_software import (
   SoftwareThinTracer as SoftwareThinTracer,
 )
@@ -232,7 +164,6 @@ if TYPE_CHECKING:
 
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.shade.lights import flood
-  from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.context import FrameContext
   from raywarp.core.trace.optix import accel
 
@@ -388,7 +319,6 @@ class WavefrontScratch:
     self.has_primary_scale = False
     self.has_shadow_aov = False
     self.has_center = False
-    self.has_svgf = False
     self.has_soft = False
     self.soft_sh_cap = 0
     self.soft_frame_cap = 0
@@ -398,7 +328,6 @@ class WavefrontScratch:
     self.accum_hdr = wp.zeros(1, dtype=wp.vec3, device=device)
     self.accum_direct = wp.zeros(1, dtype=wp.vec3, device=device)
     self.accum_indirect = wp.zeros(1, dtype=wp.vec3, device=device)
-    self.svgf_refl_dist_slot = wp.zeros(1, dtype=wp.float32, device=device)
     self.primary_scale = wp.zeros(1, dtype=wp.float32, device=device)
     self.shadow_aov = wp.zeros(1, dtype=wp.float32, device=device)
     self.budget_vis = wp.zeros(2, dtype=wp.vec3, device=device)
@@ -460,7 +389,6 @@ class WavefrontScratch:
     need_indirect: bool,
     need_shadow_aov: bool,
     need_center: bool,
-    need_svgf: bool = False,
     need_linking: bool = False,
     need_soft: bool = False,
   ) -> None:
@@ -484,9 +412,6 @@ class WavefrontScratch:
     if not need_center and self.has_center:
       self.center_vis = _alloc_vis(1, dev)
       self.has_center = False
-    if not need_svgf and self.has_svgf:
-      self.svgf_refl_dist_slot = wp.zeros(1, dtype=wp.float32, device=dev)
-      self.has_svgf = False
     if not need_reflect and self.rq_cap > 0:
       self.rq_cap = 0
       self.reflect_queue = _alloc_reflect_queue(1, dev)
@@ -550,7 +475,6 @@ class WavefrontScratch:
     self.has_primary_scale = False
     self.has_shadow_aov = False
     self.has_center = False
-    self.has_svgf = False
     self.has_soft = False
     self.soft_sh_cap = 0
     self.soft_frame_cap = 0
@@ -559,7 +483,6 @@ class WavefrontScratch:
     self.accum_hdr = wp.zeros(1, dtype=wp.vec3, device=dev)
     self.accum_direct = wp.zeros(1, dtype=wp.vec3, device=dev)
     self.accum_indirect = wp.zeros(1, dtype=wp.vec3, device=dev)
-    self.svgf_refl_dist_slot = wp.zeros(1, dtype=wp.float32, device=dev)
     self.primary_scale = wp.zeros(1, dtype=wp.float32, device=dev)
     self.shadow_aov = wp.zeros(1, dtype=wp.float32, device=dev)
     self.budget_vis = wp.zeros(2, dtype=wp.vec3, device=dev)
@@ -598,7 +521,6 @@ class WavefrontScratch:
     need_indirect: bool,
     need_shadow_aov: bool,
     need_center: bool,
-    need_svgf: bool = False,
     need_linking: bool = False,
     need_soft: bool = False,
     soft_frame_npix: int = 0,
@@ -615,7 +537,6 @@ class WavefrontScratch:
       need_indirect=need_indirect,
       need_shadow_aov=need_shadow_aov,
       need_center=need_center,
-      need_svgf=need_svgf,
       need_linking=need_linking,
       need_soft=need_soft,
     )
@@ -627,7 +548,6 @@ class WavefrontScratch:
       self.accum_hdr = wp.zeros(p_batch, dtype=wp.vec3, device=dev)
       self.has_direct = False
       self.has_indirect = False
-      self.has_svgf = False
     if pix_1x > self.pix_1x or (not capturing and pix_1x < self.pix_1x // 2):
       self.pix_1x = pix_1x
       self.has_center = False
@@ -655,9 +575,6 @@ class WavefrontScratch:
     if need_center and not self.has_center:
       self.center_vis = _alloc_vis(self.pix_1x, dev)
       self.has_center = True
-    if need_svgf and not self.has_svgf:
-      self.svgf_refl_dist_slot = wp.zeros(self.p_batch, dtype=wp.float32, device=dev)
-      self.has_svgf = True
 
     want_rq = max(p_batch * max(refl_mult, 1), 1024)
     if need_reflect and (self.rq_cap < want_rq or (not capturing and want_rq < self.rq_cap // 2)):
@@ -755,7 +672,6 @@ class WavefrontScratch:
       self.accum_hdr,
       self.accum_direct,
       self.accum_indirect,
-      self.svgf_refl_dist_slot,
       self.primary_scale,
       self.shadow_aov,
       self.budget_vis,
@@ -856,9 +772,7 @@ class WavefrontRenderer:
     self._k_link_init: wp.Kernel | None = None
     self._k_link_emit: wp.Kernel | None = None
     self._k_link_step: wp.Kernel | None = None
-    self._sw_inline_fast: SoftwareInlineFastRenderer | None = (
-      SoftwareInlineFastRenderer(device) if isinstance(tracer, SoftwareThinTracer) else None
-    )
+    self.pixels: PixelRenderer = tracer if isinstance(tracer, OptixThinTracer) else SoftwarePixels(device)
     self._struct_cache: (
       tuple[
         Frame,
@@ -869,13 +783,7 @@ class WavefrontRenderer:
       | None
     ) = None
     self._caps_cache: tuple[tuple[int, int], _SceneCaps] | None = None
-    self._static_caps_cache: tuple[tuple[int, int, frozenset[str], frozenset[str]], _StaticSceneCaps] | None = None
-    self._gi_buf: _GiScratch | None = None
-    self._sss_mask_buf: wp.array[wp.uint8, [int, int]] | None = None
-    self.sss_mask: wp.array[wp.uint8, [int, int]] | None = None
-    self._mat_sss_cache: (
-      tuple[weakref.ref[object], np.ndarray, wp.array[wp.float32, [int]]] | None
-    ) = None
+    self._gi_buf: BakeRays | None = None
     self._is_cpu: bool = self._device_caps.kind == "cpu"
 
   def _launch_1d(
@@ -968,23 +876,16 @@ class WavefrontRenderer:
       per_core=_WF_CPU_BANDS_PER_CORE,
     )
 
-  def _gi_scratch(self) -> _GiScratch:
+  def _gi_scratch(self) -> BakeRays:
     if self._gi_buf is None:
-      self._gi_buf = _GiScratch(self.device)
+      self._gi_buf = BakeRays(self.device)
     return self._gi_buf
 
   def _cached_caps(self, ctx: FrameContext) -> _SceneCaps:
     cached = self._caps_cache
     if cached is not None and cached[0] == ctx.generation:
       return cached[1]
-    skey = (id(ctx.scene), ctx.scene.nlight, frozenset(ctx.per_world_fields), frozenset(ctx.scene.binding.slots(None)))
-    scached = self._static_caps_cache
-    if scached is not None and scached[0] == skey:
-      static = scached[1]
-    else:
-      static = _static_scene_caps(ctx)
-      self._static_caps_cache = (skey, static)
-    caps = _derive_scene_caps(ctx, static)
+    caps = _derive_scene_caps(ctx, _cached_static_scene_caps(ctx))
     self._caps_cache = (ctx.generation, caps)
     return caps
 
@@ -1132,17 +1033,17 @@ class WavefrontRenderer:
       chunk = _new_chunk(dev)
       chunk.spp = 1
       chunk.trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=False, bake=True)
-      gs = self._gi_scratch()
+      rays = self._gi_scratch()
       batch_pairs = min(npair, 1 << 17)
-      gs.ensure(batch_pairs, batch_pairs * 5)
+      rays.ensure_shadow(batch_pairs, batch_pairs * 5)
       k_emit = wf_gi.make_grid_emit()
       k_fin = wf_gi.make_grid_finish()
       for first in range(0, npair, batch_pairs):
         cnt = min(batch_pairs, npair - first)
-        wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[gs.sq.count], device=dev)
-        wp.launch(k_emit, dim=cnt, inputs=[lit, g, first, cnt], outputs=[gs.sq], device=dev)
-        self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, gs.sq, max_count=cnt * 5)
-        wp.launch(k_fin, dim=cnt, inputs=[g, first, cnt, gs.sq], device=dev)
+        wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[rays.shadow.count], device=dev)
+        wp.launch(k_emit, dim=cnt, inputs=[lit, g, first], outputs=[rays.shadow], device=dev)
+        self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, rays.shadow, max_count=cnt * 5)
+        wp.launch(k_fin, dim=cnt, inputs=[g, first, rays.shadow], device=dev)
 
     return tracer
 
@@ -1152,65 +1053,14 @@ class WavefrontRenderer:
     frame: Frame,
     *,
     prepare_structures: Callable[[Frame, wp.array[wp.vec4, [int, int]]], None] | None = None,
-  ) -> WavefrontGiRays:
-    """Returns a `WavefrontGiRays` routing GI placement and probe bake through `self.tracer`."""
-    return WavefrontGiRays(self, ctx, frame, prepare_structures=prepare_structures)
-
-  def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
-    """Executes the soft area-shadow pass (`shadows.area_rays`) in chunks via `self.tracer`."""
-    total_units = ctx.nworld * launch.npix
-    if total_units <= 0:
-      return
-    geo, mats, lit, cams, env, out = self._get_structs(ctx, frame)
-    chunk = _new_chunk(self.device, ctx)
-    chunk.spp = 1
-    chunk.trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=False)
-    dev = self.device
-
-    n_casters = max(1, self._cached_caps(ctx)[0])
-    rays_per_item = max(launch.rays, 1) + max(ctx.effective.shadow_samples, 1)
-    max_items_per_pix = min(n_casters, launch.casters) if launch.casters > 0 else n_casters
-    batch_pix = max(1, min(total_units, (1 << 18) // max(1, max_items_per_pix * rays_per_item)))
-    item_cap = max(batch_pix * max_items_per_pix, 1024)
-    sh_cap = max(item_cap * rays_per_item, 4096)
-
-    gs = self._gi_scratch()
-    gs.ensure_area(batch_pix, item_cap, sh_cap)
-    pq = gs.area_pq
-    cb = gs.area_cb
-    iq = gs.area_iq
-    sq = gs.sq
-
-    k_prim = wf_secondary.make_area_primary_emit()
-    k_shade = wf_secondary.make_area_shade_emit()
-    k_red = wf_secondary.make_area_reduce()
-
-    for first in range(0, total_units, batch_pix):
-      cnt = min(batch_pix, total_units - first)
-      wp.launch(reset_layer_counters_kernel, dim=1, inputs=[], outputs=[pq.count, iq.count, sq.count], device=dev)
-      wp.launch(
-        k_prim,
-        dim=cnt,
-        inputs=[geo, lit, cams, out, chunk, first, cnt, launch.npix],
-        outputs=[launch, pq, cb],
-        device=dev,
-      )
-      self.tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, cb, max_count=cnt)
-      wp.launch(
-        k_shade,
-        dim=cnt,
-        inputs=[geo, mats, lit, cams, env, cb],
-        outputs=[launch, pq, iq, sq],
-        device=dev,
-      )
-      self.tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, sq, max_count=sh_cap)
-      wp.launch(k_red, dim=cnt, inputs=[pq, iq, sq], outputs=[launch], device=dev)
+  ) -> ProbeTracer:
+    """Returns a `ProbeTracer` routing GI placement and probe bake through `self.tracer`."""
+    return ProbeTracer(self, ctx, frame, prepare_structures=prepare_structures)
 
   def render(  # noqa: C901, PLR0915 (chunked multi-stage Wavefront orchestrator)
     self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]
   ) -> None:
     """Renders one frame in bounded world/pixel Wavefront chunks (zero D2H syncs on GPU)."""
-    self.sss_mask = None
     geo, mats, lit, cams, env, out = self._get_structs(ctx, frame)
     caps = self._cached_caps(ctx)
     out_bits = out.bits
@@ -1218,23 +1068,6 @@ class WavefrontRenderer:
     capturing = self._device_caps.capturing()
     if not capturing and not eff.gi and self._gi_buf is not None:
       self._gi_buf = None
-    if self._sw_inline_fast is not None and can_use_sw_inline_fast(ctx, caps, out_bits):
-      if not capturing and self.scratch.p_batch > 0:
-        self.scratch.release()
-      self._sw_inline_fast.render(
-        ctx,
-        frame,
-        mats,
-        lit,
-        cams,
-        env,
-        out,
-        has_reflective=caps.has_reflective,
-        has_soft_casters=caps.has_soft_casters,
-        seed=seed,
-        wf_geo=geo,
-      )
-      return
     geometry_only = not eff.any_rgb
     spp = ctx.settings.aa.spp if eff.any_rgb else 1
     spp2 = spp * spp
@@ -1247,15 +1080,9 @@ class WavefrontRenderer:
     # - "fast": lean 1-SPP core (`raywarp_optix_thin_fast`, 4.0 B/px DRAM, never loads `rich`)
     # - "rich": lazy companion (`raywarp_optix_thin_fast_rich`) for reflections, glass, multi-SPP,
     #           distortion/fisheye, extra AOVs, and 1-SPP TAA/motion.
-    if isinstance(self.tracer, OptixThinTracer):
-      tier = inline_fast_tier(
-        ctx,
-        out_bits=out_bits,
-        has_reflective=has_reflective,
-        max_rays_per_caster=max_rays_per_caster,
-        has_optix_tracer=True,
-      )
-      if tier == "fast":
+    tier = inline_fast_tier(ctx, out_bits=out_bits, has_reflective=has_reflective, max_rays_per_caster=max_rays_per_caster)
+    if tier != "none":
+      if tier == "fast" and isinstance(self.tracer, OptixThinTracer):
         if not capturing and self.scratch.p_batch > 0:
           self.scratch.release()
         trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=False)
@@ -1274,22 +1101,18 @@ class WavefrontRenderer:
           alpha_blend=eff.transparency,
         )
         return
-      if tier == "rich":
+      else:
         if not capturing and self.scratch.p_batch > 0:
           self.scratch.release()
-        centred_first = spp > 1 and bool(out_bits & (_SHADING_AOV_BITS | OUT_FIRST | OUT_DEPTH | OUT_SEG))
-        trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=centred_first)
-        has_primary_glass = eff.any_rgb and (
-          eff.transparency or eff.transmissive or eff.refraction or eff.glass_shapes
+        centred_first = spp > 1 and (
+          ctx.history is not None or bool(out_bits & (_SHADING_AOV_BITS | OUT_FIRST | OUT_DEPTH | OUT_SEG))
         )
+        trace_flags = _wavefront_trace_flags(ctx, self.scene, centred=centred_first)
+        has_primary_glass = eff.any_rgb and (eff.transparency or eff.transmissive or eff.refraction or eff.glass_shapes)
         has_glass = has_primary_glass or (eff.any_rgb and eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
         has_light_grid = eff.any_rgb and not eff.unlit and eff.culling and ctx.light_grid is not None
-        has_light_bvh = eff.any_rgb and not eff.unlit and ctx.light_bvh is not None
         has_light_cap = (
-          eff.any_rgb
-          and not eff.unlit
-          and eff.light_cap > 0
-          and (has_light_grid or has_light_bvh or ctx.scene.nlight > eff.light_cap)
+          eff.any_rgb and not eff.unlit and eff.light_cap > 0 and (has_light_grid or ctx.scene.nlight > eff.light_cap)
         )
         has_hit_light_cap = (
           eff.any_rgb
@@ -1297,7 +1120,7 @@ class WavefrontRenderer:
           and eff.hit_light_cap > 0
           and eff.glossy > 0
           and has_reflective
-          and (has_light_grid or has_light_bvh or ctx.scene.nlight > eff.hit_light_cap)
+          and (has_light_grid or ctx.scene.nlight > eff.hit_light_cap)
         )
         has_soft_filter = (
           ctx.settings.soft_shadow_filter()
@@ -1306,14 +1129,6 @@ class WavefrontRenderer:
           and eff.shadows
           and caps.has_soft_casters
           and spp == 1
-        )
-        has_shadow_compact = (
-          ctx.settings.shadow_temporal_compaction()
-          and eff.any_rgb
-          and not eff.unlit
-          and eff.shadows
-          and spp == 1
-          and ctx.history is not None
         )
         has_soft_shadows = (
           (not has_soft_filter)
@@ -1324,8 +1139,9 @@ class WavefrontRenderer:
           and (eff.shadow_samples > 1 or max_rays_per_caster > 1)
         )
         has_ray_rs = ctx.settings.sensor.ray_rolling_shutter and ctx.settings.sensor.rolling_shutter > 0.0
-        self.tracer.render_inline_rich(
+        self.pixels.render_inline_rich(
           ctx,
+          frame,
           geo,
           mats,
           lit,
@@ -1339,7 +1155,6 @@ class WavefrontRenderer:
           reflections=eff.any_rgb and not eff.unlit and eff.glossy > 0 and has_reflective,
           glass=has_glass,
           has_primary_glass=has_primary_glass,
-          has_reflective_translucent=caps.has_reflective_translucent,
           area_lights=eff.any_rgb and not eff.unlit and eff.area_lights,
           cam_model=_rich_cam_model_id(ctx),
           centred_first=centred_first,
@@ -1349,39 +1164,23 @@ class WavefrontRenderer:
           hit_light_cap=has_hit_light_cap,
           light_panels=eff.any_rgb and not eff.unlit and eff.light_panels,
           light_linking=eff.any_rgb and not eff.unlit and (eff.light_linking or ctx.tables.linking_active),
-          light_bvh=has_light_bvh,
-          ies=eff.any_rgb and not eff.unlit and eff.ies,
-          aniso=eff.any_rgb and eff.textures and eff.anisotropy > 1,
           soft_shadows=has_soft_shadows,
           soft_filter=has_soft_filter,
-          shadow_compact=has_shadow_compact,
           rolling_shutter=has_ray_rs,
-          svgf=eff.any_rgb and not eff.unlit and ctx.settings.svgf_enabled() and ctx.history is not None,
-          frame=frame,
           seed=seed,
         )
         return
-      self.tracer.trim()
+    self.pixels.trim()
 
     centred = spp > 1 and bool(out_bits & _SHADING_AOV_BITS)
     need_motion = ctx.history is not None
-    need_svgf = eff.any_rgb and ctx.settings.svgf_enabled() and ctx.history is not None
-    need_sss = eff.any_rgb and ctx.settings.post.sss_strength > 0.0
-    need_obs = bool(
-      (out.table.wants & (camera.WANT_DEPTH | camera.WANT_SEG))
-      or (out_bits & OUT_FIRST)
-      or need_motion
-      or need_sss
-    )
+    need_obs = bool((out.table.wants & (camera.WANT_DEPTH | camera.WANT_SEG)) or (out_bits & OUT_FIRST) or need_motion)
     need_center = spp > 1 and not centred and need_obs
-    need_direct = eff.any_rgb and (bool(out_bits & OUT_DIRECT) or need_svgf)
-    need_indirect = eff.any_rgb and (bool(out_bits & OUT_INDIRECT) or need_svgf)
+    need_direct = eff.any_rgb and bool(out_bits & OUT_DIRECT)
+    need_indirect = eff.any_rgb and bool(out_bits & OUT_INDIRECT)
     need_shadow_aov = eff.any_rgb and bool(out_bits & OUT_SHADOW)
     need_shadows = (
-      eff.any_rgb
-      and not eff.unlit
-      and eff.shadows
-      and (n_casters > 0 or (need_shadow_aov and ctx.scene.nlight > 0))
+      eff.any_rgb and not eff.unlit and eff.shadows and (n_casters > 0 or (need_shadow_aov and ctx.scene.nlight > 0))
     )
     need_linking = eff.any_rgb and ctx.tables.linking_active
     has_rem_queue = (eff.light_cap > 0 and ctx.scene.nlight > eff.light_cap) or (
@@ -1419,7 +1218,7 @@ class WavefrontRenderer:
     else:
       if eff.budget > 0:
         eff_casters = min(n_casters, eff.budget + 1)
-      elif eff.light_cap > 0 and (eff.culling or ctx.light_bvh is not None):
+      elif eff.light_cap > 0 and eff.culling:
         eff_casters = min(n_casters, eff.light_cap)
       else:
         eff_casters = max(n_casters, 1)
@@ -1459,6 +1258,16 @@ class WavefrontRenderer:
     else:
       max_chunk_worlds = 1
       max_chunk_nray = max(1, target // spp2)
+    if use_soft_filter:
+      # The filter reads the neighbours of a pixel: a chunk holds whole groups of worlds whose rays
+      # the frame's order interleaves (`camera.thread_ids`; the device picks the order for "auto").
+      order = ctx.settings.performance.render_order
+      group = min(ctx.nunit, camera.WORLD_WORLDS if order == "world" else camera.MIXED_WORLDS)
+      if max_chunk_worlds < group:
+        max_chunk_worlds = group
+        max_chunk_nray = max(1, min(ctx.nray, target // (spp2 * group)))
+      elif max_chunk_worlds < ctx.nunit:
+        max_chunk_worlds -= max_chunk_worlds % group
 
     p_batch = max_chunk_worlds * max_chunk_nray * spp2
     pix_1x = max_chunk_worlds * max_chunk_nray
@@ -1473,7 +1282,6 @@ class WavefrontRenderer:
       need_indirect=need_indirect,
       need_shadow_aov=need_shadow_aov,
       need_center=need_center,
-      need_svgf=need_svgf,
       need_linking=need_linking,
       need_soft=use_soft_filter,
       soft_frame_npix=max_chunk_worlds * ctx.nray if use_soft_filter else 0,
@@ -1493,10 +1301,8 @@ class WavefrontRenderer:
       and not need_layers
       and not need_shadow_aov
       and ctx.light_grid is None
-      and ctx.light_bvh is None
       and not need_linking
       and not eff.light_linking
-      and not eff.textured_lights
       and not (eff.light_cap > 0 and ctx.scene.nlight > eff.light_cap)
       and ctx.scene.deformables.count == 0
       and not eff.ies
@@ -1517,11 +1323,8 @@ class WavefrontRenderer:
       and not eff.coat_normal
       and not eff.coat_normal_map
       and not eff.layered_maps
-      and not eff.world_optics
       and ctx.tables.surface_ext is None
-      and not need_svgf
       and not use_soft_filter
-      and ctx.settings.reflections.mode != "vndf"
     )
     fused_display = (
       eff.any_rgb
@@ -1533,32 +1336,11 @@ class WavefrontRenderer:
       and not need_layers
       and not eff.transparency
       and not eff.fog
-      and not (need_direct or need_indirect or need_shadow_aov or need_svgf)
+      and not (need_direct or need_indirect or need_shadow_aov)
     )
     fog_falloff = float(ctx.settings.atmosphere.height_falloff)
     fog_base = float(ctx.settings.atmosphere.base_height)
     dev = self.device
-    dev_str = str(wp.get_device(dev))
-    if need_sss:
-      if self._sss_mask_buf is None or self._sss_mask_buf.shape != (ctx.nworld, ctx.nray):
-        self._sss_mask_buf = wp.zeros((ctx.nworld, ctx.nray), dtype=wp.uint8, device=dev)
-      self.sss_mask = self._sss_mask_buf
-      weights = np.ascontiguousarray(ctx.scene.derive_inputs.subsurface_weight, dtype=np.float32)
-      if (
-        self._mat_sss_cache is None
-        or self._mat_sss_cache[0]() is not ctx.scene
-        or self._mat_sss_cache[2].shape != weights.shape
-      ):
-        self._mat_sss_cache = (weakref.ref(ctx.scene), weights.copy(), wp.array(weights, dtype=wp.float32, device=dev))
-      elif not np.array_equal(self._mat_sss_cache[1], weights):
-        self._mat_sss_cache[2].assign(weights)
-        self._mat_sss_cache = (self._mat_sss_cache[0], weights.copy(), self._mat_sss_cache[2])
-      sss_mask_arr = self._sss_mask_buf
-      mat_sss_arr = self._mat_sss_cache[2]
-    else:
-      self.sss_mask = None
-      sss_mask_arr = _dummy_u8_2d(dev_str)
-      mat_sss_arr = _dummy_f32_1d(dev_str)
     sc = self.scratch
     if geometry_only:
       k_primary = self._geometry_only_kernel()
@@ -1576,17 +1358,11 @@ class WavefrontRenderer:
       and not (eff.hit_light_cap > 0 and ctx.scene.nlight > eff.hit_light_cap)
     )
     k_finalize = (
-      None
-      if (geometry_only or fused_display)
-      else (self._finalize_fast_kernel() if not eff.fog else self._finalize_kernel())
+      None if (geometry_only or fused_display) else (self._finalize_fast_kernel() if not eff.fog else self._finalize_kernel())
     )
     k_resolve = self._resolve_kernel() if need_budget else None
     k_layer = self._layer_kernel() if need_layers else None
-    k_reflect = (
-      (self._reflect_fast_kernel() if use_fast_reflect else self._reflect_kernel())
-      if need_reflect
-      else None
-    )
+    k_reflect = (self._reflect_fast_kernel() if use_fast_reflect else self._reflect_kernel()) if need_reflect else None
     k_center_obs = self._center_obs_kernel() if need_center else None
     k_motion = self._motion_kernel() if need_motion else None
 
@@ -1597,7 +1373,6 @@ class WavefrontRenderer:
         chunk = _new_chunk(
           dev,
           ctx,
-          refl_dist_slot=sc.svgf_refl_dist_slot,
           shadow_light_idx=sc.shadow_light_idx if need_linking else None,
         )
         chunk.world_offset = w0
@@ -1670,8 +1445,8 @@ class WavefrontRenderer:
           self._launch_1d(
             k_center_obs,
             n_pix,
-            inputs=[geo, mats, lit, cams, env, seed, chunk, sc.center_vis, mat_sss_arr],
-            outputs=[out, sc.shadow_batch, sss_mask_arr],
+            inputs=[geo, mats, lit, cams, env, seed, chunk, sc.center_vis],
+            outputs=[out, sc.shadow_batch],
           )
 
         # Stage 2: Primary shading & queue compaction (or ultra-lean geometry-only LiDAR pass).
@@ -1687,14 +1462,14 @@ class WavefrontRenderer:
           self._launch_1d(
             k_primary,
             n_samples,
-            inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis, mat_sss_arr],
-            outputs=[out, sc.shadow_batch, sc.reflect_queue, sc.reflect_cb, sss_mask_arr],
+            inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis],
+            outputs=[out, sc.shadow_batch, sc.reflect_queue, sc.reflect_cb],
           )
         else:
           self._launch_1d(
             k_primary,
             n_samples,
-            inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis, mat_sss_arr],
+            inputs=[geo, mats, lit, cams, env, seed, chunk, sc.primary_vis],
             outputs=[
               out,
               sc.shadow_batch,
@@ -1703,7 +1478,6 @@ class WavefrontRenderer:
               sc.layer_queue_a,
               sc.layer_cb_a,
               sc.budget_queue,
-              sss_mask_arr,
             ],
           )
 
@@ -1830,8 +1604,8 @@ class WavefrontRenderer:
             sc.reflect_queue.count,
             sc.reflect_queue.capacity,
             refl_dim,
-            inputs_before_stride=[geo, mats, lit, env, chunk, sc.reflect_queue, sc.reflect_cb],
-            outputs=[sc.shadow_batch],
+            inputs_before_stride=[geo, mats, lit, cams, env, chunk, sc.reflect_queue, sc.reflect_cb],
+            outputs=[out, sc.shadow_batch],
           )
           if need_refl_shadows:
             refl_sh_dim = min(sc.shadow_batch.capacity, refl_dim * caps.n_dir_casters * max_rays_per_caster)
@@ -1879,7 +1653,7 @@ class WavefrontRenderer:
           self._launch_1d(
             k_motion,
             n_pix,
-            inputs=[geo, cams, chunk, sc.primary_vis, sc.center_vis, sc.shadow_batch],
+            inputs=[geo, cams, chunk, sc.primary_vis, sc.center_vis],
             outputs=[out, ctx.history.struct],
           )
 
@@ -1899,18 +1673,13 @@ class WavefrontRenderer:
 
   def close(self) -> None:
     """Releases tracer pipelines, scratch VRAM, and drops references."""
-    if self._sw_inline_fast is not None:
-      self._sw_inline_fast.close()
     self.tracer.close()
+    self.pixels.close()
     self.scratch.release()
     self.scene = None
     self._struct_cache = None
     self._caps_cache = None
-    self._static_caps_cache = None
     self._gi_buf = None
-    self._sss_mask_buf = None
-    self.sss_mask = None
-    self._mat_sss_cache = None
 
 
 def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render + GI predicates
@@ -1922,142 +1691,52 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
 ) -> list[wp.Kernel]:
   """Returns all Wavefront Warp kernels active for `ctx`'s first frame (matching
   `WavefrontRenderer.render`, `area_shadows`, and
-  `WavefrontGiRays` predicates) so `warmup.start` compiles them in parallel."""
+  `ProbeTracer` predicates) so `warmup.start` compiles them in parallel."""
   eff = ctx.effective
   out: list[wp.Kernel] = [
     *wp.get_module(wf_common.__name__).kernels.values(),
     _set_count_kernel,
   ]
-  if ctx.features.traversal == "software" and can_use_sw_inline_fast(ctx):
-    mode, use_tex, has_meshes = sw_fast_mode(ctx, has_reflective=_has_reflective(ctx))
-    spp = max(ctx.settings.aa.spp, 1) if eff.any_rgb else 1
-    out.extend(
-      sw_fast_kernels_for_mode(
-        mode,
-        textures=use_tex,
-        has_meshes=has_meshes,
-        spp=spp,
-        lean_shared=_is_lean_shared_core(ctx),
-        ctx=ctx,
-      )
-    )
-    if ctx.history is not None or ctx.features.history:
-      out.append(rich_post.make_write_rich_motion())
-    if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
-      out.append(rich_post.make_filter_soft_shadows())
-    if culling:
-      out.extend((wf_gi.make_grid_emit(), wf_gi.make_grid_finish()))
-    if gi:
-      out.extend(
-        (
-          wf_gi.make_survey_emit(),
-          wf_gi.make_survey_finish(),
-          wf_gi.make_free_emit(),
-          wf_gi.make_free_step(),
-          wf_gi.make_static_init(),
-          wf_gi.make_static_finish(),
-          wf_gi.make_walls_init(),
-          wf_gi.make_walls_finish(),
-          wf_gi.make_ao_init(),
-          wf_gi.make_ao_finish(),
-          wf_gi.make_probe_init(),
-          wf_gi.make_probe_emit(),
-          wf_gi.make_probe_shade_step(),
-          wf_gi.make_probe_write_out(),
-        )
-      )
-      if need_relight:
-        out.extend(
-          (
-            wf_gi.make_relight_init(),
-            wf_gi.make_relight_emit(),
-            wf_gi.make_relight_shade_step(),
-            wf_gi.make_relight_reduce(),
-          )
-        )
-    return out
   geometry_only = not eff.any_rgb
   n_casters = _count_casters(ctx)
   has_reflective = _has_reflective(ctx)
   max_rays = _max_rays_per_caster(ctx)
-  if ctx.features.traversal == "optix":
-    tier = inline_fast_tier(
-      ctx,
-      out_bits=ctx.buffers.layout.bits,
-      has_reflective=has_reflective,
-      max_rays_per_caster=max_rays,
-      has_optix_tracer=True,
-    )
-    if tier != "none":
-      if tier == "rich":
-        if ctx.settings.aa.spp > 1:
-          out.append(rich_post.make_finalize_spp_accum())
-        if ctx.history is not None or ctx.features.history:
-          out.append(rich_post.make_write_rich_motion())
-        if ctx.settings.sensor.ray_rolling_shutter and ctx.settings.sensor.rolling_shutter > 0.0:
-          out.append(rich_post.make_precompute_rolling_shutter())
-        if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
-          out.append(rich_post.make_filter_soft_shadows())
-        if eff.any_rgb and eff.glossy > 0 and has_reflective and ctx.settings.aa.spp == 1:
-          out.append(rich_post.make_zero_optix_refl_queue())
-          if (
-            eff.transparency
-            or eff.transmissive
-            or eff.refraction
-            or eff.glass_shapes
-            or eff.translucent_shadows
-            or eff.tinted_shadows
-          ):
-            out.append(rich_post.make_resolve_glass_refl())
-      if eff.any_rgb and ctx.settings.area_rays():
-        out.extend(
-          (
-            wf_secondary.make_area_primary_emit(),
-            wf_secondary.make_area_shade_emit(),
-            wf_secondary.make_area_reduce(),
-          )
-        )
-      if culling:
-        out.extend((wf_gi.make_grid_emit(), wf_gi.make_grid_finish()))
-      if gi:
-        out.extend(
-          (
-            wf_gi.make_survey_emit(),
-            wf_gi.make_survey_finish(),
-            wf_gi.make_free_emit(),
-            wf_gi.make_free_step(),
-            wf_gi.make_static_init(),
-            wf_gi.make_static_finish(),
-            wf_gi.make_walls_init(),
-            wf_gi.make_walls_finish(),
-            wf_gi.make_ao_init(),
-            wf_gi.make_ao_finish(),
-            wf_gi.make_probe_init(),
-            wf_gi.make_probe_emit(),
-            wf_gi.make_probe_shade_step(),
-            wf_gi.make_probe_write_out(),
-          )
-        )
-        if need_relight:
-          out.extend(
-            (
-              wf_gi.make_relight_init(),
-              wf_gi.make_relight_emit(),
-              wf_gi.make_relight_shade_step(),
-              wf_gi.make_relight_reduce(),
-            )
-          )
-      return out
-  need_motion = ctx.history is not None or ctx.features.history
-  need_svgf = eff.any_rgb and ctx.settings.svgf_enabled() and need_motion
-  need_shadow_aov = eff.any_rgb and ctx.settings.outputs.shadow is not None
-  need_shadows = (
-    eff.any_rgb
-    and not eff.unlit
-    and eff.shadows
-    and (n_casters > 0 or (need_shadow_aov and ctx.scene.nlight > 0))
+  software = ctx.features.traversal == "software"
+  tier = inline_fast_tier(
+    ctx,
+    out_bits=ctx.buffers.layout.bits,
+    has_reflective=has_reflective,
+    max_rays_per_caster=max_rays,
   )
-  gi_s = ctx.settings.gi
+  if tier != "none":
+    if tier == "rich" or software:
+      if ctx.history is not None or ctx.features.history:
+        out.append(rich_post.make_write_rich_motion())
+      if ctx.settings.sensor.ray_rolling_shutter and ctx.settings.sensor.rolling_shutter > 0.0:
+        out.append(rich_post.make_precompute_rolling_shutter())
+      if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
+        out.append(rich_post.make_filter_soft_shadows())
+      if eff.any_rgb and eff.glossy > 0 and has_reflective:
+        out.append(rich_post.make_zero_optix_refl_queue())
+        if (
+          eff.transparency
+          or eff.transmissive
+          or eff.refraction
+          or eff.glass_shapes
+          or eff.translucent_shadows
+          or eff.tinted_shadows
+        ):
+          out.append(rich_post.make_resolve_glass_refl())
+    if software:
+      out.extend(pixel_kernel(name, cutouts=eff.alpha_cutout) for name in pixel_raygens(ctx))
+    if culling:
+      out.extend(wf_gi.grid_kernels())
+    if gi:
+      out.extend(wf_gi.bake_kernels(relight=need_relight))
+    return out
+  need_motion = ctx.history is not None or ctx.features.history
+  need_shadow_aov = eff.any_rgb and ctx.settings.outputs.shadow is not None
+  need_shadows = eff.any_rgb and not eff.unlit and eff.shadows and (n_casters > 0 or (need_shadow_aov and ctx.scene.nlight > 0))
   need_linking = eff.any_rgb and ctx.tables.linking_active
   has_rem_queue = (
     (eff.light_cap > 0 and ctx.scene.nlight > eff.light_cap)
@@ -2076,10 +1755,8 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     and not need_shadow_aov
     and ctx.light_grid is None
     and not culling
-    and ctx.light_bvh is None
     and not need_linking
     and not eff.light_linking
-    and not eff.textured_lights
     and not (eff.light_cap > 0 and ctx.scene.nlight > eff.light_cap)
     and ctx.scene.deformables.count == 0
     and not eff.ies
@@ -2100,11 +1777,8 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
     and not eff.coat_normal
     and not eff.coat_normal_map
     and not eff.layered_maps
-    and not eff.world_optics
     and ctx.tables.surface_ext is None
-    and not need_svgf
     and not (ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1)
-    and ctx.settings.reflections.mode != "vndf"
   )
   if ctx.settings.soft_shadow_filter() and ctx.settings.aa.spp == 1:
     out.append(rich_post.make_filter_soft_shadows())
@@ -2119,12 +1793,8 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
   if eff.any_rgb and ctx.settings.aa.spp > 1:
     out_struct = ctx.buffers.struct(ctx.output_tables())
     centred = bool(out_struct.bits & _SHADING_AOV_BITS)
-    need_sss = ctx.settings.post.sss_strength > 0.0
     need_obs = bool(
-      (out_struct.table.wants & (camera.WANT_DEPTH | camera.WANT_SEG))
-      or (out_struct.bits & OUT_FIRST)
-      or need_motion
-      or need_sss
+      (out_struct.table.wants & (camera.WANT_DEPTH | camera.WANT_SEG)) or (out_struct.bits & OUT_FIRST) or need_motion
     )
     if not centred and need_obs:
       out.append(wf_primary.make_shade_center_obs())
@@ -2150,51 +1820,8 @@ def active_kernels(  # noqa: C901, PLR0915  # matches WavefrontRenderer.render +
         wf_secondary.make_linked_shadow_step(),
       )
     )
-  if eff.any_rgb and ctx.settings.area_rays():
-    out.extend(
-      (
-        wf_secondary.make_area_primary_emit(),
-        wf_secondary.make_area_shade_emit(),
-        wf_secondary.make_area_reduce(),
-      )
-    )
   if culling:
-    out.extend((wf_gi.make_grid_emit(), wf_gi.make_grid_finish()))
+    out.extend(wf_gi.grid_kernels())
   if gi:
-    out.extend(
-      (
-        wf_gi.make_survey_emit(),
-        wf_gi.make_survey_finish(),
-        wf_gi.make_free_emit(),
-        wf_gi.make_free_step(),
-        wf_gi.make_static_init(),
-        wf_gi.make_static_finish(),
-        wf_gi.make_walls_init(),
-        wf_gi.make_walls_finish(),
-        wf_gi.make_ao_init(),
-        wf_gi.make_ao_finish(),
-        wf_gi.make_probe_init(),
-        wf_gi.make_probe_emit(),
-        wf_gi.make_probe_shade_step(),
-        wf_gi.make_probe_write_out(),
-      )
-    )
-    if need_relight:
-      out.extend(
-        (
-          wf_gi.make_relight_init(),
-          wf_gi.make_relight_emit(),
-          wf_gi.make_relight_shade_step(),
-          wf_gi.make_relight_reduce(),
-        )
-      )
-    if gi_s.basis:
-      out.extend(
-        (
-          wf_gi.make_basis_init(),
-          wf_gi.make_basis_emit(),
-          wf_gi.make_basis_shade_step(),
-          wf_gi.make_basis_scatter(),
-        )
-      )
+    out.extend(wf_gi.bake_kernels(relight=need_relight))
   return out

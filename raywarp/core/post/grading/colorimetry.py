@@ -232,12 +232,8 @@ def _uv_to_xy_host(u: float, v: float) -> tuple[float, float]:
 def _locus_uv_host(kelvin: float) -> tuple[float, float]:
   """Host equivalent of `locus_uv`."""
   tp = max(float(PLANCKIAN_RANGE[0]), min(float(PLANCKIAN_RANGE[1]), kelvin))
-  u = (PLANCKIAN_U[0] + PLANCKIAN_U[1] * tp + PLANCKIAN_U[2] * tp * tp) / (
-    1.0 + PLANCKIAN_U[3] * tp + PLANCKIAN_U[4] * tp * tp
-  )
-  v = (PLANCKIAN_V[0] + PLANCKIAN_V[1] * tp + PLANCKIAN_V[2] * tp * tp) / (
-    1.0 + PLANCKIAN_V[3] * tp + PLANCKIAN_V[4] * tp * tp
-  )
+  u = (PLANCKIAN_U[0] + PLANCKIAN_U[1] * tp + PLANCKIAN_U[2] * tp * tp) / (1.0 + PLANCKIAN_U[3] * tp + PLANCKIAN_U[4] * tp * tp)
+  v = (PLANCKIAN_V[0] + PLANCKIAN_V[1] * tp + PLANCKIAN_V[2] * tp * tp) / (1.0 + PLANCKIAN_V[3] * tp + PLANCKIAN_V[4] * tp * tp)
   pu, pv = _xy_to_uv_host(*_uv_to_xy_host(u, v))
   if kelvin <= _DAYLIGHT_START:
     return pu, pv

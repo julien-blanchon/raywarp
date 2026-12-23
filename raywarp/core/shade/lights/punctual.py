@@ -31,8 +31,8 @@ import warp as wp
 from raywarp._base.types import MAXVAL, LightType
 from raywarp.core.kernels.abi.tables import batched, table_row
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.lights.ies_table import IesTable
+from raywarp.core.shade.lights.linking import LightLinks
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -49,8 +49,6 @@ LIGHT_TUBE: Final = int(LightType.TUBE)
 # (`types.SPOT_INNER_FRACTION` of the outer cone where no table gives it: MuJoCo's spots).
 # `Light.cos_outer` of lights without a cone: every direction is inside (the cone factor is 1).
 NO_CONE: Final = -3.0
-# Narrowest smooth edge of a spot cone [rad] (UsdLux softness 0: a hard cut-off).
-CONE_MIN_WIDTH: Final = 1.0e-4
 # Light-grid lookups (`cell_of`): offset of a surface point along its normal, in cells, so that a
 # surface lying on a cell boundary does not pick a cell per pixel by rounding.
 GRID_SURFACE_OFFSET: Final = 1.0e-3
@@ -115,7 +113,6 @@ class Light:
   half: wp.vec2
   radiance: wp.vec3
   ies: wp.int32
-  tex_id: wp.int32
   index: wp.int32
 
 
@@ -170,8 +167,8 @@ class Lights:
   bits2: wp.int32
   # The squared distance floor of the inverse-square falloff [m^2] (`falloff_floor`).
   falloff_floor: wp.float32
-  # Extended lighting tables (1-element array, +56 B): BVH, textured lights, light/shadow linking.
-  extras: wp.array1d[LightExtras]
+  # Light and shadow linking (one element).
+  links: wp.array1d[LightLinks]
 
 
 class LightCore(Protocol):
@@ -185,7 +182,7 @@ class LightCore(Protocol):
 
 
 class RichLightFields(LightCore, Protocol):
-  """Light fields read by inline rich shading (`Lights` / `RichLights`, plus `ies`/`extras`)."""
+  """Light fields read by inline rich shading (`Lights` / `RichLights`, plus `ies`/`links`)."""
 
   hot: wp.array2d[LightHot]
   grid_origin: wp.vec3
@@ -200,7 +197,7 @@ class RichLightFields(LightCore, Protocol):
   ies: IesTable
   visible: wp.array[wp.vec2i]
   nvisible: wp.int32
-  extras: wp.array1d[LightExtras]
+  links: wp.array1d[LightLinks]
 
 
 def falloff_floor(scale: float) -> float:

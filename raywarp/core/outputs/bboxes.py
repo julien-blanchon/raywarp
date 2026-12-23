@@ -214,9 +214,7 @@ def _instance_shown(inst: ground_truth.Instances, w: wp.int32, k: wp.int32) -> b
   """Whether instance `k` is visible (not hidden by `instance.visible == 0` or alpha 0) in `w`."""
   if not instance_visible(inst.visible_slot, inst.visible, w, k):
     return False
-  rgba, _ = instance_rgba(
-    inst.color_rule, inst.instance_material, inst.instance_color, inst.material_base_color, w, k
-  )
+  rgba, _ = instance_rgba(inst.color_rule, inst.instance_material, inst.instance_color, inst.material_base_color, w, k)
   return rgba[3] > 0.0
 
 
@@ -1146,9 +1144,7 @@ def compute[S, NWorld: IntVar](  # noqa: C901, PLR0913  # renderer state and req
     if result._key[0] != nworld or result._key[1] != ncam or result._key[2] != source:
       raise ValueError("bounding_boxes(out=...) does not match the renderer or source")
     if len(result._key) > 4 and result._key[4] != table_version:
-      raise ValueError(
-        "bounding_boxes(out=...) is stale after set_semantics() / set_segment_table(); omit out to rebuild"
-      )
+      raise ValueError("bounding_boxes(out=...) is stale after set_semantics() / set_segment_table(); omit out to rebuild")
     if groups is not None:
       if source != "seg":
         raise ValueError("bounding_boxes(groups=...) requires source='seg'")

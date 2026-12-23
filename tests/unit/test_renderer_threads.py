@@ -15,6 +15,8 @@ import ast
 import concurrent.futures
 import gc
 import pathlib
+import subprocess
+import sys
 import threading
 import time
 import weakref
@@ -26,6 +28,7 @@ import warp as wp
 from conftest import recipe, required, whole_table
 
 import raywarp as rw
+from raywarp.core.pipeline.frame import Frame
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.lights import grid as light_grid
@@ -236,6 +239,26 @@ def test_a_closed_renderer_leaves_no_warp_object_without_a_collection(render: st
   assert not left, left
 
 
+def test_the_first_renderer_of_a_process_is_freed_without_a_collection() -> None:
+  """Creating the kernels leaves no cycle that holds the renderer and its scene: a fresh process,
+  whose first renderer creates them all, with the garbage collector off."""
+  code = """
+import gc, weakref
+gc.disable()
+import raywarp as rw
+def run():
+  b = rw.SceneBuilder()
+  b.add_instance("sphere", size=(0.5, 0.0, 0.0), material=b.add_material(rw.Material()))
+  scene = rw.upload(b.build(), "cpu")
+  settings = rw.RenderSettings().replace(**{"gi.enabled": False})
+  renderer = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings)
+  renderer.render()
+  return weakref.ref(scene), weakref.ref(renderer)
+assert [ref() for ref in run()] == [None, None]
+"""
+  subprocess.run([sys.executable, "-c", code], check=True)
+
+
 def test_probe_lights_read_the_grid_current_when_called(monkeypatch) -> None:
   """The probes' light factory (`Baked._current_lights`, kept by the probe inputs a warm makes)
   reads the light grid when the probe rays run, not when it was made: a grid rebuilt between the
@@ -257,11 +280,11 @@ def test_probe_lights_read_the_grid_current_when_called(monkeypatch) -> None:
   owner = object.__new__(baked_lib.Baked)
   owner.grid = warm_grid
 
-  def probe_lights(ctx: FrameContext[None]) -> gi_lib.StaticLights:  # `Baked._probe_lights`
+  def probe_lights(ctx: FrameContext[None], *, authored: bool = False) -> gi_lib.StaticLights:  # `Baked._probe_lights`
     return cast(gi_lib.StaticLights, Static())
 
   owner._probe_lights = probe_lights  # the unit under test
-  lights = owner._current_lights(ctx)
+  lights = owner._current_lights(ctx, cast(Frame, object()), authored=False)
   owner.grid = frame_grid
   assert lights() == ("lights", ctx, frame_grid)
   gc.disable()

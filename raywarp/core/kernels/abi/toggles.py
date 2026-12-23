@@ -249,12 +249,8 @@ LAYER_FUZZ: Final = 1 << 13
 # off. In both namespaces as `SHADOWS` (a word bit on OptiX: a module at the tier's counts folds
 # the reads; a switch on the software path), bit 18.
 RUN_COUNTS: Final = 1 << 18
-# Surface realism extension bits in the second half (free bits 19-22, read at run time with zero
-# overhead when off): extended per-material descriptor (`SurfaceExt`), thin-walled translucency,
-# and OpenPBR F82-tint specular colour.
-SURF_EXT: Final = 1 << 19
-SURF_TRANSLUCENCY: Final = 1 << 20
-SURF_SPECULAR_COLOR: Final = 1 << 22
+# A material has a specular colour or a glass priority (`SurfaceExt`).
+SURF_EXT: Final = 1 << 22
 # The surface class's transmissive layers (glass that reflects and transmits,
 # `Features.transmissive`): a scene with translucent layers but no transmissive material folds the
 # transmission terms.
@@ -284,8 +280,6 @@ HIGH_ALL: Final = (
   | LAYER_FUZZ
   | RUN_COUNTS
   | SURF_EXT
-  | SURF_TRANSLUCENCY
-  | SURF_SPECULAR_COLOR
   | SURF_TRANSMISSIVE
   | GLASS_SHAPES
   | SHADOWS

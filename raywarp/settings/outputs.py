@@ -210,7 +210,7 @@ class MotionOutput:
   """
 
   status: bool = False
-  # Internal-only flag set by `internal_half_motion()` for TAA/TSR/SVGF/VNDF when user
+  # Internal-only flag set by `internal_half_motion()` for TAA when user
   # `outputs.motion` is not requested (`vec2h` 4 B/px vs `vec2` 8 B/px; never public).
   half: bool = dataclasses.field(default_factory=lambda: False, init=False, repr=False)
 
@@ -219,10 +219,10 @@ class MotionOutput:
     validate(self, "outputs.motion")
 
 
-def internal_half_motion(*, status: bool = True) -> MotionOutput:
-  """Internal FP16 motion spec (`vec2h`, 4 B/px vs 8 B/px) used by TAA/TSR/SVGF/VNDF when
+def internal_half_motion() -> MotionOutput:
+  """Internal FP16 motion spec (`vec2h`, 4 B/px vs 8 B/px) used by TAA when
   user `outputs.motion` is not requested."""
-  spec = MotionOutput(status=status)
+  spec = MotionOutput()
   object.__setattr__(spec, "half", True)
   return spec
 
@@ -260,6 +260,9 @@ _LIT: Final = _COLOR | frozenset({"direct", "indirect", "shadow"})
 # Outputs that need surface/material evaluation (`Outputs.shaded`: all lit outputs plus surface
 # material AOVs; geometry-only outputs skip shading entirely); "normal" only in its shading frame.
 _SHADED: Final = _LIT | frozenset({"albedo", "roughness", "metallic", "emission"})
+
+# What the first surface is and how it moves, not how it is lit (`Outputs.geometry`).
+_GEOMETRY: Final = frozenset(SPECS) - _LIT
 
 
 @final
@@ -365,6 +368,11 @@ class Outputs:
         return value
       case _:
         raise TypeError(f"outputs.{kind} holds {type(value).__name__}, not an output spec")
+
+  @functools.cached_property
+  def geometry(self) -> frozenset[OutputKind]:
+    """The requested outputs that describe the first surface (all but the lit ones)."""
+    return self.kinds & _GEOMETRY
 
   @functools.cached_property
   def has_color(self) -> bool:

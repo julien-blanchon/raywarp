@@ -58,14 +58,14 @@ def _write_soft_filter_bufs(
   # In:
   chunk: WavefrontChunk,
   sq: ShadowBatch,
-  worldid: int,
+  local_unit: int,
   adr: int,
   pix_idx: int,
 ):
   """Packs per-pixel penumbra visibility, unshadowed radiance, and geometry metadata."""
   if chunk.soft_filter == 0:
     return
-  slot_f = worldid * chunk.nray_world + adr
+  slot_f = local_unit * chunk.nray_world + adr
   sb = sq.soft_state_bits[pix_idx]
   if (sb & wp.uint32(shadow_penumbra.SOFT_BIT_ANY)) == wp.uint32(0):
     chunk.soft_meta[slot_f] = wp.uint32(0)
@@ -124,7 +124,8 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
       local_ray = pix_idx - w_local * chunk.chunk_nray
     unit = chunk.world_offset + w_local
     rayid = chunk.ray_offset + local_ray
-    worldid, rayid = camera.launch_ids(cams, chunk.nunit, unit, rayid)
+    unit, rayid = camera.thread_ids(cams.order[0][0], chunk.nunit, cams.nray, unit, rayid)
+    worldid = camera.launch_world(cams, unit)
     if worldid < 0:
       return
     pix = camera.setup_pixel(cams, out, True, worldid, rayid)
@@ -219,7 +220,7 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
     inv = 1.0 / float(spp2)
     mean = hdr_sum * inv
     store_hdr(out, worldid, adr, mean)
-    _write_soft_filter_bufs(chunk, sq, w_local, adr, pix_idx)
+    _write_soft_filter_bufs(chunk, sq, unit - chunk.world_offset, adr, pix_idx)
     if env.params.skip_display != 1:
       disp_exp = inline_exposure(
         env.params.skip_display,
@@ -245,7 +246,6 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
           out,
           out_half(half, wp.static(OUT_DIRECT)),
           out.table.direct,
-          out.table.direct16,
           worldid,
           adr,
           sq.accum_direct[base] * inv_ps,
@@ -255,7 +255,6 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
           out,
           out_half(half, wp.static(OUT_INDIRECT)),
           out.table.indirect,
-          out.table.indirect16,
           worldid,
           adr,
           sq.accum_indirect[base] * inv_ps,
@@ -265,7 +264,6 @@ def _make_finalize_chunk(*, fog: bool) -> wp.Kernel:  # noqa: C901, PLR0915 (Sta
         out,
         out_half(half, wp.static(OUT_SHADOW)),
         out.table.shadow,
-        out.table.shadow16,
         worldid,
         adr,
         sq.shadow_aov[pix_idx],
@@ -284,39 +282,6 @@ def make_finalize_chunk() -> wp.Kernel:
   """Stage 4 finalize kernel: distance/height fog, `aa.spp` downsample skipping `vis` reads on
   `SHARED` and no-fog samples, AOV flush, tone mapping, and `OutputArrays` write."""
   return _make_finalize_chunk(fog=True)
-
-
-@wp.func(inline=True)
-def _write_svgf_temporal(
-  # In:
-  chunk: WavefrontChunk,
-  sq: ShadowBatch,
-  worldid: int,
-  adr: int,
-  pix_idx: int,
-  base: int,
-  hit_id: int,
-  want_rgb: bool,
-  # Out:
-  tmp: temporal_state.Temporal,
-) -> None:
-  """Finalizes SVGF specular radiance and reflection distance into `Temporal`."""
-  if hit_id == -1 or not want_rgb:
-    tmp.diffuse_irrad[worldid, adr] = wp.vec3(0.0)
-    tmp.specular_rad[worldid, adr] = wp.vec3(0.0)
-    tmp.diffuse_albedo[worldid, adr] = wp.vec3h(0.0)
-    tmp.refl_dist[worldid, adr] = wp.float16(0.0)
-    return
-  ps = sq.primary_scale[pix_idx]
-  inv_ps = 1.0 / ps if ps > 0.0 else 1.0
-  ind_total = sq.accum_indirect[base] * inv_ps
-  dir_total = sq.accum_direct[base] * inv_ps
-  e_diff = tmp.diffuse_irrad[worldid, adr]
-  albedo_d = wp.vec3(tmp.diffuse_albedo[worldid, adr])
-  diff_ind = wp.cw_mul(e_diff, albedo_d)
-  spec_ind = wp.max(ind_total - diff_ind, wp.vec3(0.0))
-  tmp.specular_rad[worldid, adr] = spec_ind + dir_total
-  tmp.refl_dist[worldid, adr] = wp.float16(wp.min(chunk.svgf_refl_dist_slot[base], wp.static(temporal_state.HALF_MAX)))
 
 
 @functools.cache
@@ -338,14 +303,13 @@ def make_write_motion() -> wp.Kernel:
     chunk: WavefrontChunk,
     primary_vis: VisBuffer,
     center_vis: VisBuffer,
-    sq: ShadowBatch,
     start_offset: int,
     # Out:
     out: OutputArrays,
     tmp: temporal_state.Temporal,
   ):
-    """Computes exact unjittered motion vectors, flow status, previous-frame depth, and SVGF
-    specular/reflection-distance channels for each chunk pixel (0-idiv)."""
+    """Computes exact unjittered motion vectors, flow status and previous-frame depth for each chunk
+    pixel (0-idiv)."""
     pix_idx = start_offset + wp.tid()
     if chunk.chunk_worlds <= 1:
       w_local = 0
@@ -380,7 +344,5 @@ def make_write_motion() -> wp.Kernel:
       wh_dist(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
     else:
       wh_bundle(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
-    if (tmp.flags & wp.static(temporal_state.TEMPORAL_SVGF)) != 0:
-      _write_svgf_temporal(chunk, sq, worldid, adr, pix_idx, base, hit.instance_id, pix.want_rgb, tmp)
 
   return write_motion

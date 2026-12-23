@@ -11,10 +11,10 @@ import contextvars
 import os
 import warnings
 from collections.abc import Generator, Sequence
-from typing import final
+from typing import Final, final
 
 import numpy as np
-from pxr import Gf, Sdf, Tf, Usd, UsdShade
+from pxr import Gf, Sdf, Tf, Usd, UsdShade, Work
 
 from raywarp.scene.images import colorspace
 from raywarp.scene.images.colorspace import ColorSpace
@@ -30,6 +30,8 @@ type Color = tuple[float, float, float]
 type Time = Usd.TimeCode
 # A value read from USD: Python scalars, strings, Gf vectors / matrices, asset paths, arrays.
 type UsdValue = object
+# USD's own threads during a stage read (`few_threads`).
+READ_THREADS: Final = 4
 
 
 def open_stage(path: str | os.PathLike[str]) -> Usd.Stage:
@@ -46,6 +48,18 @@ def open_stage(path: str | os.PathLike[str]) -> Usd.Stage:
   if stage is None:
     raise FileNotFoundError(f"cannot open USD stage {os.fspath(path)}")
   return stage
+
+
+@contextlib.contextmanager
+def few_threads() -> Generator[None]:
+  """Limits USD's own threads meanwhile: its reads are many tiny parallel tasks, 4 times slower on
+  the 192 threads of a server than on these."""
+  threads = Work.GetConcurrencyLimit()
+  Work.SetConcurrencyLimit(min(threads, READ_THREADS))
+  try:
+    yield
+  finally:
+    Work.SetConcurrencyLimit(threads)
 
 
 def _authored_first(prim: Usd.Prim, names: Sequence[str], time: Time) -> UsdValue:
@@ -98,9 +112,19 @@ def color_value(prim: Usd.Prim, names: str | Sequence[str], default: Color, time
   return default if v is None else vec3(v)
 
 
-def asset_value(prim: Usd.Prim, names: str | Sequence[str], time: Time) -> str:
-  """Resolved path of an asset attribute ('' when unset or unresolved)."""
-  return asset_path(_authored_first(prim, _names(names), time))
+def asset_value(prim: Usd.Prim, names: str | Sequence[str], time: Time, report: LoadReport) -> str:
+  """Resolved path of an asset attribute ('' when unset, or not found: reported)."""
+  value = _authored_first(prim, _names(names), time)
+  report_unresolved(value, prim, report)
+  return asset_path(value)
+
+
+def report_unresolved(value: UsdValue, where: Usd.Object, report: LoadReport) -> None:
+  """Reports, at `where`, an asset `value` that names a file that cannot be found (an empty path
+  names none)."""
+  if not isinstance(value, Sdf.AssetPath) or not value.path or value.resolvedPath:
+    return
+  report.missing_file(value.path, where)
 
 
 def floats(v: UsdValue) -> tuple[float, ...]:

@@ -25,6 +25,8 @@ if TYPE_CHECKING:
 CLIP_SHARE: Final = 0.2
 # Worlds read back (the first ones): enough to see the scene, small at any batch size.
 MAX_WORLDS: Final = 16
+# The page of the warnings: an installed package has no docs folder.
+_HELP: Final = "https://github.com/julien-blanchon/raywarp/blob/main/docs/faq.md#too-dark-or-too-bright"
 
 type Pixels = np.ndarray[tuple[int, int, int, int], np.dtype[np.float32]]
 
@@ -70,7 +72,7 @@ def check(outputs: RenderOutputs, nworld: int) -> None:
       if found is not None:
         name = camera if camera is not None else index
         warnings.warn(
-          f"raywarp: camera {name}'s first image {found}; see docs/faq.md (Too dark or too bright)",
+          f"raywarp: camera {name}'s first image {found}; see {_HELP}",
           RuntimeWarning,
           stacklevel=3,
         )

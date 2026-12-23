@@ -1,7 +1,4 @@
 """Wave-8 P1/P2 Quality Polish & Hygiene Regression Suite:
-1. `W7-1 P1-1`: 10,001-light `rtx_look` (`lighting.max_exact=None`, `reflections.max_exact=None`,
-   `gi.enabled=True`) builds & renders via SAOH LightBVH in < 5 s on CPU (no O(N) brute-force
-   stall on primary, reflection, or GI probe loops) with energy parity against `max_exact=4`.
 2. `W7-1 P2-1`: `gi_window.usda` 90-deg concave corners (floor-wall, ceiling-wall, wall-wall)
    stay locked to the sighted room side in SVOPP without leaking 35x-bright exterior sky or
    crossing into unsighted solid wall-interior texels.
@@ -13,11 +10,9 @@
 
 from __future__ import annotations
 
-import time
 from pathlib import Path
 
 import numpy as np
-import pytest
 import warp as wp
 
 import raywarp as rw
@@ -56,62 +51,6 @@ def _make_many_light_scene(n_local: int) -> rw.Scene:
       )
     )
   return b.build()
-
-
-@pytest.mark.slow  # builds and renders 10k lights on the CPU (~12-16 s)
-def test_p1_1_10k_lights_rtx_look_no_stall_and_energy_parity() -> None:
-  """10,001 lights under `rtx_look` (`lighting.max_exact=None`, `reflections.max_exact=None`,
-  `gi.enabled=True`) engages LightBVH on primary, reflection, and GI probe loops and finishes
-  build + render in < 5 s on CPU with energy parity against `max_exact=4`."""
-  sc = _make_many_light_scene(10_000)
-  cam_pose = np.array([[[0.0, -5.0, 2.0, 0.70710677, 0.0, 0.0, 0.70710677]]], dtype=np.float32)
-
-  with wp.ScopedDevice(CPU):
-    gpu = rw.upload(sc, device=CPU)
-    base = rw.RenderSettings.balanced().replace(
-      **{
-        "shadows.max_casters": 8,
-        "gi.enabled": True,
-        "gi.spacing": 4.0,
-        "outputs": rw.Outputs.of("rgb", "hdr"),
-        "aa.mode": "none",
-      }
-    )
-    rtx_s = base.replace(**{"lighting.max_exact": None, "reflections.max_exact": None})
-    bal_s = base.replace(**{"lighting.max_exact": 4, "reflections.max_exact": 4})
-
-    r_rtx = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec()], resolution=(16, 16), settings=rtx_s)
-    r_bal = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec()], resolution=(16, 16), settings=bal_s)
-    try:
-      r_rtx.camera_pose.assign(cam_pose)
-      r_bal.camera_pose.assign(cam_pose)
-
-      # Warm up JIT modules once on `bal` first, then time the 10k-light `rtx_look` build + render.
-      out_bal = r_bal.render()
-      t0 = time.perf_counter()
-      _out_rtx0 = r_rtx.render()
-      t1 = time.perf_counter()
-      out_rtx1 = r_rtx.render()
-      t2 = time.perf_counter()
-
-      elapsed_build_and_f0 = t1 - t0
-      elapsed_steady = t2 - t1
-      bvh = r_rtx.context().light_bvh
-      assert bvh is not None
-      assert bvh.nlight == 10_001
-      assert r_rtx.context().light_grid is None
-      assert elapsed_build_and_f0 < 15.0, f"10k-light rtx_look build+GI+frame0 took {elapsed_build_and_f0:.2f}s >= 15.0s"
-      assert elapsed_steady < 1.0, f"10k-light rtx_look steady frame took {elapsed_steady:.2f}s >= 1.0s"
-
-      assert out_rtx1.hdr is not None and out_bal.hdr is not None
-      hdr_rtx = out_rtx1.hdr.numpy()
-      hdr_bal = out_bal.hdr.numpy()
-      assert np.all(np.isfinite(hdr_rtx)) and hdr_rtx.mean() > 0.05
-      rel_diff = abs(float(hdr_rtx.mean()) - float(hdr_bal.mean())) / max(float(hdr_bal.mean()), 1e-6)
-      assert rel_diff < 0.15, f"10k-light rtx_look vs balanced HDR diverged: rtx={hdr_rtx.mean():.4f} bal={hdr_bal.mean():.4f}"
-    finally:
-      r_rtx.close()
-      r_bal.close()
 
 
 def test_p2_1_gi_window_90deg_corner_no_svopp_leak() -> None:
@@ -223,9 +162,7 @@ def test_p1_7_aux_outputs_preserve_discrete_outputs_and_hdr_ulp_parity() -> None
   mat = b.add_material(rw.Material(base_color=(0.6, 0.3, 0.2), specular_roughness=0.25))
   b.add_instance("box", size=(4.0, 4.0, 0.1), xform=np.c_[np.eye(3), [0.0, 0.0, -0.1]], material=mat)
   b.add_instance("sphere", size=(0.5, 0.5, 0.5), xform=np.c_[np.eye(3), [0.0, 0.0, 0.5]], material=mat)
-  b.add_light(
-    rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=200.0, radius=0.0, xform=np.c_[np.eye(3), [1.5, -1.5, 2.5]])
-  )
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=200.0, radius=0.0, xform=np.c_[np.eye(3), [1.5, -1.5, 2.5]]))
   sc = b.build()
   cam_pose = np.array([[[0.0, -3.0, 1.2, 0.6427876, 0.0, 0.0, 0.76604444]]], dtype=np.float32)
 
@@ -294,9 +231,7 @@ def test_p2_2_per_world_randomisation_untouched_worlds_bit_exact() -> None:
   ball_m = b.add_material(rw.Material(base_color=(0.2, 0.4, 0.8), specular_roughness=0.3))
   b.add_instance("box", size=(4.0, 4.0, 0.1), xform=np.c_[np.eye(3), [0.0, 0.0, -0.1]], material=floor_m)
   b.add_instance("sphere", size=(0.5, 0.5, 0.5), xform=np.c_[np.eye(3), [0.0, 0.0, 0.5]], material=ball_m)
-  b.add_light(
-    rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=250.0, radius=0.1, xform=np.c_[np.eye(3), [1.2, -1.5, 2.5]])
-  )
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=250.0, radius=0.1, xform=np.c_[np.eye(3), [1.2, -1.5, 2.5]]))
   sc = b.build()
   cam_pose = np.broadcast_to(
     np.array([[[0.0, -3.0, 1.2, 0.6427876, 0.0, 0.0, 0.76604444]]], dtype=np.float32), (3, 1, 7)
@@ -305,14 +240,18 @@ def test_p2_2_per_world_randomisation_untouched_worlds_bit_exact() -> None:
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
     for exp_mode in ("manual", "auto"):
-      rs = rw.RenderSettings.balanced().replace(
-        **{
-          "outputs": rw.Outputs.of("rgb", "seg"),
-          "exposure.mode": exp_mode,
-          "exposure.ev100": 4.0,
-          "gi.enabled": False,
-          "aa.mode": "none",
-        }
+      rs = (
+        rw.RenderSettings()
+        .replace(rw.BALANCED)
+        .replace(
+          **{
+            "outputs": rw.Outputs.of("rgb", "seg"),
+            "exposure.mode": exp_mode,
+            **({"exposure.ev100": 4.0} if exp_mode == "manual" else {}),
+            "gi.enabled": False,
+            "aa.mode": "none",
+          }
+        )
       )
       r = rw.Renderer(
         gpu,

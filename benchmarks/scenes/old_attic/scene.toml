@@ -1,0 +1,21 @@
+title = "Old Attic: a cluttered attic of furniture, cloth and toys in low window light"
+licence = "NVIDIA Omniverse sample content, for local use"
+source = "https://docs.omniverse.nvidia.com/usd/latest/usd_content_samples/sampled_assets.html"
+data = "hf://buckets/blanchon/mujoco-warp-pbr/assets"
+parts = ["omniverse/Samples/OldAttic/*"]
+original = "usd"
+ev100 = 5.0
+
+[files]
+usd = "omniverse/Samples/OldAttic/Attic_NVIDIA.usd"
+
+[camera]
+eye = [-8.323, -12.602, 1.308]
+target = [-6.519, -10.218, 1.556]
+fovy = 36.0
+
+[motion]  # in the temporal check: the rocking horse
+usd = ["*/Geometry/Horse/*"]
+pivot = [-5.77, -7.3, 0.0]
+turn = 30.0
+move = [0.3, 0.1, 0.0]

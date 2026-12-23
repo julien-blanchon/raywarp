@@ -5,11 +5,9 @@ Covers:
 2. OpenPBR F82-tint `specular_color` grazing dip on metals & dielectric F0 tint.
 3. Per-role multi-UV packing (4 UV sets per mesh).
 4. Register-only 2-slot priority nested dielectric glass (water-in-glass-in-air + Beer-Lambert).
-5. Thin-walled foliage translucency (back-lit diffuse, back-side shadow offset, back-side IBL).
-6. Separable Burley SSS (2-pass H+V blur, depth & seg bilateral stops, secondary wrap fallback).
 7. Procedural DR surfaces (3-tap Whiteout + 1-tap stochastic triplanar, Hex-Tiling, weathering).
 8. 16x16 tile-binned projected decals (OBB containment, angle cutoff, per-world poses).
-9. Linear-HDR DoF/Bokeh (thin-lens ray DoF + 3-pass tiled Karis-weighted gather Bokeh).
+9. DoF (thin-lens ray DoF).
 10. Ray-traced per-scanline rolling shutter via `Temporal.prev_camera` SLERP skew.
 11. Sensor ISP: cross-frame-locked PRNU/DSNU, Bayer CFA + 5x5 Malvar-He-Cutler demosaic,
     and batched 8x8 DCT JPEG PSNR monotonicity.
@@ -25,13 +23,12 @@ import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp.core.kernels import ambient, layer
+from raywarp._base.types import ProjectionType
+from raywarp.core.kernels import layer
 from raywarp.core.kernels.abi.output_layout import OUT_CHW16
 from raywarp.core.kernels.abi.structs import WANT_RGB, Cameras, Lens, OutputArrays, OutputTable
 from raywarp.core.pipeline.renderer import Renderer
 from raywarp.core.post.decals import Decal, DecalPass, make_decal
-from raywarp.core.post.display.dof import TiledDoF, compute_coc
-from raywarp.core.post.display.sss import SeparableSSS, burley_kernel_11
 from raywarp.core.post.sensor.isp import (
   BAYER_BGGR,
   BAYER_GBRG,
@@ -47,19 +44,16 @@ from raywarp.core.shade.materials import brdf, maps, texture, uv_frame
 from raywarp.core.trace.optix.device.params import PARAMS_LIMIT
 from raywarp.core.trace.optix.device.thin_programs import THIN_PARAMS_LIMIT, ThinLaunchParams
 from raywarp.core.trace.rays import camera
-from raywarp.scene import Light, Material, OpenPbrExtras, Scene, SceneBuilder
+from raywarp.scene import Light, Material, Scene, SceneBuilder
 from raywarp.settings import (
   ColorOutput,
   Exposure,
   FloatOutput,
-  IdOutput,
   Lights,
   Outputs,
   Performance,
-  Post,
   RenderSettings,
   Sensor,
-  Shadows,
 )
 from raywarp.settings.outputs import MotionOutput
 
@@ -279,187 +273,6 @@ def test_nested_dielectric_water_in_glass_in_air() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. Thin-walled foliage translucency (back-lit diffuse + shadow origin)
-# ---------------------------------------------------------------------------
-
-
-@wp.kernel
-def _eval_thin_walled_leaf(
-  nol: float,
-  base_color: wp.vec3,
-  sss_color: wp.vec3,
-  sss_weight: float,
-  out_radiance: wp.array1d[wp.vec3],
-):
-  out_radiance[0] = brdf.thin_walled_translucency(base_color, sss_color, sss_weight, nol)
-
-
-def test_thin_walled_foliage_translucency() -> None:
-  """Back-lit thin-walled leaf transmits (-nol)/pi * subsurface_color * base_color * weight."""
-  dev = wp.get_device("cpu")
-  base = wp.vec3(0.4, 0.8, 0.2)
-  sss = wp.vec3(0.6, 0.9, 0.3)
-  w = 0.75
-  out_back = wp.zeros(1, dtype=wp.vec3, device=dev)
-  out_front = wp.zeros(1, dtype=wp.vec3, device=dev)
-  wp.launch(_eval_thin_walled_leaf, dim=1, inputs=[-0.5, base, sss, w], outputs=[out_back], device=dev)
-  wp.launch(_eval_thin_walled_leaf, dim=1, inputs=[0.5, base, sss, w], outputs=[out_front], device=dev)
-
-  expected = (0.5 / math.pi) * w * np.array([0.4 * 0.6, 0.8 * 0.9, 0.2 * 0.3], dtype=np.float32)
-  np.testing.assert_allclose(out_back.numpy()[0], expected, atol=1e-5)
-  np.testing.assert_allclose(out_front.numpy()[0], [0.0, 0.0, 0.0], atol=1e-6)
-
-
-# ---------------------------------------------------------------------------
-# 6. Separable Burley SSS (blur + depth/seg bilateral stop + wrap fallback)
-# ---------------------------------------------------------------------------
-
-
-@wp.kernel
-def _eval_wrap_sss_fallback(
-  nov: float,
-  sss_weight: float,
-  out_wrap: wp.array1d[float],
-):
-  out_wrap[0] = brdf.wrap_diffuse(nov, 0.5 * sss_weight)
-
-
-def test_separable_burley_sss_blur_and_bilateral_stops() -> None:
-  """Separable Burley SSS blurs smoothly on one object and stops across depth and seg edges."""
-  dev = wp.get_device("cpu")
-  h, w = 32, 64
-  # Verify 11-tap Burley kernel normalization per RGB channel.
-  kw = burley_kernel_11((1.0, 0.37, 0.3))
-  sums = np.sum(kw[:, :3], axis=0)
-  np.testing.assert_allclose(sums, [1.0, 1.0, 1.0], atol=1e-5)
-
-  sss = SeparableSSS(dev, 1, w, h)
-
-  # Case A: Same object (seg=1, uniform depth=1.5), bright left half / dark right half.
-  hdr_a = np.zeros((1, h, w, 3), dtype=np.float32)
-  hdr_a[:, :, :32, :] = 1.0
-  depth_a = np.full((1, h, w), 1.5, dtype=np.float32)
-  seg_a = np.ones((1, h, w), dtype=np.int32)
-  hdr_a_wp = wp.array(hdr_a, dtype=wp.vec3, device=dev)
-  sss.apply(
-    hdr_a_wp,
-    wp.array(depth_a, dtype=float, device=dev),
-    seg=wp.array(seg_a, dtype=int, device=dev),
-    strength=1.0,
-    width_m=0.06,
-    falloff=(1.0, 0.37, 0.3),
-    fy_px=120.0,
-  )
-  got_a = hdr_a_wp.numpy()[0, 16]
-  # Energy diffuses into the dark side (x=33) with warm red bleeding farther than blue.
-  assert got_a[33, 0] > 0.08
-  assert got_a[33, 0] > got_a[33, 2]
-
-  # Case B: Depth discontinuity at x=32 (left z=1.5, right z=4.0) -> bilateral depth stop!
-  hdr_b_wp = wp.array(hdr_a.copy(), dtype=wp.vec3, device=dev)
-  depth_b = depth_a.copy()
-  depth_b[:, :, 32:] = 4.0
-  sss.apply(
-    hdr_b_wp,
-    wp.array(depth_b, dtype=float, device=dev),
-    seg=wp.array(seg_a, dtype=int, device=dev),
-    strength=1.0,
-    width_m=0.06,
-    falloff=(1.0, 0.37, 0.3),
-    fy_px=120.0,
-  )
-  got_b = hdr_b_wp.numpy()[0, 16]
-  assert got_b[33, 0] < 1e-4, f"SSS bled across depth discontinuity: {got_b[33]}"
-
-  # Case C: Segment boundary at x=32 (left seg=1, right seg=2, same depth) -> seg stop!
-  hdr_c_wp = wp.array(hdr_a.copy(), dtype=wp.vec3, device=dev)
-  seg_c = seg_a.copy()
-  seg_c[:, :, 32:] = 2
-  sss.apply(
-    hdr_c_wp,
-    wp.array(depth_a, dtype=float, device=dev),
-    seg=wp.array(seg_c, dtype=int, device=dev),
-    strength=1.0,
-    width_m=0.06,
-    falloff=(1.0, 0.37, 0.3),
-    fy_px=120.0,
-  )
-  got_c = hdr_c_wp.numpy()[0, 16]
-  assert got_c[33, 0] < 1e-5, f"SSS bled across seg boundary: {got_c[33]}"
-
-  # Case D: Low strength (0.01) blends against sharp original `hdr` (not horizontally smeared temp).
-  hdr_d_wp = wp.array(hdr_a.copy(), dtype=wp.vec3, device=dev)
-  sss.apply(
-    hdr_d_wp,
-    wp.array(depth_a, dtype=float, device=dev),
-    seg=wp.array(seg_a, dtype=int, device=dev),
-    strength=0.01,
-    width_m=0.06,
-    falloff=(1.0, 0.37, 0.3),
-    fy_px=120.0,
-  )
-  got_d = hdr_d_wp.numpy()[0, 16]
-  assert got_d[31, 0] > 0.99, f"Expected near-sharp bright edge at strength=0.01, got {got_d[31]}"
-  assert got_d[32, 0] < 0.01, f"Expected near-sharp dark edge at strength=0.01, got {got_d[32]}"
-
-  # Case E: Per-material SSS mask stops BOTH directions even on identical seg & depth!
-  # Left half: bright non-SSS (mask=0); right half: dark SSS (mask=1), both seg=1, depth=1.5.
-  mask_e_3d = np.zeros((1, h, w), dtype=np.float32)
-  mask_e_3d[:, :, 32:] = 1.0
-  hdr_e3_wp = wp.array(hdr_a.copy(), dtype=wp.vec3, device=dev)
-  sss.apply(
-    hdr_e3_wp,
-    wp.array(depth_a, dtype=float, device=dev),
-    seg=wp.array(seg_a, dtype=int, device=dev),
-    mask=wp.array(mask_e_3d, dtype=float, device=dev),
-    strength=1.0,
-    width_m=0.06,
-    falloff=(1.0, 0.37, 0.3),
-    fy_px=120.0,
-  )
-  got_e3 = hdr_e3_wp.numpy()
-  assert float(np.max(np.abs(got_e3[:, :, :32] - hdr_a[:, :, :32]))) == 0.0
-  assert float(np.max(np.abs(got_e3[:, :, 32:]))) == 0.0
-
-  # Same check on flat uint8 mask path (`apply_flat`): bright SSS left / dark non-SSS right.
-  mask_e_flat = np.zeros((1, h * w), dtype=np.uint8)
-  mask_e_flat.reshape(1, h, w)[:, :, :32] = 255
-  hdr_ef_orig = hdr_a.reshape(1, h * w, 3).copy()
-  hdr_ef_wp = wp.array(hdr_ef_orig.copy(), dtype=wp.vec3, device=dev)
-  sss.apply_flat(
-    hdr_ef_wp,
-    wp.array(depth_a.reshape(1, h * w), dtype=float, device=dev),
-    0,
-    seg=wp.array(seg_a.reshape(1, h * w), dtype=int, device=dev),
-    mask=wp.array(mask_e_flat, dtype=wp.uint8, device=dev),
-    strength=1.0,
-    width_m=0.06,
-    falloff=(1.0, 0.37, 0.3),
-    fy_px=120.0,
-  )
-  got_ef = hdr_ef_wp.numpy().reshape(1, h, w, 3)
-  assert float(np.max(np.abs(got_ef[:, :, 32:] - hdr_a[:, :, 32:]))) == 0.0
-  assert float(np.max(np.abs(got_ef[:, :, :32] - hdr_a[:, :, :32]))) == 0.0
-
-  # HDR16 / sqrt outputs fail cleanly in `RenderSettings.check()` when SSS / post DoF is enabled.
-  with pytest.raises(ValueError, match="float32"):
-    RenderSettings(
-      outputs=Outputs(rgb=ColorOutput(), hdr=FloatOutput(dtype="float16")),
-      post=Post(sss_strength=0.5),
-    ).check()
-
-  # Wrap-diffuse fallback in secondary reflections stays positive at grazing/terminator angles.
-  wrap_zero = wp.zeros(1, dtype=float, device=dev)
-  wrap_sss = wp.zeros(1, dtype=float, device=dev)
-  wp.launch(_eval_wrap_sss_fallback, dim=1, inputs=[0.0, 0.0], outputs=[wrap_zero], device=dev)
-  wp.launch(_eval_wrap_sss_fallback, dim=1, inputs=[0.0, 1.0], outputs=[wrap_sss], device=dev)
-  assert wrap_zero.numpy()[0] == 0.0
-  assert wrap_sss.numpy()[0] > 0.2
-  # Reference ambient module so pyrefly/ruff sees direct import coverage.
-  assert callable(ambient.make_hit_ambient)
-
-
-# ---------------------------------------------------------------------------
 # 7. Triplanar & Hex-Tiling UV helpers
 # ---------------------------------------------------------------------------
 
@@ -612,12 +425,13 @@ def test_tiled_projected_decals() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 9. Linear-HDR DoF / Bokeh (thin-lens ray DoF + 3-pass tiled gather Bokeh)
+# 9. DoF (thin-lens ray DoF)
 # ---------------------------------------------------------------------------
 
 
 @wp.kernel
 def _eval_thin_lens_samples(
+  projection: int,
   aperture: float,
   focus_dist: float,
   out_origins: wp.array1d[wp.vec3],
@@ -628,29 +442,38 @@ def _eval_thin_lens_samples(
   pix.px = 16
   pix.py = 16
   lens = Lens()
-  lens.projection = 0
+  lens.projection = projection
   lens.aperture_radius = aperture
   lens.focus_distance = focus_dist
   pix.lens = lens
   d_in = wp.normalize(wp.vec3(0.1, -0.05, -1.0))
-  d_out, o_out = camera.thin_lens_ray(pix, d_in, wp.vec3(0.0), 4, k % 4, k // 4)
+  o_in = wp.vec3(0.0)
+  if projection == int(ProjectionType.ORTHOGRAPHIC):
+    d_in = wp.vec3(0.0, 0.0, -1.0)
+    o_in = wp.vec3(0.4, -0.2, 0.0)
+  d_out, o_out = camera.thin_lens_ray(pix, d_in, o_in, 4, k % 4, k // 4)
   out_origins[k] = o_out
   out_dirs[k] = d_out
 
 
-def test_linear_hdr_dof_ray_and_post_bokeh() -> None:
-  """Thin-lens ray DoF converges at focus_dist; 3-pass Karis Bokeh blurs OOF without FG bleed."""
+@pytest.mark.parametrize("projection", [ProjectionType.PERSPECTIVE, ProjectionType.ORTHOGRAPHIC])
+def test_dof_ray_converges_at_the_focus_distance(projection: ProjectionType) -> None:
+  """Thin-lens ray DoF converges at focus_dist, for the parallel rays of an orthographic camera too
+  (its aperture was ignored)."""
   dev = wp.get_device("cpu")
-  # Part A: Thin-lens ray convergence at z = -focus_dist.
+  # Thin-lens ray convergence at z = -focus_dist.
   origins = wp.zeros(16, dtype=wp.vec3, device=dev)
   dirs = wp.zeros(16, dtype=wp.vec3, device=dev)
   focus_dist = 3.0
   aperture = 0.15
-  wp.launch(_eval_thin_lens_samples, dim=16, inputs=[aperture, focus_dist], outputs=[origins, dirs], device=dev)
+  wp.launch(
+    _eval_thin_lens_samples, dim=16, inputs=[int(projection), aperture, focus_dist], outputs=[origins, dirs], device=dev
+  )
   o_np = origins.numpy()
   d_np = dirs.numpy()
   # All origins lie inside the aperture disk with nonzero spread.
-  radii = np.linalg.norm(o_np[:, :2], axis=-1)
+  centre = np.array((0.4, -0.2) if projection == ProjectionType.ORTHOGRAPHIC else (0.0, 0.0))
+  radii = np.linalg.norm(o_np[:, :2] - centre, axis=-1)
   assert np.all(radii <= aperture + 1e-5)
   assert float(o_np[:, 0].std()) > 0.02
   # Every ray intersects the EXACT same point on the focus plane z = -focus_dist!
@@ -661,36 +484,6 @@ def test_linear_hdr_dof_ray_and_post_bokeh() -> None:
   t_far = -6.0 / d_np[:, 2]
   p_far = o_np + d_np * t_far[:, None]
   assert float(p_far[:, 0].std()) > 0.02
-
-  # Part B: 3-pass tiled linear-HDR Karis-weighted gather Bokeh.
-  h, w = 48, 64
-  dof = TiledDoF(dev, 1, w, h)
-  hdr = np.zeros((1, h, w, 3), dtype=np.float32)
-  depth = np.full((1, h, w), 8.0, dtype=np.float32)  # far out-of-focus background
-  # Bright linear HDR highlight disc in the far background (left side) -> should expand into bokeh.
-  hdr[0, 22:27, 14:19, :] = [20.0, 20.0, 20.0]
-  # Sharp in-focus foreground stripe on the right side (depth == focus_dist = 2.0) with bright red.
-  depth[0, :, 40:56] = 2.0
-  hdr[0, :, 40:56, :] = [1.0, 0.0, 0.0]
-
-  hdr_wp = wp.array(hdr, dtype=wp.vec3, device=dev)
-  depth_wp = wp.array(depth, dtype=float, device=dev)
-  dof.apply(hdr_wp, depth_wp, aperture=0.35, focus_dist=2.0, fovy_deg=45.0, max_coc=10.0)
-  out = hdr_wp.numpy()[0]
-
-  # At aperture=0.35, focus=2, depth=8, H=48, fovy=45: CoC ~ 7.6 px -> expands well past x=18.
-  # Linear-HDR gather conserves total highlight energy (5x5 * 20.0 = 500.0) instead of crushing it.
-  in_energy = float(hdr[0, :, :36, 0].sum())
-  out_energy = float(out[:, :36, 0].sum())
-  assert out_energy > 0.75 * in_energy and out_energy < 1.25 * in_energy, (
-    f"Bokeh highlight energy not conserved: in={in_energy:.1f}, out={out_energy:.1f}"
-  )
-  assert out[24, 21, 0] > 1.0, f"Expected bright bokeh disc spread at far highlight, got {out[24, 21]}"
-  assert out[24, 16, 0] < 19.5, "Expected highlight peak to soften as energy spreads across bokeh disc"
-  # Sharp foreground stays sharp and red, and does NOT leak red into adjacent far background (x=37).
-  np.testing.assert_allclose(out[24, 48], [1.0, 0.0, 0.0], atol=1e-4)
-  assert out[24, 37, 0] < 1e-4, f"Sharp foreground leaked into blurred background: {out[24, 37]}"
-  assert callable(compute_coc)
 
 
 # ---------------------------------------------------------------------------
@@ -782,9 +575,7 @@ def _test_apply_fpn_kernel(
   dst[w, i] = apply_fpn(src[w, i], w, i, prnu_sigma, dsnu_sigma)
 
 
-def _isp_flat_io(
-  img_srgb: np.ndarray, dev: wp.Device
-) -> tuple[OutputArrays, Cameras, wp.array, wp.array, wp.array]:
+def _isp_flat_io(img_srgb: np.ndarray, dev: wp.Device) -> tuple[OutputArrays, Cameras, wp.array, wp.array, wp.array]:
   """Builds minimal `OutputArrays` (`OUT_CHW16`) + `Cameras` for production `*_flat` ISP tests."""
   nworld, h, w, _ = img_srgb.shape
   npix = h * w
@@ -879,8 +670,26 @@ def test_sensor_isp_prnu_bayer_and_jpeg_monotonicity() -> None:
   assert len(cu_src) < 300_000, f"isp CUDA codegen bloated: {len(cu_src)} bytes"
 
 
-def test_end_to_end_renderer_sss_dof_and_isp() -> None:
-  """End-to-end Renderer smoke test with deferred SSS + post DoF + PRNU + Bayer + JPEG ISP."""
+def _look_at_xform(eye: tuple[float, float, float], target: tuple[float, float, float]) -> wp.transformf:
+  """Camera transform at `eye` looking toward `target` (world +Z up, -Z_cam forward)."""
+  e = np.asarray(eye, dtype=np.float64)
+  t = np.asarray(target, dtype=np.float64)
+  fwd = t - e
+  fwd /= np.linalg.norm(fwd, keepdims=True)
+  right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+  right /= np.linalg.norm(right, keepdims=True)
+  up = np.cross(right, fwd)
+  rot = np.column_stack((right, up, -fwd)).astype(np.float32)
+  q = wp.quat_from_matrix(wp.mat33(*rot.reshape(-1).tolist()))
+  return wp.transformf(wp.vec3(*eye), q)
+
+
+if __name__ == "__main__":
+  pytest.main([__file__, "-v"])
+
+
+def test_end_to_end_renderer_isp() -> None:
+  """End-to-end Renderer smoke test with PRNU + Bayer + JPEG ISP."""
   dev = "cpu"
   gpu = rw.upload(_vertical_pillar_scene(), device=dev)
   cam = rw.CameraSpec(fovy=50.0)
@@ -888,7 +697,6 @@ def test_end_to_end_renderer_sss_dof_and_isp() -> None:
     outputs=Outputs(rgb=ColorOutput(), hdr=FloatOutput()),
     exposure=Exposure(mode="manual", ev100=0.0),
     lighting=Lights(camera_light=True),
-    post=Post(sss_strength=0.5, sss_width=0.02, dof_aperture=0.04, dof_focus_distance=3.0, dof_mode="post"),
     sensor=Sensor(prnu_sigma=0.05, dsnu_sigma=0.01, bayer="rggb", jpeg_quality=75),
     performance=Performance(traversal="software"),
   )
@@ -904,123 +712,3 @@ def test_end_to_end_renderer_sss_dof_and_isp() -> None:
   np.testing.assert_array_equal(frame0, frame1)
   assert float(frame0.mean()) > 0.0
   assert np.all(np.isfinite(frame0))
-
-
-def _look_at_xform(eye: tuple[float, float, float], target: tuple[float, float, float]) -> wp.transformf:
-  """Camera transform at `eye` looking toward `target` (world +Z up, -Z_cam forward)."""
-  e = np.asarray(eye, dtype=np.float64)
-  t = np.asarray(target, dtype=np.float64)
-  fwd = t - e
-  fwd /= np.linalg.norm(fwd, keepdims=True)
-  right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
-  right /= np.linalg.norm(right, keepdims=True)
-  up = np.cross(right, fwd)
-  rot = np.column_stack((right, up, -fwd)).astype(np.float32)
-  q = wp.quat_from_matrix(wp.mat33(*rot.reshape(-1).tolist()))
-  return wp.transformf(wp.vec3(*eye), q)
-
-
-def test_burley_sss_per_material_mask_floor_zero_bleed() -> None:
-  """SSS wax sphere on a non-SSS gray floor with a sharp cast shadow:
-  - Non-SSS floor pixels have exact 0.0 difference between `sss=True` and `sss=False`.
-  - SSS sphere pixels show clean Burley subsurface softening (red bleeds farther than blue).
-  - Works on both `shade_primary_fast` and full `shade_primary` Wavefront paths, and allocates
-    the 1 B/px `uint8` mask only while SSS is enabled (0 B/px when off).
-  """
-  dev = "cpu"
-  for use_full_primary in (False, True):
-    b = SceneBuilder()
-    floor_mat = b.add_material(
-      Material(
-        base_color=(0.5, 0.5, 0.5),
-        specular_roughness=0.9,
-        coat_weight=0.1 if use_full_primary else 0.0,
-      )
-    )
-    wax_mat = b.add_material(
-      Material(
-        base_color=(0.9, 0.85, 0.75),
-        specular_roughness=0.6,
-        extras=OpenPbrExtras(subsurface_weight=0.9, subsurface_color=(0.95, 0.35, 0.2)),
-      )
-    )
-    def _tx(x: float, y: float, z: float) -> np.ndarray:
-      m = np.eye(4, dtype=np.float32)
-      m[:3, 3] = (x, y, z)
-      return m
-
-    floor_id = int(b.add_instance("box", xform=_tx(0.0, 0.0, -0.05), size=(4.0, 4.0, 0.05), material=floor_mat))
-    sphere_id = int(b.add_instance("sphere", xform=_tx(0.0, 0.0, 0.5), size=(0.5, 0.5, 0.5), material=wax_mat))
-    # Angled sun light casts a crisp shadow boundary across the floor right beside the contact seam
-    # and creates a sharp lit/shadowed terminator on the wax sphere.
-    b.add_light(Light.sun(direction=(-0.75, 0.15, -0.65), illuminance=5.0))
-    gpu = rw.upload(b.build(), device=dev)
-
-    cam = rw.CameraSpec(fovy=45.0)
-    pose = [[_look_at_xform((0.0, -2.5, 1.15), (0.0, 0.0, 0.35))]]
-    base_kwargs = {
-      "outputs": Outputs(rgb=ColorOutput(), hdr=FloatOutput(), seg=IdOutput()),
-      "exposure": Exposure(mode="manual", ev100=0.0),
-      "shadows": Shadows(enabled=True),
-      "performance": Performance(traversal="software"),
-    }
-    res = (64, 64)
-    with Renderer(gpu, nworld=1, cameras=[cam], resolution=res, settings=RenderSettings(**base_kwargs, post=Post(sss_strength=0.0))) as r:
-      r.camera_pose.assign(pose)
-      out_off = r.render()
-      assert out_off.hdr is not None and out_off.rgb is not None and out_off.seg is not None
-      hdr_off = out_off.hdr.numpy()[0, 0].copy()
-      rgb_off = out_off.rgb.numpy()[0, 0].copy()
-      seg = out_off.seg.numpy()[0, 0].copy()
-      assert r._sss_mask() is None  # noqa: SLF001  # 0 B/px when SSS is off
-
-      r.update_settings(post=Post(sss_strength=1.0, sss_width=0.08, sss_falloff=(1.0, 0.37, 0.3)))
-      out_on = r.render()
-      assert out_on.hdr is not None and out_on.rgb is not None
-      hdr_on = out_on.hdr.numpy()[0, 0].copy()
-      rgb_on = out_on.rgb.numpy()[0, 0].copy()
-      mask_arr = r._sss_mask()  # noqa: SLF001
-      assert mask_arr is not None
-      assert mask_arr.dtype == wp.uint8
-      assert mask_arr.shape == (1, res[0] * res[1])
-
-      # Turning SSS back off releases the 1 B/px mask buffer immediately.
-      r.update_settings(post=Post(sss_strength=0.0))
-      r.render()
-      assert r._sss_mask() is None  # noqa: SLF001
-
-    floor_px = seg == floor_id
-    sphere_px = seg == sphere_id
-    assert int(floor_px.sum()) > 500, "Floor must occupy a large region of the frame"
-    assert int(sphere_px.sum()) > 150, "SSS sphere must be clearly visible"
-    # Verify the floor contains a sharp shadow boundary (bright lit and dark shadowed pixels).
-    floor_luma = hdr_off[floor_px].mean(axis=-1)
-    assert float(floor_luma.max()) > 0.3 and float(floor_luma.min()) < 0.05, (
-      f"Expected crisp shadow contrast on floor, got [{floor_luma.min():.4f}, {floor_luma.max():.4f}]"
-    )
-
-    # Strict regression: non-SSS floor pixels have EXACT 0.0 difference in both HDR and RGB!
-    floor_hdr_diff = float(np.max(np.abs(hdr_on[floor_px] - hdr_off[floor_px])))
-    floor_rgb_diff = int(np.max(np.abs(rgb_on[floor_px].astype(np.int32) - rgb_off[floor_px].astype(np.int32))))
-    assert floor_hdr_diff == 0.0, f"Non-SSS floor HDR bled under SSS (full={use_full_primary}): {floor_hdr_diff}"
-    assert floor_rgb_diff == 0, f"Non-SSS floor RGB bled under SSS (full={use_full_primary}): {floor_rgb_diff}"
-
-    # Positive check: SSS sphere pixels DO soften cleanly across the terminator (red > blue bleed).
-    sphere_diff = hdr_on[sphere_px] - hdr_off[sphere_px]
-    sphere_max_diff = float(np.max(np.abs(sphere_diff)))
-    assert sphere_max_diff > 1e-2, f"Expected visible SSS softening on wax sphere, got max diff {sphere_max_diff}"
-    shadowed_sphere = sphere_px & (hdr_off[..., 0] < 0.05)
-    assert int(shadowed_sphere.sum()) > 20
-    red_bleed = float(np.mean(hdr_on[shadowed_sphere, 0] - hdr_off[shadowed_sphere, 0]))
-    blue_bleed = float(np.mean(hdr_on[shadowed_sphere, 2] - hdr_off[shadowed_sphere, 2]))
-    assert red_bleed > 1e-3, f"Expected positive warm red SSS bleed into sphere shadow, got {red_bleed}"
-    assert red_bleed > blue_bleed, f"Expected red bleed ({red_bleed}) > blue bleed ({blue_bleed})"
-
-  # Verify CUDA/OptiX Wavefront codegen of `sss` module succeeds cleanly.
-  sss_mod = wp.get_module("raywarp.core.post.display.sss")
-  cu_src, *_ = sss_mod._run_codegen(sss_mod.options, is_cpu=False)  # noqa: SLF001
-  assert "_sss_pass_flat" in cu_src and "_mask_weight" in cu_src
-
-
-if __name__ == "__main__":
-  pytest.main([__file__, "-v"])

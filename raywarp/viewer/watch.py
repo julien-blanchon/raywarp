@@ -15,10 +15,9 @@ estimate of its kind: the median of this process's finished ones, OptiX's per-mo
 for. Background work (such as async OptiX module workers) is told apart by its threads
 (`Event.background`).
 
-`install` wraps Warp's module compile, raywarp's PTX compile and OptiX's module creation
-(`DeviceContext.module`) (Warp's is an internal method: the supported Warp range is pinned by the
-package, and a Warp without it raises at install, never counting silently nothing) and adds a
-handler to the `raywarp.optix` logger.
+`install` wraps Warp's module compile and OptiX's module creation (`DeviceContext.module`), and adds
+a handler to the `raywarp.optix` logger. Warp's is an internal method: the package pins the
+supported Warp range, and a Warp without it raises at install.
 """
 
 from __future__ import annotations
@@ -34,9 +33,7 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING, Final, Literal, final
 
 if TYPE_CHECKING:
-  from pathlib import Path
-
-  import warp as wp
+  pass
 
 type Kind = Literal["kernel", "ptx", "optix_module", "other"]
 KINDS: Final[tuple[Kind, ...]] = ("kernel", "ptx", "optix_module", "other")
@@ -44,6 +41,8 @@ KINDS: Final[tuple[Kind, ...]] = ("kernel", "ptx", "optix_module", "other")
 # built-in kernels it launches (mesh / BVH builds). Any other module ("other": a simulator's, the
 # caller's) is not the renderer's.
 BUNDLED: Final = ("raywarp", "warp.")
+# The Warp modules of the OptiX programs (`program_module.ProgramModule`), compiled to PTX.
+PROGRAMS: Final = "raywarp_optix_"
 # OptiX's message for a module its disk cache lacked (logged at INFO by `raywarp.optix`).
 _MISS: Final = "Cache miss for key"
 # Events kept (a process that compiles thousands only shows the latest).
@@ -70,7 +69,7 @@ class Event:
     seq: its position in the process's events (1 = first).
     time: wall-clock end time [s since the epoch].
     kind: "kernel", "ptx", "optix_module" or "other" (module doc).
-    name: the Warp module, the PTX cache key or the OptiX cache key.
+    name: the Warp module or the OptiX cache key.
     seconds: how long it took (0: not timed, an OptiX module created on a thread of OptiX's own).
     background: done on a background worker thread (`BACKGROUND`), not for a frame or a command.
   """
@@ -94,7 +93,7 @@ class Running:
 
   Attributes:
     kind: its kind (an OptiX module: not yet known to be a cache miss).
-    name: the Warp module, the PTX key or (once OptiX logged its cache miss) the OptiX key.
+    name: the Warp module or (once OptiX logged its cache miss) the OptiX key.
     start: its start (`time.monotonic`).
     background: on a background thread (`BACKGROUND`).
     miss: an OptiX module whose cache miss was logged on its thread (a creation, not a cache hit).
@@ -116,13 +115,11 @@ class CompileWatch:
     self._lock = threading.Lock()
     self._events: list[Event] = []
     self._counts = dict.fromkeys(KINDS, 0)
-    self._inside_ptx = threading.local()
     self._running: dict[int, Running] = {}
     self._ids = itertools.count()
     self._threads = threading.local()  # the OptiX module creation running on this thread
     self._durations: dict[Kind, list[float]] = {k: [] for k in KINDS}
     self._orig_warp_compile: Callable[..., bool] | None = None
-    self._orig_ptx_compile: Callable[..., bytes] | None = None
     self._orig_optix_module: Callable[..., object] | None = None
     self._optix_handler: OptixMisses | None = None
     self._orig_optix_level: int | None = None
@@ -214,7 +211,6 @@ class CompileWatch:
       raise RuntimeError("this Warp release has no Module._compile: the viewer cannot observe kernel compiles")
     self._orig_warp_compile = compile_module
     warp_context.Module._compile = self._wrap_kernel(compile_module)  # noqa: SLF001  # pyrefly: ignore[bad-assignment]  # a `*args` wrapper of the method
-    self._install_ptx()
     self._install_optix()
     log = logging.getLogger("raywarp.optix")
     self._optix_handler = OptixMisses(self)
@@ -233,11 +229,6 @@ class CompileWatch:
 
       warp_context.Module._compile = self._orig_warp_compile  # noqa: SLF001
       self._orig_warp_compile = None
-    if self._orig_ptx_compile is not None:
-      from raywarp.core.trace.optix import pipeline  # noqa: PLC0415
-
-      pipeline.PtxCompile._compile = staticmethod(self._orig_ptx_compile)  # noqa: SLF001
-      self._orig_ptx_compile = None
     if self._orig_optix_module is not None:
       from raywarp.core.trace.optix.context import DeviceContext  # noqa: PLC0415
 
@@ -258,44 +249,19 @@ class CompileWatch:
 
     @functools.wraps(compile_module)
     def counted(module: object, *args: object, **kwargs: object) -> bool:
-      """`Module._compile`, timed and recorded (running: `begin`; inside a PTX compile, the PTX
-      compile's)."""
-      ptx = getattr(watch._inside_ptx, "key", None)
-      kind = "ptx" if ptx is not None else owner(module)
-      name = ptx or str(getattr(module, "name", "?"))
-      key = None if ptx is not None else watch.begin(kind, name)
+      """`Module._compile`, timed and recorded."""
+      kind, name = owner(module), str(getattr(module, "name", "?"))
+      key = watch.begin(kind, name)
       start = time.perf_counter()
       try:
         compiled = compile_module(module, *args, **kwargs)
       finally:
-        if key is not None:
-          watch.end(key)
+        watch.end(key)
       if compiled:
         watch.add(kind, name, time.perf_counter() - start)
       return compiled
 
     return counted
-
-  def _install_ptx(self) -> None:
-    """Wraps the OptiX programs' PTX compile."""
-    from raywarp.core.trace.optix import pipeline  # noqa: PLC0415
-
-    compile_ptx = pipeline.PtxCompile._compile  # noqa: SLF001
-    self._orig_ptx_compile = compile_ptx
-    watch = self
-
-    def counted(module: wp.Module, arch: int, path: Path | None, code: str) -> bytes:
-      """`PtxCompile._compile`: the Warp compile inside it (none when another process stored the
-      PTX meanwhile) is recorded as "ptx", named by the PTX key."""
-      watch._inside_ptx.key = name = str(getattr(path, "stem", path))
-      key = watch.begin("ptx", name)
-      try:
-        return compile_ptx(module, arch, path, code)
-      finally:
-        watch._inside_ptx.key = None
-        watch.end(key)
-
-    pipeline.PtxCompile._compile = staticmethod(counted)  # noqa: SLF001
 
   def _install_optix(self) -> None:
     """Wraps OptiX's module creation (`DeviceContext.module`): running while it runs; a cache miss
@@ -328,7 +294,10 @@ def owner(module: object) -> Kind:
   modules, else its name), "other" for any other."""
   kernels: dict[str, object] = getattr(module, "kernels", {})
   owners = {str(getattr(getattr(k, "func", None), "__module__", "")) for k in kernels.values()}
-  owners = owners or {str(getattr(module, "name", ""))}
+  name = str(getattr(module, "name", ""))
+  if name.startswith(PROGRAMS):
+    return "ptx"
+  owners = owners or {name}
   return "kernel" if any(o.startswith(BUNDLED) for o in owners) else "other"
 
 

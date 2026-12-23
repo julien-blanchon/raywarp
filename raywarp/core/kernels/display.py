@@ -15,6 +15,8 @@ folded in the render kernels, at run time in the passes after them.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import warp as wp
 
 from raywarp.core.kernels.abi.output_layout import (
@@ -27,9 +29,10 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_RGB8,
   OUT_RGBA,
 )
-from raywarp.core.kernels.abi.structs import OutputCore, f16s, rgb8s, u8s, u32s, vec3hs, vec3s
+from raywarp.core.kernels.abi.structs import CameraFields, EnvFields, OutputCore, f16s, rgb8s, u8s, u32s, vec3hs, vec3s
+from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.abi.toggles import out_half, out_on
-from raywarp.core.kernels.generic import device_generic
+from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.post.grading import color
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -100,7 +103,7 @@ def write_display[O: OutputCore](
   if out_on(out.bits, wp.static(OUT_LUMINANCE)):
     y = color.srgb_oetf(wp.clamp(color.luminance(display), 0.0, 1.0))
     if out_half(out.half, wp.static(OUT_LUMINANCE)):
-      f16s(out, out.table.luminance16, 1)[worldid, adr] = wp.float16(y)
+      f16s(out, out.table.luminance, 1)[worldid, adr] = wp.float16(y)
     else:
       u8s(out, out.table.luminance, 1)[worldid, adr] = wp.uint8(int(y * 255.0 + 0.5))
 
@@ -130,9 +133,9 @@ def store_hdr[O: OutputCore](
   float16, or float16 sqrt: the deferred display's internal image)."""
   if out_on(out.bits, wp.static(OUT_HDR)):
     if out_on(out.bits, wp.static(OUT_HDR_SQRT)):
-      vec3hs(out, out.table.hdr16)[worldid, adr] = sqrt16(hdr)
+      vec3hs(out, out.table.hdr)[worldid, adr] = sqrt16(hdr)
     elif out_half(out.half, wp.static(OUT_HDR)):
-      vec3hs(out, out.table.hdr16)[worldid, adr] = wp.vec3h(
+      vec3hs(out, out.table.hdr)[worldid, adr] = wp.vec3h(
         wp.vec3(
           wp.where(wp.isfinite(hdr[0]), wp.clamp(hdr[0], wp.static(-65504.0), wp.static(65504.0)), hdr[0]),
           wp.where(wp.isfinite(hdr[1]), wp.clamp(hdr[1], wp.static(-65504.0), wp.static(65504.0)), hdr[1]),
@@ -157,3 +160,57 @@ def coverage[O: OutputCore](
   if out_on(out.bits, wp.static(OUT_ALPHA)):
     alpha = covered * inv_samples
   return alpha
+
+
+@wp.func(inline=True)
+def add_sample(
+  # Out:
+  sums: wp.array1d[wp.vec4],
+  # In:
+  at: int,
+  sample: int,
+  samples: int,
+  light: wp.vec3,
+  covered: float,
+) -> wp.vec4:
+  """Adds one of a pixel's `samples` to its running mean (light, coverage) and returns the sum."""
+  mean = wp.vec4(light[0], light[1], light[2], covered) / float(samples)
+  if sample > 0:
+    mean = mean + sums[at]
+  sums[at] = mean
+  return mean
+
+
+@specialize
+def make_show_pixel(display: Callable[[EnvFields, int, wp.vec3], wp.vec3]):
+  """Writes a pixel's light to the HDR and display outputs, `display` the display transform."""
+
+  @wp.func(inline=True)
+  @device_generic
+  def show_pixel[C: CameraFields, E: EnvFields, O: OutputCore](
+    # In:
+    cams: C,
+    env: E,
+    out: O,
+    worldid: int,
+    camid: int,
+    adr: int,
+    cam_adr: int,
+    npix: int,
+    light: wp.vec3,
+    covered: float,
+  ):
+    """Pixel `adr` of the world, in camera `camid`'s image of `npix` pixels at `cam_adr`."""
+    if out_on(out.bits, wp.static(OUT_HDR)):
+      store_hdr(out, worldid, adr, light)
+    alpha = coverage(out, covered, 1.0)
+    skip = env.params.skip_display
+    if skip != 1:
+      lens = cams.lens[camid].exposure
+      manual = exposure_at(env.exposure, worldid) * lens
+      exposure = inline_exposure(skip, env.view_exposure, cams.lens.shape[0], worldid, camid, lens, manual)
+      write_display(out, worldid, adr, cam_adr, npix, display(env, worldid, light * exposure), alpha)
+    elif out_on(out.bits, wp.static(OUT_ALPHA)):
+      u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
+
+  return show_pixel

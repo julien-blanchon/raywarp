@@ -92,7 +92,7 @@ def test_adaptation_matrix_host_matches_device_white_balance() -> None:
 def test_grading_static_skips_prepare_launch_and_updates_in_place(monkeypatch: pytest.MonkeyPatch) -> None:
   """Without per-world `LOOK_FIELDS`, `Grading.prepare` launches nothing and in-place scalar
   updates preserve `look.ptr` while updating values."""
-  with _host_scene(nworld=4, grading=rw.settings.Grading(enabled=True, saturation=0.5)) as r:
+  with _host_scene(nworld=4, grading=rw.settings.Grading(saturation=0.5)) as r:
     g = r._tables.grading
     assert g.look.shape == (1,)
     ptr0 = g.look.ptr
@@ -173,8 +173,7 @@ def test_history_skips_jitter_without_taa_and_fuses_keep_poses(monkeypatch: pyte
 # 5. Fused OptiX world setup with curves & custom primitives ---------------------------------------
 
 
-@pytest.mark.parametrize("world_optics", [False, True])
-def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -> None:
+def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
   """`write_world_fused_mixed` matches the 5-launch unfused path (`world_bounds` + `update_cell` +
   `write_instances` + `write_curves` + `write_primitive_bounds`) bit-for-bit across boxes, spheres,
   capsules, ellipsoids, and cylinders (including hidden and out-of-reach instances)."""
@@ -242,7 +241,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
   mesh_handle = wp.zeros(1, dtype=wp.uint64, device="cpu")
   hfield_handle = wp.zeros(1, dtype=wp.uint64, device="cpu")
   hfield_half = wp.zeros(1, dtype=wp.vec3, device="cpu")
-  flags_len = nworld * ninst if world_optics else ninst
+  flags_len = ninst
   flags = wp.array((np.arange(flags_len) + 1).astype(np.uint32), dtype=wp.uint32, device="cpu")
   inst_handle = wp.zeros(ninst, dtype=wp.uint64, device="cpu")
   grid = wp.vec3i(2, 2, 1)
@@ -253,9 +252,26 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     ops.world_bounds,
     dim=(nworld,),
     inputs=[
-      instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
-      mask, mesh_lower, mesh_upper, mesh_frame_t, hfield_half,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, all_ids, all_ids, reach.default_limits(),
+      instance_type,
+      instance_mesh,
+      0,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      mask,
+      mesh_lower,
+      mesh_upper,
+      mesh_frame_t,
+      hfield_half,
+      instance_pos,
+      instance_rot,
+      instance_visible,
+      visible_slot,
+      True,
+      all_ids,
+      all_ids,
+      reach.default_limits(),
     ],
     outputs=[bounds],
     block_dim=ops.BOUNDS_BLOCK,
@@ -266,12 +282,33 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
 
   inst_ref = wp.zeros(nworld * ntri, dtype=ops.OptixInstance, device="cpu")
   wp.launch(
-    ops.write_instances(shared=False, world_optics=world_optics),
+    ops.write_instances(shared=False),
     dim=(nworld, ntri),
     inputs=[
-      instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
-      mesh_handle, mesh_frame_t, wp.uint64(99), hfield_handle, flags, inst_handle, mask,
-      instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, tri_ids, tri_ids, cell_ref,
+      instance_type,
+      instance_mesh,
+      0,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      mesh_handle,
+      mesh_frame_t,
+      wp.uint64(99),
+      hfield_handle,
+      flags,
+      inst_handle,
+      mask,
+      instance_pos,
+      instance_rot,
+      shared_pos,
+      shared_rot,
+      instance_visible,
+      visible_slot,
+      True,
+      tri_ids,
+      tri_ids,
+      cell_ref,
       reach.default_limits(),
     ],
     outputs=[inst_ref],
@@ -283,8 +320,22 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     ops.write_curves(shared=False),
     dim=(nworld, ncurve),
     inputs=[
-      instance_type, 0, instance_material, instance_size, instance_color, material_base_color,
-      instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, curve_ids, curve_ids, cell_ref,
+      instance_type,
+      0,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      instance_pos,
+      instance_rot,
+      shared_pos,
+      shared_rot,
+      instance_visible,
+      visible_slot,
+      True,
+      curve_ids,
+      curve_ids,
+      cell_ref,
       reach.default_limits(),
     ],
     outputs=[cvert_ref, cwid_ref],
@@ -296,8 +347,22 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
     ops.write_primitive_bounds(shared=False),
     dim=(nworld, nprim),
     inputs=[
-      instance_type, 0, instance_material, instance_size, instance_color, material_base_color,
-      instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, prim_ids, prim_ids, cell_ref,
+      instance_type,
+      0,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      instance_pos,
+      instance_rot,
+      shared_pos,
+      shared_rot,
+      instance_visible,
+      visible_slot,
+      True,
+      prim_ids,
+      prim_ids,
+      cell_ref,
       reach.default_limits(),
     ],
     outputs=[paabb_ref, pcode_ref],
@@ -312,14 +377,38 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact(world_optics: bool) -
   paabb_f = wp.zeros(nworld * nprim, dtype=ops.Aabb, device="cpu")
   pcode_f = wp.zeros((nworld, nprim), dtype=int, device="cpu")
   wp.launch_tiled(
-    ops.write_world_fused_mixed(world_optics=world_optics),
+    ops.write_world_fused_mixed(),
     dim=(nworld,),
     inputs=[
-      instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
-      mesh_handle, mesh_lower, mesh_upper, mesh_frame_t, wp.uint64(99), hfield_handle, hfield_half,
-      flags, inst_handle, mask,
-      instance_pos, instance_rot, instance_visible, visible_slot, True,
-      all_ids, all_ids, ntri, ncurve, nprim, grid, reach.default_limits(),
+      instance_type,
+      instance_mesh,
+      0,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      mesh_handle,
+      mesh_lower,
+      mesh_upper,
+      mesh_frame_t,
+      wp.uint64(99),
+      hfield_handle,
+      hfield_half,
+      flags,
+      inst_handle,
+      mask,
+      instance_pos,
+      instance_rot,
+      instance_visible,
+      visible_slot,
+      True,
+      all_ids,
+      all_ids,
+      ntri,
+      ncurve,
+      nprim,
+      grid,
+      reach.default_limits(),
     ],
     outputs=[cell_f, inst_f, cvert_f, cwid_f, paabb_f, pcode_f],
     block_dim=ops.BOUNDS_BLOCK,
@@ -366,9 +455,7 @@ def _query_under_root(
     (3, 64, 2, 0.0),  # coincident centres (deep ladder / packed leaves)
   ],
 )
-def test_staggered_lbvh_keeps_valid_subtrees_every_frame(
-  nworld: int, group: int, rebuild_every: int, spread: float
-) -> None:
+def test_staggered_lbvh_keeps_valid_subtrees_every_frame(nworld: int, group: int, rebuild_every: int, spread: float) -> None:
   """Across a full cycle of staggered rebuilds, every world's subtree remains valid and isolated."""
   rng = np.random.default_rng(nworld * 100 + group)
   n = nworld * group

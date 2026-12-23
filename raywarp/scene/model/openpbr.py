@@ -4,7 +4,7 @@ out-of-range inputs clamped and reported, while the builder's `checks.material` 
 the anisotropic roughness inversion of the MDL mapping.
 
 `Material` is an OpenPBR surface (`material.Material`). What each input becomes on the device (the
-coat, the base IOR under it, the roughening, the transmission / subsurface colors, `base_weight`)
+coat, the base IOR under it, the roughening, the transmission color, `base_weight`)
 and the reports of what does not render (`gpu.material.<input>`) belong to the upload derivation
 (`core.pipeline.derive.materials`).
 """
@@ -61,7 +61,7 @@ COVERAGE: Final = {
   "base_diffuse_roughness": Coverage(
     Status.APPROXIMATED,
     "constant/textured EON with sampled area/environment; existing specular/coat coupling and probe GI; "
-    "subsurface/transmission combinations unsupported; shared material UV transform",
+    "transmission combinations unsupported; shared material UV transform",
   ),
   "base_metalness": Coverage(Status.SUPPORTED, "a linear mix of metal and dielectric"),
   "specular_weight": Coverage(
@@ -75,7 +75,7 @@ COVERAGE: Final = {
     Status.SUPPORTED,
     "anisotropic GGX D / Smith V (alpha_t = r^2 sqrt(2 / (1 + (1 - a)^2)), alpha_b = (1 - a) alpha_t) along the "
     "mesh's UV tangent (generated per vertex) or the primitive's, turned by `ext.anisotropy_rotation`; bent-normal "
-    "image-based lighting, anisotropic VNDF reflection rays; area lights approximate it with the bent normal",
+    "image-based lighting, anisotropic reflection rays; area lights approximate it with the bent normal",
   ),
   "transmission_weight": Coverage(
     Status.APPROXIMATED,
@@ -96,15 +96,6 @@ COVERAGE: Final = {
   "transmission_dispersion_abbe_number": Coverage(
     Status.MISSING, "no dispersion", ("transmission_weight", "transmission_dispersion_scale")
   ),
-  "subsurface_weight": Coverage(Status.APPROXIMATED, "`subsurface_color` blended into the base color (the spec's LOD rule)"),
-  "subsurface_color": Coverage(Status.APPROXIMATED, "the diffuse color under `subsurface_weight`"),
-  "subsurface_radius": Coverage(
-    Status.APPROXIMATED, "screen-space Burley diffusion mean free path scale [m]", ("subsurface_weight",)
-  ),
-  "subsurface_radius_scale": Coverage(
-    Status.APPROXIMATED, "per-channel Burley diffusion mean free path multiplier", ("subsurface_weight",)
-  ),
-  "subsurface_scatter_anisotropy": Coverage(Status.MISSING, "no subsurface transport", ("subsurface_weight",)),
   "fuzz_weight": Coverage(
     Status.APPROXIMATED,
     "a Charlie sheen lobe (Neubelt visibility) over the coated base, albedo-scaled 1 - F E_fuzz (E from the cloth "
@@ -242,11 +233,6 @@ def _clamp_extras(inp: _Inputs, e: OpenPbrExtras) -> OpenPbrExtras:
     transmission_scatter_anisotropy=x("transmission_scatter_anisotropy", e.transmission_scatter_anisotropy),
     transmission_dispersion_scale=x("transmission_dispersion_scale", e.transmission_dispersion_scale),
     transmission_dispersion_abbe_number=x("transmission_dispersion_abbe_number", e.transmission_dispersion_abbe_number),
-    subsurface_weight=x("subsurface_weight", e.subsurface_weight),
-    subsurface_color=c("subsurface_color", e.subsurface_color),
-    subsurface_radius=x("subsurface_radius", e.subsurface_radius),
-    subsurface_radius_scale=c("subsurface_radius_scale", e.subsurface_radius_scale),
-    subsurface_scatter_anisotropy=x("subsurface_scatter_anisotropy", e.subsurface_scatter_anisotropy),
     fuzz_weight=x("fuzz_weight", e.fuzz_weight),
     fuzz_color=c("fuzz_color", e.fuzz_color),
     fuzz_roughness=x("fuzz_roughness", e.fuzz_roughness),

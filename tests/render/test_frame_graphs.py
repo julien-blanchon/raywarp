@@ -3,6 +3,7 @@ eager frame bit for bit (temporal state, moving geometry, a settings change in b
 periodic BVH rebuild recorded as a conditional body (`trace.accel.lbvh.Rebuild` under capture)
 builds the same tree as eagerly."""
 
+import gc
 from typing import Literal, TypedDict
 
 import mujoco_warp as mjw
@@ -12,6 +13,7 @@ import warp as wp
 from conftest import MakeScene, MjScene, required
 
 import raywarp as rw
+from raywarp.core.pipeline.graph import record
 from raywarp.core.trace.accel import lbvh
 
 pytestmark = pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA graphs need a GPU")
@@ -101,6 +103,30 @@ def test_render_records_again_for_a_new_simulator_state(scene: MakeScene) -> Non
     assert len(required(s.r._graphs)._graphs) == 2
 
 
+@pytest.mark.parametrize("traversal", ["software", "optix"])
+def test_each_state_replays_its_own_graph(scene: MakeScene, traversal: Literal["software", "optix"]) -> None:
+  """Three simulator states with other arrays and poses, in an order that records, replays and mixes
+  their graphs: every image is the one an eager frame of that state gives."""
+  with wp.ScopedDevice("cuda:0"):
+    graphed, eager = _scenes(scene, traversal)
+    for s in (graphed, eager):
+      s.r.update_settings(**{"aa.mode": "none", "exposure.mode": "manual", "exposure.ev100": 9.0})
+    states = []
+    for shift in (0.0, 0.3, -0.4):
+      d = mjw.put_data(graphed.mjm, graphed.mjd, nworld=2)
+      wp.launch(_shift, dim=2, inputs=[shift], outputs=[d.geom_xpos])
+      states.append(d)
+    seed = eager.r._seed_array(0)
+    want = []
+    for d in states:
+      eager.r.eager_frame(d, seed, polled=False)
+      want.append(required(eager.out.rgb).numpy().copy())
+    assert (want[0] != want[1]).any() and (want[1] != want[2]).any()
+    for step, k in enumerate((0, 1, 0, 1, 2, 2, 0, 2, 1, 0)):
+      graphed.r.render(states[k])
+      np.testing.assert_array_equal(required(graphed.out.rgb).numpy(), want[k], err_msg=f"step {step}, state {k}")
+
+
 @pytest.mark.parametrize("due", [0, 1])
 def test_captured_rebuild_equals_eager_rebuild(due: int) -> None:
   """The LBVH rebuild recorded under `wp.capture_if` gives the eager rebuild's topology (open gate)
@@ -132,3 +158,39 @@ def test_captured_rebuild_equals_eager_rebuild(due: int) -> None:
     np.testing.assert_array_equal(eager_part, captured_part)
   if not due:
     assert (trees[0][0] == -7).all()
+
+
+def test_garbage_waits_for_the_recording_to_end() -> None:
+  """A texture in a dropped reference cycle is not freed while a graph records (CUDA error 900)."""
+  device = wp.get_device("cuda:0")
+  freed: list[bool] = []
+
+  class Owner:
+    """A scene that refers to itself."""
+
+    def __init__(self) -> None:
+      self.me = self
+      self.texture = wp.Texture2D(np.zeros((4, 4, 4), np.uint8), device=device)
+
+    def __del__(self) -> None:
+      freed.append(device.is_capturing)
+
+  values = wp.zeros(4, dtype=float, device=device)
+
+  def work() -> None:
+    """Allocates enough objects for a collection, between two recorded launches."""
+    values.fill_(1.0)
+    gc.set_threshold(1, 1, 1)
+    _ = [[] for _ in range(1000)]
+    values.fill_(2.0)
+
+  threshold = gc.get_threshold()
+  Owner()
+  try:
+    segments = record(device, work)
+  finally:
+    gc.set_threshold(*threshold)
+  segments.launch()
+  gc.collect()
+  assert freed == [False]
+  assert values.numpy().tolist() == [2.0] * 4

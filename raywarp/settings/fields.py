@@ -60,10 +60,7 @@ type OutputKind = Literal[
   "motion",
 ]
 type ToneMapperName = Literal["pbr_neutral", "aces", "clamp", "aces_rtx", "agx"]
-type DenoiserName = Literal["off", "svgf"]
-type ReflectionMode = Literal["dominant", "vndf"]
 type AAMode = Literal["none", "taa"]
-type TsrMode = Literal["off", "analytic", "neural"]
 type RenderOrderName = Literal["auto", "tiled", "world", "mixed"]
 type ReflectionShadowMode = Literal["off", "sun"]
 type MissDepth = Literal["zero", "inf", "far"]
@@ -92,10 +89,6 @@ def _enum_codes(alias: typing.TypeAliasType, ids: type[enum.IntEnum]) -> dict[st
 TONE_MAPPERS: Final = _enum_codes(ToneMapperName, ToneMapper)
 RENDER_ORDERS: Final = _enum_codes(RenderOrderName, RenderOrder)
 REFLECTION_SHADOWS: Final = _ids(ReflectionShadowMode)
-REFLECTION_MODES: Final = _ids(ReflectionMode)
-DENOISERS: Final = _ids(DenoiserName)
-AA_MODES: Final = _ids(AAMode)
-TSR_MODES: Final = _ids(TsrMode)
 MISS_DEPTHS: Final = _ids(MissDepth)
 LAYOUTS: Final = _ids(ColorLayout)
 
@@ -145,15 +138,27 @@ class ValueRange:
     return f"in {'(' if self.lo_open else '['}{self.lo}, {self.hi}{')' if self.hi_open else ']'}"
 
 
-def setting[T](default: T, **limits: Unpack[Limits]) -> T:
-  """A compile-time (C) numeric field that `validate` checks against `limits`."""
-  return dataclasses.field(default=default, metadata={"runtime": False, "rebuild": None, "limits": ValueRange.of(limits)})
+def setting[T](default: T, *, none: str = "", **limits: Unpack[Limits]) -> T:
+  """A compile-time (C) numeric field that `validate` checks against `limits`; `none`: what None
+  means, for the message of a value outside them."""
+  metadata = {"runtime": False, "rebuild": None, "limits": ValueRange.of(limits), "none": none}
+  return dataclasses.field(default=default, metadata=metadata)
 
 
 def runtime_field[T](default: T, rebuild: Rebuild | None = None, **limits: Unpack[Limits]) -> T:
-  """A runtime (R) field: changing it never recompiles (`rebuild`: what it rebuilds instead);
-  numeric `limits` as for `setting`."""
+  """A runtime (R) field: no kernel depends on it (`rebuild`: what a change rebuilds instead).
+  With OptiX, a few of them are among the values the driver compiles into a program as constants
+  (`aa.spp`, or a stage that turns on): the first frame with a new combination waits for the
+  driver to compile it (`core/trace/optix/modules.py`). Numeric `limits` as for `setting`."""
   return dataclasses.field(default=default, metadata={"runtime": True, "rebuild": rebuild, "limits": ValueRange.of(limits)})
+
+
+def memory_field[T](default: T, **limits: Unpack[Limits]) -> T:
+  """A runtime (R) field the kernels read from GPU memory: a change is written there and captured
+  graphs stay valid, unless it turns a stage of the frame on or off. Numeric `limits` as for
+  `setting`."""
+  metadata = {"runtime": True, "in_memory": True, "rebuild": None, "limits": ValueRange.of(limits)}
+  return dataclasses.field(default=default, metadata=metadata)
 
 
 def rebuild_field[T](default: T, rebuild: Rebuild) -> T:
@@ -176,6 +181,7 @@ class _FieldCheck:
   choices: tuple[object, ...]
   optional: bool
   limits: ValueRange | None
+  none: str
 
 
 def _unalias(hint: object) -> object:
@@ -197,7 +203,7 @@ def _field_check(f: dataclasses.Field[object], hint: object) -> _FieldCheck:
   kind: _Kind = "bool" if scalar is bool else "int" if scalar is int else "float" if scalar is float else "other"
   if literal:
     kind = "tri" if bool in rest else "choice" if len(rest) == 1 else "other"
-  return _FieldCheck(f.name, kind, literal, optional, f.metadata.get("limits"))
+  return _FieldCheck(f.name, kind, literal, optional, f.metadata.get("limits"), f.metadata.get("none", ""))
 
 
 @functools.cache
@@ -264,7 +270,8 @@ def validate(group: DataclassInstance, key: str) -> None:
       object.__setattr__(group, c.name, float(value))  # a NumPy / foreign real stored as the Python float
     v = float(value) if isinstance(value, numbers.Real) else math.nan
     if c.limits is not None and not c.limits.holds(v):
-      raise ValueError(f"{name} must be {c.limits.describe()}, got {value}")
+      none = f", or None for {c.none}" if c.none else ""
+      raise ValueError(f"{name} must be {c.limits.describe()}{none}, got {value}")
 
 
 def is_numbers(value: object) -> TypeGuard[Sequence[object] | np.ndarray]:

@@ -12,7 +12,8 @@ The target is a stack of at most five lobes (MDL SDK `dist_rules_transmissive_pb
 beside `thin_walled`, `ior`, the emission (radiant exitance: radiance = I / pi), the volume's
 absorption and `geometry.cutout_opacity`. Lobes may be missing. A curve layer over another
 glossy lobe is the coat; the base keeps its F0 against air under it (`COAT_GLTF`). A fully
-rough transmission is the distiller's diffuse transmission: OpenPBR's subsurface. A transmission
+rough transmission is the distiller's diffuse transmission, approximated as
+its color blended into the base color. A transmission
 whose weight varies is Unreal's translucency: a blended opacity.
 """
 
@@ -22,7 +23,7 @@ import dataclasses
 import math
 from typing import Final, final
 
-from raywarp.formats.usd.materials.context import set_ext, with_flags
+from raywarp.formats.usd.materials.context import blend_subsurface, set_ext, with_flags
 from raywarp.formats.usd.materials.mdl import keys
 from raywarp.formats.usd.materials.mdl.bake import Request
 from raywarp.formats.usd.materials.mdl.bake_eval import node_key
@@ -41,9 +42,9 @@ IOR_15: Final = 1.5
 GLASS_DEPTH: Final = 0.01
 # The share of the distiller's sheen GGX a textured base keeps when the sheen becomes fuzz (its
 # maps are the distilled ones, the sheen's tint folded in; a constant base is read under the
-# sheen instead: `_sheen_base`): half, the measured match to Omniverse RTX of vMaterials' cotton
-# jersey before the core rendered fuzz (FLIP 0.123 against 0.185 with none kept and 0.227 with
-# all kept). One asset: re-measure with the fuzz lobe.
+# sheen instead: `_sheen_base`): half, so part of the GGX's soft edge light stays beside the fuzz
+# lobe's. Chosen on one asset (vMaterials' cotton jersey) before the core rendered fuzz: choose
+# again with it.
 FUZZ_SHARE: Final = 0.5
 # A transmission at least this rough (GGX alpha) is diffuse (`diffuse_transmission_bsdf`: 1; its
 # textured mixes average lower): no background shows through it.
@@ -512,15 +513,18 @@ def _fuzz(w: Writer, sheen: Writer, path: str) -> bool:
 
 
 def _transmission(w: Writer, found: Lobes) -> None:
-  """Transmission: subsurface (fully rough), a blended opacity (a varying weight), else
-  specular transmission tinted by the volume's absorption through `GLASS_DEPTH`."""
+  """Transmission: its color blended into the base color (fully rough: a subsurface), a blended
+  opacity (a varying weight), else specular transmission tinted by the volume's absorption
+  through `GLASS_DEPTH`."""
   ggx, weight = found.transmission, found.transmission_weight
   if ggx is None:
     return
   alpha = w.mean(_roughness(w.dag, ggx), 1, 0.0)
   if alpha[0] >= DIFFUSE_ALPHA:
     tint, s = w.mean(f"{ggx}.tint", RGB, 1.0), (1.0,) if weight is None else w.mean(weight, 1, 0.0)
-    w.set_extras(subsurface_weight=s[0], subsurface_color=tuple(t * a for t, a in zip(tint, _volume_albedo(w), strict=True)))
+    r, g, b = (t * a for t, a in zip(tint, _volume_albedo(w), strict=True))
+    w.mat = blend_subsurface(w.mat, (r, g, b), s[0])
+    w.report("subsurface(its color blended into the base color)", approx=True)
     return
   if weight is not None and w.const(weight, 1) is None:
     _see_through(w, weight)

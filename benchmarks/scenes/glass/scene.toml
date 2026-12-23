@@ -1,0 +1,14 @@
+title = "A glass pane in the sun, stacked colour panes and cutout leaves"
+licence = "own test scene"
+source = "raywarp"
+data = "tests/data/scenes"
+original = "usd"
+ev100 = 15.0
+
+[files]
+usd = "glass.usda"
+
+[camera]
+eye = [0.0, -4.0, 1.8]
+target = [0.0, 0.3, 0.5]
+fovy = 60.0

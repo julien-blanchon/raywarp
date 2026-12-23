@@ -1,6 +1,6 @@
 """Scene tour: several scenes one after another, the camera swinging around each one's view. One
 Renderer per scene (a scene switch is a new Renderer: the kernels are shared, nothing compiles).
-Any mix of benchmark scenes, `tests/data/scenes/` fixtures and USD / glTF / `.rayw` / MJCF files.
+Any mix of `_scenes.py` scenes, `tests/data/scenes/` fixtures and USD / glTF / `.rayw` / MJCF files.
 
   python examples/demos/scene_tour.py --scenes sponza,showcase,open_plan --out scene_tour.mp4
   python examples/demos/scene_tour.py --scenes cornell_rect,cornell_sphere,many_lights --out l.mp4
@@ -12,8 +12,6 @@ import _common
 import warp as wp
 
 import raywarp as rw
-
-QUALITY = {"aa.spp": 2, "shadows.samples": 2, "shadows.max_casters": 16}
 
 
 def main(
@@ -27,7 +25,7 @@ def main(
   """Records `frames` frames split evenly between `scenes` (comma separated)."""
   names = scenes.split(",")
   resolution, cols = _common.tile(size, worlds)
-  settings = rw.RenderSettings().replace(QUALITY)  # the quality recipe (docs/settings.md)
+  settings = rw.RenderSettings().replace(rw.QUALITY)
   with wp.ScopedDevice(device):
     rec = None
     for k, name in enumerate(names):

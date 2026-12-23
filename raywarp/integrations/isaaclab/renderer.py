@@ -1,6 +1,6 @@
 """`RaywarpRenderer`: raywarp as an Isaac Lab renderer (`isaaclab.renderers.BaseRenderer`).
 
-Targets the renderer interface at Isaac Lab commit 647e39c5a108e6b217014e4f57ab86efeef7cdaa.
+Targets the renderer interface of Isaac Lab 3.1.0.
 `prepare_capture` inherits the synchronous no-op: observations are delivered in the same call.
 Created by Isaac Lab from `RaywarpRendererCfg` (`get_or_create_backend`) like its Newton Warp
 renderer: it asks Isaac for the Newton model of the scene (built by Isaac's Newton cloner, with
@@ -30,6 +30,7 @@ from raywarp.formats.usd.prim_paths import under
 from raywarp.integrations.isaaclab.cameras import Cameras
 from raywarp.integrations.isaaclab.scalars import SCALAR_CHANNELS, MaterialWriters, ScalarWriter
 from raywarp.integrations.isaaclab.usd_source import UsdSource, clone_assets, kit_lux_dialect, world_homes
+from raywarp.integrations.torch_streams import consume_torch, publish_torch
 
 if TYPE_CHECKING:
   import newton
@@ -39,29 +40,6 @@ if TYPE_CHECKING:
   from raywarp.integrations.isaaclab.materials import MaterialWriter
   from raywarp.integrations.isaaclab.session import CameraSession
   from raywarp.integrations.isaaclab.types import Buffer, CameraData, CameraRenderSpec, ProxyArray, SegmentInfo, ShapeIds
-
-
-def consume_torch(device: wp.Device) -> wp.Stream | None:
-  """Orders the device's Warp stream after Torch's current stream (Isaac's producer of body
-  poses, camera states and material values); returns that Warp stream (None on CPU)."""
-  if not device.is_cuda:
-    return None
-  consumer = wp.get_stream(device)
-  producer = torch.cuda.current_stream(torch.device(str(device)))
-  if producer.cuda_stream != consumer.cuda_stream:
-    consumer.wait_stream(wp.stream_from_torch(producer))
-  return consumer
-
-
-def publish_torch(device: wp.Device) -> None:
-  """Orders Torch's current stream (Isaac's consumer of the camera outputs) after the device's Warp
-  stream: the rendered images are complete when Isaac's next kernels read them."""
-  if not device.is_cuda:
-    return
-  producer = wp.get_stream(device)
-  consumer = torch.cuda.current_stream(torch.device(str(device)))
-  if producer.cuda_stream != consumer.cuda_stream:
-    consumer.wait_stream(wp.stream_to_torch(producer))
 
 
 def _warp_view[D](tensor: torch.Tensor, dtype: type[D], what: str) -> wp.array[D, [int]]:

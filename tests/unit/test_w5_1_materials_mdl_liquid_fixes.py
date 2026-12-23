@@ -4,7 +4,6 @@ Displacement & Textures fixes."""
 from __future__ import annotations
 
 import dataclasses
-import math
 import os
 import time
 from pathlib import Path
@@ -16,21 +15,20 @@ from PIL import Image
 from pxr import Sdf, Usd, UsdShade
 
 import raywarp as rw
-from raywarp._base.types import LayerFlag
-from raywarp.core.kernels import ambient, layer
+from raywarp._base.types import LayerFlag, ShadingFlag
+from raywarp.core.kernels import layer
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
+from raywarp.core.kernels.abi.structs import EnvironmentArrays
 from raywarp.core.pipeline.derive import materials as derive_mats
 from raywarp.core.pipeline.gpu_scene import gpu_scene
 from raywarp.core.pipeline.platform.device import DeviceCaps
 from raywarp.core.pipeline.textures import uploader as tex_uploader
 from raywarp.core.pipeline.textures.formats import TextureStorage
-from raywarp.core.post.display.sss import SeparableSSS
 from raywarp.core.shade.environment import ibl as ibl_lib
-from raywarp.core.shade.materials import brdf, evaluate, maps, material, uv_maps
+from raywarp.core.shade.materials import maps, material, uv_maps
 from raywarp.core.trace.accel import cutout
-from raywarp.formats.usd.materials import mtlx_direct, preview, select
+from raywarp.formats.usd.materials import mtlx_direct, select
 from raywarp.formats.usd.materials.context import MeshNeeds, ShadeContext, StageFrame
 from raywarp.formats.usd.materials.mdl import bake as mdl_bake
 from raywarp.formats.usd.materials.mdl import memo as mdl_memo
@@ -38,7 +36,7 @@ from raywarp.formats.usd.materials.mdl import ops as mdl_ops
 from raywarp.formats.usd.materials.mdl.values import Lin, Node, TexDecl, TexTerm, UnsupportedError, UvMap
 from raywarp.scene.build import displacement
 from raywarp.scene.build.builder import SceneBuilder
-from raywarp.scene.liquid import _MAX_ANISO_STRETCH, LiquidMesher, LiquidMesherConfig
+from raywarp.scene.images import mips
 from raywarp.scene.model.lights import EnvironmentLight
 from raywarp.scene.model.material import Material, OpenPbrExtras, RaywarpExt
 from raywarp.scene.model.report import LoadReport
@@ -92,183 +90,6 @@ def _is_watertight(tris: np.ndarray) -> bool:
     for u, v in ((a, b), (b, c), (c, a)):
       edges[(u, v)] = edges.get((u, v), 0) + 1
   return len(edges) > 0 and all(edges.get((v, u), 0) == cnt for (u, v), cnt in edges.items())
-
-
-# -------------------------------------------------------------------------------------------------
-# 1. P0-M1: Liquid Surface Nets -X/-Y/-Z boundary faces, anisotropy det==1, batched & flex guard
-# -------------------------------------------------------------------------------------------------
-
-
-def test_p0_m1_liquid_boundary_watertight_aniso_volume_and_batched() -> None:
-  """Surface Nets keeps `-X/-Y/-Z` faces watertight when particles touch `grid_min`, anisotropy
-  conserves volume (`det(G) == inv_h^3`), `update_batched` matches single-world extraction, and
-  `write_flex_vertices` validates slice bounds."""
-  cfg = LiquidMesherConfig(
-    grid_min=(0.0, 0.0, 0.0),
-    grid_max=(0.4, 0.4, 0.4),
-    voxel_size=0.05,
-    particle_radius=0.05,
-    anisotropy=False,
-    smooth_passes=0,
-  )
-  mesher = LiquidMesher(cfg, device=CPU)
-  # Place a dense cluster right at the minimal interior corner so `field[1, 1, 1] >= iso`
-  # exercises all three `-X`, `-Y`, `-Z` boundary edges `(0,j,k)->(1,j,k)`, etc.
-  corner = np.array(
-    [
-      [mesher.origin[0] + 0.05, mesher.origin[1] + 0.05, mesher.origin[2] + 0.05],
-      [mesher.origin[0] + 0.08, mesher.origin[1] + 0.05, mesher.origin[2] + 0.05],
-      [mesher.origin[0] + 0.05, mesher.origin[1] + 0.08, mesher.origin[2] + 0.05],
-      [mesher.origin[0] + 0.05, mesher.origin[1] + 0.05, mesher.origin[2] + 0.08],
-    ],
-    dtype=np.float32,
-  )
-  mesh = mesher.update(corner)
-  _verts, tris, _norms = mesh.to_numpy()
-  assert len(tris) > 0
-  assert _is_watertight(tris), "Surface Nets mesh dropped -X/-Y/-Z boundary faces!"
-
-  # Anisotropy volume conservation on an extreme needle filament (kr=4.0).
-  aniso_cfg = LiquidMesherConfig(
-    grid_min=(-0.5, -0.5, -0.5),
-    grid_max=(0.5, 0.5, 0.5),
-    voxel_size=0.06,
-    particle_radius=0.06,
-    support_scale=2.0,
-    anisotropy=True,
-    anisotropy_kr=4.0,
-    anisotropy_ne=4,
-    smooth_passes=0,
-  )
-  aniso_mesher = LiquidMesher(aniso_cfg, device=CPU)
-  xs = np.linspace(-0.25, 0.25, 20, dtype=np.float32)
-  needle = np.stack([xs, np.zeros_like(xs), np.zeros_like(xs)], axis=-1)
-  aniso_mesher.update(needle)
-  g_mats = aniso_mesher._single.aniso_g.numpy()[0, : len(needle)]  # noqa: SLF001
-  h = aniso_cfg.particle_radius * aniso_cfg.support_scale
-  expected_det = (1.0 / h) ** 3
-  for i in range(len(needle)):
-    g = np.asarray(g_mats[i], dtype=np.float64).reshape(3, 3)
-    det = float(np.linalg.det(g))
-    assert det == pytest.approx(expected_det, rel=1e-4)
-    _, sv, _ = np.linalg.svd(g, full_matrices=False)
-    stretches = (1.0 / h) / sv
-    assert float(stretches.max()) <= _MAX_ANISO_STRETCH + 1e-4
-    assert float(stretches.min()) >= (1.0 / _MAX_ANISO_STRETCH) - 1e-4
-
-  # Batched update across 2 worlds matches single-world counts & watertightness.
-  pts_b = np.stack([corner, corner + np.array([0.15, 0.15, 0.15], dtype=np.float32)], axis=0)
-  batched = mesher.update_batched(pts_b)
-  tc = batched.triangle_count.numpy()
-  assert int(tc[0]) == len(tris) and int(tc[1]) > 0
-  assert _is_watertight(batched.triangles.numpy()[1, : int(tc[1])])
-
-  # `write_flex_vertices` bounds validation fails loudly.
-  flex_v = wp.zeros((1, 8), dtype=wp.vec3, device=CPU)
-  with pytest.raises(ValueError, match="worldid"):
-    mesher.write_flex_vertices(flex_v, worldid=1, vertadr=0, vertnum=4)
-  with pytest.raises(ValueError, match="out of bounds"):
-    mesher.write_flex_vertices(flex_v, worldid=0, vertadr=6, vertnum=4)
-
-
-# -------------------------------------------------------------------------------------------------
-# 2. P0-M2: Thin-walled foliage & volumetric SSS (zero double-application / squaring)
-# -------------------------------------------------------------------------------------------------
-
-
-def test_p0_m2_thin_walled_and_volumetric_sss_no_squaring() -> None:
-  """Thin-walled foliage keeps pure `base_color` in `derive`, excludes screen-space Burley SSS
-  while keeping `SurfaceExt` translucency, and volumetric SSS in secondary ambient does not square
-  `subsurface_color`."""
-  b = SceneBuilder()
-  b.add_material(
-    Material(
-      base_color=(0.2, 0.7, 0.1),
-      specular_weight=0.0,
-      geometry_thin_walled=True,
-      extras=OpenPbrExtras(subsurface_weight=0.8, subsurface_color=(0.9, 0.5, 0.2)),
-      name="leaf",
-    )
-  )
-  b.add_material(
-    Material(
-      base_color=(1.0, 1.0, 1.0),
-      specular_weight=0.0,
-      geometry_thin_walled=False,
-      extras=OpenPbrExtras(subsurface_weight=1.0, subsurface_color=(0.5, 0.2, 0.1)),
-      name="skin",
-    )
-  )
-  scene = b.build()
-  derived = derive_mats.derive(scene.materials, scene.material_extras, LoadReport(), volume=np.zeros(2, dtype=bool))
-  # Leaf keeps pure base_color (not lerped toward subsurface_color) & excludes Burley SSS mask.
-  np.testing.assert_allclose(derived.base[0, :3], [0.2, 0.7, 0.1], atol=1e-6)
-  assert float(derived.subsurface_weight[0]) == 0.0
-  # Volumetric skin lerps base_color to subsurface_color & keeps Burley SSS mask.
-  np.testing.assert_allclose(derived.base[1, :3], [0.5, 0.2, 0.1], atol=1e-6)
-  assert float(derived.subsurface_weight[1]) == pytest.approx(1.0)
-
-  # Upload still builds SurfaceExt for thin-walled leaf so translucency works on device.
-  gpu = rw.upload(scene, device=CPU)
-  assert gpu.surface_ext is not None
-  ext_np = gpu.surface_ext.numpy()[0]
-  assert float(ext_np["subsurface_weight"][0]) == pytest.approx(0.8)  # pyrefly: ignore[bad-index]  # structured dtype
-  assert int(ext_np["flags"][0]) & int(LayerFlag.THIN_WALLED)  # pyrefly: ignore[bad-index]  # structured dtype
-
-  # Thin-walled shading_lobes stores dielectric coupling (1 - metallic)*(1 - E_spec) in
-  # `thin_walled_diffuse` so backlit translucency equals `w * coupling * subsurface_color`.
-  dfg = ibl_lib.dfg_texture(CPU)
-  lobes_fn = material.make_shading_lobes(
-    clearcoat=False, specular_layers=False, specular_weight=False, diffuse_roughness=False
-  )
-  f_amb = _make_features(shape_types=(0,), env_lit=False, gi=False)
-  hit_amb = ambient.make_hit_ambient(f_amb)
-  env = EnvironmentArrays()
-  env.ambient_radiance = wp.full(1, wp.vec3(1.0, 1.0, 1.0), dtype=wp.vec3, device=CPU)
-  env.env_id = wp.zeros(1, dtype=int, device=CPU)
-  env.exposure = wp.ones(1, dtype=float, device=CPU)
-  env.view_exposure = wp.zeros(0, dtype=float, device=CPU)
-  env.params = Params()
-
-  @wp.kernel
-  def _check_p0_m2(dfg_lut: wp.Texture2D, env_in: EnvironmentArrays, out: wp.array1d[wp.vec3]):
-    # 1. Thin-walled leaf lobes
-    s = material.Surface()
-    s.base_color = wp.vec3(0.2, 0.7, 0.1)
-    s.perceptual_roughness = 0.5
-    s.reflectance = 0.0
-    s.thin_walled = True
-    s.subsurface_weight = 0.8
-    s.subsurface_color = wp.vec3(0.9, 0.5, 0.2)
-    lobes_leaf = lobes_fn(dfg_lut, s, 1.0)
-    out[0] = lobes_leaf.diffuse_color
-    out[1] = lobes_leaf.thin_walled_diffuse
-    out[2] = brdf.thin_walled_translucency(lobes_leaf.thin_walled_diffuse, lobes_leaf.subsurface_color, 0.8, -1.0)
-    # 2. Volumetric SSS secondary ambient does NOT multiply subsurface_color a second time.
-    n = wp.vec3(0.0, 0.0, 1.0)
-    surf = material.Surface()
-    surf.occlusion = 1.0
-    surf.ambient_normal = n
-    surf.outward = n
-    lobes_skin = material.Lobes()
-    lobes_skin.diffuse_color = wp.vec3(0.5, 0.2, 0.1)
-    lobes_skin.spec_albedo = wp.vec3(0.0)
-    lobes_skin.energy_comp = wp.vec3(1.0)
-    lobes_skin.alpha = 0.25
-    lobes_skin.perceptual_roughness = 0.5
-    lobes_skin.thin_walled = False
-    lobes_skin.subsurface_weight = 1.0
-    lobes_skin.subsurface_color = wp.vec3(0.5, 0.2, 0.1)
-    r_skin, _s0, _p0 = hit_amb(env_in, 0, lobes_skin, surf, wp.vec3(0.0), n, n, 1.0, 0.0)
-    out[3] = r_skin
-
-  out = wp.zeros(4, dtype=wp.vec3, device=CPU)
-  wp.launch(_check_p0_m2, dim=1, inputs=[dfg, env], outputs=[out], device=CPU)
-  res = out.numpy()
-  np.testing.assert_allclose(res[0], [0.04, 0.14, 0.02], atol=1e-5)  # (1 - 0.8) * base_color
-  np.testing.assert_allclose(res[1], [1.0, 1.0, 1.0], atol=1e-4)  # coupling = (1 - 0)*(1 - 0)
-  np.testing.assert_allclose(res[2], np.array([0.9, 0.5, 0.2]) * (0.8 / math.pi), atol=1e-5)
-  np.testing.assert_allclose(res[3], [0.5, 0.2, 0.1], atol=2e-2)  # NOT [0.25, 0.04, 0.01]
 
 
 # -------------------------------------------------------------------------------------------------
@@ -407,15 +228,14 @@ def test_p1_openpbr_coat_darkening_aniso_aa_unlit_and_detail_nan() -> None:
     l_deg = lobes_fn(dfg_lut, s_deg, 0.8)
     out[4] = l_deg.alpha
 
-    # 4. UNLIT zeroes fuzz_weight, subsurface_weight, wrap.
+    # 4. UNLIT zeroes fuzz_weight, wrap.
     s_u = material.Surface()
     s_u.base_color = wp.vec3(0.5)
     s_u.fuzz_weight = 0.9
-    s_u.subsurface_weight = 0.8
     s_u.wrap = 0.6
-    s_u = evaluate.unlit_surface(s_u)
+    s_u = material.unlit_surface(s_u, wp.static(int(ShadingFlag.UNLIT)))
     l_u = lobes_fn(dfg_lut, s_u, 0.8)
-    out[5] = l_u.fuzz_weight + l_u.subsurface_weight + l_u.wrap
+    out[5] = l_u.fuzz_weight + l_u.wrap
 
     # 5. Reoriented normal with zero-decoded normal stays finite.
     nts = wp.vec3(0.0, 0.0, 0.0)
@@ -430,7 +250,7 @@ def test_p1_openpbr_coat_darkening_aniso_aa_unlit_and_detail_nan() -> None:
   assert v[1] > 0.95  # near-1 on smooth metal
   assert v[2] > 1.2 and v[3] >= v[2] - 1e-6  # no discontinuous clamp to 1.0
   assert v[4] > 0.2  # deferred spec_aa_var applied even when anisotropy fell back to 0
-  assert v[5] == 0.0  # UNLIT zeroed fuzz, subsurface, wrap
+  assert v[5] == 0.0  # UNLIT zeroed fuzz, wrap
   assert v[6] == 1.0
 
 
@@ -489,9 +309,7 @@ def test_p1_constant_folding_coat_roughening_and_hue_rotation() -> None:
 
   # Folded constant RGB still rotates hue via `material.tex_variation` with `f.textures == False`.
   b_hue = SceneBuilder()
-  red_tex = b_hue.add_texture(
-    np.broadcast_to(np.array([[[230, 40, 40, 255]]], np.uint8), (4, 4, 4)).copy(), colorspace="srgb"
-  )
+  red_tex = b_hue.add_texture(np.broadcast_to(np.array([[[230, 40, 40, 255]]], np.uint8), (4, 4, 4)).copy(), colorspace="srgb")
   mh_id = b_hue.add_material(
     Material(base_color=(1.0, 1.0, 1.0), specular_weight=0.0, specular_roughness=1.0).with_texture(
       Slot.BASE_COLOR, TextureRef(red_tex)
@@ -528,14 +346,13 @@ def test_p1_constant_folding_coat_roughening_and_hue_rotation() -> None:
 
 
 # -------------------------------------------------------------------------------------------------
-# 6. P1 Textures non-PoT BC, Layer glass relative Fresnel / equal priority, Cutout, SSS zero-sync
+# 6. P1 Textures non-PoT BC, Layer glass relative Fresnel / equal priority, Cutout
 # -------------------------------------------------------------------------------------------------
 
 
-def test_p1_non_pot_bc_skipped_layer_glass_cutout_and_sss(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_p1_non_pot_bc_skipped_layer_glass_and_cutout(monkeypatch: pytest.MonkeyPatch) -> None:
   """Non-PoT textures skip BC compression (preserving full mip chain); submerged glass uses relative
-  Fresnel; equal-priority nested dielectrics stay visible; cutout guards `cutoff > 1`; SSS apply
-  quantizes float mask on-device with zero D2H sync."""
+  Fresnel; equal-priority nested dielectrics stay visible; cutout guards `cutoff > 1`."""
   fake_cuda_caps = DeviceCaps(
     alias="cuda:0",
     kind="cuda",
@@ -655,17 +472,6 @@ def test_p1_non_pot_bc_skipped_layer_glass_cutout_and_sss(monkeypatch: pytest.Mo
   assert int(out_rej.numpy()[0]) == 1
   np.testing.assert_allclose(out_uv.numpy()[0], out_uv.numpy()[1], atol=1e-6)
 
-  # SeparableSSS.apply reuses on-device `_mask_u8` with zero per-frame alloc.
-  sss = SeparableSSS(CPU, 1, 8, 8)
-  hdr = wp.ones((1, 8, 8), dtype=wp.vec3, device=CPU)
-  depth = wp.ones((1, 8, 8), dtype=float, device=CPU)
-  mask_f = wp.full((1, 8, 8), 0.5, dtype=float, device=CPU)
-  sss.apply(hdr, depth, mask=mask_f, strength=1.0)
-  buf0 = sss._mask_u8  # noqa: SLF001
-  assert buf0 is not None
-  sss.apply(hdr, depth, mask=mask_f, strength=1.0)
-  assert sss._mask_u8 is buf0  # noqa: SLF001
-
 
 # -------------------------------------------------------------------------------------------------
 # 7. P1 MDL bake / memo / select / mtlx_direct / preview / displacement
@@ -702,8 +508,8 @@ def test_p1_mdl_bake_window_hdr_memo_and_select_fallback(tmp_path: Path) -> None
   mdl_dir = tmp_path / "mdl"
   mdl_dir.mkdir(parents=True)
   bad_json = mdl_dir / "bad.json"
-  bad_json.write_text('{"deps": [[]], "paths": []}')
-  assert mdl_memo.read(bad_json, [], mdl_memo.Stats()) is None
+  bad_json.write_text('{"deps": [[]]}')
+  assert mdl_memo.read(bad_json, mdl_memo.Stats()) is None
 
   stale_npy = mdl_dir / "stale.npy"
   stale_nf = mdl_dir / "stale.nonfinite"
@@ -769,25 +575,11 @@ def test_p1_mtlx_direct_sheen_power_orphan_cleanup_preview_and_displacement(tmp_
   sc2 = ctx2.builder.build()
   assert len(sc2.images) == 0 and len(sc2.textures) == 0
 
-  # 3. `preview._is_binary_opacity_mask`: 1-ch greyscale bound to `outputs:a` (ch=3) is False.
-  bin_gray = tmp_path / "gray_bin.png"
-  arr = np.zeros((8, 8), dtype=np.uint8)
-  arr[:, 4:] = 255
-  Image.fromarray(arr, mode="L").save(bin_gray)
-  uv_a = preview.UvTexture(
-    path=str(bin_gray),
-    channel=3,
-    scale=(1.0, 1.0, 1.0, 1.0),
-    bias=(0.0, 0.0, 0.0, 0.0),
-    wrap=(0, 0),
-    colorspace=None,
-    uv=np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]]),
-    varname="st",
-    fallback=(0.0, 0.0, 0.0, 1.0),
-  )
-  uv_r = dataclasses.replace(uv_a, channel=0)
-  assert preview._is_binary_opacity_mask(uv_a, 1.0) is False  # noqa: SLF001
-  assert preview._is_binary_opacity_mask(uv_r, 1.0) is True  # noqa: SLF001
+  # 3. The alpha of an image without one is 1: a 1-channel cut-out read as alpha is none.
+  mask = np.zeros((8, 8, 1), np.uint8)
+  mask[:, 4:] = 255
+  assert not mips.is_cutout(mask, 3, 1.0, 0.0)
+  assert mips.is_cutout(mask, 0, 1.0, 0.0)
 
   # 4. `displacement._uv` & `_gather_corners`: rejects `uv_set >= 2` and `-1` UV indices loudly,
   # while `_gather_corners` safely substitutes defaults for `-1` non-displacement attribute indices.

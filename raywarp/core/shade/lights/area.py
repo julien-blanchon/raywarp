@@ -19,9 +19,11 @@ albedo ratio over Lambert: `material.make_shading_lobes`), under the coat and fu
 
 Shadows: L = L_LTC x V, V = the fraction of `shadow_samples` rays reaching points on the light,
 uniform in solid angle for rects (spherical rectangle sampling, Urena et al. 2013 / pbrt-v4) and
-spheres (cone sampling), uniform in area for disks and tubes. The targets: the light's centre
-for one sample (a hard shadow, noise-free), else points of a (0, 2)-sequence, digitally shifted
-per screen tile and light, each pixel taking the run of its rank in its tile (`pattern_of`;
+spheres (cone sampling), uniform in area for disks and tubes; a disk's rays are weighted by the
+solid-angle density of their points (`curved_weight`), so V is the visible share of the light's
+irradiance (the LTC term), not of its area. The targets: the light's centre for one sample (a hard
+shadow, noise-free; `centre_ray`), else points of a (0, 2)-sequence, digitally shifted per screen
+tile and light, each pixel taking the run of its rank in its tile (`pattern_of`;
 deterministic per pixel and seed): stratified per pixel, and neighbouring pixels sample
 complementary parts of the light (the error is screen-space blue noise).
 """
@@ -70,7 +72,6 @@ class AreaLight:
   radius: float  # disk, sphere, tube
   radiance: wp.vec3
   range: float
-  tex_id: int
 
 
 # Degenerate zero-radius / zero-area guards for area-light packing and LTC evaluation: small enough
@@ -96,7 +97,6 @@ def area_of(
   a.radius = wp.max(light.radius, wp.static(MIN_AREA_RADIUS))
   a.range = light.range
   a.radiance = light.radiance
-  a.tex_id = light.tex_id
   return a
 
 
@@ -248,59 +248,6 @@ def range_window(
   return _emitter_range_window(light, point)
 
 
-@wp.func(inline=True)
-def _back_translucency(
-  # Model:
-  light: AreaLight,
-  # In:
-  fr: Frame,
-  lobes: Lobes,
-  point: wp.vec3,
-) -> wp.vec3:
-  """Thin-walled back-lit diffuse translucency form factor times tint for area light `light`."""
-  back_shape = local_shape(light, point, ltc.with_axes(fr, fr.t1, -fr.t2, -fr.n))
-  back_ff = shape_integral(back_shape, wp.identity(3, dtype=float))
-  base_diff = wp.where(wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, lobes.diffuse_color)
-  trans_tint = wp.cw_mul(base_diff, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
-  return trans_tint * back_ff
-
-
-@wp.func
-def sample_rect_texture(
-  # Model:
-  light: AreaLight,
-  textures: wp.array1d[wp.Texture2D],
-  # In:
-  point: wp.vec3,
-  ray_dir: wp.vec3,
-  roughness: float,
-) -> wp.vec3:
-  """Heitz-Hill LTC mip-filtered texture lookup for a textured RectLight (`light.tex_id >= 0`):
-  intersects `(point, ray_dir)` with the rect plane to locate the dominant texture UV and picks a
-  mip level matching the cone footprint on the rectangle."""
-  if light.tex_id < 0 or light.tex_id >= textures.shape[0]:
-    return wp.vec3(1.0)
-  denom = wp.dot(ray_dir, light.normal)
-  # Intersect with the rect plane; if parallel/away, fall back to ray toward rect center.
-  d = ray_dir
-  if denom >= -1.0e-5:
-    to_c = light.center - point
-    dlen = wp.length(to_c)
-    d = wp.where(dlen > 1.0e-6, to_c / wp.max(dlen, 1.0e-6), -light.normal)
-    denom = wp.dot(d, light.normal)
-  t = wp.max(wp.dot(light.center - point, light.normal) / wp.min(denom, -1.0e-5), 0.0)
-  hit_p = point + d * t - light.center
-  u = wp.clamp(0.5 + wp.dot(hit_p, light.axis_x) / wp.max(2.0 * light.half[0], 1.0e-5), 0.0, 1.0)
-  v = wp.clamp(0.5 + wp.dot(hit_p, light.axis_y) / wp.max(2.0 * light.half[1], 1.0e-5), 0.0, 1.0)
-  min_side = wp.max(wp.min(2.0 * light.half[0], 2.0 * light.half[1]), 1.0e-4)
-  tex = textures[light.tex_id]
-  tex_dim = wp.max(float(wp.max(tex.width, tex.height)), 1.0)
-  footprint = wp.max(t * roughness * roughness, 1.0e-4) / min_side
-  lod = wp.clamp(wp.log2(wp.max(footprint * tex_dim, 1.0)), 0.0, wp.log2(tex_dim))
-  c = texture.tex2d_lod_f4(tex, u, v, lod)
-  return wp.vec3(c[0], c[1], c[2])
-
-
 type EvalAreaLight = Callable[[AreaLight, Frame, Lobes, wp.vec3], wp.vec3]
 type EvalAreaLightSplit = Callable[[AreaLight, Frame, Lobes, wp.vec3], tuple[wp.vec3, wp.vec3]]
 
@@ -374,7 +321,7 @@ def make_eval_area_light(  # noqa: C901  # layered + split LTC area light shadin
 
   @wp.func
   @concrete(**{"return": tuple[wp.vec3, wp.vec3] if split else wp.vec3})
-  def eval_area_light(  # noqa: C901  # layered + split + thin-walled LTC area light shading
+  def eval_area_light(  # noqa: C901  # layered + split LTC area light shading
     # Model:
     light: AreaLight,
     # In:
@@ -389,9 +336,7 @@ def make_eval_area_light(  # noqa: C901  # layered + split LTC area light shadin
         return wp.vec3(0.0), wp.vec3(0.0)
       else:
         return wp.vec3(0.0)
-    front_ok = above_horizon(light, point, fr.n)
-    back_ok = lobes.thin_walled and lobes.subsurface_weight > 0.0 and above_horizon(light, point, -fr.n)
-    if not front_ok and not back_ok:
+    if not above_horizon(light, point, fr.n):
       if wp.static(split):
         return wp.vec3(0.0), wp.vec3(0.0)
       else:
@@ -404,32 +349,29 @@ def make_eval_area_light(  # noqa: C901  # layered + split LTC area light shadin
     diff_part = wp.vec3(0.0)
     coat = wp.vec3(0.0)
     sheen = wp.vec3(0.0)
-    if front_ok:
-      shape = local_shape(light, point, fr)
-      spec_shape = shape
-      if wp.static(anisotropy):
-        if layered and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)) and lobes.anisotropy > 0.0:
-          spec_shape = local_shape(light, point, ltc.with_axes(fr, fr.spec_t1, fr.spec_t2, fr.spec_n))
-      spec_part = fr.spec * shape_integral(spec_shape, fr.minv)
-      diffuse_ff = float(0.0)
-      if wp.length_sq(lobes.diffuse_color) > 0.0 or (wp.static(fuzz) and layered):
-        diffuse_ff = shape_integral(shape, wp.identity(3, dtype=float))
-        diff_part = lobes.diffuse_color * diffuse_ff
-      if wp.static(clearcoat):
-        if gate(lobes.bits, wp.static(toggles.CLASS_COAT)) and lobes.coat > 0.0:
-          coat_shape = shape
-          if wp.static(coat_normal):
-            if layered:
-              coat_shape = local_shape(light, point, ltc.with_axes(fr, fr.coat_t1, fr.coat_t2, fr.coat_n))
-          coat = radiance * (fr.coat_spec * shape_integral(coat_shape, fr.coat_minv))
-      if wp.static(fuzz):
-        if layered and lobes.fuzz_weight > 0.0:
-          to_l = light.center - point
-          l2 = wp.length_sq(to_l)
-          if l2 > 1.0e-12:
-            sheen = wp.cw_mul(fuzz_toward(lobes, fr, to_l / wp.sqrt(l2)), radiance) * (wp.pi * diffuse_ff)
-    if back_ok:
-      diff_part = diff_part + _back_translucency(light, fr, lobes, point)
+    shape = local_shape(light, point, fr)
+    spec_shape = shape
+    if wp.static(anisotropy):
+      if layered and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)) and lobes.anisotropy > 0.0:
+        spec_shape = local_shape(light, point, ltc.with_axes(fr, fr.spec_t1, fr.spec_t2, fr.spec_n))
+    spec_part = fr.spec * shape_integral(spec_shape, fr.minv)
+    diffuse_ff = float(0.0)
+    if wp.length_sq(lobes.diffuse_color) > 0.0 or (wp.static(fuzz) and layered):
+      diffuse_ff = shape_integral(shape, wp.identity(3, dtype=float))
+      diff_part = lobes.diffuse_color * diffuse_ff
+    if wp.static(clearcoat):
+      if gate(lobes.bits, wp.static(toggles.CLASS_COAT)) and lobes.coat > 0.0:
+        coat_shape = shape
+        if wp.static(coat_normal):
+          if layered:
+            coat_shape = local_shape(light, point, ltc.with_axes(fr, fr.coat_t1, fr.coat_t2, fr.coat_n))
+        coat = radiance * (fr.coat_spec * shape_integral(coat_shape, fr.coat_minv))
+    if wp.static(fuzz):
+      if layered and lobes.fuzz_weight > 0.0:
+        to_l = light.center - point
+        l2 = wp.length_sq(to_l)
+        if l2 > 1.0e-12:
+          sheen = wp.cw_mul(fuzz_toward(lobes, fr, to_l / wp.sqrt(l2)), radiance) * (wp.pi * diffuse_ff)
     if wp.static(split):
       diff_out = layers(lobes, wp.cw_mul(diff_part, radiance), wp.vec3(0.0), lobes.coat_nov, wp.vec3(0.0))
       spec_out = layers(lobes, wp.cw_mul(spec_part, radiance), coat, lobes.coat_nov, sheen)
@@ -438,122 +380,6 @@ def make_eval_area_light(  # noqa: C901  # layered + split LTC area light shadin
       return layers(lobes, wp.cw_mul(diff_part + spec_part, radiance), coat, lobes.coat_nov, sheen)
 
   return cast(EvalAreaLightSplit, eval_area_light) if split else cast(EvalAreaLight, eval_area_light)
-
-
-@specialize
-def make_eval_area_light_textured(  # noqa: C901, PLR0915  # layered + textured LTC area light shading
-  *,
-  clearcoat: bool,
-  anisotropy: bool = False,
-  fuzz: bool = False,
-  coat_normal: bool = False,
-  coat_layer: bool = False,
-  bound: int = 0,
-  split: bool = False,
-):
-  """eval_area_light_textured(lit, light, fr, lobes, point) -> unshadowed radiance of an area
-  light with Heitz-Hill LTC mip-filtered lookup for textured RectLights (`light.tex_id >= 0`). With
-  `split`, returns `(diffuse, specular)` separately."""
-  layers = material.make_layers(clearcoat=clearcoat, layered_coat=coat_normal or coat_layer, fuzz=fuzz, bound=bound)
-  gate = toggles.bound_on(bound)
-  field = toggles.bound_on(bound, high=True)
-
-  @wp.func
-  @concrete(**{"return": tuple[wp.vec3, wp.vec3] if split else wp.vec3})
-  def eval_area_light_textured(  # noqa: C901, PLR0915  # layered + split + textured + thin-walled LTC
-    # Model:
-    extras: wp.array1d[punctual.LightExtras],
-    light: AreaLight,
-    # In:
-    fr: Frame,
-    lobes: Lobes,
-    point: wp.vec3,
-  ) -> wp.vec3 | tuple[wp.vec3, wp.vec3]:
-    """Unshadowed radiance of a (possibly textured) area light at `point`."""
-    window = _emitter_range_window(light, point)
-    if window <= 0.0:
-      if wp.static(split):
-        return wp.vec3(0.0), wp.vec3(0.0)
-      else:
-        return wp.vec3(0.0)
-    front_ok = above_horizon(light, point, fr.n)
-    back_ok = lobes.thin_walled and lobes.subsurface_weight > 0.0 and above_horizon(light, point, -fr.n)
-    if not front_ok and not back_ok:
-      if wp.static(split):
-        return wp.vec3(0.0), wp.vec3(0.0)
-      else:
-        return wp.vec3(0.0)
-    layered = False
-    if wp.static(anisotropy or fuzz or coat_normal):
-      layered = gate(lobes.bits, wp.static(toggles.CLASS_LAYERS))
-    has_tex = light.shape == wp.static(SHAPE_RECT) and light.tex_id >= 0 and extras.shape[0] > 0
-    radiance = light.radiance * window
-    spec_term = wp.vec3(0.0)
-    diff_term = wp.vec3(0.0)
-    coat = wp.vec3(0.0)
-    sheen = wp.vec3(0.0)
-    if front_ok:
-      shape = local_shape(light, point, fr)
-      spec_shape = shape
-      spec_n = fr.n
-      if wp.static(anisotropy):
-        if layered and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)) and lobes.anisotropy > 0.0:
-          spec_shape = local_shape(light, point, ltc.with_axes(fr, fr.spec_t1, fr.spec_t2, fr.spec_n))
-          spec_n = fr.spec_n
-      spec_term = fr.spec * shape_integral(spec_shape, fr.minv)
-      if has_tex:
-        dom = brdf.dominant_direction(fr.view, spec_n, lobes.alpha)
-        spec_tex = sample_rect_texture(light, extras[0].textures, point, dom, lobes.perceptual_roughness)
-        spec_term = wp.cw_mul(spec_term, spec_tex)
-      diffuse_ff = float(0.0)
-      if wp.length_sq(lobes.diffuse_color) > 0.0 or (wp.static(fuzz) and layered):
-        diffuse_ff = shape_integral(shape, wp.identity(3, dtype=float))
-        diff_term = lobes.diffuse_color * diffuse_ff
-        if has_tex:
-          to_c = light.center - point
-          d_vec = wp.normalize(to_c / wp.max(wp.length(to_c), 1.0e-6) + fr.n * 0.25)
-          diff_tex = sample_rect_texture(light, extras[0].textures, point, d_vec, 0.85)
-          diff_term = wp.cw_mul(diff_term, diff_tex)
-      if wp.static(clearcoat):
-        if gate(lobes.bits, wp.static(toggles.CLASS_COAT)) and lobes.coat > 0.0:
-          coat_shape = shape
-          if wp.static(coat_normal):
-            if layered:
-              coat_shape = local_shape(light, point, ltc.with_axes(fr, fr.coat_t1, fr.coat_t2, fr.coat_n))
-          coat_s = fr.coat_spec * shape_integral(coat_shape, fr.coat_minv)
-          if has_tex:
-            c_n = fr.n
-            if wp.static(coat_normal):
-              if layered:
-                c_n = fr.coat_n
-            c_dom = brdf.dominant_direction(fr.view, c_n, lobes.coat_alpha)
-            coat = wp.cw_mul(
-              radiance, sample_rect_texture(light, extras[0].textures, point, c_dom, lobes.coat_roughness) * coat_s
-            )
-          else:
-            coat = radiance * coat_s
-      if wp.static(fuzz):
-        if layered and lobes.fuzz_weight > 0.0:
-          to_l = light.center - point
-          l2 = wp.length_sq(to_l)
-          if l2 > 1.0e-12:
-            sheen = wp.cw_mul(fuzz_toward(lobes, fr, to_l / wp.sqrt(l2)), radiance) * (wp.pi * diffuse_ff)
-    if back_ok:
-      back_diff = _back_translucency(light, fr, lobes, point)
-      if has_tex:
-        to_c = light.center - point
-        d_vec = wp.normalize(to_c / wp.max(wp.length(to_c), 1.0e-6) - fr.n * 0.25)
-        back_diff = wp.cw_mul(back_diff, sample_rect_texture(light, extras[0].textures, point, d_vec, 0.85))
-      diff_term = diff_term + back_diff
-    if wp.static(split):
-      zero = wp.vec3(0.0)
-      diff_out = layers(lobes, wp.cw_mul(diff_term, radiance), zero, lobes.coat_nov, zero)
-      spec_out = layers(lobes, wp.cw_mul(spec_term, radiance), coat, lobes.coat_nov, sheen)
-      return diff_out, spec_out
-    else:
-      return layers(lobes, wp.cw_mul(diff_term + spec_term, radiance), coat, lobes.coat_nov, sheen)
-
-  return eval_area_light_textured
 
 
 @wp.func
@@ -692,11 +518,7 @@ def sample_rect(
   num = wp.cos(au) * b0 - b1
   # Multiply numerator and denominator by |sin(au)| so `au = -pi` (`sin(au) == 0`, e.g. u[0] = 0.5
   # on centered symmetric rects) evaluates cleanly to `cu = 0` without 0/0 or inf NaN.
-  cu = (
-    wp.where(num * sa >= 0.0, 1.0, -1.0)
-    * wp.abs(sa)
-    / wp.sqrt(wp.max(num * num + (b0 * sa) * (b0 * sa), 1.0e-30))
-  )
+  cu = wp.where(num * sa >= 0.0, 1.0, -1.0) * wp.abs(sa) / wp.sqrt(wp.max(num * num + (b0 * sa) * (b0 * sa), 1.0e-30))
   cu = wp.clamp(cu, -0.99999994, 0.99999994)
   xu = -(cu * z0) / wp.sqrt(wp.max(1.0 - cu * cu, 0.0))
   xu = wp.clamp(xu, r.x0, r.x1)
@@ -721,6 +543,69 @@ def rect_of(
   ex = light.axis_x * light.half[0]
   ey = light.axis_y * light.half[1]
   return spherical_rect(origin, light.center - ex - ey, ex * 2.0, ey * 2.0)
+
+
+@wp.func
+def _to_surface(
+  # In:
+  shape: int,
+  axis: wp.vec3,
+  half_length: float,
+  radius: float,
+  w: wp.vec3,
+  ray: wp.vec3,
+) -> wp.vec3:
+  """`ray` (a shadow ray, not normalised) cut where it enters the sphere or the closed tube centred
+  at `w` from its origin: the mesh inside (a light bulb) does not shadow its own light. Another
+  shape's ray stays whole, a ray from inside is empty."""
+  if shape != wp.static(SHAPE_SPHERE) and shape != wp.static(SHAPE_TUBE):
+    return ray
+  enter = float(0.0)
+  across = ray
+  from_axis = w
+  if shape == wp.static(SHAPE_TUBE):
+    along = wp.dot(ray, axis)
+    offset = wp.dot(w, axis)
+    across = ray - axis * along
+    from_axis = w - axis * offset
+    if wp.abs(offset) > half_length:
+      # The end the origin lies beyond.
+      enter = (wp.abs(offset) - half_length) / wp.max(along * wp.sign(offset), 1.0e-12)
+  outside = wp.length_sq(from_axis) - radius * radius
+  if outside > 0.0:
+    a = wp.length_sq(across)
+    b = wp.dot(across, from_axis)
+    disc = b * b - a * outside
+    if disc < 0.0 or b <= 0.0:
+      return ray
+    enter = wp.max(enter, outside / (b + wp.sqrt(disc)))
+  return ray * wp.min(enter, 1.0)
+
+
+@wp.func
+def punctual_ray(
+  # In:
+  light: punctual.Light,
+  origin: wp.vec3,
+  offset: wp.vec3,
+) -> wp.vec3:
+  """The shadow ray from `origin` (not normalised) to `offset` from a point, spot or cosine light's
+  centre, or to the surface of the sphere or tube the light stands for (`area_lights="point"`)."""
+  w = light.pos - origin
+  return _to_surface(light.shape, light.axis_x, light.half[0], light.radius, w, w + offset)
+
+
+@wp.func
+def centre_ray(
+  # Model:
+  light: AreaLight,
+  # In:
+  origin: wp.vec3,
+) -> wp.vec3:
+  """The one-sample shadow ray from `origin` (not normalised): to the light's centre, to the surface
+  of a sphere or a tube in front of it."""
+  w = light.center - origin
+  return _to_surface(light.shape, light.axis_x, light.half[0], light.radius, w, w)
 
 
 @wp.func
@@ -756,7 +641,33 @@ def sample_curved(
     phi = wp.static(2.0 * np.pi) * u[1]
     return light.center + (light.axis_x * wp.cos(phi) + light.axis_y * wp.sin(phi)) * r
   c, ax, ay = facing_axes(light, origin)
-  return c + ax * (2.0 * u[0] - 1.0) + ay * (2.0 * u[1] - 1.0)
+  w = c - origin
+  ray = w + ax * (2.0 * u[0] - 1.0) + ay * (2.0 * u[1] - 1.0)
+  return origin + _to_surface(light.shape, light.axis_x, light.half[0], light.radius, w, ray)
+
+
+@wp.func
+def curved_weight(
+  # Model:
+  light: AreaLight,
+  # In:
+  cos_r: float,
+  direction: wp.vec3,
+  d2: float,
+  d2_ref: float,
+) -> float:
+  """Relative weight of a shadow ray toward a point of `sample_curved` (unit `direction` from the
+  receiver, at squared distance `d2`; `cos_r` its clamped receiver cosine) in the visible share
+  V = sum(w x visibility) / sum(w) of the light's irradiance.
+
+  A disk's points are uniform in its area (pdf_A = 1 / area): w = cos_r x max(-n_l . wi, 0) /
+  (d^2 pdf_A), the receiver cosine times the area-to-solid-angle Jacobian; the area and the centre's
+  squared distance `d2_ref` (which keeps the weights O(1) at any scale) are common factors that
+  the ratio drops. Spheres (uniform in solid angle) and tubes keep the receiver cosine.
+  """
+  if light.shape == wp.static(SHAPE_DISK):
+    return cos_r * wp.max(-wp.dot(light.normal, direction), 0.0) * (d2_ref / wp.max(d2, 1.0e-30))
+  return cos_r
 
 
 # The shadow points' sequence: the (0, 2)-sequence in base 2 (van der Corput and Sobol's second
@@ -892,13 +803,13 @@ def pattern_of(
 
 
 @wp.func
-def shape_points(
+def _shape_point(
   # Model:
   a: AreaLight,
   # In:
   k: int,
 ) -> wp.vec3:
-  """Point k (0-4) of a light for light-grid visibility: the centre, then four extremes."""
+  """Point k (0-4) of a light: the centre, then four extremes."""
   if k == 0 or a.shape == wp.static(SHAPE_NONE):
     return a.center
   sx = wp.where(k == 1 or k == 4, 1.0, -1.0)
@@ -915,14 +826,26 @@ def shape_points(
 
 
 @wp.func
+def shape_ray(
+  # Model:
+  a: AreaLight,
+  # In:
+  origin: wp.vec3,
+  k: int,
+) -> wp.vec3:
+  """Ray k (0-4) from `origin` (not normalised) to a light, for light-grid visibility."""
+  w = a.center - origin
+  return _to_surface(a.shape, a.axis_x, a.half[0], a.radius, w, _shape_point(a, k) - origin)
+
+
+@wp.func
 def horizon_fallback_point(
   # Model:
   a: AreaLight,
   # In:
   normal: wp.vec3,
 ) -> wp.vec3:
-  """Extreme point on `a` maximizing `dot(p, normal)` for grazing-horizon shadow fallback when
-  every stochastic shadow sample lands behind the receiver's tangent plane despite LTC > 0."""
+  """The point of the light `a` furthest along `normal`."""
   if a.shape == wp.static(SHAPE_RECT):
     sx = wp.where(wp.dot(a.axis_x, normal) >= 0.0, 1.0, -1.0)
     sy = wp.where(wp.dot(a.axis_y, normal) >= 0.0, 1.0, -1.0)
@@ -941,3 +864,17 @@ def horizon_fallback_point(
       return a.center + in_plane * (a.radius / wp.sqrt(n2))
     return a.center
   return a.center + normal * wp.max(a.radius, 0.0)
+
+
+@wp.func
+def horizon_ray(
+  # Model:
+  a: AreaLight,
+  # In:
+  origin: wp.vec3,
+  normal: wp.vec3,
+) -> wp.vec3:
+  """The shadow ray from `origin` (not normalised) to the point of `a` highest above the receiver:
+  the fallback when every sample lands behind its tangent plane although the light reaches it."""
+  w = a.center - origin
+  return _to_surface(a.shape, a.axis_x, a.half[0], a.radius, w, horizon_fallback_point(a, normal) - origin)

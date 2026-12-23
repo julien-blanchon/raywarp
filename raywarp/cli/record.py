@@ -14,7 +14,8 @@ import math
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
-from raywarp.cli.common import SETTINGS, Sub, settings, size
+from raywarp.cli.common import Sub, settings, size
+from raywarp.settings import PRESETS
 
 if TYPE_CHECKING:
   import numpy as np
@@ -32,7 +33,7 @@ def register(sub: Sub) -> None:
   p.add_argument("--size", type=size, default=(1024, 576), help="WIDTHxHEIGHT (default: 1024x576)")
   p.add_argument("--worlds", type=int, default=1, help="worlds rendered per frame, tiled in one file (default: 1)")
   p.add_argument("--orbit", type=float, default=360.0, help="degrees the camera turns over the clip (default: 360)")
-  p.add_argument("--settings", choices=SETTINGS, default="default", help="default, fast (rw.FAST), or quality (rw.QUALITY)")
+  p.add_argument("--settings", choices=list(PRESETS), default="balanced", help="the preset (default: balanced)")
   p.add_argument("--codec", choices=("h264", "hevc"), default="h264", help="video codec: h264 or hevc (default: h264)")
   p.add_argument("--backend", choices=("auto", "nvenc", "x264"), default="auto", help="the encoder (default: auto)")
   p.add_argument("--device", default="cuda", help="Warp device (default: cuda)")
@@ -65,6 +66,7 @@ def run(args: argparse.Namespace) -> int:
   import raywarp as rw  # noqa: PLC0415
   from raywarp.video import recorder  # noqa: PLC0415
   from raywarp.viewer.scenes import file_entry, load  # noqa: PLC0415
+
   width, height = args.size
   with wp.ScopedDevice(args.device):
     loaded = load(file_entry(args.scene), args.device, nworld=args.worlds)

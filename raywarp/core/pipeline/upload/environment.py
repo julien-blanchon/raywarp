@@ -22,13 +22,15 @@ import warp as wp
 
 from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec, EnvSuns, GpuEnvironment
 from raywarp.core.pipeline.platform import bake_cache
+from raywarp.core.pipeline.platform.kept import Kept
 from raywarp.core.pipeline.textures.pool import image_digest
-from raywarp.core.pipeline.upload.lights import derive_environments
+from raywarp.core.pipeline.upload.reporting import report_mask
 from raywarp.core.post.grading.color import srgb_to_linear
 from raywarp.core.shade.environment import envmap as envmap_lib
 from raywarp.core.shade.environment.latlong import rotate_latlong
 from raywarp.scene.images import colorspace, latlong
 from raywarp.scene.images.colorspace import REC709_Y, ColorSpace
+from raywarp.scene.lighting.derive import derive_environments
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import Matrices, Projection, Rows, TextureId
@@ -169,32 +171,58 @@ def _map_radiance(scene: Scene, texture: TextureId, report: LoadReport) -> np.nd
 
 
 def environment(
-  scene: Scene, report: LoadReport, *, env_sun: bool, env_lobes: int = 1, device: wp.Device
+  scene: Scene,
+  report: LoadReport,
+  *,
+  env_sun: bool,
+  env_lobes: int = 1,
+  max_size: int,
+  kept: Kept[tuple[GpuEnvironment, LoadReport]],
+  device: wp.Device,
 ) -> GpuEnvironment:
   """The environment maps on `device`, with `env_sun` up to `env_lobes` dominant lobes cut out of
-  each map (`GpuEnvironment.suns`, lit as directional lights where a world shows that map).
+  each map (`GpuEnvironment.suns`, lit as directional lights where a world shows that map);
+  `max_size`: the texture size cap (`envmap.downsample`).
 
-  The processed maps (decoded, rotated, scaled, downsampled to the radiance texture's width, sun
-  cut out) and their suns are a pure function of the maps' texels and records: cached on disk by
-  that content (`bake_cache`, kind "environment"), so a warm start only uploads them."""
+  The processed maps (decoded, rotated, scaled, downsampled to the texture size cap, sun cut
+  out) and their suns are a pure function of the maps' texels and records: cached on disk by
+  that content (`bake_cache`, kind "environment"), so a warm start only uploads them; those in
+  `kept` are on the device already.
+
+  A sky authored off (intensity 0) keeps its picture: the maps are those of intensity 1 and the
+  scene's `env.intensity` is 0, so a world's own switches it on. In a bank with lit maps, whose
+  shared `env.intensity` is 1, a map of intensity 0 is black in every world (reported)."""
   envs = scene.environments
   if not len(envs):
     return GpuEnvironment(maps=envmap_lib.empty_environments(device=device))
+  dark = np.asarray(envs.intensity) == 0.0
+  off = bool(dark.all())
+  if off:
+    envs = dataclasses.replace(envs, intensity=np.ones_like(envs.intensity))
+    scene = dataclasses.replace(scene, environments=envs)
+  else:
+    name = "gpu.environment.intensity(0 beside lit maps: black)"
+    report_mask(report.drop, name, dark, example=lambda i: envs.paths[i])
+  digest = _inputs_digest(scene)
   yaw0, _ = _yaw_part(envs.rotation[0].astype(np.float64))
-  key = bake_cache.key("environment", device, host=(_inputs_digest(scene), env_sun, env_lobes))
+  key = bake_cache.key("environment", device, host=(digest, env_sun, env_lobes, max_size))
 
   def process() -> tuple[_Maps, bake_cache.Bake]:
     local = LoadReport()
-    images, suns = _processed(scene, local, yaw0=yaw0, env_sun=env_sun, env_lobes=env_lobes, device=device)
+    images, suns = _processed(scene, local, yaw0=yaw0, env_sun=env_sun, env_lobes=env_lobes, max_size=max_size, device=device)
     return (images, suns, local), {f"image{i}": im for i, im in enumerate(images)} | _stored(suns, local)
 
   def restore(stored: bake_cache.Bake) -> _Maps:
     return [stored[f"image{i}"] for i in range(len(envs))], *_restored(stored)
 
-  images, suns, local = bake_cache.cached(key, process, restore)
+  def upload() -> tuple[GpuEnvironment, LoadReport]:
+    images, suns, local = bake_cache.cached(key, process, restore)
+    maps = envmap_lib.build_environments(images, device=device)
+    return GpuEnvironment(maps=maps, lit=True, has_maps=True, yaw=yaw0, suns=suns), local
+
+  made, local = kept.get(f"{device.alias}:{digest}:{env_sun}:{env_lobes}:{max_size}", upload)
   report.merge(local)
-  maps = envmap_lib.build_environments(images, device=device)
-  return GpuEnvironment(maps=maps, lit=True, has_maps=True, yaw=yaw0, suns=suns)
+  return dataclasses.replace(made, intensity=0.0) if off else made
 
 
 def _inputs_digest(scene: Scene) -> str:
@@ -218,10 +246,10 @@ def _inputs_digest(scene: Scene) -> str:
 
 
 def _processed(
-  scene: Scene, report: LoadReport, *, yaw0: float, env_sun: bool, env_lobes: int = 1, device: wp.Device
+  scene: Scene, report: LoadReport, *, yaw0: float, env_sun: bool, env_lobes: int, max_size: int, device: wp.Device
 ) -> tuple[list[np.ndarray[[int, int, 3], np.dtype[np.float32]]], EnvSuns]:
-  """(each map's radiance in the maps' common frame, at most MAX_RADIANCE_WIDTH wide, the suns cut
-  out of them with `env_sun`)."""
+  """(each map's radiance in the maps' common frame, within the texture size cap `max_size`, the
+  suns cut out of them with `env_sun`)."""
   envs = scene.environments
   images = []
   scales = derive_environments(envs)  # (nenv, 3) float32 radiance scales
@@ -242,7 +270,8 @@ def _processed(
     target = float(envs.illuminance[i])
     if target > 0.0:
       rgb = rgb * _illuminance_scale(rgb, target, envs.paths[i], report)
-    images.append(envmap_lib.downsample(np.ascontiguousarray(rgb, dtype=np.float32), envmap_lib.MAX_RADIANCE_WIDTH))
+    rgb = np.ascontiguousarray(rgb, dtype=np.float32)
+    images.append(envmap_lib.downsample(rgb, max_size, report=report, where=envs.paths[i]))
   if not env_sun:
     return images, EnvSuns.none()
   return _cut_suns(images, [True] * len(images), list(envs.paths), report, env_lobes=env_lobes)

@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Final
 
 import numpy as np
 
-from raywarp.scene.lighting.emitter_shapes import Disk, Emitter, Panel, Tube, Vec3, area, frame, min_area_rect, norm3
+from raywarp.scene.lighting.emitter_shapes import Ball, Disk, Emitter, Panel, Tube, Vec3, area, frame, min_area_rect, norm3
 from raywarp.scene.model.types import Rows
 
 if TYPE_CHECKING:
@@ -82,6 +82,15 @@ def _hits_of[V: IntVar](
   points: np.ndarray[[V, 3], np.dtype[np.float64]], tris: Rows[np.int64, 3], origins: Rows[np.float64, 3], direction: Vec3
 ) -> np.ndarray[[int], np.dtype[np.bool_]]:
   """`_hits` of every ray against every triangle of `tris` (no culling)."""
+  distance, _ = _crossings(points, tris, origins, direction)
+  return np.any(np.isfinite(distance), axis=1)
+
+
+def _crossings[V: IntVar](
+  points: np.ndarray[[V, 3], np.dtype[np.float64]], tris: Rows[np.int64, 3], origins: Rows[np.float64, 3], direction: Vec3
+) -> tuple[np.ndarray[[int, int], np.dtype[np.float64]], np.ndarray[[int], np.dtype[np.bool_]]]:
+  """((n, t) distance along each ray to each triangle ahead of it, inf where it misses; (t,)
+  whether the triangle faces the rays: they enter the surface there)."""
   a = points[tris[:, 0]]
   e1, e2 = points[tris[:, 1]] - a, points[tris[:, 2]] - a
   p = np.cross(direction, e2)
@@ -93,7 +102,23 @@ def _hits_of[V: IntVar](
   qv = np.cross(s, e1[None])
   v = (qv @ direction) * inv
   t = (qv * e2[None]).sum(2) * inv
-  return np.any(ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0), axis=1)
+  return np.where(ok & (u >= 0) & (v >= 0) & (u + v <= 1) & (t > 0), t, np.inf), det > 0.0
+
+
+def enters[V: IntVar](
+  points: np.ndarray[[V, 3], np.dtype[np.float64]],
+  tris: Rows[np.int64, 3],
+  origins: Rows[np.float64, 3],
+  *,
+  step: Vec3,
+) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(n,) whether each segment origin -> origin + `step` crosses a triangle from its front side."""
+  ends = np.concatenate([origins, origins + step])
+  lo, hi = ends.min(0), ends.max(0)
+  corners = points[tris]
+  near = np.all((corners.max(1) >= lo) & (corners.min(1) <= hi), axis=1)
+  distance, front = _crossings(points, tris[near], origins, step)
+  return np.any((distance <= 1.0) & front, axis=1)
 
 
 def open_side[V: IntVar](
@@ -121,14 +146,19 @@ def open_side[V: IntVar](
   return total / norm
 
 
-def _face_grid(e: Emitter) -> Rows[np.float64, 3]:
-  """SIDE_GRID x SIDE_GRID points of an emitter's mid-plane, inside its face (cell centres)."""
+def face_grid(*, disk: bool) -> Rows[np.float64, 2]:
+  """SIDE_GRID x SIDE_GRID points of a face in [-1, 1]^2 (cell centres), those inside the unit
+  circle of a disk."""
   t = (np.arange(SIDE_GRID) + 0.5) / SIDE_GRID * 2.0 - 1.0
-  a, b = (g.ravel() for g in np.meshgrid(t, t))
+  grid = np.stack([g.ravel() for g in np.meshgrid(t, t)], 1)
+  return grid[(grid**2).sum(1) <= 1.0] if disk else grid
+
+
+def _face_grid(e: Panel | Disk) -> Rows[np.float64, 3]:
+  """The `face_grid` points of an emitter's mid-plane."""
+  a, b = face_grid(disk=isinstance(e, Disk)).T
   if isinstance(e, Disk):
     e1, e2 = frame(e.normal)
-    inside = a * a + b * b <= 1.0
-    a, b = a[inside], b[inside]
     return e.centre + np.outer(a * e.radius, e1) + np.outer(b * e.radius, e2)
   e2 = np.cross(e.normal, e.axis)
   return e.centre + np.outer(a * e.half[0], e.axis) + np.outer(b * e.half[1], e2)
@@ -139,9 +169,9 @@ def open_sides[V: IntVar](
 ) -> Emitter:
   """Two-sided `e` without the side that emits into its fixture `tris`: rays from its face grid
   (`_face_grid`, `offset` beyond the face) along that side's normal hit the fixture at least
-  BLOCKED_SIDE of the time (a diffuser's back facing its housing). A one-sided emitter, or one
-  open (or closed) on both sides, is returned unchanged."""
-  if e.side != 0 or len(tris) == 0:
+  BLOCKED_SIDE of the time (a diffuser's back facing its housing). A one-sided emitter, a
+  ball, a tube, or one open (or closed) on both sides, is returned unchanged."""
+  if isinstance(e, Ball | Tube) or e.side != 0 or len(tris) == 0:
     return e
   grid = _face_grid(e)
   closed = []

@@ -1,7 +1,7 @@
 """The derived GPU material table: the device values computed from the canonical OpenPBR host
 table.
 
-The one place where OpenPBR inputs become device values: the base color (subsurface LOD,
+The one place where OpenPBR inputs become device values: the base color (
 transmission color, base weight), the core opacity, the coat-roughened roughness, the IOR under a
 coupled coat, the reflectance r (F0 = 0.16 r^2) from `specular_weight`, the coat layer's values
 (the coat's own IOR: its F0 on the device), the emission peak and tint, and the flags. Host
@@ -88,7 +88,6 @@ class Layers:
     coat_ior: (m,) `coat_ior` (1.5 for a glTF-law coat: F0 0.04).
     coat_darkening: (m,) `coat_darkening` of an OpenPBR coat (0 for a glTF-law coat).
     wrap: (m,) cloth wrap width `ext.wrap` (fuzz materials only, else 0).
-    wrap_tint: (m, 3) the cloth's tint: `subsurface_color` x `subsurface_weight`.
     flags: (m,) LayerFlag bits (the texture bits are set by the texture packing).
   """
 
@@ -99,7 +98,6 @@ class Layers:
   coat_ior: Column[np.float32]
   coat_darkening: Column[np.float32]
   wrap: Column[np.float32]
-  wrap_tint: Rows[np.float32, 3]
   flags: Column[np.int32]
 
 
@@ -108,11 +106,11 @@ class DerivedMaterials:
   """The device values of every material (m rows), before texture packing.
 
   Attributes:
-    base: (m, 4) derived base rgb (subsurface, transmission color, base weight applied) and the
+    base: (m, 4) derived base rgb (transmission color, base weight applied) and the
       core opacity (alpha).
     base_diffuse_roughness: (m,) `base_diffuse_roughness`.
-    diffuse_source: (m, 2) `base_weight`, and 1 where neither subsurface nor transmission replaces
-      the base diffuse lobe (else 0).
+    diffuse_source: (m, 2) `base_weight`, and 1 where no transmission replaces the base diffuse
+      lobe (else 0).
     base_metalness: (m,) `base_metalness`.
     specular_roughness: (m,) perceptual roughness, coat-roughened under a coupled (non
       COAT_GLTF) coat when SPECULAR_ROUGHNESS is not textured.
@@ -126,7 +124,6 @@ class DerivedMaterials:
     coat_roughness: (m,) `coat_roughness`.
     layers: the layered lobes' values (`Layers`).
     transmissive: (m,) `transmission_weight` > 0.
-    subsurface_weight: (m,) OpenPBR `subsurface_weight` in `[0, 1]` (per-material SSS mask).
     alpha: per material, opacity / cutoff / translucency.
   """
 
@@ -142,7 +139,6 @@ class DerivedMaterials:
   coat: Column[np.float64]
   coat_roughness: Column[np.float64]
   transmissive: Column[np.bool_]
-  subsurface_weight: Column[np.float32]
   alpha: tuple[Alpha, ...]
   layers: Layers
 
@@ -171,19 +167,17 @@ def derive(mats: Materials, extras: MaterialExtras, report: LoadReport, *, volum
   coupled = _coupled_coat(mats)
   alpha = tuple(_alpha(mats, MaterialId(i), report=report) for i in range(len(mats)))
   base = np.empty((len(mats), 4), np.float32)
-  base[:, :3] = _base_rgb(mats, extras, volume)
+  base[:, :3] = _base_rgb(mats, volume)
   base[:, 3] = [a.opacity for a in alpha]
   emission, tint = _emission(mats)
   ior_scale = _ior_scale(mats, coupled)
-  thin = np.asarray(mats.geometry_thin_walled, np.bool_)
-  subsurface_weight = np.where(thin, 0.0, material_values(mats, extras, "subsurface_weight")).astype(np.float32)
   _report(mats, extras, report, coupled=coupled)
   return DerivedMaterials(
     base=base,
     diffuse_source=np.column_stack(
       (
         np.asarray(mats.base_weight, np.float32),
-        (subsurface_weight == 0.0) & (np.asarray(mats.transmission_weight) == 0.0),
+        np.asarray(mats.transmission_weight) == 0.0,
       )
     ).astype(np.float32),
     base_diffuse_roughness=material_values(mats, extras, "base_diffuse_roughness").astype(np.float32),
@@ -196,7 +190,6 @@ def derive(mats: Materials, extras: MaterialExtras, report: LoadReport, *, volum
     coat=np.clip(np.asarray(mats.coat_weight, np.float64), 0.0, 1.0),
     coat_roughness=np.asarray(mats.coat_roughness, np.float64),
     transmissive=np.asarray(mats.transmission_weight) > 0.0,
-    subsurface_weight=subsurface_weight,
     alpha=alpha,
     layers=_layers(mats, extras),
   )
@@ -216,7 +209,6 @@ def _layers(mats: Materials, extras: MaterialExtras) -> Layers:
   flags |= np.where(_has_flag(mats, MaterialFlags.COAT_BASE_NORMAL), int(LayerFlag.COAT_BASE_NORMAL), 0)
   white = np.ones((len(mats), 3))
   cloth = fuzz_weight > 0.0
-  tint = material_values(mats, extras, "subsurface_color") * material_values(mats, extras, "subsurface_weight")[:, None]
   return Layers(
     anisotropy=np.column_stack(
       (material_values(mats, extras, "specular_roughness_anisotropy"), np.asarray(mats.ext_anisotropy_rotation, np.float64))
@@ -227,7 +219,6 @@ def _layers(mats: Materials, extras: MaterialExtras) -> Layers:
     coat_ior=np.where(openpbr, np.asarray(mats.coat_ior, np.float64), GLTF_COAT_IOR).astype(np.float32),
     coat_darkening=np.where(openpbr, material_values(mats, extras, "coat_darkening"), 0.0).astype(np.float32),
     wrap=np.where(cloth, np.asarray(mats.ext_wrap, np.float64), 0.0).astype(np.float32),
-    wrap_tint=np.where(cloth[:, None], tint, 0.0).astype(np.float32),
     flags=flags.astype(np.int32),
   )
 
@@ -249,24 +240,14 @@ def material_values(mats: Materials, extras: MaterialExtras, name: str) -> Array
   return out
 
 
-def _base_rgb(mats: Materials, extras: MaterialExtras, volume: Column[np.bool_]) -> Rows[np.float64, 3]:
-  """(m, 3) the base color: lerped to `subsurface_color` by `subsurface_weight` (the spec's LOD
-  rule), then to the transmitted tint (`_tint`) by `transmission_weight`, then times
-  `base_weight`. The cases at weight 1 are exact assignments (lerp(a, b, 1) is not always b in
-  floating point). A base-color texture multiplies it on the device, its texel map folded to the
-  opaque share (`base_shares`, `pipeline/upload/materials.py`)."""
-  c = _lerp(np.asarray(mats.base_color, np.float64), *_subsurface(mats, extras))
-  c = _lerp(c, _tint(mats, volume), np.asarray(mats.transmission_weight, np.float64))
+def _base_rgb(mats: Materials, volume: Column[np.bool_]) -> Rows[np.float64, 3]:
+  """(m, 3) the base color: lerped to the transmitted tint (`_tint`) by `transmission_weight`,
+  then times `base_weight`. The cases at weight 1 are exact assignments (lerp(a, b, 1) is not
+  always b in floating point). A base-color texture multiplies it on the device, its texel map
+  folded to the opaque share (`base_shares`, `pipeline/upload/materials.py`)."""
+  c = _lerp(np.asarray(mats.base_color, np.float64), _tint(mats, volume), np.asarray(mats.transmission_weight, np.float64))
   w = np.asarray(mats.base_weight, np.float64)[:, None]
   return np.where(w == 1.0, c, w * c)
-
-
-def _subsurface(mats: Materials, extras: MaterialExtras) -> tuple[Rows[np.float64, 3], Column[np.float64]]:
-  """((m, 3) `subsurface_color`, (m,) volumetric `subsurface_weight` — zero for thin-walled mats,
-  whose front reflection keeps `base_color` and back transmission uses `subsurface_color`)."""
-  thin = np.asarray(mats.geometry_thin_walled, np.bool_)
-  w = np.where(thin, 0.0, material_values(mats, extras, "subsurface_weight"))
-  return material_values(mats, extras, "subsurface_color"), w
 
 
 def _tint(mats: Materials, volume: Column[np.bool_]) -> Rows[np.float64, 3]:
@@ -277,18 +258,16 @@ def _tint(mats: Materials, volume: Column[np.bool_]) -> Rows[np.float64, 3]:
   return np.where(_has_flag(mats, MaterialFlags.TRANSMISSION_TINT)[:, None], np.asarray(mats.base_color, np.float64), openpbr)
 
 
-def base_shares(
-  mats: Materials, extras: MaterialExtras, volume: Column[np.bool_]
-) -> tuple[Rows[np.float64, 3], Rows[np.float64, 3]]:
+def base_shares(mats: Materials, volume: Column[np.bool_]) -> tuple[Rows[np.float64, 3], Rows[np.float64, 3]]:
   """((m, 3) opaque share, (m, 3) transmitted share) of the base color (their sum is `_base_rgb`'s,
-  to rounding): base_weight x (1 - t) x the subsurface-blended base color, base_weight x t x the
+  to rounding): base_weight x (1 - t) x the base color, base_weight x t x the
   tint (`_tint`), t = `transmission_weight`. OpenPBR: a base-color texture multiplies only the
   opaque share (a fully transmissive material's tint is `transmission_color` alone). A
   `MaterialFlags.TRANSMISSION_TINT` material's texture tints both: its opaque share is the
   whole."""
   t = np.asarray(mats.transmission_weight, np.float64)[:, None]
   w = np.asarray(mats.base_weight, np.float64)[:, None]
-  opaque = w * (1.0 - t) * _lerp(np.asarray(mats.base_color, np.float64), *_subsurface(mats, extras))
+  opaque = w * (1.0 - t) * np.asarray(mats.base_color, np.float64)
   transmitted = w * t * _tint(mats, volume)
   tinted = _has_flag(mats, MaterialFlags.TRANSMISSION_TINT)[:, None]
   return np.where(tinted, opaque + transmitted, opaque), np.where(tinted, 0.0, transmitted)
@@ -296,21 +275,18 @@ def base_shares(
 
 def base_color_affine(
   mats: Materials,
-  extras: MaterialExtras,
   volume: Column[np.bool_],
   *,
   field: Literal["base_color", "transmission_color"] = "base_color",
 ) -> tuple[Column[np.float64], Rows[np.float64, 3]]:
   """The canonical upload's affine dependence on a declared live base or transmission color.
 
-  The map preserves base weight and the subsurface/transmission color blends, including zero
-  original RGB channels. Static upload retains its exact endpoint/rounding arithmetic. A
+  The map preserves base weight and the transmission color blend, including zero original
+  RGB channels. Static upload retains its exact endpoint/rounding arithmetic. A
   `MaterialFlags.TRANSMISSION_TINT` material's transmitted share follows its base color; a
   `volume` material's is white (its color is in its static extinction, `pipeline/upload/optics.py`):
   a live transmission color does not reach it.
   """
-  thin = np.asarray(mats.geometry_thin_walled, np.bool_)
-  subsurface = np.where(thin, 0.0, material_values(mats, extras, "subsurface_weight"))
   transmission = np.asarray(mats.transmission_weight, np.float64)
   weight = np.asarray(mats.base_weight, np.float64)
   tinted = _has_flag(mats, MaterialFlags.TRANSMISSION_TINT)
@@ -319,12 +295,10 @@ def base_color_affine(
   white = (through - live)[:, None]  # a volume's share
   if field == "transmission_color":
     base = np.asarray(mats.base_color, np.float64)
-    underlying = _lerp(base, material_values(mats, extras, "subsurface_color"), subsurface)
-    bias = underlying * (1.0 - transmission)[:, None] + base * (transmission - through)[:, None] + white
+    bias = base * (1.0 - transmission)[:, None] + base * (transmission - through)[:, None] + white
     return weight * live, weight[:, None] * bias
-  scale = weight * ((1.0 - subsurface) * (1.0 - transmission) + transmission - through)
-  bias = material_values(mats, extras, "subsurface_color") * (subsurface * (1.0 - transmission))[:, None]
-  bias += np.asarray(mats.transmission_color, np.float64) * live[:, None] + white
+  scale = weight * (1.0 - through)
+  bias = np.asarray(mats.transmission_color, np.float64) * live[:, None] + white
   return scale, weight[:, None] * bias
 
 
@@ -438,12 +412,10 @@ def _report(mats: Materials, extras: MaterialExtras, report: LoadReport, *, coup
   for slot in _UNRENDERED_SLOTS:
     _flag(mats, report, f"gpu.material.texture.{slot.name.lower()}", np.asarray(mats.tex[:, slot]) >= 0)
   _report_specular_weight(mats, report)
-  key = "gpu.material.subsurface_weight(subsurface_color as the diffuse color)"
-  _flag(mats, report, key, material_values(mats, extras, "subsurface_weight") > 0.0, approx=True)
   _report_coat(mats, report, coupled=coupled)
   diffuse_rough = material_values(mats, extras, "base_diffuse_roughness") > 0.0
-  mixed = (material_values(mats, extras, "subsurface_weight") > 0.0) | (np.asarray(mats.transmission_weight) > 0.0)
-  _flag(mats, report, "gpu.material.base_diffuse_roughness(subsurface/transmission fallback)", diffuse_rough & mixed)
+  mixed = np.asarray(mats.transmission_weight) > 0.0
+  _flag(mats, report, "gpu.material.base_diffuse_roughness(transmission fallback)", diffuse_rough & mixed)
   _flag(
     mats, report, "gpu.material.base_diffuse_roughness(existing specular/coat coupling)", diffuse_rough & ~mixed, approx=True
   )

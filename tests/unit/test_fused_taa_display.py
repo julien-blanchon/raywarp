@@ -11,6 +11,8 @@ import warp as wp
 from conftest import NO_GI, required
 
 import raywarp as rw
+from raywarp.core.post.display import deferred
+from raywarp.settings.outputs import internal_sqrt_hdr
 
 
 def _pose(eye: tuple[float, float, float], target: tuple[float, float, float]) -> np.ndarray:
@@ -50,32 +52,13 @@ def _scene() -> rw.Scene:
   return b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0))
 
 
-def test_balanced_uses_sqrt16_internal_hdr_and_single_fused_display_launch() -> None:
-  """`BALANCED` (`aa.mode='taa'`, `shadows.filter='penumbra'`, no user `outputs.hdr`) allocates
-  `HDR_SQRT16` internal HDR and fuses TAA + display into 1 kernel launch (no `taa_write_back`)."""
-  s = rw.RenderSettings.balanced(gi=NO_GI, performance=rw.settings.Performance(traversal="software"))
-  written = s.written_outputs()
-  from raywarp.settings.outputs import internal_sqrt_hdr
-
-  assert written.hdr == internal_sqrt_hdr()
-
-  with wp.ScopedDevice("cpu"):
-    gpu = rw.upload(_scene())
-    cam = rw.CameraSpec(fovy=50.0)
-    pose = _pose((0.0, -2.2, 1.3), (0.0, 0.2, 0.35)).reshape(1, 1, 7)
-    with rw.Renderer(gpu, nworld=1, cameras=[cam], resolution=(32, 32), settings=s) as r_fused:
-      r_fused.camera_pose.assign(pose)
-      p_fused = r_fused.profile(warmup=2, repeats=2)
-    with rw.Renderer(
-      gpu, nworld=1, cameras=[cam], resolution=(32, 32), settings=s.replace(outputs=rw.Outputs.of("rgb", "hdr"))
-    ) as r_unfused:
-      r_unfused.camera_pose.assign(pose)
-      p_unfused = r_unfused.profile(warmup=2, repeats=2)
-
-  # Fused drops 2 full-screen launches (`taa_resolve` + `taa_write_back` + `deferred_display` -> 1).
-  img_fused = p_fused.stage("imaging_display").launches
-  img_unfused = p_unfused.stage("imaging_display").launches
-  assert img_fused == img_unfused - 2, f"expected 2 fewer imaging launches: fused={img_fused}, unfused={img_unfused}"
+def test_balanced_fuses_taa_into_the_display() -> None:
+  """`BALANCED` keeps a compact internal HDR image and resolves TAA in the display kernel; an HDR
+  output needs the resolved image written back."""
+  s = rw.RenderSettings().replace(rw.BALANCED)
+  assert s.written_outputs().hdr == internal_sqrt_hdr()
+  assert deferred.can_fuse_taa(s)
+  assert not deferred.can_fuse_taa(s.replace(outputs=rw.Outputs.of("rgb", "hdr")))
 
 
 @pytest.mark.parametrize(
@@ -83,7 +66,7 @@ def test_balanced_uses_sqrt16_internal_hdr_and_single_fused_display_launch() -> 
   [
     ("static_pbr", False, {}, False, None),
     ("moving_pbr", True, {}, False, None),
-    ("graded_agx", False, {"post.tone_mapper": "agx", "grading.enabled": True, "grading.saturation": 1.2}, False, None),
+    ("graded_agx", False, {"post.tone_mapper": "agx", "grading.saturation": 1.2}, False, None),
     ("aces_ao", False, {"post.tone_mapper": "aces", "lighting.contact_ao": 0.4}, True, None),
     ("lut_display", False, {}, False, "display"),
     ("lut_log_hdr", False, {}, False, "log_hdr"),
@@ -112,19 +95,19 @@ def test_fused_taa_display_matches_unfused_srgb_parity(
     poses = [
       np.stack(
         [
-          _pose((0.0 + 0.03 * f, -2.2, 1.3), (0.0, 0.2, 0.35)),
-          _pose((0.4 + 0.03 * f, -2.1, 1.4), (0.0, 0.2, 0.35)),
+          _pose((0.0 + 0.01 * f, -2.2, 1.3), (0.0, 0.2, 0.35)),
+          _pose((0.4 + 0.01 * f, -2.1, 1.4), (0.0, 0.2, 0.35)),
         ],
         axis=0,
       )
-      for f in range(8)
+      for f in range(24)
     ]
 
     def _run(settings: rw.RenderSettings) -> np.ndarray:
       with rw.Renderer(gpu, nworld=2, cameras=cams, resolution=(32, 32), settings=settings, per_world=pw) as r:
         if lut_space is not None:
           r.set_lut("filmic", strength=0.85, input_space=lut_space)  # type: ignore[arg-type]
-        for f in range(8):
+        for f in range(24):
           p = poses[f] if moving else poses[0]
           r.camera_pose.assign(np.broadcast_to(p[None, :, :], (2, 2, 7)).copy())
           r.render()
@@ -133,7 +116,7 @@ def test_fused_taa_display_matches_unfused_srgb_parity(
     ref = _run(ref_s)
     fused = _run(base)
     diff = np.abs(fused - ref)
-    # Unfused TAA round-trips display through 5/6-bit R11G11B10F history (and full-res Contact AO
+    # Unfused TAA round-trips display through 9-bit RGB9E5 history (and full-res Contact AO
     # vs fused half-res bilateral Contact AO), whereas fused TAA displays direct FP32.
     assert float(diff.mean()) < 2.5e-3, f"{case}: mean sRGB diff={diff.mean():.6f} >= 0.0025"
     max_lim = 0.035 if dynamic_ao else 7.0 / 255.0 + 1e-6

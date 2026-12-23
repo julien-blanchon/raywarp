@@ -15,12 +15,16 @@ import glob
 import hashlib
 import os
 import socket
+import sys
 import time
 import uuid
 import warnings
 from collections.abc import Callable
 from pathlib import Path
 from typing import BinaryIO, Final
+
+if sys.platform != "win32":
+  import fcntl
 
 # A temporary name's "-"-separated parts after ".tmp-": host, pid, token.
 _TMP_PARTS: Final = 3
@@ -162,6 +166,32 @@ def write_atomic(path: Path, write: Callable[[BinaryIO], object], what: str) -> 
   finally:
     with contextlib.suppress(OSError):
       tmp.unlink(missing_ok=True)
+
+
+def hold(file: BinaryIO) -> None:
+  """Marks open cache file `file` as in use for `remove_unused`, in every process: a shared lock
+  that lasts as long as the file stays open or mapped. Windows refuses to delete such a file
+  anyway; on a file system without locks the file may go, and its mapping stays valid."""
+  if sys.platform != "win32":
+    with contextlib.suppress(OSError):
+      fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+
+def remove_unused(path: Path) -> bool:
+  """Deletes cache file `path` unless a process holds it (`hold`); whether it is gone (False too
+  for a file that may not be deleted)."""
+  try:
+    if sys.platform == "win32":
+      path.unlink()
+    else:
+      with path.open("r+b") as file:  # writable: NFS locks exclusively only such a file
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        path.unlink()
+  except FileNotFoundError:  # another process pruned it
+    return True
+  except OSError:
+    return False
+  return True
 
 
 def cache_dir() -> Path | None:

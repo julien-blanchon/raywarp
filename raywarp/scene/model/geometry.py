@@ -1,4 +1,5 @@
-"""Vectorised polygon-mesh helpers shared by adapters (numpy only, no Python loop per face)."""
+"""Vectorised polygon-mesh helpers shared by adapters (numpy only; a Python loop only over
+concave faces)."""
 
 from __future__ import annotations
 
@@ -16,20 +17,76 @@ from raywarp.scene.model.types import Array, Column, Rows
 if TYPE_CHECKING:
   from raywarp.scene.model.tables import Meshes as HostMeshes
 
-# Corners of a triangle (faces of this many corners need no fan).
+# Corners of a triangle (faces of this many corners need no split).
 _TRIANGLE: Final = 3
+# A corner is reflex when its turn against the face normal exceeds this share of the face's area.
+_REFLEX: Final = 1e-6
 
 
-def triangulate(
+def _ears(outline: Rows[np.float64, 2]) -> list[tuple[int, int, int]]:
+  """Triangles (corner indices) of a simple counter-clockwise polygon, by ear clipping."""
+
+  def turn(a: Array, b: Array, c: Array) -> Array:
+    """Twice the signed area of the triangles (a, b, c)."""
+    return (b[..., 0] - a[..., 0]) * (c[..., 1] - a[..., 1]) - (b[..., 1] - a[..., 1]) * (c[..., 0] - a[..., 0])
+
+  left = list(range(len(outline)))
+  out: list[tuple[int, int, int]] = []
+  while len(left) > _TRIANGLE:
+    best = 0  # a degenerate rest (every corner flat or crossing) is clipped at its first corner
+    for k in range(len(left)):
+      i, j, m = left[k - 1], left[k], left[(k + 1) % len(left)]
+      a, b, c = outline[i], outline[j], outline[m]
+      if turn(a, b, c) <= 0.0:
+        continue
+      rest = outline[left]
+      inside = (turn(a, b, rest) >= 0.0) & (turn(b, c, rest) >= 0.0) & (turn(c, a, rest) >= 0.0)
+      corner = np.any(np.all(rest[:, None] == np.stack([a, b, c]), axis=2), axis=1)
+      if not np.any(inside & ~corner):
+        best = k
+        break
+    out.append((left[best - 1], left[best], left[(best + 1) % len(left)]))
+    del left[best]
+  return [*out, (left[0], left[1], left[2])]
+
+
+def _concave(
+  points: Array, counts: Column[np.int64], starts: Column[np.int64], indices: Column[np.int64], faces: Column[np.intp]
+) -> list[tuple[int, list[tuple[int, int, int]]]]:
+  """(face, its triangles as corner indices within the face) of every concave polygon of `faces`,
+  which a fan would cover wrongly."""
+  num = counts[faces]
+  first = np.cumsum(num) - num
+  face = np.repeat(np.arange(len(faces)), num)  # of each corner
+  at = np.arange(len(face)) - first[face]
+  p = points[indices[starts[faces][face] + at]].astype(np.float64)
+  p -= p[first][face]
+  after = p[first[face] + (at + 1) % num[face]]
+  before = p[first[face] + (at - 1) % num[face]]
+  normal = np.add.reduceat(np.cross(p, after), first, axis=0)  # Newell: twice the area
+  turn = np.einsum("ij,ij->i", np.cross(p - before, after - p), normal[face])
+  reflex = turn < -_REFLEX * np.einsum("ij,ij->i", normal, normal)[face]
+  out: list[tuple[int, list[tuple[int, int, int]]]] = []
+  for f in np.unique(face[reflex]):
+    drop = np.abs(normal[f]).argmax()  # project along the dominant axis, kept counter-clockwise
+    axes = [(drop + 1) % 3, (drop + 2) % 3] if normal[f, drop] > 0.0 else [(drop + 2) % 3, (drop + 1) % 3]
+    out.append((int(faces[f]), _ears(p[first[f] : first[f] + num[f]][:, axes])))
+  return out
+
+
+def triangulate(  # noqa: PLR0913  # the polygons, then how to read them
+  points: Rows[np.float32, 3] | Rows[np.float64, 3],
   counts: npt.ArrayLike,
   indices: npt.ArrayLike,
   holes: npt.ArrayLike | None = None,
   *,
   left_handed: bool = False,
 ) -> tuple[Rows[np.int64, 3], Rows[np.int64, 3], Column[np.int64]]:
-  """Fan-triangulates polygons given as (face vertex counts, face vertex indices).
+  """Triangulates polygons given as (face vertex counts, face vertex indices): a fan from the first
+  corner, ear clipping for concave ones.
 
   Args:
+    points: (V, 3) vertex positions.
     counts: (F,) vertices per face; faces with fewer than 3 are skipped.
     indices: (sum(counts),) vertex index of every face corner.
     holes: indices of faces to skip (USD holeIndices); as in Hydra, an index that names no face
@@ -58,6 +115,10 @@ def triangulate(
     k = np.arange(len(tri_face)).astype(np.int64) - first[tri_face]
     base = starts[tri_face]
     corners = np.stack([base, base + k + 1, base + k + 2], axis=1)
+    polygons = np.flatnonzero(ntri > 1)
+    if len(polygons):
+      for f, ears in _concave(points, counts, starts, indices, polygons):
+        corners[first[f] : first[f] + len(ears)] = starts[f] + np.asarray(ears)
   if left_handed:
     corners = corners[:, [0, 2, 1]]
   return indices[corners], corners, tri_face

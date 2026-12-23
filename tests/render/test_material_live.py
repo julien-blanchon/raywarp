@@ -175,7 +175,7 @@ def _assert_matches(kind: Literal["set", "transform", "world"], effect: str, *, 
     values = table.numpy()
     values[1, 0] = 1
     table.assign(values)
-    dynamic.reset_history(wp.array([False, True], dtype=bool, device="cpu"))
+    dynamic.reset_worlds(wp.array([False, True], dtype=bool, device="cpu"))
     dynamic.render(seed=17)
     fresh.render(seed=17)
     actual = required(dynamic.outputs.hdr).numpy()
@@ -411,7 +411,7 @@ def test_prepared_unused_shading_matches_fresh_selection(effect: Effect):
     values = table.numpy()
     values[1, 0] = 1
     table.assign(values)
-    dynamic.reset_history(wp.array([False, True], dtype=bool, device="cpu"))
+    dynamic.reset_worlds(wp.array([False, True], dtype=bool, device="cpu"))
     dynamic.render(seed=17)
     fresh.render(seed=17)
     actual = required(dynamic.outputs.hdr).numpy()
@@ -447,7 +447,7 @@ def test_selected_material_composes_live_coat_fields(effect: Effect):
 
 
 def test_explicit_shading_override_wins_over_selected_material():
-  renderer = _swap_renderer(_swap_scene("coat", selected=0), worlds=2, vary=True, fields=("instance.shading",))
+  renderer = _swap_renderer(_swap_scene("vertex_color", selected=0), worlds=2, vary=True, fields=("instance.shading",))
   try:
     renderer.render(seed=17)
     before = required(renderer.outputs.hdr).numpy().copy()

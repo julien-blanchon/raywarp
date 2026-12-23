@@ -19,15 +19,16 @@ from typing import Final
 import warp as wp
 
 import raywarp as rw
-from raywarp.core.build.kernel_cache import local_cache
+from raywarp.core.pipeline.platform.device import driver_version
 from raywarp.core.post.grading.lut import LUT_PRESETS
+from raywarp.settings import PRESETS
 from raywarp.viewer import controls, display
 from raywarp.viewer.camera import Camera, resolution, view_camera
 from raywarp.viewer.scenes import DEMO, FORMATS, Entry, Loaded, file_entry, load
 from raywarp.viewer.watch import WATCH
 
-# The settings a viewer starts from (and resets to): the default and the fast set (`rw.FAST`).
-BASES: Final = {"default": rw.RenderSettings(), "fast": rw.RenderSettings().replace(rw.FAST)}
+# The settings a viewer starts from (and resets to), by preset name.
+BASES: Final = {name: rw.RenderSettings().replace(preset) for name, preset in PRESETS.items()}
 # The settings groups (`RenderSettings`' fields); `outputs` is the viewer's own (the view).
 GROUPS: Final = tuple(f.name for f in dataclasses.fields(rw.RenderSettings))
 # Frame times kept for the averages.
@@ -50,7 +51,7 @@ class Options:
 
   device: str = "cuda"
   size: tuple[int, int] = (1024, 576)
-  base: str = "default"
+  base: str = "balanced"
   scene: str = DEMO
   allowed_roots: tuple[Path, ...] = ()
 
@@ -60,7 +61,7 @@ def bundle_info(device: wp.Device) -> dict[str, object]:
   if not device.is_cuda:
     return {"kernels": None, "optix_modules": None, "arch": None}
   arch = int(device.arch)
-  driver = local_cache.driver_version()
+  driver = driver_version()
   kernels = f"sm{arch}, Warp {wp.config.version} (local cache)"
   return {"kernels": kernels, "optix_modules": driver or None, "arch": arch}
 
@@ -102,7 +103,6 @@ class Session:
     self.scene_id = options.scene
     self.loaded: Loaded | None = None
     self.renderer: rw.Renderer | None = None
-    self.kernels = ""
     self.frame = 0
     self.times: list[float] = []
     self.message = ""
@@ -127,7 +127,6 @@ class Session:
       "camera": controls.plain(self.camera),
       "device": str(self.device),
       "bundle": bundle_info(self.device),
-      "kernels": self.kernels,
       "compiles": WATCH.counts(),
       "message": self.message,
     }
@@ -254,7 +253,6 @@ class Session:
         raise ValueError("the renderer refused the change: file is not available") from None
       except (ValueError, TypeError) as e:
         raise ValueError(f"the renderer refused the change: {e}") from e
-    self.kernels = r.explain().kernels
     self.settings, self.view = settings, view
 
   def set_view(self, name: object) -> None:
@@ -303,7 +301,7 @@ class Session:
   def _swap(self, renderer: rw.Renderer) -> None:
     """Makes `renderer` the live one (the previous one released)."""
     self._close_renderer()
-    self.renderer, self.kernels = renderer, renderer.explain().kernels
+    self.renderer = renderer
 
   def _renderer(self, loaded: Loaded) -> rw.Renderer:
     """The live renderer (a new one for another field of view)."""
@@ -355,7 +353,6 @@ class Session:
         "render_ms": render_ms,
         "render_ms_avg": sum(self.times) / len(self.times),
         "read_ms": read_ms,
-        "kernels": self.kernels,
         "pending": len(status.pending),
         "compiles": WATCH.counts(),
         "new_events": WATCH.total() - seq,

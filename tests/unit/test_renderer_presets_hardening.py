@@ -1,13 +1,10 @@
 """Targeted unit and render tests for presets (`FAST`/`BALANCED`/`QUALITY`), `SurfaceExt`
-auto-wiring, `Grading(lut=...)` decoupling, CUDA-graph / `reset_history` / `_graph_arrays` /
+auto-wiring, `Grading(lut=...)` decoupling, CUDA-graph / `reset_worlds` / `_graph_arrays` /
 scalar update fast paths, VRAM cleanup, and controls validation."""
 
 from __future__ import annotations
 
 import math
-import types
-from collections.abc import MutableMapping
-from typing import cast
 
 import numpy as np
 import pytest
@@ -68,103 +65,13 @@ def _simple_room_scene(
 
 
 # -------------------------------------------------------------------------------------------------
-# 1. FAST / BALANCED / QUALITY presets & RenderSettings classmethods
-# -------------------------------------------------------------------------------------------------
-
-
-def test_presets_mapping_proxy_and_classmethods() -> None:
-  """`FAST`, `BALANCED`, `QUALITY` are read-only MappingProxyType constants and their
-  `RenderSettings` classmethods match `.replace(...)` with override support."""
-  for preset in (rw.FAST, rw.BALANCED, rw.QUALITY):
-    assert isinstance(preset, types.MappingProxyType)
-    with pytest.raises(TypeError):
-      cast("MutableMapping[str, object]", preset)["aa.spp"] = 2
-
-  assert rw.RenderSettings().replace(rw.BALANCED) == rw.RenderSettings().replace(
-    {"aa.mode": "taa", "shadows.samples": 1, "shadows.filter": "off", "lighting.contact_ao": 0.35}
-  )
-  assert rw.RenderSettings.balanced() == rw.RenderSettings().replace(rw.BALANCED)
-  assert rw.RenderSettings.fast() == rw.RenderSettings().replace(rw.FAST)
-  assert rw.RenderSettings.quality() == rw.RenderSettings().replace(rw.QUALITY)
-
-  f = rw.RenderSettings.fast()
-  f.check()
-  assert f.aa.mode == "none"
-  assert f.aa.spp == 1
-  assert f.shadows.samples == 1
-  assert f.lighting.contact_ao == 0.0
-
-  b = rw.RenderSettings.balanced()
-  b.check()
-  assert b.aa.mode == "taa"
-  assert b.aa.spp == 1
-  assert b.shadows.samples == 1
-  assert b.shadows.filter == "off"
-  assert b.shadows.max_casters == 8
-  assert b.lighting.max_exact == 8
-  assert b.reflections.shadows == "sun"
-  assert b.surfaces.anisotropy == 4
-  assert b.lighting.contact_ao == pytest.approx(0.35)
-
-  q = rw.RenderSettings.quality()
-  q.check()
-  assert q.post.tone_mapper == "agx"
-  assert q.aa.mode == "taa"
-  assert q.aa.spp == 1
-  assert q.reflections.shadows == "sun"
-  assert q.shadows.samples == 2
-  assert q.shadows.filter == "penumbra"
-  assert not q.shadows.temporal_compaction
-  assert q.soft_shadow_filter()
-  assert not q.shadow_temporal_compaction()
-  assert q.replace(**{"shadows.temporal_compaction": True}).shadow_temporal_compaction()
-  assert not q.replace(**{"shadows.samples": 4}).soft_shadow_filter()
-  assert q.shadows.max_casters == 8
-  assert q.lighting.max_exact == 8
-  assert q.lighting.contact_ao == pytest.approx(0.5)
-  assert q.surfaces.anisotropy == 4
-  assert q.post.bloom_strength == pytest.approx(0.03)
-  # Noise-free: stochastic VNDF and SVGF stay off.
-  assert q.reflections.mode == "dominant"
-  assert q.post.denoiser == "off"
-
-  # Cross-preset replacements (including from `aa.spp=2`) never raise ValueError on `check()`.
-  for base in (
-    rw.RenderSettings(),
-    rw.RenderSettings(aa=rw.settings.AntiAliasing(spp=2)),
-    rw.RenderSettings.fast(),
-    rw.RenderSettings.balanced(),
-    rw.RenderSettings.quality(),
-  ):
-    for preset, want_mode in ((rw.FAST, "none"), (rw.BALANCED, "taa"), (rw.QUALITY, "taa")):
-      replaced = base.replace(preset)
-      replaced.check()
-      assert replaced.aa.mode == want_mode
-      assert replaced.aa.spp == 1
-
-  # Overrides (both dotted and whole-group) apply on top of presets cleanly.
-  q_over = rw.RenderSettings.quality(**{"post.bloom_strength": 0.0, "shadows.max_casters": 4})
-  assert q_over.post.bloom_strength == 0.0
-  assert q_over.shadows.max_casters == 4
-  assert q_over.post.tone_mapper == "agx"
-  for cfg_spp2 in (
-    rw.RenderSettings.fast(aa=rw.settings.AntiAliasing(spp=2)),
-    rw.RenderSettings.balanced(aa=rw.settings.AntiAliasing(spp=2)),
-    rw.RenderSettings.quality(aa=rw.settings.AntiAliasing(spp=2)),
-  ):
-    cfg_spp2.check()
-    assert cfg_spp2.aa.spp == 2
-    assert cfg_spp2.aa.mode == "none"
-
-
-# -------------------------------------------------------------------------------------------------
 # 2. SurfaceExt auto-wiring from Material
 # -------------------------------------------------------------------------------------------------
 
 
 def test_surface_ext_auto_wiring_default_vs_material_properties() -> None:
   """Default materials leave `GpuScene.surface_ext` and `RendererTables.surface_ext` as `None`;
-  scalar `specular_color`, thin-walled subsurface, and `medium_priority` populate them cleanly."""
+  scalar `specular_color` and `medium_priority` populate them cleanly."""
   # Default materials -> zero overhead (None).
   default_gpu = rw.upload(_simple_room_scene(), device="cpu")
   assert default_gpu.surface_ext is None
@@ -177,7 +84,7 @@ def test_surface_ext_auto_wiring_default_vs_material_properties() -> None:
   ) as r_def:
     assert r_def._tables.surface_ext is None  # noqa: SLF001
 
-  # Scalar F82 copper specular_color + thin-walled leaf + nested dielectric medium_priority.
+  # Scalar F82 copper specular_color + a default leaf + nested dielectric medium_priority.
   b = rw.SceneBuilder()
   copper = b.add_material(
     rw.Material(
@@ -192,8 +99,6 @@ def test_surface_ext_auto_wiring_default_vs_material_properties() -> None:
     rw.Material(
       name="leaf",
       base_color=(0.2, 0.6, 0.15),
-      geometry_thin_walled=True,
-      extras=rw.scene.OpenPbrExtras(subsurface_weight=0.75, subsurface_color=(0.6, 0.9, 0.2), subsurface_radius=0.02),
     )
   )
   glass = b.add_material(rw.Material(name="glass", base_color=(0.95, 0.98, 1.0), transmission_weight=1.0, specular_ior=1.5))
@@ -210,19 +115,15 @@ def test_surface_ext_auto_wiring_default_vs_material_properties() -> None:
   ext_np = gpu.surface_ext.numpy()[0]
   flags = record_field(ext_np, "flags")
   spec_col = record_field(ext_np, "specular_color")
-  sss_w = record_field(ext_np, "subsurface_weight")
-  sss_col = record_field(ext_np, "subsurface_color")
   prio = record_field(ext_np, "medium_priority")
 
   # Copper row: SPECULAR_COLOR bit + exact specular_color.
   assert int(flags[copper]) & int(LayerFlag.SPECULAR_COLOR)
   np.testing.assert_allclose(spec_col[copper], [0.2, 0.9, 0.95], atol=1e-6)
 
-  # Leaf row: THIN_WALLED | SUBSURFACE bits + subsurface_weight/color.
-  assert int(flags[leaf]) & int(LayerFlag.THIN_WALLED)
-  assert int(flags[leaf]) & int(LayerFlag.SUBSURFACE)
-  assert float(sss_w[leaf]) == pytest.approx(0.75)
-  np.testing.assert_allclose(sss_col[leaf], [0.6, 0.9, 0.2], atol=1e-6)
+  # Leaf row: neutral.
+  assert int(flags[leaf]) == 0
+  np.testing.assert_allclose(spec_col[leaf], [1.0, 1.0, 1.0], atol=1e-6)
 
   # Glass row: medium_priority=3.
   assert int(prio[glass]) == 3
@@ -248,12 +149,12 @@ def test_surface_ext_auto_wiring_default_vs_material_properties() -> None:
 
 
 # -------------------------------------------------------------------------------------------------
-# 3. Grading(lut="filmic") with enabled=False & lazy Lut3DPass allocation
+# 3. Grading(lut="filmic") without a grading value & lazy Lut3DPass allocation
 # -------------------------------------------------------------------------------------------------
 
 
-def test_grading_lut_applies_with_grading_disabled_and_lazy_alloc() -> None:
-  """`Grading(lut='filmic')` applies even with `grading.enabled=False`; `lut=None` allocates no
+def test_grading_lut_applies_alone_and_lazy_alloc() -> None:
+  """`Grading(lut='filmic')` applies without another grading value; `lut=None` allocates no
   `Lut3DPass`."""
   gpu = rw.upload(_simple_room_scene(light_intensity=60.0), device="cpu")
   base_cfg = rw.RenderSettings(
@@ -264,16 +165,16 @@ def test_grading_lut_applies_with_grading_disabled_and_lazy_alloc() -> None:
   )
   pose = _look_at((0.0, -1.2, 0.9), (0.0, 0.4, 0.8))[None, None]
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), settings=base_cfg) as r_base:
-    assert r_base._lut is None  # noqa: SLF001  # lazy allocation when lut is None
+    assert not r_base._display.lut.enabled  # noqa: SLF001  # lazy allocation when lut is None
     r_base.camera_pose.assign(pose)
     rgb_base = r_base.render().rgb
     assert rgb_base is not None
     img_base = rgb_base.numpy().copy()
 
-  lut_cfg = base_cfg.replace(grading=rw.settings.Grading(enabled=False, lut="filmic", lut_strength=1.0))
-  assert not lut_cfg.grading.enabled
+  lut_cfg = base_cfg.replace(grading=rw.settings.Grading(lut="filmic", lut_strength=1.0))
+  assert not lut_cfg.grading.on
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), settings=lut_cfg) as r_lut:
-    assert r_lut._lut is not None and r_lut._lut.enabled  # noqa: SLF001
+    assert r_lut._display.lut.enabled  # noqa: SLF001
     r_lut.camera_pose.assign(pose)
     rgb_lut = r_lut.render().rgb
     assert rgb_lut is not None
@@ -283,12 +184,12 @@ def test_grading_lut_applies_with_grading_disabled_and_lazy_alloc() -> None:
 
 
 # -------------------------------------------------------------------------------------------------
-# 4. reset_history graph preservation, in-place scalar update_settings, and _graph_arrays reuse
+# 4. reset_worlds graph preservation, in-place scalar update_settings, and _graph_arrays reuse
 # -------------------------------------------------------------------------------------------------
 
 
-def test_reset_history_and_inplace_scalar_updates_preserve_graph_version() -> None:
-  """`reset_history()` keeps `_graph_version()` unchanged even under locked auto-exposure; pure
+def test_reset_worlds_and_inplace_scalar_updates_preserve_graph_version() -> None:
+  """`reset_worlds()` keeps `_graph_version()` unchanged even under locked auto-exposure; pure
   GPU-buffer scalar `update_settings()` skips `_configure()` and preserves `_graph_version()`."""
   gpu = rw.upload(_simple_room_scene(light_intensity=50.0), device="cpu")
   cfg = rw.RenderSettings(
@@ -305,16 +206,16 @@ def test_reset_history_and_inplace_scalar_updates_preserve_graph_version() -> No
     r.render()
     v0 = r._graph_version()  # noqa: SLF001
 
-    # Full and masked reset_history must NOT invalidate captured graphs.
-    r.reset_history()
+    # Full and masked reset_worlds must NOT invalidate captured graphs.
+    r.reset_worlds()
     assert r._graph_version() == v0  # noqa: SLF001
-    r.reset_history(wp.array([True, False], dtype=wp.bool, device="cpu"))
+    r.reset_worlds(wp.array([True, False], dtype=wp.bool, device="cpu"))
     assert r._graph_version() == v0  # noqa: SLF001
 
     # Pure GPU-buffer scalar changes preserve _graph_version().
     r.update_settings(**{"grading.lut_strength": 0.9})
     assert r._graph_version() == v0  # noqa: SLF001
-    assert r._lut is not None and r._lut.strength == pytest.approx(0.9)  # noqa: SLF001
+    assert r._display.lut.strength == pytest.approx(0.9)  # noqa: SLF001
 
     r.update_settings(**{"atmosphere.haze": 0.15})
     assert r._graph_version() == v0  # noqa: SLF001
@@ -360,11 +261,6 @@ def test_graph_arrays_reuses_sim_dict_and_tracks_textures(monkeypatch: pytest.Mo
     assert a3 is not a1
     assert a3["sim.state"] is sim.state
 
-    # Bumping scene.texture_version returns a new dict too.
-    gpu.texture_version += 1
-    a4 = r._graph_arrays(sim)  # type: ignore[arg-type]  # noqa: SLF001
-    assert a4 is not a3
-
 
 # -------------------------------------------------------------------------------------------------
 # 6. VRAM cleanup on toggle-off & close()
@@ -386,15 +282,15 @@ def test_vram_cleanup_on_toggle_off_and_close() -> None:
   r.camera_pose.assign(_look_at((0.0, -1.2, 0.9), (0.0, 0.4, 0.8))[None, None])
   r.render()
 
-  # set_decals(None) frees _decal_passes and re-enabling works cleanly.
+  # set_decals(None) removes them and re-enabling works cleanly.
   d = decals_lib.make_decal(pos=(0.0, 0.4, 0.8), size=(0.4, 0.4, 0.4), color=(1.0, 0.0, 0.0, 1.0))
   r.set_decals([d])
-  assert r._decal_passes is not None and len(r._decal_passes) == 1  # noqa: SLF001
+  assert r._decals.active  # noqa: SLF001
   r.render()
   r.set_decals(None)
-  assert r._decal_passes is None  # noqa: SLF001
+  assert not r._decals.active  # noqa: SLF001
   r.set_decals([d])
-  assert r._decal_passes is not None and len(r._decal_passes) == 1  # noqa: SLF001
+  assert r._decals.active  # noqa: SLF001
   r.render()
 
   # FrameGraphs.clear() drops held array references in _inputs._held.
@@ -406,23 +302,21 @@ def test_vram_cleanup_on_toggle_off_and_close() -> None:
 
   # close() releases heavy GPU sub-objects and is idempotent.
   r.close()
-  assert r._buffers is None  # noqa: SLF001
-  assert r._imaging is None  # noqa: SLF001
-  assert r._lut is None  # noqa: SLF001
-  assert r._decal_passes is None  # noqa: SLF001
-  assert r._cached_static_arrays is None  # noqa: SLF001
+  for name in ("_buffers", "_display", "_decals"):
+    assert not hasattr(r, name), name
+  assert not r._inputs  # noqa: SLF001
   with pytest.raises(RuntimeError, match="after close"):
     _ = r.outputs
   r.close()  # idempotent
 
 
 # -------------------------------------------------------------------------------------------------
-# 7. Controls & reset_history array validation + bind_outputs error clarity
+# 7. Controls & reset_worlds array validation + bind_outputs error clarity
 # -------------------------------------------------------------------------------------------------
 
 
-def test_controls_and_reset_history_array_validation() -> None:
-  """`set_segment_table`, `request_gi_relight`, and `reset_history` reject non-Warp and
+def test_controls_and_reset_worlds_array_validation() -> None:
+  """`set_segment_table` and `request_gi_relight` reject non-Warp arrays, and with `reset_worlds`
   non-contiguous arrays; `bind_outputs` names the offending output on mismatch."""
   gpu = rw.upload(_simple_room_scene(), device="cpu")
   cfg = rw.RenderSettings(
@@ -434,8 +328,6 @@ def test_controls_and_reset_history_array_validation() -> None:
     # Non-Warp arrays raise TypeError.
     with pytest.raises(TypeError, match="Warp array"):
       r.set_segment_table(np.zeros((2, gpu.ninstance), dtype=np.int32))  # type: ignore[arg-type]
-    with pytest.raises(TypeError, match="Warp"):
-      r.reset_history(np.array([True, False]))  # type: ignore[arg-type]
     with pytest.raises(TypeError, match="warp array"):
       r.request_gi_relight(np.array([True, False]))  # type: ignore[arg-type]
 
@@ -450,7 +342,7 @@ def test_controls_and_reset_history_array_validation() -> None:
     mask_strided = mask_big[::2]
     assert not mask_strided.is_contiguous
     with pytest.raises(ValueError, match="contiguous"):
-      r.reset_history(mask_strided)
+      r.reset_worlds(mask_strided)
     with pytest.raises(ValueError, match="contiguous"):
       r.request_gi_relight(mask_strided)
 

@@ -110,6 +110,10 @@ def test_mujoco_usd_bridge_matching_t_import_lights_cameras_and_batched_render(t
   # Build via `mujoco.scene(..., usd_stage=...)`
   gpu = mjr.scene(mjm, m, d, usd_stage=usd_path)
   assert isinstance(gpu.binding, mjr.MjwUsdBinding)
+  # The model's own look is not drawn: its options do not pass unnoticed.
+  for adapter in (mjr.Options(geom_groups=(0,)), mjr.Options(use_skybox=False), mjr.Options(unset_roughness=0.5)):
+    with pytest.raises(ValueError, match="usd_stage= the stage is drawn instead"):
+      mjr.scene(mjm, m, d, usd_stage=usd_path, adapter=adapter)
   # Merged cameras: MuJoCo camera first (idx 0), then USD camera (idx 1)
   assert gpu.camera_names[0] == "mj_front"
   assert any("usd_overview" in name for name in gpu.camera_names[1:])

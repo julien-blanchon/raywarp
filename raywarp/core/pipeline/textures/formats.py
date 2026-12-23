@@ -71,23 +71,25 @@ def layout_code(fields: tuple[int, int, int, int]) -> int:
   return sum(f << (3 * k) for k, f in enumerate(fields))
 
 
-def pack_channels(texels: Level[np.uint8] | Level[np.float16], *, border: bool = False, alpha_apart: bool = False) -> Packed:
+def pack_channels(
+  texels: Level[np.uint8] | Level[np.float16], *, border: bool = False, apart: frozenset[int] = frozenset()
+) -> Packed:
   """The fewest channels storing (h, w, 4) `texels` exactly.
 
   A channel that is 1 everywhere (255 / 1.0) reads TEX_LAYOUT_ONE, a copy of an earlier channel
   reads that one; the rest are stored, padded to 4 channels when 3 remain (CUDA textures hold 1,
   2 or 4). A texture of ones keeps its channel 0. `border`: the texture reads 0 outside [0, 1]
   (BORDER address mode), its blend with the edge texels included: a channel of ones is stored
-  (once, its copies read it), as the constant 1 would not fade to 0 there. `alpha_apart`: the
-  color channels (0-2) and alpha (3) are stored differently (sRGB linearisation, coverage-weighted
-  mips): alpha never copies a color channel, nor the reverse.
+  (once, its copies read it), as the constant 1 would not fade to 0 there. `apart`: the channels
+  whose mips are not the others' (alpha beside sRGB or coverage-weighted color, a roughness that
+  carries a normal map's spread): they share with no channel, however equal their texels.
   """
   one = np.array(255 if texels.dtype == np.uint8 else 1.0, texels.dtype)
   kept: list[int] = []
   source: list[int] = []  # the source channel each read channel equals, -1: the constant 1
   for c in range(4):
     ch = texels[..., c]
-    twin = next((s for s in kept if _twins(texels, s, c, alpha_apart=alpha_apart)), None)
+    twin = next((s for s in kept if _twins(texels, s, c, apart)), None)
     if twin is not None:
       source.append(twin)
     elif not border and bool(np.all(ch == one)):
@@ -103,9 +105,9 @@ def pack_channels(texels: Level[np.uint8] | Level[np.float16], *, border: bool =
   return Packed(tuple(kept), layout_code((f[0], f[1], f[2], f[3])))
 
 
-def _twins(texels: Level[np.uint8] | Level[np.float16], s: int, c: int, *, alpha_apart: bool) -> bool:
+def _twins(texels: Level[np.uint8] | Level[np.float16], s: int, c: int, apart: frozenset[int]) -> bool:
   """Whether channel `c` can read stored channel `s`: equal texels, filtered alike."""
-  if alpha_apart and (s == NCOLOR) != (c == NCOLOR):
+  if s in apart or c in apart:
     return False
   return np.array_equal(texels[..., s], texels[..., c])
 
@@ -280,9 +282,7 @@ def coverage_mip_chain[T: (np.uint8, np.float16)](
   return levels
 
 
-def normal_mip_chain[T: (np.uint8, np.float16)](
-  base: Level[T], shapes: list[tuple[int, int, int]]
-) -> list[Level[T]]:
+def normal_mip_chain[T: (np.uint8, np.float16)](base: Level[T], shapes: list[tuple[int, int, int]]) -> list[Level[T]]:
   """Mip levels of an (h, w, c >= 3) tangent-space normal map filtered in signed float32 vector
   space `[-1, 1]` from level 0 (`base` unchanged at level 0).
 
@@ -304,3 +304,42 @@ def normal_mip_chain[T: (np.uint8, np.float16)](
     else:
       levels.append(to_float16(enc).astype(base.dtype))
   return levels
+
+
+# How short a unit 8-bit normal decodes from rounding alone (`uv_maps.toksvig_variance`'s slack).
+_NORMAL_ROUNDING: Final = 2.0 / 255.0
+
+
+@final
+class UnitNormals(NamedTuple):
+  """A normal map stored without the length of its normals (BC5 keeps X and Y).
+
+  Attributes:
+    levels: (h, w, 2) the X and Y of the unit normal of every texel, per mip level.
+    spread: (h, w) per level, the slope variance the lost length stood for: what the shader's
+      Toksvig (`uv_maps.toksvig_variance`) reads off a map stored with its length.
+  """
+
+  levels: list[Level[np.uint8]]
+  spread: list[Filtered]
+
+
+def unit_normals(base: Level[np.uint8]) -> UnitNormals:
+  """The unit normals of an (h, w, c >= 3) tangent-space normal map at every mip level, averaged as
+  vectors like `normal_mip_chain`, and the spread their averaging hides."""
+  vec = base[..., :NCOLOR].astype(np.float32) * (2.0 / 255.0) - 1.0
+  levels: list[Level[np.uint8]] = []
+  spread: list[Filtered] = []
+  for w, h, _ in level_shapes(base.shape[1], base.shape[0]):
+    vec = halve_pairs(vec, w, h)
+    length = np.sqrt(np.einsum("...k,...k", vec, vec))
+    xy = vec[..., :2] * (127.5 / np.maximum(length, 1.0e-6))[..., None]
+    levels.append((xy + 128.0).astype(np.uint8))  # 127.5 (n + 1), rounded
+    seen = np.clip(length + _NORMAL_ROUNDING, 1.0e-3, 1.0)
+    spread.append(np.minimum((1.0 - seen) / seen, 1.0))
+  return UnitNormals(levels, spread)
+
+
+def widen_roughness(roughness: Filtered, spread: Filtered) -> Filtered:
+  """Perceptual roughness in [0, 1] whose GGX alpha^2 grows by `spread` (`maps.widen_roughness`)."""
+  return np.sqrt(np.sqrt(np.minimum(np.square(np.square(np.clip(roughness, 0.0, 1.0))) + spread, 1.0)))

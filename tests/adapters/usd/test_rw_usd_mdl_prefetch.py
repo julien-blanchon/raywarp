@@ -16,8 +16,8 @@ from pxr import Sdf, Usd, UsdShade
 
 import raywarp.formats.usd
 from raywarp.cache import paths as cache_paths
-from raywarp.formats.usd.materials.mdl import bake, baker, sdk, steps
-from raywarp.formats.usd.materials.mdl.baker import ERROR
+from raywarp.formats.usd.materials.mdl import bake, converter, sdk
+from raywarp.formats.usd.materials.mdl.converter import ERROR
 from raywarp.formats.usd.materials.mdl.values import UnsupportedError
 
 # A baked roughness (sin is not affine in the texel) scaled by `k`, through a module function.
@@ -60,9 +60,9 @@ def test_prefetch_lanes_are_bit_identical_to_the_serial_path(tmp_path, monkeypat
   """Many lanes, read repeatedly, give the serial conversion's images and materials bit for bit
   (each lane works in its own transactions)."""
   _stage(tmp_path, n=12)
-  monkeypatch.setattr(baker, "_lanes", lambda: 8)
+  monkeypatch.setattr(converter, "process_cores", lambda: 8)
   runs = [_images(tmp_path) for _ in range(3)]
-  monkeypatch.setattr(baker.SdkBaker, "prepare", lambda self, ctx, stage: None)
+  monkeypatch.setattr(converter, "process_cores", lambda: 1)
   serial, sb = _images(tmp_path)
   for images, b in runs:
     assert len(images) == len(serial) == 12
@@ -106,7 +106,7 @@ def test_an_unsupported_step_is_a_reported_error_material_and_a_bug_raises(tmp_p
   def unsupported(*args, **kwargs):
     raise UnsupportedError("boom")
 
-  monkeypatch.setattr(steps, "readers", unsupported)
+  monkeypatch.setattr(converter, "readers", unsupported)
   b = raywarp.formats.usd.read(tmp_path / "scene.usda")
   assert b.report.dropped["mdl.unsupported:boom(error)"] == 2
   assert _material(b, "/Looks/M0") == dataclasses.replace(ERROR, name="/Looks/M0")
@@ -114,20 +114,20 @@ def test_an_unsupported_step_is_a_reported_error_material_and_a_bug_raises(tmp_p
   def bug(*args, **kwargs):
     raise RuntimeError("bug")
 
-  monkeypatch.setattr(steps, "readers", bug)
+  monkeypatch.setattr(converter, "readers", bug)
   with pytest.raises(RuntimeError, match="bug"):
     raywarp.formats.usd.read(tmp_path / "scene.usda")
 
 
 def test_prefetch_lanes_need_no_linux_affinity(monkeypatch):
-  """The prefetch's lane count reads the process's cores on every platform the bundled SDK
-  ships for: macOS and Windows have no `os.sched_getaffinity`."""
+  """The lane count reads the process's cores on every platform the bundled SDK ships for: macOS
+  and Windows have no `os.sched_getaffinity`."""
   import os
   import sys
 
   monkeypatch.delattr(os, "sched_getaffinity", raising=False)
   monkeypatch.setattr(sys, "platform", "darwin")
-  assert 1 <= baker._lanes() <= 8
+  assert converter.process_cores() >= 1
 
 
 def test_material_error_keys_are_one_format_on_every_path():
@@ -135,8 +135,8 @@ def test_material_error_keys_are_one_format_on_every_path():
   construct its message, cut."""
   from raywarp.formats.usd.materials.context import MaterialXError
 
-  assert baker.unsupported_key(MaterialXError("unknown_node:ND_x")) == "mtlx.unknown_node:ND_x"
-  assert baker.unsupported_key(UnsupportedError("x" * 100)) == "mdl.unsupported:" + "x" * 60
+  assert converter.error_key(MaterialXError("unknown_node:ND_x")) == "mtlx.unknown_node:ND_x"
+  assert converter.error_key(UnsupportedError("x" * 100)) == "mdl.unsupported:" + "x" * 60
 
 
 def test_a_failed_or_corrupt_bake_is_reported_not_an_abort(tmp_path, monkeypatch):
@@ -254,42 +254,17 @@ def test_a_conversion_entry_that_does_not_replay_is_a_miss_and_removed(tmp_path)
   assert '"material"' in entry.read_text()  # written again by the live conversion
 
 
-def test_conversion_entries_follow_the_converter_version(tmp_path, monkeypatch):
-  """The conversion cache is keyed on the `.rayw` key's converter version
-  (`formats.usd.version.CONVERTER`): a bumped converter misses."""
-  from raywarp.formats.usd import version
+def test_conversion_entries_follow_the_converter_code(tmp_path, monkeypatch):
+  """The conversion cache is keyed on the digest of the converter's code (`shading.CODE`)."""
   from raywarp.formats.usd.materials.mdl import memo
 
   cache = tmp_path / "cache"
   _stage(tmp_path, n=1)
   raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache)
   assert "mdl.disk_cached" in raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache).report.counts
-  memo._code.cache_clear()
-  monkeypatch.setattr(version, "CONVERTER", version.CONVERTER + 1)
+  monkeypatch.setattr(memo, "CODE", (*memo.CODE, "raywarp.cache"))
   b = raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache)
-  memo._code.cache_clear()
   assert "mdl.disk_cached" not in b.report.counts
-
-
-def test_a_prefetch_error_is_reported_and_the_read_converts_on_demand(tmp_path, monkeypatch):
-  """A prefetch that trips on a material error is `mdl.prefetch_error:<type>`; the material is
-  still converted. A programming error in the prefetch raises."""
-  _stage(tmp_path, n=1)
-  cold = _material(raywarp.formats.usd.read(tmp_path / "scene.usda"), "/Looks/M0")
-
-  def unsupported(*args, **kwargs):
-    raise UnsupportedError("boom")
-
-  monkeypatch.setattr(baker.SdkBaker, "_load_all", unsupported)
-  b = raywarp.formats.usd.read(tmp_path / "scene.usda")
-  assert b.report.dropped["mdl.prefetch_error:UnsupportedError"] == 1 and _material(b, "/Looks/M0") == cold
-
-  def bug(*args, **kwargs):
-    raise RuntimeError("bug")
-
-  monkeypatch.setattr(baker.SdkBaker, "_load_all", bug)
-  with pytest.raises(RuntimeError, match="bug"):
-    raywarp.formats.usd.read(tmp_path / "scene.usda")
 
 
 LOOP_BODY = """mdl 1.6;
@@ -348,10 +323,17 @@ def test_a_prefetch_failing_after_the_loads_raises(tmp_path, monkeypatch):
     raywarp.formats.usd.read(tmp_path / "scene.usda")
 
 
-def test_a_second_read_replays_every_conversion(tmp_path):
-  """Two reads with the disk cache: the second replays every material (the entries keep the
-  search paths of their loads)."""
+def test_a_second_read_converts_only_what_changed(tmp_path, monkeypatch):
+  """Two reads with the disk cache: the second asks nothing of the converter; after an edit, the
+  third asks for the material edited."""
   cache = tmp_path / "cache"
   _stage(tmp_path, n=3)
-  raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache)
-  assert raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache).report.counts["mdl.disk_cached"] == 3
+  first = raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache)
+  jobs = []
+  convert = converter.convert
+  monkeypatch.setattr(converter, "convert", lambda ctx, js, *a: (jobs.append(len(js)), convert(ctx, js, *a))[1])
+  second = raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache)
+  assert jobs == [] and second.report.counts["mdl.disk_cached"] == 3 and second.materials == first.materials
+  (tmp_path / "M1.mdl").write_text(SIN_BODY.format(name="M1", k=9.0))
+  third = raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache)
+  assert jobs == [1] and third.report.counts["mdl.disk_cached"] == 2

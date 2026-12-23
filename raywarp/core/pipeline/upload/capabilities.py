@@ -14,10 +14,10 @@ from raywarp.core.pipeline.gpu_scene.gpu_scene import (
   TextureSlots,
   _set_pending_surface_ext,
 )
-from raywarp.core.pipeline.upload.lights import LightInfo
 from raywarp.core.pipeline.upload.materials import InstanceMaterials, PreparedMaterials
 from raywarp.core.pipeline.upload.meshes import MeshPlan
 from raywarp.core.pipeline.upload.uv_plans import UvPlans
+from raywarp.scene.lighting.derive import LightInfo
 from raywarp.scene.model.scene import Scene
 from raywarp.scene.model.types import Column, MaterialFlags
 
@@ -73,7 +73,6 @@ def capabilities(  # noqa: PLR0913  # the upload's parts, keyword-only
     clearcoat=bool(np.any(inst.coat[rendered] > 0.0)),
     sun_disc=info.sun_disc,
     has_ies=info.has_ies,
-    has_textured_lights=info.has_textured_lights,
     has_light_linking=has_light_linking,
     light_panels=bool(np.any(panel[rendered])),
     alpha_cutout=bool(np.any(tables.cutoff[rendered_mats] > 0.0)),

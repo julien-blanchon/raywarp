@@ -22,9 +22,6 @@ Per frame, per camera:
    noise; `range_pass`: one thread per pixel adds range noise. Both drop pixels (at random, at
    depth edges) and write the depth in the output's convention, misses where the sensor has no
    depth.
-
-A plain Warp module (`kernel_code.WARP_MODULES`): none of it reaches the OptiX programs, so its
-edits keep the prebuilt render builds.
 """
 
 from __future__ import annotations
@@ -80,7 +77,7 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "
 
 # Per-world fields (`PerWorld(env=[...])`): name -> dtype; (full_well, read_noise), (a1, a2, a3),
 # (toe, shoulder, center, gamma).
-PER_WORLD_FIELDS: Final = {"sensor.noise": wp.vec2, "sensor.vignette": wp.vec3, "sensor.response": wp.vec4}
+PER_WORLD_FIELDS: Final = ("sensor.noise", "sensor.vignette", "sensor.response")
 # Motion-blur taps per pixel of motion over the exposure, and their cap: a streak of n pixels
 # takes n taps (one per pixel: no gaps), at most 32 (longer streaks are sampled more sparsely).
 _MAX_TAPS: Final = 32
@@ -567,7 +564,7 @@ def tile_count(width: int, height: int) -> int:
 
 
 @functools.cache
-def _make_refresh():
+def _make_refresh() -> wp.Kernel:
   """Unified refresh kernel (runtime `is_depth`: 0 = display-linear color, 1 = clean depth)."""
   camera_ray = camera.make_camera_ray(distortion=False)
 
@@ -613,7 +610,7 @@ def _make_refresh():
       d = float(0.0)
       half = out_half(out.half, wp.static(OUT_DEPTH))
       if half:
-        d = float(f16s(out, out.table.depth16, 1)[w, adr])
+        d = float(f16s(out, out.table.depth, 1)[w, adr])
       else:
         d = f32s(out, out.table.depth)[w, adr]
       if camera.is_depth_miss(d, lens, params.radial, params.miss == wp.static(MISS_DEPTHS["far"]), half):
@@ -654,7 +651,7 @@ def _hdr_pixel(
 
 
 @functools.cache
-def _make_refresh_hdr():
+def _make_refresh_hdr() -> wp.Kernel:
   """Unified HDR clean-copy kernel (`has_deferred` selected at runtime)."""
 
   @wp.kernel(
@@ -696,7 +693,7 @@ def _make_refresh_hdr():
 
 
 @functools.cache
-def _make_color_hdr():
+def _make_color_hdr() -> wp.Kernel:
   """Unified scene-referred linear HDR sensor pass (`direct`, `has_deferred`, and `graded` are
   runtime int flags so all 8 combinations compile into one CUDA module)."""
   display_plain = transform.make_display(False)
@@ -798,7 +795,7 @@ def _make_color_hdr():
 
 
 @functools.cache
-def _make_color():
+def _make_color() -> wp.Kernel:
   """Unified display-space sensor `color_pass` kernel (`direct` selected at runtime)."""
 
   @wp.kernel(
@@ -970,7 +967,7 @@ def dropped(
 
 
 @functools.cache
-def make_stereo():
+def make_stereo() -> wp.Kernel:
   """stereo: camera `cam`'s rows through the active-stereo model (of undistorted perspective
   cameras, `check_cameras`), stored as the output word's depth."""
   camera_ray = camera.make_camera_ray(distortion=False)
@@ -1038,7 +1035,7 @@ def make_stereo():
             if out_half(out.half, wp.static(OUT_DEPTH)):
               zn = wp.min(zn, wp.static(_HALF_MAX))
             value = zn
-      put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, out.table.depth16, w, adr, value)
+      put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, w, adr, value)
 
   return stereo_pass
 
@@ -1092,7 +1089,7 @@ def range_pass(
       if out_half(out.half, wp.static(OUT_DEPTH)):
         zn = wp.min(zn, wp.static(_HALF_MAX))
       value = zn
-  put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, out.table.depth16, w, adr, value)
+  put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, w, adr, value)
 
 
 @wp.kernel
@@ -1284,9 +1281,7 @@ class Sensor:
     else:
       self._jpeg_buf = self._no_jpeg_buf
 
-  def _launch_pix(
-    self, kernel: wp.Kernel, nunit: int, n: int, inputs: list[object], outputs: list[object]
-  ) -> None:
+  def _launch_pix(self, kernel: wp.Kernel, nunit: int, n: int, inputs: list[object], outputs: list[object]) -> None:
     """Launches a `(nunit, npix)` pixel kernel banded across CPU cores (`launch_bands`)."""
     dev = self.device
 
@@ -1475,9 +1470,7 @@ class Sensor:
         if self.isp_on:
           self._run_isp(out, cams, -ncam, w0, h0, nunit)
         if self.depth_on:
-          self._launch_pix(
-            _make_refresh(), n_rows, npix0, [out, cams, p, -ncam, self.srgb8, 1], [self.clean, self.clean_depth]
-          )
+          self._launch_pix(_make_refresh(), n_rows, npix0, [out, cams, p, -ncam, self.srgb8, 1], [self.clean, self.clean_depth])
           depth_inputs: list[object] = [cams, p, self.clean_depth, seed, self.frame, -ncam]
           if p.stereo:
             wp.launch(make_stereo(), dim=(n_rows, h0), inputs=depth_inputs, outputs=[out], device=dev)
@@ -1489,9 +1482,7 @@ class Sensor:
           if self.isp_on:
             self._run_isp(out, cams, cam, width, height, nunit)
           if self.depth_on:
-            self._launch_pix(
-              _make_refresh(), nunit, npix, [out, cams, p, cam, self.srgb8, 1], [self.clean, self.clean_depth]
-            )
+            self._launch_pix(_make_refresh(), nunit, npix, [out, cams, p, cam, self.srgb8, 1], [self.clean, self.clean_depth])
             depth_inputs = [cams, p, self.clean_depth, seed, self.frame, cam]
             if p.stereo:
               wp.launch(make_stereo(), dim=(nunit, height), inputs=depth_inputs, outputs=[out], device=dev)

@@ -72,11 +72,13 @@ def environment(  # noqa: PLR0913  # the model, its lighting and keyword-only op
   use_skybox: bool,
   env_sun: bool,
   env_lobes: int = 1,
+  max_size: int,
   ambient: tuple[float, float, float],
   device: wp.Device,
 ) -> GpuEnvironment:
   """The scene environment on `device` (module docstring); `ambient` lights it without a lit map;
-  `env_sun`: the lighting maps' suns cut out (reported in `report`)."""
+  `env_sun`: the lighting maps' suns cut out (reported in `report`); `max_size`: the texture
+  size cap (`envmap.downsample`)."""
   images: list[Image] = [envmap_radiance(item) for item in scene_lighting.envmaps]
   paths = [f"lighting.envmap[{i}]" for i in range(len(images))]
   lighting = [True] * len(images)
@@ -101,18 +103,19 @@ def environment(  # noqa: PLR0913  # the model, its lighting and keyword-only op
     images = [texture_radiance(mjm, sky, device=device)] if sky >= 0 else []
     lighting = [False] * len(images)
     paths = ["skybox"] * len(images)
+  if scene_lighting.envmap_rotation and not images:
+    raise ValueError("Lighting: envmap_rotation does nothing without an envmap, and the model draws no sky or image light")
+  maps = [
+    envmap_lib.downsample(np.asarray(im, np.float32)[..., :3], max_size, report=report, where=path)
+    for im, path in zip(images, paths, strict=True)
+  ]
   suns = EnvSuns.none()
   if env_sun and any(lighting):
-    # At the radiance texture's width (`build_environments` stores no more).
-    rgb = [envmap_lib.downsample(np.asarray(im, np.float32)[..., :3], envmap_lib.MAX_RADIANCE_WIDTH) for im in images]
-    cut, suns = cut_suns(rgb, lighting, paths, report, device=device, env_lobes=env_lobes)
-    images = [*cut]
+    maps, suns = cut_suns(maps, lighting, paths, report, device=device, env_lobes=env_lobes)
   return GpuEnvironment(
-    maps=envmap_lib.build_environments(images, lighting, device=device)
-    if images
-    else envmap_lib.empty_environments(device=device),
+    maps=envmap_lib.build_environments(maps, lighting, device=device) if maps else envmap_lib.empty_environments(device=device),
     lit=any(lighting),
-    has_maps=bool(images),
+    has_maps=bool(maps),
     intensity=intensity,
     yaw=float(np.radians(scene_lighting.envmap_rotation)),
     ambient=ambient,

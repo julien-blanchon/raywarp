@@ -28,14 +28,13 @@ import warp as wp
 
 from raywarp._base.types import ShapeType
 from raywarp.core.kernels.abi import rays as trace
-from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy, launch_bands
 from raywarp.core.shade.gi import cube as cube_lib
 from raywarp.core.shade.gi import kernels
 from raywarp.core.shade.gi.atlas import Atlas
 from raywarp.core.shade.gi.cube import FACES, MAX_TEXELS, SUBDIV, CubeTexture
 from raywarp.core.shade.gi.groups import Groups
-from raywarp.core.shade.gi.probes import DIST_TEXELS, IRR_TEXELS, GiExtras, Volume, attach, no_relight
+from raywarp.core.shade.gi.probes import DIST_TEXELS, GiExtras, Volume, attach, no_relight
 from raywarp.core.shade.lights import portals as portals_lib
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import MaterialTables
@@ -47,7 +46,6 @@ if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray, AnyHostArray, Floats
   from raywarp.core.kernels.abi.structs import EnvironmentArrays
   from raywarp.core.pipeline.frame import Frame
-  from raywarp.core.shade.gi.basis import BasisVolume
   from raywarp.core.shade.gi.relight import Relight, RelightTracer
 
 # Relocation iterations before the classification pass.
@@ -108,9 +106,7 @@ type ProbeRays = Callable[[kernels.ProbeLaunch, int, Lights, EnvironmentArrays],
 
 
 class PlacementRays(Protocol):
-  """The placement's geometry-only rays on a backend's hardware (`GiRays.placement`): `n` units of
-  a launch of the software kernels' bodies (`kernels.make_static_ray`, `make_survey_ray`,
-  `make_walls_texel`, `make_ao_texel`) over its traversal."""
+  """The placement's rays, which only need the geometry (`GiRays.placement`)."""
 
   def static(self, launch: kernels.StaticLaunch, n: int) -> None:
     """`n` (ray, probe) units of the static bake."""
@@ -130,10 +126,9 @@ class PlacementRays(Protocol):
 
 
 class GiRays(Protocol):
-  """The GI's rays on a backend's hardware (`TraceBackend.gi_tracer`: OptiX's
-  `launch.OptixGiRays`), with the probe geometry's colors (`colors`: the moving instances
-  hidden; the deformables are never traced, as in the software bake): the probe rays
-  (`kernels.make_probe_ray`) with the materials of frame `source`, and the placement's rays."""
+  """The rays of the bake on a backend (`TraceBackend.gi_tracer`): the probe rays, with the
+  materials of frame `source`, and the placement's. `colors`: the instances' colors, the moving
+  ones hidden; the deformables are never traced."""
 
   def probe(
     self,
@@ -150,11 +145,6 @@ class GiRays(Protocol):
 
   def placement(self, colors: wp.array[wp.vec4, [int, int]]) -> PlacementRays:
     """The placement's rays over geometry of these colors."""
-    ...
-
-  @property
-  def has_relight(self) -> bool:
-    """Whether this hardware GI tracer also traces per-world relight rays (`relight_tracer`)."""
     ...
 
   def relight_tracer(
@@ -438,7 +428,6 @@ class ProbeVolume:
     device: wp.Device,
     groups: Groups | None = None,
     portals: portals_lib.PortalTable | None = None,
-    basis_groups: int = 0,
   ) -> None:
     """Sizes the grid over [lo, hi] and allocates every buffer of the volume."""
     lo = np.asarray(lo, dtype=np.float64)
@@ -454,9 +443,6 @@ class ProbeVolume:
     self.device = device
     self.groups = groups if groups is not None else Groups(1, digests=None, device=device)
     self.ngroup = self.groups.ngroup
-    # Budget ambient-cube subdivision for `FACES * nbasis` when `gi.basis=True` so `BasisVolume`
-    # shares `vol.cube.walls` 1:1 without exceeding `MAX_TEXELS` or `MAX_SIDE`.
-    self._basis_groups = basis_groups if basis_groups > 0 else (9 if settings.basis else 0)
     # Groups traced per launch: their ray results fit RAY_BUDGET rays.
     self.chunk = max(1, min(self.ngroup, RAY_BUDGET // max(self.nprobe * self.rays, 1)))
     self.struct = self._volume(lo, step, normal_bias=settings.normal_bias, scale=scale)
@@ -470,7 +456,7 @@ class ProbeVolume:
     self.rotations = wp.array(random_rotations(ROTATIONS), dtype=wp.mat33, device=device)
     self.updates = wp.zeros(1, dtype=int, device=device)
     self.dirs = wp.zeros(self.rays, dtype=wp.vec3, device=device)
-    self.irradiance_lobes = self._lobes(IRR_TEXELS * IRR_TEXELS)
+    self.irradiance_lobes = self._lobes(FACES)
     self.distance_lobes = self._lobes(DIST_TEXELS * DIST_TEXELS)
     self.always = wp.ones(1, dtype=int, device=device)
     # The periodic updates record no ray hits (`kernels.RayHits`, empty; allocated once: an update
@@ -478,8 +464,6 @@ class ProbeVolume:
     self.no_hits = self._hits(0)
     # The per-world tint of a relit volume (`relight.Relight`, set by the renderer's bake).
     self.relight: Relight | None = None
-    # Linear light-group basis GI (`basis.BasisVolume`, set when `gi.basis=True`).
-    self.basis: BasisVolume | None = None
     # Rectangular light portals for 25% MIS sampling in GI probe updates.
     self.portals: portals_lib.PortalTable = portals if portals is not None else portals_lib.empty_portals(device)
 
@@ -506,13 +490,12 @@ class ProbeVolume:
     vol.scale = scale
     vol.nprobe = self.nprobe
     vol.world_group = self.groups.world_group
-    vol.irradiance = wp.zeros((self.ngroup * self.nprobe, IRR_TEXELS * IRR_TEXELS), dtype=wp.vec4h, device=dev)
+    vol.irradiance = wp.zeros((self.ngroup * self.nprobe, FACES), dtype=wp.vec4h, device=dev)
     vol.distance = wp.zeros((self.nprobe, DIST_TEXELS * DIST_TEXELS), dtype=wp.vec2h, device=dev)
     vol.offset = wp.zeros(self.nprobe, dtype=wp.vec3, device=dev)
     vol.active = wp.ones(self.nprobe, dtype=wp.int32, device=dev)
-    self.irradiance_atlas = Atlas(self.ngroup * self.nprobe, IRR_TEXELS, 4, dev)
-    self.distance_atlas = Atlas(self.nprobe, DIST_TEXELS, 2, dev)
-    attach(vol, self.irradiance_atlas, self.distance_atlas)
+    self.distance_atlas = Atlas(self.nprobe, DIST_TEXELS, dev)
+    attach(vol, self.distance_atlas)
     self.cube = CubeTexture(
       tuple(lo.tolist()),
       tuple(step.tolist()),
@@ -522,28 +505,19 @@ class ProbeVolume:
       budget=MAX_TEXELS,
       cell=self.cell,
       passes=(CONTACT_PASSES, CONTACT_PASSES),
-      slab_budget=FACES * self._basis_groups if self._basis_groups > 0 else None,
     )
     vol.cube = self.cube.struct
     vol.relight = no_relight(dev)
-    self._extras = GiExtras()
-    self._extras.ao = self.cube.ao
-    self._extras.has_ao = 1
-    texels = wp.zeros((1, 1, 1, 4), dtype=wp.float16, device=dev)
-    self._extras.basis_texture = bake_cache.register_texture(cube_lib.texture3d(texels, linear=True), "gi-basis:placeholder")
-    self._extras.basis_tiles = 1
-    self._extras.basis_weights = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
-    self._extras.nbasis = 0
-    self._extras.basis_active = 0
-    self._extras_buf: wp.array[GiExtras, [int]] = wp.array([self._extras], dtype=GiExtras, device=dev)
-    vol.extras = self._extras_buf
+    extras = GiExtras()
+    extras.ao = self.cube.ao
+    extras.has_ao = 1
+    vol.extras = wp.array([extras], dtype=GiExtras, device=dev)
     return vol
 
   def refresh(self, gate: Gate | None = None, *, passes: tuple[int, int] | None = None) -> None:
-    """Copies the maps into the probe lookup's texture atlases, then resamples the groups that
-    ran (`gate`: this update's gate, before the groups' ages count it; None: every used group)
-    into the ambient cube, dilated (after every blend or restore)."""
-    self.irradiance_atlas.refresh(self.struct.irradiance)
+    """Copies the distance maps into the probe lookup's texture atlas, then resamples the groups
+    that ran (`gate`: this update's gate, before the groups' ages count it; None: every used
+    group) into the ambient cube, dilated (after every blend or restore)."""
     self.distance_atlas.refresh(self.struct.distance)
     g = self.groups
     c = self.cube.struct.counts
@@ -565,25 +539,14 @@ class ProbeVolume:
     launch_bands(wp.get_module(kernels.__name__), device=self.device, n=c[2] * c[1], launch=run, min_band=CUBE_ROW_BAND)
     self.cube.finish((gate, g.rep, g.nworld), passes=passes)
 
-  def attach_basis(self, basis: BasisVolume) -> None:
-    """Binds `basis`'s ambient-cube slabs and per-world weights into `Volume.extras`."""
-    self.basis = basis
-    self._extras.basis_texture = basis.cube.struct.texture
-    self._extras.basis_tiles = basis.cube.struct.tiles
-    self._extras.basis_weights = basis.weights
-    self._extras.nbasis = basis.nbasis
-    self._extras.basis_active = 1
-    self._extras_buf.assign([self._extras])
-
   @property
   def nbytes(self) -> int:
     """Device memory of the volume (maps, offsets, flags, groups) and of the ray buffers."""
     vol = self.struct
     arrays = (vol.irradiance, vol.distance, vol.offset, vol.active, self.ray_radiance, self.ray_sky)
-    atlases = self.irradiance_atlas.nbytes + self.distance_atlas.nbytes + self.cube.nbytes
+    atlases = self.distance_atlas.nbytes + self.cube.nbytes
     relight = self.relight.nbytes if self.relight is not None else 0
-    basis = self.basis.nbytes if self.basis is not None else 0
-    return int(sum(a.capacity for a in arrays if a is not None)) + self.groups.nbytes + atlases + relight + basis
+    return int(sum(a.capacity for a in arrays if a is not None)) + self.groups.nbytes + atlases + relight
 
   def ray_buffers(self) -> tuple[wp.array[wp.vec4, [int, int]], wp.array[float, [int, int]]]:
     """The per-ray results of a chunk of groups (radiance + hit distance, sky weight): update
@@ -647,7 +610,6 @@ class ProbeVolume:
     self.struct.cube = self.cube.struct
     cube_texels = state.get("cube_texels")
     if cube_texels is not None and self.cube.restore_texels(cube_texels):
-      self.irradiance_atlas.refresh(self.struct.irradiance)
       self.distance_atlas.refresh(self.struct.distance)
       return
     self.refresh()
@@ -798,7 +760,7 @@ class ProbeVolume:
       outputs=[self.dirs],
       device=dev,
     )
-    ntexel = IRR_TEXELS * IRR_TEXELS + DIST_TEXELS * DIST_TEXELS
+    ntexel = FACES + DIST_TEXELS * DIST_TEXELS
     wp.launch(
       kernels.lobe_rays,
       dim=ntexel,
@@ -806,16 +768,6 @@ class ProbeVolume:
       outputs=[self.irradiance_lobes, self.distance_lobes],
       device=dev,
     )
-
-  def reset_irradiance(self) -> None:
-    """Resets irradiance maps, irradiance atlas, ambient cube texture, and update counter to
-    their post-placement cold state so an in-place re-bake matches a fresh cold bake."""
-    self.struct.irradiance.zero_()
-    self.irradiance_atlas.refresh(self.struct.irradiance)
-    staging = self.cube.staging()
-    staging.zero_()
-    self.cube.struct.texture.copy_from(staging)
-    self.updates.fill_(math.ceil(STATIC_RAYS / self.rays))
 
   def update(
     self,
@@ -840,7 +792,6 @@ class ProbeVolume:
         first_group,
         n,
         hysteresis=step.hysteresis,
-        hysteresis_buf=step.hysteresis_buf,
         gate=gate,
       )
     if counted:
@@ -877,13 +828,11 @@ class ProbeVolume:
     n: int,
     *,
     hysteresis: float = 0.0,
-    hysteresis_buf: wp.array[float, [1]] | None = None,
     gate: Gate | None = None,
   ) -> None:
     """2-Cascade RC distance-split blend + far-field filter (`E = J_0 + beta_0 * E_1`) with
-    optional adaptive DDGI temporal hysteresis (`hysteresis > 0` or `hysteresis_buf`)."""
+    optional adaptive DDGI temporal hysteresis (`hysteresis > 0`)."""
     irradiance = self.struct.irradiance
-    nirr = IRR_TEXELS * IRR_TEXELS
     g = self.groups
     use_gate = self.always if gate is None else gate
     ray_radiance, ray_sky = self.ray_buffers()
@@ -891,7 +840,7 @@ class ProbeVolume:
     def run_split(a: int, b: int) -> None:
       wp.launch(
         kernels.blend_irradiance_cascade,
-        dim=(n, b - a, nirr),
+        dim=(n, b - a, FACES),
         inputs=[
           self.struct,
           ray_radiance,
@@ -912,22 +861,13 @@ class ProbeVolume:
       )
 
     self.bands(wp.get_module(kernels.__name__), run_split)
-    if hysteresis_buf is not None:
-      wp.launch(
-        kernels.filter_irradiance_cascade_dev,
-        dim=(n, self.nprobe, nirr),
-        inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, hysteresis_buf, g.nworld, first_group],
-        outputs=[irradiance],
-        device=self.device,
-      )
-    else:
-      wp.launch(
-        kernels.filter_irradiance_cascade,
-        dim=(n, self.nprobe, nirr),
-        inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, g.nworld, first_group, hysteresis],
-        outputs=[irradiance],
-        device=self.device,
-      )
+    wp.launch(
+      kernels.filter_irradiance_cascade,
+      dim=(n, self.nprobe, FACES),
+      inputs=[self.struct, near_buf, far_buf, use_gate, g.rep, g.nworld, first_group, hysteresis],
+      outputs=[irradiance],
+      device=self.device,
+    )
 
   def _hits(self, rows: int) -> kernels.RayHits:
     """`rows` rows of ray hits (0: none recorded)."""
@@ -982,7 +922,6 @@ class ProbeVolume:
     """Blends the ray results of groups [first_group, first_group + n) into their irradiance
     maps."""
     irradiance = self.struct.irradiance
-    nirr = IRR_TEXELS * IRR_TEXELS
     g = self.groups
     ray_radiance, ray_sky = self.ray_buffers()
 
@@ -990,7 +929,7 @@ class ProbeVolume:
       """The maps of probes [a, b)."""
       wp.launch(
         kernels.blend_irradiance,
-        dim=(n, b - a, nirr),
+        dim=(n, b - a, FACES),
         inputs=[
           self.struct,
           ray_radiance,
@@ -1029,8 +968,6 @@ class UpdateStep:
 
   hysteresis: weight of the previous irradiance (the maps are read by the probe hits: each update
   adds a bounce).
-  hysteresis_buf: optional (1,) device array overriding `hysteresis` on device (zero host syncs).
   """
 
   hysteresis: float
-  hysteresis_buf: wp.array[float, [1]] | None = None

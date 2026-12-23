@@ -2,34 +2,33 @@
 cache.
 
 Cache: `<cache dir>/<stem>-<key>.rayw` (or an explicit `.rayw` path), freshness through
-`raywarp.scene.model.rayw`: the key (source file name, options, the converter version
-`version.CONVERTER`, the versions of `LIBRARIES`) and every file the scene came from (USD layers,
-.mdl modules, images; missing ones included; recorded relative to the source's directory) are
-compared on load (no pxr import). raywarp's own MDL library and the SDK wheel's modules are
-code, versioned by the key, not dependencies. Baked MDL textures are shared by every scene in
-`<cache dir>/mdl/`. A rebuild first reads the files the stale cache file lists on a thread pool
-(`raywarp.scene.images.prefetch`), while the stage opens.
+`raywarp.scene.model.rayw`: the key (source file name, options, the digest of the converter's code
+`CODE`, the versions of `LIBRARIES`) and every file the scene came from (USD layers, .mdl modules,
+images; missing ones included; recorded relative to the source's directory) are compared on load
+(no pxr import). raywarp's own MDL library and the SDK wheel's modules are code, versioned by the
+key, not dependencies. Baked MDL textures are shared by every scene in
+`<cache dir>/mdl/`.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import enum
+import functools
 import os
-import time
 import typing
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
 from raywarp.cache import paths as cache_paths
+from raywarp.cache.code_version import code_version
 from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
 from raywarp.core.pipeline.upload.build import upload
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
-from raywarp.formats.usd import version
 from raywarp.formats.usd.options import DEFAULT_OPTIONS, MDL_PATH_VARIABLES, Options
+from raywarp.scene.build import cached
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.images import blob
-from raywarp.scene.images.prefetch import Prefetch
 from raywarp.scene.lighting.rig import Lighting
 from raywarp.scene.model import rayw
 from raywarp.scene.model.scene import Scene
@@ -41,6 +40,9 @@ if TYPE_CHECKING:
 
   from raywarp.core.pipeline.gpu_scene.binding import StaticPoses
 
+# The packages that decide what a stage converts to (raywarp's MDL library included): the key holds
+# their digest.
+CODE: Final = ("raywarp.formats.usd", "raywarp.scene", "raywarp._base")
 # Third-party distributions whose code decides a read's values (stage composition, image and EXR
 # decoding, array arithmetic, MaterialX MDL generation, MDL distillation and bakes): their versions
 # are part of the key.
@@ -67,16 +69,16 @@ def cache_key(
   mips: bool = False,
 ) -> rayw.CacheKey:
   """The cache key of `load(source, options=options, adapter=adapter, mips=mips)`."""
-  # A read's MDL materials depend on the MDL search paths, raywarp's MDL library (data: by content)
-  # and the bundled MDL SDK release (`LIBRARIES`' "mdl-sdk": the build hook's).
+  # A read's MDL materials depend on the MDL search paths and the bundled MDL SDK release
+  # (`LIBRARIES`' "mdl-sdk": the build hook's).
   from raywarp.formats.usd.materials.mdl import sdk as mdl_sdk  # noqa: PLC0415  # its build record, on use
 
-  mdl: list[Json] = [*(os.environ.get(v, "") for v in MDL_PATH_VARIABLES), version.mdl_library_digest()]
+  mdl: list[Json] = [os.environ.get(v, "") for v in MDL_PATH_VARIABLES]
   return rayw.CacheKey(
     adapter="usd",
     source=os.path.abspath(os.fspath(source)),
-    options={**_json(adapter, options), "mips": mips, "mdl": mdl},
-    code=f"converter-{version.CONVERTER}-{version.converter_digest()}",
+    options={**_json(adapter, options), "missing_files": options.missing_files, "mips": mips, "mdl": mdl},
+    code=code_version(*CODE),
     libraries={**rayw.installed_versions(*LIBRARIES), "mdl-sdk": mdl_sdk.version()},
   )
 
@@ -110,7 +112,7 @@ def read(
   its displacement preparation policy: a given `adapter` must ask for the same.
 
   Raises:
-    ValueError: for displacement options that conflict with the supplied builder's.
+    ValueError: for displacement or missing-file options that conflict with the supplied builder's.
     FileNotFoundError: for a stage file that does not open.
   """
   from pxr import Usd  # noqa: PLC0415  # pxr on the first stage read only
@@ -125,16 +127,20 @@ def read(
     adapter = DEFAULT_OPTIONS if builder is None else builder_options(builder)
   if builder is not None and builder.displacement_options != displacement_options(adapter):
     raise ValueError("usd.read: Options.displacement* conflicts with the supplied SceneBuilder preparation policy")
-  builder = SceneBuilder(displacement_options=displacement_options(adapter)) if builder is None else builder
+  if builder is None:
+    builder = SceneBuilder(displacement_options=displacement_options(adapter), missing_files=options.missing_files)
+  elif builder.missing_files != options.missing_files:
+    raise ValueError(f"usd.read: options.missing_files conflicts with the supplied SceneBuilder's {builder.missing_files!r}")
   report = builder.report
   report.describe = util.describe  # prims named by their paths
-  if not isinstance(stage, Usd.Stage):
-    report.source = os.fspath(stage)
-    with report.timer("usd.open"):
-      stage = util.open_stage(stage)
-  else:
-    report.source = report.source or stage.GetRootLayer().identifier
-  with SdkBaker(mdl_cache) as baker, util.asset_cache() as assets:
+  baker = SdkBaker(mdl_cache)
+  with util.few_threads(), util.asset_cache() as assets:
+    if not isinstance(stage, Usd.Stage):
+      report.source = os.fspath(stage)
+      with report.timer("usd.open"):
+        stage = util.open_stage(stage)
+    else:
+      report.source = report.source or stage.GetRootLayer().identifier
     reader = StageReader(stage, adapter, baker, builder, max_texture_size=options.max_texture_size)
     reader.read()
   deps = {layer.realPath for layer in stage.GetUsedLayers() if layer.realPath}
@@ -188,22 +194,14 @@ def load(  # noqa: PLR0913  # the source and keyword-only options
     ValueError: for `threads` below 1 or an unknown `verify` (checked before any read).
   """
   check_arguments(options, adapter, threads=threads, verify=verify)
-  start = time.perf_counter()
-  cache = cache_paths.location(cache)
-  if cache is None or not isinstance(source, str | os.PathLike):  # no cache, or an open stage
+  location = cache_paths.location(cache)
+  if location is None or not isinstance(source, str | os.PathLike):  # no cache, or an open stage
     host = read(source, options=options, adapter=adapter).build(mips=mips, threads=threads)
-    host.report.timings["total"] = time.perf_counter() - start
   else:
     key = cache_key(source, options=options, adapter=adapter, mips=mips)
-    path = rayw.cache_file(key, cache)
-    cache_paths.remove_stale(path)  # temporary files of crashed writers
-    found = Scene.load_fresh(path, key, verify=verify)
-    if found is not None:
-      found.report.timings["warm_load"] = time.perf_counter() - start
-      host = found
-    else:
-      host = _rebuild(source, path, key, mips=mips, threads=threads, mdl_cache=path.parent, options=options, adapter=adapter)
-      host.report.timings["total"] = time.perf_counter() - start
+    mdl_cache = rayw.cache_file(key, location).parent
+    build = functools.partial(read, source, options=options, adapter=adapter, mdl_cache=mdl_cache)
+    host = cached.load(key, location, build, mips=mips, threads=threads, verify=verify)
   return host if lighting is None else host.with_lighting(lighting)
 
 
@@ -245,39 +243,6 @@ def scene(  # noqa: PLR0913  # the source and keyword-only options
   return upload(host, device, options=options)
 
 
-def _rebuild(  # noqa: PLR0913  # the build's inputs, keyword-only
-  source: str | os.PathLike[str],
-  path: Path,
-  key: rayw.CacheKey,
-  *,
-  mips: bool,
-  threads: int | None,
-  mdl_cache: Path | None,
-  options: SceneOptions,
-  adapter: Options,
-) -> Scene:
-  """Builds stage file `source` into `.rayw` file `path` (cache `key`), reading the layers and
-  modules the stale `path` lists ahead (`Prefetch`: what the stage open and the MDL conversion
-  read one after the other; images are read by the builder as they are found)."""
-  prefetch = Prefetch(d for d in rayw.stale_dependencies(path, key.root) if _composed(d.path))
-  started = time.time_ns()
-  try:
-    builder = read(source, options=options, adapter=adapter, mdl_cache=mdl_cache)
-    known = prefetch.done() | builder.read_states()
-    rayw.record(builder.meta, key, builder.dependencies, known=known, since_ns=started)
-  finally:
-    prefetch.close()
-  return builder.build(path, mips=mips, threads=threads)
-
-
-def _composed(path: str) -> bool:
-  """Whether file `path` is a USD layer (of any file format plugin) or an MDL module."""
-  from pxr import Sdf  # noqa: PLC0415  # pxr on the first stage read only
-
-  ext = Path(path).suffix[1:]
-  return ext == "mdl" or (bool(ext) and Sdf.FileFormat.FindByExtension(ext) is not None)
-
-
 def bake(  # noqa: PLR0913  # the source, the destination and keyword-only options
   source: StageSource,
   destination: str | os.PathLike[str],
@@ -298,11 +263,11 @@ def bake(  # noqa: PLR0913  # the source, the destination and keyword-only optio
     ValueError: for `threads` below 1.
   """
   check_arguments(options, adapter, threads=threads, verify="files")
-  if isinstance(source, str | os.PathLike):  # a stage file (an open stage is never cached)
-    key = cache_key(source, options=options, adapter=adapter, mips=mips)
-    dest = Path(destination)
-    return _rebuild(source, dest, key, mips=mips, threads=threads, mdl_cache=mdl_cache, options=options, adapter=adapter)
-  return read(source, options=options, adapter=adapter, mdl_cache=mdl_cache).build(destination, mips=mips, threads=threads)
+  build = functools.partial(read, source, options=options, adapter=adapter, mdl_cache=mdl_cache)
+  if not isinstance(source, str | os.PathLike):  # an open stage: never cached
+    return build().build(destination, mips=mips, threads=threads)
+  key = cache_key(source, options=options, adapter=adapter, mips=mips)
+  return cached.load(key, destination, build, mips=mips, threads=threads)
 
 
 def binding(scene: Scene, stage: StageSource | None = None) -> StaticPoses:

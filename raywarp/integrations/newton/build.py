@@ -43,6 +43,7 @@ from raywarp.integrations.newton.deformables import report_particles
 from raywarp.integrations.newton.types import DEFAULT_OPTIONS, Checkerboard, Options
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.build.mesh_pool import MeshAttributes, finite_attributes
+from raywarp.scene.images import files
 from raywarp.scene.images.colorspace import auto_colorspace
 from raywarp.scene.lighting.rig import Lighting, add_lighting
 from raywarp.scene.model import geometry
@@ -287,13 +288,20 @@ def shape_rows(model: newton.Model, shapes: Collection[int] | None, *, merge_wor
 
 
 def _texture(
-  builder: SceneBuilder, texture: str | os.PathLike[str] | Image, max_size: int | None, cache: dict[str | int, TextureId]
+  builder: SceneBuilder,
+  texture: str | os.PathLike[str] | Image,
+  max_size: int | None,
+  cache: dict[str | int, TextureId],
+  where: str,
 ) -> TextureId:
   """Host texture of a Newton mesh texture (a path, or an image keyed by its id); NO_TEXTURE if
-  unusable."""
+  unusable (a missing file is reported, named by `where`)."""
   key = os.fspath(texture) if isinstance(texture, (str, os.PathLike)) else id(texture)
   if key not in cache:
-    if isinstance(texture, (str, os.PathLike)):
+    if isinstance(texture, (str, os.PathLike)) and not files.is_file(os.fspath(texture)):
+      builder.report.missing_file(os.fspath(texture), where)
+      cache[key] = NO_TEXTURE
+    elif isinstance(texture, (str, os.PathLike)):
       # A base color file: sRGB if 8-bit, linear if floating point (EXR, HDR).
       space = auto_colorspace(os.fspath(texture), color=True)
       cache[key] = builder.add_texture(texture, colorspace=space, max_size=max_size)
@@ -417,7 +425,7 @@ class _ShapeReader:
     if source.metallic is not None:
       material = dataclasses.replace(material, base_metalness=float(source.metallic))
     if self.load_textures and self.mesh_uvs[id(source)] and source.texture is not None and shape not in self.checkered:
-      tex = _texture(self.builder, source.texture, self.max_texture_size, self.textures)
+      tex = _texture(self.builder, source.texture, self.max_texture_size, self.textures, f"shape{shape}")
       if tex >= 0:
         m = np.asarray(source.texture_transform, np.float64).reshape(2, 3)
         uv = ((float(m[0, 0]), float(m[0, 1]), float(m[0, 2])), (float(m[1, 0]), float(m[1, 1]), float(m[1, 2])))
@@ -634,7 +642,7 @@ def load(
 
 def ingest(model: newton.Model, rows: IntTable, *, options: SceneOptions, adapter: Options, lighting: Lighting | None) -> Scene:
   """`load` of the shapes `rows` (`shape_rows`; `api.scene` computes them once for both)."""
-  builder = SceneBuilder()
+  builder = SceneBuilder(missing_files=options.missing_files)
   # Ingest; the binding is rebuilt from the instances' shapes (`api.binding`).
   tint = varying_colors(model, rows) if adapter.world_colors else None
   tinted = model_shapes(model, rows, builder, adapter=adapter, max_texture_size=options.max_texture_size, tint=tint)

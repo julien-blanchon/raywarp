@@ -4,15 +4,10 @@ settings."""
 from __future__ import annotations
 
 import argparse
-from typing import TYPE_CHECKING, Final
 
-if TYPE_CHECKING:
-  import raywarp as rw
+from raywarp.settings import PRESETS, RenderSettings
 
 type Sub = argparse._SubParsersAction[argparse.ArgumentParser]
-
-# `--settings` names: the default settings, the fast field set, and the quality preset.
-SETTINGS: Final = ("default", "fast", "quality")
 
 
 def size(text: str) -> tuple[int, int]:
@@ -30,13 +25,6 @@ def size(text: str) -> tuple[int, int]:
   return width, height
 
 
-def settings(name: str) -> rw.RenderSettings:
-  """The `--settings` choice `name`: "default" (`RenderSettings()`), "fast" (`rw.FAST`), or
-  "quality" (`rw.QUALITY`)."""
-  import raywarp as rw  # noqa: PLC0415
-
-  if name == "fast":
-    return rw.RenderSettings().replace(rw.FAST)
-  if name == "quality":
-    return rw.RenderSettings().replace(rw.QUALITY)
-  return rw.RenderSettings()
+def settings(name: str) -> RenderSettings:
+  """The settings of the preset `name` (`--settings`)."""
+  return RenderSettings().replace(PRESETS[name])

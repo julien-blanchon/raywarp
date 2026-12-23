@@ -13,9 +13,10 @@ from conftest import DATA, required
 
 import raywarp as rw
 from raywarp._base.records import record_field
-from raywarp.core.pipeline.upload.lights import derive_lights, ies_lights, light_arrays
+from raywarp.core.pipeline.upload.lights import ies_lights
 from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.scene.lighting import ies_profile
+from raywarp.scene.lighting.derive import derive_lights, light_arrays
 from raywarp.scene.lighting.rig import add_lights
 from raywarp.scene.model import ies
 from raywarp.scene.model.lights import IesMode, Light, Lights, Shaping

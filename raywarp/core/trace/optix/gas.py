@@ -434,6 +434,11 @@ def _mesh_inputs(
   return inputs, gas_of, *box
 
 
+# What a scene's mesh GASes depend on besides its meshes: their frames R and the used ones (bytes),
+# whether instances show meshes, and boxes.
+type MeshGasVariant = tuple[bytes, bytes | None, bool, bool]
+
+
 def mesh_gases(
   ctx: DeviceContext,
   meshes: Meshes,
@@ -445,12 +450,30 @@ def mesh_gases(
   device: wp.Device,
 ) -> MeshGases:
   """The static triangle GASes on `device` of the scene's `used` meshes (a Renderer's mask,
-  `RendererTables.mesh_used`; None: all; vertices in frame R when re-framed) and the cube; from
-  the disk cache when it holds them (their compacted bytes copied back and relocated, `_restored`;
-  keyed by the meshes' content digests registered at upload, the frames, the mask, the device and
-  the driver; an entry the driver cannot relocate is built and stored again)."""
+  `RendererTables.mesh_used`; None: all; vertices in frame R when re-framed) and the cube: made
+  once per variant and kept with the meshes, for every Renderer and scene that shares them."""
+  rot = mesh_frames(frames, len(meshes.points) if has_mesh else 0)
+  variant = (rot.tobytes(), None if used is None else used.tobytes(), has_mesh, has_box)
+  if variant not in meshes.gases:
+    meshes.gases[variant] = _new_mesh_gases(ctx, meshes, rot, used=used, has_mesh=has_mesh, has_box=has_box, device=device)
+  return meshes.gases[variant]
+
+
+def _new_mesh_gases(
+  ctx: DeviceContext,
+  meshes: Meshes,
+  rot: np.ndarray[[int, 3, 3], np.dtype[np.float32]],
+  *,
+  used: np.ndarray[[int], np.dtype[np.bool_]] | None,
+  has_mesh: bool,
+  has_box: bool,
+  device: wp.Device,
+) -> MeshGases:
+  """The GASes of `mesh_gases` for the frames `rot`: from the disk cache when it holds them (their
+  compacted bytes copied back and relocated, `_restored`; keyed by the meshes' content digests
+  registered at upload, the frames, the mask, the device and the driver; an entry the driver
+  cannot relocate is built and stored again)."""
   nmesh = len(meshes.points) if has_mesh else 0
-  rot = mesh_frames(frames, nmesh)
   faceadr = host_copy(meshes.faceadr)
   nface = int(meshes.face.shape[0])
   if nmesh > 0 and nface > 0:

@@ -16,6 +16,7 @@ import raywarp.integrations.mujoco
 from raywarp._base.records import record_field
 from raywarp.core.build.variants.resolve import GRID_MIN_LIGHTS
 from raywarp.scene.images import latlong
+from raywarp.scene.lighting import rig
 from raywarp.scene.lighting.rig import Envmap
 
 # A grey floor and a box hovering over its middle, seen from straight above (image right = +x),
@@ -277,3 +278,35 @@ def test_environment_off_turns_the_sun_off():
   r.render(d)
   packed = r._tables.light_pack.lights.numpy()  # the packed sun
   assert not record_field(packed, "active").any()
+
+
+def test_a_sky_authored_off_lights_the_worlds_that_switch_it_on():
+  """A sky of intensity 0 keeps its picture and its sun: a world's `env.intensity` gives it the
+  image of the same sky authored at that intensity; at its default the sky stays black."""
+
+  def render(intensity: float, per_world: list[float] | None) -> np.ndarray:
+    b = rw.SceneBuilder()
+    b.add_instance("plane", size=(3.0, 3.0, 0.0))
+    b.add_instance("box", size=(0.25, 0.25, 0.1), xform=np.c_[np.eye(3), (0.0, 0.0, 0.5)])
+    rig.add_environment(b, _sky(sun=True), intensity=intensity, rotation=0.0)
+    settings = default_settings(outputs=rw.Outputs.of("hdr"), **{"exposure.mode": "manual", "exposure.ev100": 0.0})
+    camera = rw.CameraSpec(fovy=90.0)
+    declared = None if per_world is None else rw.PerWorld(env=["intensity"])
+    r = rw.Renderer(rw.upload(b.build()), nworld=2, cameras=[camera], resolution=RES, per_world=declared, settings=settings)
+    r.camera_pose.assign(np.tile(np.array([0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0], np.float32), (2, 1, 1)))
+    if per_world is not None:
+      r.per_world["env.intensity"].assign(np.array(per_world, np.float32))
+    r.render()
+    return required(r.outputs.hdr).numpy()
+
+  on, default, switched = render(3.0, None), render(0.0, None), render(0.0, [0.0, 3.0])
+  assert on.mean() > 0.1
+  assert default.max() == 0.0 and switched[0].max() == 0.0
+  np.testing.assert_allclose(switched[1], on[1], rtol=1e-3, atol=1e-4)
+
+
+def test_a_dark_map_in_a_lit_bank_is_reported():
+  b = rw.SceneBuilder()
+  for intensity in (1.0, 0.0):
+    rig.add_environment(b, _sky(sun=False), intensity=intensity, rotation=0.0)
+  assert "gpu.environment.intensity(0 beside lit maps: black)" in rw.upload(b.build()).report.dropped

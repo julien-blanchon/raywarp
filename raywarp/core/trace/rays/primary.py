@@ -16,7 +16,7 @@ bundle rays (`bundle.update_cones`); the bundles' device buffers are `trace/rays
 
 from __future__ import annotations
 
-import dataclasses
+import enum
 from collections.abc import Callable
 from typing import Final, final
 
@@ -56,32 +56,29 @@ _ALONG_RAY: Final = wp.constant(wp.vec3(0.0, 0.0, -1.0))
 
 
 @final
-@dataclasses.dataclass(frozen=True, slots=True)
-class CameraModel:
+class CameraModel(enum.Enum):
   """The primary rays a render program is compiled for. A renderer's cameras take one model
-  (`resolve.camera_model`): on OptiX a lens model is a ray-generation program in a module of its
-  own (`trace/optix/device/programs.build_lens`), linked into the pinhole build's pipeline; on the
-  software path a kernel of its own. Not a build key: no model changes what else a build
-  compiles.
+  (`resolve.camera_model`): on OptiX and on the software path, each is a program of its own. Not a
+  build key: no model changes what else a build compiles."""
 
-  Attributes:
-    name: the model's name (its OptiX ray-generation program's suffix).
-    distortion: the lens models (OpenCV distortion, fisheye: `camera.make_camera_ray`); a camera
-      without coefficients renders as a pinhole.
-    bundle: per-pixel ray bundles (`CameraSpec.rays`), which replace the projection.
-  """
+  PINHOLE = "pinhole"
+  DISTORTION = "distortion"  # a fisheye, OpenCV distortion or per-world lens coefficients (none: a pinhole)
+  BUNDLE = "bundle"  # per-pixel ray bundles (`CameraSpec.rays`), which replace the projection
 
-  name: str
-  distortion: bool
-  bundle: bool
+  @property
+  def distortion(self) -> bool:
+    """Whether rays go through a lens model (`camera.make_camera_ray`)."""
+    return self is CameraModel.DISTORTION
+
+  @property
+  def bundle(self) -> bool:
+    """Whether rays come from the user's bundles."""
+    return self is CameraModel.BUNDLE
 
 
-PINHOLE: Final = CameraModel("pinhole", distortion=False, bundle=False)
-# A fisheye, OpenCV distortion or per-world lens coefficients.
-DISTORTION: Final = CameraModel("distortion", distortion=True, bundle=False)
-BUNDLE: Final = CameraModel("bundle", distortion=False, bundle=True)
-# The models besides the pinhole.
-LENS_MODELS: Final = (DISTORTION, BUNDLE)
+PINHOLE: Final = CameraModel.PINHOLE
+DISTORTION: Final = CameraModel.DISTORTION
+BUNDLE: Final = CameraModel.BUNDLE
 
 
 @wp.func
@@ -329,8 +326,9 @@ def make_pinhole_rays(*, distortion: bool, ray_dof: bool = True):
     # In:
     pix: Pixel,
   ) -> tuple[wp.float32, wp.float32]:
-    """(spread, width) of one pixel: the difference to the next pixel's ray (falling back to the
-    previous pixel when the right neighbour lies outside a wide-angle lens's valid domain)."""
+    """(spread, width) of one pixel, times `Lens.footprint`: the difference to the next pixel's
+    ray (falling back to the previous pixel when the right neighbour lies outside a wide-angle
+    lens's valid domain)."""
     if wp.static(distortion):
       d0, o0, ok0 = distorted_frame_ray_valid(pix, 1, 0, 0)
       if not ok0:
@@ -340,10 +338,10 @@ def make_pinhole_rays(*, distortion: bool, ray_dof: bool = True):
         d1, o1, ok1 = distorted_frame_ray_valid(pix, 1, -1, 0)
         if not ok1:
           return wp.float32(0.0), wp.float32(0.0)
-      return wp.length(d1 - d0), wp.length(o1 - o0)
+      return wp.length(d1 - d0) * pix.lens.footprint, wp.length(o1 - o0) * pix.lens.footprint
     d0, o0 = camera_frame_ray(pix, 1, 0, 0)
     d1, o1 = camera_frame_ray(pix, 1, 1, 0)
-    return wp.length(d1 - d0), wp.length(o1 - o0)
+    return wp.length(d1 - d0) * pix.lens.footprint, wp.length(o1 - o0) * pix.lens.footprint
 
   return pinhole_primary_ray, pinhole_pixel_cone
 
@@ -450,4 +448,4 @@ def write_geometry(
       # Planar depth: the distance projected onto the optical axis (-z in the camera frame;
       # along the ray for bundles, `make_camera_rays`).
       depth = wp.where(out_on(out.bits, wp.static(OUT_DEPTH_RADIAL)), dist, dist * -depth_axis[2])
-    put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, out.table.depth16, worldid, adr, depth)
+    put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, worldid, adr, depth)

@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import builtins
-import math
 import socket
 import sys
 import threading
 import types
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -17,9 +15,6 @@ import warp as wp
 from PIL import Image
 
 import raywarp as rw
-from raywarp.core.pipeline.textures import cache as tex_cache
-from raywarp.core.pipeline.textures import pool as tex_pool
-from raywarp.scene.model import rayw
 
 
 def _write_png(path: Path, arr: np.ndarray) -> Path:
@@ -30,7 +25,7 @@ def _write_png(path: Path, arr: np.ndarray) -> Path:
 # 1. UsdPreviewSurface dielectric glass vs coverage alpha-blend -----------------------------------
 
 
-def test_usd_preview_surface_dielectric_glass_becomes_transmissive(tmp_path: Path) -> None:
+def test_usd_preview_surface_opacity_is_coverage_or_clear_glass(tmp_path: Path) -> None:
   pytest.importorskip("pxr")
   from pxr import Sdf, Usd, UsdGeom, UsdShade
 
@@ -57,14 +52,12 @@ def test_usd_preview_surface_dielectric_glass_becomes_transmissive(tmp_path: Pat
     mat.CreateSurfaceOutput().ConnectToSource(s.ConnectableAPI(), "surface")
     return mat
 
-  # Smooth dielectric glass (Blender export): opacity < 1, ior > 1.01, roughness < 0.5, metal 0.
+  # A constant opacity below 1 with a diffuse color: coverage (the diffuse share, what is behind).
   glass = _make_mat("Glass", diffuseColor=(0.9, 0.96, 1.0), opacity=0.15, ior=1.52, roughness=0.02, metallic=0.0)
-  # Solid clear glass (unauthored diffuseColor or near-black) -> clear (1, 1, 1) transmission tint.
+  # No diffuse share: a clear thin wall.
   solid = _make_mat("SolidGlass", opacity=0.0, ior=1.52, roughness=0.01, metallic=0.0)
   black_glass = _make_mat("BlackGlass", diffuseColor=(0.0, 0.0, 0.0), opacity=0.15, ior=1.5, roughness=0.05, metallic=0.0)
-  # Presence mode explicitly requests alpha-coverage BLEND even for smooth dielectric.
   veil = _make_mat("Presence", diffuseColor=(1.0, 1.0, 1.0), opacity=0.3, ior=1.5, roughness=0.05, opacityMode="presence")
-  # Rough translucent (default roughness=0.5) stays coverage BLEND.
   rough = _make_mat("Rough", diffuseColor=(0.8, 0.8, 0.8), opacity=0.4, ior=1.5, roughness=0.5)
 
   for i, m in enumerate((glass, solid, black_glass, veil, rough)):
@@ -77,32 +70,22 @@ def test_usd_preview_surface_dielectric_glass_becomes_transmissive(tmp_path: Pat
   builder = raywarp.formats.usd.read(stage)
   mats = {m.name: m for m in builder.materials}
 
-  gm = mats["/World/Looks/Glass"]
-  assert gm.transmission_weight == pytest.approx(1.0)
-  assert gm.transmission_color == pytest.approx((0.9, 0.96, 1.0))
-  assert gm.geometry_opacity == pytest.approx(1.0)
-  assert gm.geometry_thin_walled is False
-  assert gm.ext.alpha_mode == rw.scene.AlphaMode.OPAQUE
-
   sm = mats["/World/Looks/SolidGlass"]
   assert sm.transmission_weight == pytest.approx(1.0)
   assert sm.transmission_color == pytest.approx((1.0, 1.0, 1.0))
-  assert sm.geometry_thin_walled is False
+  assert sm.geometry_thin_walled is True
   assert sm.ext.alpha_mode == rw.scene.AlphaMode.OPAQUE
 
   bm = mats["/World/Looks/BlackGlass"]
-  assert bm.transmission_weight == pytest.approx(1.0)
+  assert bm.transmission_weight == pytest.approx(0.85)
   assert bm.transmission_color == pytest.approx((1.0, 1.0, 1.0))
-  assert bm.geometry_thin_walled is False
+  assert bm.geometry_thin_walled is True
   assert bm.ext.alpha_mode == rw.scene.AlphaMode.OPAQUE
 
-  vm = mats["/World/Looks/Presence"]
-  assert vm.transmission_weight == 0.0 and vm.geometry_opacity == pytest.approx(0.3)
-  assert vm.ext.alpha_mode == rw.scene.AlphaMode.BLEND
-
-  rm = mats["/World/Looks/Rough"]
-  assert rm.transmission_weight == 0.0 and rm.geometry_opacity == pytest.approx(0.4)
-  assert rm.ext.alpha_mode == rw.scene.AlphaMode.BLEND
+  for name, opacity in (("Glass", 0.15), ("Presence", 0.3), ("Rough", 0.4)):
+    m = mats[f"/World/Looks/{name}"]
+    assert m.transmission_weight == 0.0 and m.geometry_opacity == pytest.approx(opacity), name
+    assert m.ext.alpha_mode == rw.scene.AlphaMode.BLEND, name
 
 
 # 2. MaterialX UV aliases, MDL 1.11 clamp, UDIM & direct reader -----------------------------------
@@ -156,7 +139,9 @@ def test_materialx_uv_aliases_and_mdl_version_clamp(tmp_path: Path) -> None:
   assert "1_11" not in clamped
 
 
-def test_materialx_direct_standard_surface_and_udim_without_materialx_pkg(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_materialx_direct_standard_surface_and_udim_without_materialx_pkg(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
   pytest.importorskip("pxr")
   from pxr import Sdf, Usd, UsdGeom, UsdShade
 
@@ -207,12 +192,8 @@ def test_materialx_direct_standard_surface_and_udim_without_materialx_pkg(tmp_pa
   img = UsdShade.Shader.Define(stage, "/World/Looks/UdimPBR/Img")
   img.CreateIdAttr("ND_image_color3")
   img.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("base.<UDIM>.png")
-  img.CreateInput("texcoord", Sdf.ValueTypeNames.Float2).ConnectToSource(
-    uv.CreateOutput("out", Sdf.ValueTypeNames.Float2)
-  )
-  pbr.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).ConnectToSource(
-    img.CreateOutput("out", Sdf.ValueTypeNames.Color3f)
-  )
+  img.CreateInput("texcoord", Sdf.ValueTypeNames.Float2).ConnectToSource(uv.CreateOutput("out", Sdf.ValueTypeNames.Float2))
+  pbr.CreateInput("base_color", Sdf.ValueTypeNames.Color3f).ConnectToSource(img.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
   mat_udim.CreateSurfaceOutput("mtlx").ConnectToSource(pbr.CreateOutput("out", Sdf.ValueTypeNames.Token))
   _quad("UdimQ", mat_udim)
   stage.GetRootLayer().Save()
@@ -238,7 +219,7 @@ def test_materialx_direct_standard_surface_and_udim_without_materialx_pkg(tmp_pa
   assert g.specular_roughness == pytest.approx(0.03)
   assert g.extras is not None
   assert g.extras.specular_roughness_anisotropy == pytest.approx(0.4)
-  assert g.extras.subsurface_weight == pytest.approx(0.25)
+  assert builder.report.approximated["mtlx.subsurface(its color blended into the base color)"] == 1
   assert g.extras.fuzz_weight == pytest.approx(0.5)
   assert g.extras.fuzz_color == pytest.approx((0.9, 0.7, 0.5))
 
@@ -302,11 +283,12 @@ def test_authored_first_uses_asset_cache_for_backslash_and_missing(tmp_path: Pat
   missing_dome.CreateTextureFileAttr(Sdf.AssetPath("textures/does_not_exist.hdr"))
   stage.GetRootLayer().Save()
 
+  report = rw.scene.LoadReport()
   with util.asset_cache() as cache:
-    resolved = util.asset_value(dome.GetPrim(), ("inputs:texture:file",), Usd.TimeCode.Default())
-    missing = util.asset_value(missing_dome.GetPrim(), ("inputs:texture:file",), Usd.TimeCode.Default())
+    resolved = util.asset_value(dome.GetPrim(), ("inputs:texture:file",), Usd.TimeCode.Default(), report)
+    missing = util.asset_value(missing_dome.GetPrim(), ("inputs:texture:file",), Usd.TimeCode.Default(), report)
     assert Path(resolved) == target
-    assert missing == ""
+    assert missing == "" and list(report.missing) == ["textures/does_not_exist.hdr"]
     assert any(p.endswith("textures/does_not_exist.hdr") for p in cache.missing)
 
 
@@ -479,18 +461,6 @@ def test_newton_sensor_camera_defers_scene_upload(monkeypatch: pytest.MonkeyPatc
 # 9. Auditor 4 P0-12: OpenFly horizontal fov -> vertical fovy -------------------------------------
 
 
-def test_openfly_converts_horizontal_fov_to_vertical_fovy() -> None:
-  from raywarp.integrations.openfly import RaywarpOpenFlyBridge
-
-  builder = rw.SceneBuilder()
-  mat = builder.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
-  builder.add_instance("sphere", material=mat, size=(0.5, 0, 0), xform=np.c_[np.eye(3), [3.0, 0.0, 0.0]])
-  gpu = rw.upload(builder.build().with_lighting(rw.Lighting.studio()), device="cpu")
-  with RaywarpOpenFlyBridge(gpu, resolution=(640, 480), fov=90.0) as bridge:
-    expected_fovy = math.degrees(2.0 * math.atan(math.tan(math.radians(45.0)) * (480.0 / 640.0)))
-    assert bridge.renderer.cameras[0].fovy == pytest.approx(expected_fovy, rel=1e-5)
-
-
 # 10. Auditor 4 P1-7: NvencEncoder.close aborts muxers on exception -------------------------------
 
 
@@ -573,24 +543,6 @@ def test_stage_reader_collects_collection_bound_materials_for_prefetch(tmp_path:
   col.CreateIncludesRel().AddTarget("/World/Q")
   pxr.UsdShade.MaterialBindingAPI.Apply(world).Bind(col, mat, "things")
 
-  with SdkBaker(cache_dir=None) as baker:
-    reader = StageReader(stage, options=Options(), baker=baker, max_texture_size=None)
-    reader._scan()
-    assert pxr.Sdf.Path("/World/Looks/ColMat") in reader.shade.bound
-
-
-# 13. Fresh Clean-Release Hygiene: version constants reset to 1 / "sdk1" --------------------------
-
-
-def test_fresh_release_version_constants() -> None:
-  from raywarp.formats.usd import version as usd_version
-  from raywarp.formats.usd.materials.mdl import bake as mdl_bake
-  from raywarp.integrations.mujoco import textures as mj_textures
-
-  assert rayw.VERSION == 1
-  assert usd_version.CONVERTER == 3
-  assert mdl_bake._KEY_VERSION == "sdk1"
-  assert tex_cache.TEXEL_FORMAT == 1
-  assert tex_pool._ENTRY_FORMAT == 1
-  assert mj_textures._ENTRY_FORMAT == 1
-  assert isinstance(SimpleNamespace(), SimpleNamespace)
+  reader = StageReader(stage, options=Options(), baker=SdkBaker(), max_texture_size=None)
+  reader._scan()
+  assert pxr.Sdf.Path("/World/Looks/ColMat") in reader.shade.bound

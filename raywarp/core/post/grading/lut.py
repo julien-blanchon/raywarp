@@ -592,54 +592,6 @@ def apply_fused_display_lut(
   return wp.vec3(color.srgb_eotf(s_out[0]), color.srgb_eotf(s_out[1]), color.srgb_eotf(s_out[2]))
 
 
-@wp.kernel(enable_backward=False)
-def apply_lut_3d_u8(
-  # In:
-  table: wp.array2d[wp.vec3],
-  world_indices: wp.array1d[int],
-  params_arr: wp.array1d[Lut3DParams],
-  # Out:
-  rgba: wp.array2d[wp.vec4ub],
-) -> None:
-  """In-place tetrahedral 3D LUT pass on a `(nworld, npix)` `vec4ub` RGBA display image."""
-  world, i = wp.tid()
-  p = params_arr[0]
-  if p.strength <= 0.0 or p.size < 2 or p.count < 1:
-    return
-  inv255 = wp.static(1.0 / 255.0)
-  px = rgba[world, i]
-  c = wp.vec3(float(px[0]) * inv255, float(px[1]) * inv255, float(px[2]) * inv255)
-  lut_idx = _world_lut_index(world, p.count, world_indices)
-  mapped = sample_lut_3d_tetrahedral(table, lut_idx, p.size, c, p.domain_min, p.inv_span)
-  graded = wp.min(wp.max(c + (mapped - c) * p.strength, wp.vec3(0.0)), wp.vec3(1.0))
-  rgba[world, i] = wp.vec4ub(
-    wp.uint8(wp.int32(graded[0] * 255.0 + 0.5)),
-    wp.uint8(wp.int32(graded[1] * 255.0 + 0.5)),
-    wp.uint8(wp.int32(graded[2] * 255.0 + 0.5)),
-    px[3],
-  )
-
-
-@wp.kernel(enable_backward=False)
-def apply_lut_3d_hdr(
-  # In:
-  table: wp.array2d[wp.vec3],
-  world_indices: wp.array1d[int],
-  params_arr: wp.array1d[Lut3DParams],
-  # Out:
-  rgb: wp.array2d[wp.vec3],
-) -> None:
-  """In-place tetrahedral 3D LUT pass on a `(nworld, npix)` float32 `vec3` RGB/HDR image."""
-  world, i = wp.tid()
-  p = params_arr[0]
-  if p.strength <= 0.0 or p.size < 2 or p.count < 1:
-    return
-  c = rgb[world, i]
-  lut_idx = _world_lut_index(world, p.count, world_indices)
-  mapped = sample_lut_3d_tetrahedral(table, lut_idx, p.size, c, p.domain_min, p.inv_span)
-  rgb[world, i] = c + (mapped - c) * p.strength
-
-
 @wp.func(inline=True)
 def _decode_unit_cam(row_id: int, cam: int) -> wp.vec2i:
   """Decodes `(unit, cam_id)` from `row_id` (`cam >= 0`: single; `cam < 0`: `-cam` batched)."""
@@ -740,7 +692,7 @@ def _apply_lut_3d_outputs(
     lin = wp.vec3(color.srgb_eotf(graded[0]), color.srgb_eotf(graded[1]), color.srgb_eotf(graded[2]))
     y = color.srgb_oetf(wp.clamp(color.luminance(lin), 0.0, 1.0))
     if out_half(out.half, wp.static(OUT_LUMINANCE)):
-      f16s(out, out.table.luminance16, 1)[world, adr] = wp.float16(y)
+      f16s(out, out.table.luminance, 1)[world, adr] = wp.float16(y)
     else:
       u8s(out, out.table.luminance, 1)[world, adr] = wp.uint8(wp.int32(y * 255.0 + 0.5))
 
@@ -806,9 +758,7 @@ def _resolve_lut_input(
   elif isinstance(lut, np.ndarray):
     arr = np.asarray(lut, dtype=np.float32)
   else:
-    raise TypeError(
-      f"lut must be a preset name, .cube path, CubeLUT, np.ndarray, wp.array or None, got {type(lut).__name__}"
-    )
+    raise TypeError(f"lut must be a preset name, .cube path, CubeLUT, np.ndarray, wp.array or None, got {type(lut).__name__}")
   flat_np, m, n = _resolve_numpy_lut(arr)
   return flat_np, m, n, dmin, dmax
 

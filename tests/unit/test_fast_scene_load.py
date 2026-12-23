@@ -1,25 +1,21 @@
 """Regression & parity tests for Large OpenUSD / warm `.rayw` load performance wins:
-1. Constant 1x1 image folding at `.rayw` build time + O(1) warm upload (zero mmap reads on
-   non-1x1 images).
-2. Morton pre-reordering at `.rayw` build time + warm upload skip + single `split_transforms` SVD
-   + precomputed `.rayw` `mesh_digests` & `mesh_radii`.
+1. Constant images built as one texel.
+2. Morton order of a build + single `split_transforms` SVD.
 3. Shared 65,536-entry 16-bit sRGB LUT exact parity (`mips.linear_to_srgb_u8` &
    `formats.encode_srgb8`).
 4. Reusable pinned `Staging` pool + single sRGB `CUtexObject` creation (`MipTexture2D`).
 5. Zero-D2H `gi_key()` host-digest registration & direct warm `CubeTexture` restore skipping all
    34 dilation/settle passes with bit-exact parity.
-6. Lock-free parallel USDZ `os.pread` parity + pre-decode byte-hash image deduplication.
+6. Lock-free parallel USDZ `os.pread` parity.
 7. OpenUSD collection-binding `ComputeBoundMaterials` batching & vectorized `viewer.camera.bounds`.
 """
 
 from __future__ import annotations
 
 import concurrent.futures
-import ctypes
 import struct
 import zipfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -33,7 +29,7 @@ from raywarp.core.pipeline.textures import formats as tex_formats
 from raywarp.core.pipeline.textures import pool as tex_pool
 from raywarp.core.pipeline.textures import uploader as tex_uploader
 from raywarp.core.pipeline.upload import meshes as mesh_upload
-from raywarp.scene.images import blob, files, mips
+from raywarp.scene.images import files, mips
 from raywarp.scene.model.types import Slot, TextureRef, Wrap
 from raywarp.viewer import camera as viewer_camera
 
@@ -56,80 +52,45 @@ def _uv_sphere(n: int = 16) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndar
 
 
 # ---------------------------------------------------------------------------------------------
-# 1. Constant 1x1 folding at `.rayw` build time + O(1) warm upload check
+# 1. Constant images are one texel
 # ---------------------------------------------------------------------------------------------
 
 
-def test_rayw_constant_image_folding_and_zero_mmap_reads_on_warm_upload(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-  """Constant non-BORDER images fold to 1x1 at `.rayw` build time, BORDER constant images stay
-  HxW, and warm `constant_image_texel()` returns None in O(1) without faulting in non-1x1 mmap
-  pages."""
-  rng = np.random.default_rng(123)
-  const_img = np.broadcast_to(np.array([[[180, 90, 45, 255]]], np.uint8), (64, 64, 4)).copy()
-  varied_img = rng.integers(0, 256, (32, 32, 4), dtype=np.uint8)
-  varied_img[..., 3] = 255
-  border_const = np.full((16, 16, 4), 128, np.uint8)
-
+@pytest.mark.parametrize("to_file", [False, True])
+def test_constant_images_are_built_as_one_texel(tmp_path: Path, *, to_file: bool) -> None:
+  """A build stores a constant image as one texel, which `upload` moves into the material; not one
+  with a black border (`Wrap.BLACK`), whose size shows."""
+  constant = np.broadcast_to(np.array([180, 90, 45, 255], np.uint8), (64, 64, 4)).copy()
+  varied = np.random.default_rng(123).integers(0, 256, (32, 32, 4), dtype=np.uint8)
+  bordered = np.full((16, 16, 4), 128, np.uint8)
   b = rw.SceneBuilder()
-  t_const = b.add_texture(const_img, colorspace="srgb", wrap=(Wrap.REPEAT, Wrap.REPEAT))
-  t_varied = b.add_texture(varied_img, colorspace="srgb", wrap=(Wrap.REPEAT, Wrap.REPEAT))
-  t_border = b.add_texture(border_const, colorspace="linear", wrap=(Wrap.BLACK, Wrap.BLACK))
-
-  m0 = rw.Material(base_color=(1.0, 1.0, 1.0)).with_texture(Slot.BASE_COLOR, TextureRef(t_const))
-  m1 = rw.Material(base_color=(1.0, 1.0, 1.0)).with_texture(Slot.BASE_COLOR, TextureRef(t_varied))
-  m2 = rw.Material(base_color=(1.0, 1.0, 1.0)).with_texture(Slot.BASE_COLOR, TextureRef(t_border))
+  textures = [
+    b.add_texture(constant, colorspace="srgb"),
+    b.add_texture(varied, colorspace="srgb"),
+    b.add_texture(bordered, colorspace="linear", wrap=(Wrap.BLACK, Wrap.BLACK)),
+  ]
   mesh = b.add_mesh(QUAD, QUAD_TRIS, uvs=QUAD_UV)
-  for mat in (m0, m1, m2):
-    b.add_instance("mesh", mesh=mesh, material=b.add_material(mat))
-
-  rayw_path = tmp_path / "folded.rayw"
-  built = b.build(rayw_path, mips=True)
-  assert built.meta.get("constant_images_folded") is True
-  assert (int(built.images.width[0]), int(built.images.height[0]), int(built.images.levels[0])) == (1, 1, 1)
-  assert (int(built.images.width[1]), int(built.images.height[1])) == (32, 32)
-  assert (int(built.images.width[2]), int(built.images.height[2])) == (16, 16)
-  assert built.images.level(0, 0).shape == (1, 1, 4)
-  np.testing.assert_array_equal(built.images.level(0, 0)[0, 0], [180, 90, 45, 255])
-
-  loaded = rw.Scene.load(rayw_path)
-  orig_level = type(loaded.images).level
-  touched: list[int] = []
-
-  def guarded_level(self: object, i: int, level: int = 0) -> np.ndarray:
-    touched.append(i)
-    return orig_level(self, i, level)  # type: ignore[arg-type]
-
-  monkeypatch.setattr(type(loaded.images), "level", guarded_level)
-  cache: dict[int, np.ndarray | None] = {}
-  # Non-1x1 varied image must return None in O(1) without touching `images.level()`!
-  assert tex_pool.constant_image_texel(loaded, 1, cache) is None
-  assert 1 not in touched
-  # Folded 1x1 image resolves directly to its (1, 1, 4) RGBA texel.
-  px0 = tex_pool.constant_image_texel(loaded, 0, cache)
-  assert px0 is not None and px0.shape == (1, 1, 4)
-  np.testing.assert_array_equal(px0[0, 0], [180, 90, 45, 255])
-
-  # Restore level and confirm upload folds m0 (constant), keeps m1 (varied) & m2 (BORDER).
-  monkeypatch.setattr(type(loaded.images), "level", orig_level)
-  gpu = rw.upload(loaded, "cpu")
-  texids = gpu.tables["material.texture"].numpy()[0, :, int(TexRole.RGB)]
-  assert int(texids[0]) == -1
-  assert int(texids[1]) >= 1
-  assert int(texids[2]) >= 1
+  for texture in textures:
+    material = rw.Material(base_color=(1.0, 1.0, 1.0)).with_texture(Slot.BASE_COLOR, TextureRef(texture))
+    b.add_instance("mesh", mesh=mesh, material=b.add_material(material))
+  scene = b.build(tmp_path / "scene.rayw" if to_file else None, mips=True)
+  assert scene.images.width.tolist() == [1, 32, 16] and scene.images.levels.tolist() == [1, 6, 5]
+  texel = tex_pool.constant_image_texel(scene, 0)
+  assert texel is not None and texel[0, 0].tolist() == [180, 90, 45, 255]
+  assert tex_pool.constant_image_texel(scene, 1) is None
+  ids = rw.upload(scene, "cpu").tables["material.texture"].numpy()[0, :, int(TexRole.RGB)]
+  assert ids[0] == -1 and ids[1] >= 1 and ids[2] >= 1
 
 
 # ---------------------------------------------------------------------------------------------
-# 2. Morton pre-reordering `.rayw` flag skip + single `split_transforms` + precomputed metadata
+# 2. Morton order of a build + single `split_transforms`
 # ---------------------------------------------------------------------------------------------
 
 
-def test_rayw_morton_preordered_and_warm_upload_skips_reorder_and_duplicate_svd(
+def test_a_build_orders_triangles_and_an_upload_splits_the_transforms_once(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-  """`.rayw` build pre-reorders meshes with Morton Z-order, stores `mesh_radii` & `mesh_digests`,
-  and warm `rw.upload()` skips `morton_reorder_meshes()` and runs `split_transforms()` only once."""
+  """A build stores the triangles in Morton order; an upload runs `split_transforms` once."""
   pts, tris, nrm, uv = _uv_sphere(16)
   rng = np.random.default_rng(7)
   shuffled_tris = tris[rng.permutation(len(tris))]
@@ -141,11 +102,6 @@ def test_rayw_morton_preordered_and_warm_upload_skips_reorder_and_duplicate_svd(
   rayw_path = tmp_path / "morton.rayw"
   built = b.build(rayw_path)
 
-  assert built.meta.get("morton_reordered") is True
-  assert isinstance(built.meta.get("mesh_radii"), list) and len(built.meta["mesh_radii"]) == 1
-  assert isinstance(built.meta.get("mesh_digests"), dict)
-  assert set(built.meta["mesh_digests"]) == {"points", "tris"}
-
   # Verify Morton locality improved vs shuffled input.
   c_before = (pts[shuffled_tris[:, 0]] + pts[shuffled_tris[:, 1]] + pts[shuffled_tris[:, 2]]) / 3.0
   p_after, t_after = built.meshes.points, built.meshes.tris
@@ -154,9 +110,7 @@ def test_rayw_morton_preordered_and_warm_upload_skips_reorder_and_duplicate_svd(
     np.linalg.norm(np.diff(c_before, axis=0), axis=1).mean()
   )
 
-  # On warm upload: morton_reorder_meshes MUST NOT run, and split_transforms MUST run only once.
   loaded = rw.Scene.load(rayw_path)
-  monkeypatch.setattr(mesh_upload, "morton_reorder_meshes", lambda *a, **kw: pytest.fail("should skip Morton on warm .rayw"))
   svd_calls = 0
   orig_split = mesh_upload.split_transforms
 
@@ -166,12 +120,12 @@ def test_rayw_morton_preordered_and_warm_upload_skips_reorder_and_duplicate_svd(
     return orig_split(xform)
 
   monkeypatch.setattr(mesh_upload, "split_transforms", counted_split)
-  gpu = rw.upload(loaded, "cpu", options=rw.SceneOptions(morton_reorder=True))
+  gpu = rw.upload(loaded, "cpu")
   assert svd_calls == 1
   expected_r = float(np.sqrt((pts.astype(np.float64) ** 2).sum(axis=1).max())) * 2.0
   np.testing.assert_allclose(gpu.bound_radius[0], expected_r, rtol=1e-5)
-  assert bake_cache._registered(gpu.meshes.vert) == built.meta["mesh_digests"]["points"]
-  assert bake_cache._registered(gpu.meshes.face) == built.meta["mesh_digests"]["tris"]
+  assert bake_cache._registered(gpu.meshes.vert) == bake_cache.array_digest(built.meshes.points)
+  assert bake_cache._registered(gpu.meshes.face) == bake_cache.array_digest(built.meshes.tris)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -227,73 +181,8 @@ def test_staging_pool_reuses_caps_oversized_and_clears(monkeypatch: pytest.Monke
   tex_uploader.clear_staging_pool()
 
 
-def test_mip_texture_srgb8_creates_single_cuda_tex_object(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`MipTexture2D(srgb8=True)` on CUDA creates the sRGB `CUtexObject` ONCE (with `CU_TRSF_SRGB`)
-  without invoking Warp's linear create-then-destroy path."""
-  calls: list[tuple[str, int]] = []
-
-  class _FakeDriver:
-    def cuMipmappedArrayCreate(self, out_ptr: ctypes.c_void_p | int, _desc: object, nlevel: int) -> int:
-      ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x1111
-      calls.append(("cuMipmappedArrayCreate", nlevel))
-      return 0
-
-    def cuMipmappedArrayGetLevel(self, out_ptr: ctypes.c_void_p | int, _arr: object, level: int) -> int:
-      ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_void_p)).contents.value = 0x2000 + level
-      return 0
-
-    def cuMemcpy2DAsync_v2(self, _cp: object, _stream: object) -> int:
-      calls.append(("cuMemcpy2DAsync_v2", 1))
-      return 0
-
-    def cuTexObjectCreate(self, out_ptr: ctypes.c_void_p | int, _res: object, tex_ptr: ctypes.c_void_p | int, _view: object) -> int:
-      tex_desc = ctypes.cast(tex_ptr, ctypes.POINTER(tex_uploader._TextureDesc)).contents
-      calls.append(("cuTexObjectCreate", int(tex_desc.flags)))
-      ctypes.cast(out_ptr, ctypes.POINTER(ctypes.c_uint64)).contents.value = 0x9999
-      return 0
-
-    def cuTexObjectDestroy(self, handle: ctypes.c_uint64 | int) -> int:
-      val = handle.value if isinstance(handle, ctypes.c_uint64) else handle
-      calls.append(("cuTexObjectDestroy", val))
-      return 0
-
-    def cuMipmappedArrayDestroy(self, handle: ctypes.c_void_p | int) -> int:
-      val = handle.value if isinstance(handle, ctypes.c_void_p) else handle
-      calls.append(("cuMipmappedArrayDestroy", val or 0))
-      return 0
-
-  class _NullGuard:
-    def __enter__(self) -> None:
-      return None
-
-    def __exit__(self, *_: object) -> None:
-      return None
-
-  fake_dev = SimpleNamespace(is_cuda=True, context_guard=_NullGuard())
-  monkeypatch.setattr(tex_uploader, "_driver", _FakeDriver)
-  monkeypatch.setattr(tex_uploader, "stream_handle", lambda _s: 0)
-  monkeypatch.setattr(wp, "get_stream", lambda _d: None)
-
-  lv0 = np.full((4, 4, 4), 128, dtype=np.uint8)
-  lv1 = np.full((2, 2, 4), 128, dtype=np.uint8)
-  lv2 = np.full((1, 1, 4), 128, dtype=np.uint8)
-  tex = tex_uploader.MipTexture2D(
-    [lv0, lv1, lv2],
-    address=(wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP),
-    device=fake_dev,  # type: ignore[arg-type]
-    srgb8=True,
-  )
-  tex_creates = [c for c in calls if c[0] == "cuTexObjectCreate"]
-  assert len(tex_creates) == 1
-  assert (tex_creates[0][1] & tex_uploader._TRSF_SRGB) != 0
-  assert tex._tex_handle == 0x9999
-  tex.__del__()
-  assert ("cuTexObjectDestroy", 0x9999) in calls
-  assert ("cuMipmappedArrayDestroy", 0x1111) in calls
-
-
 # ---------------------------------------------------------------------------------------------
-# 5. Lock-free USDZ `os.pread` parity + pre-decode byte-hash deduplication
+# 5. Lock-free USDZ `os.pread` parity
 # ---------------------------------------------------------------------------------------------
 
 
@@ -330,41 +219,6 @@ def test_usdz_lockfree_pread_parallel_parity_and_deflated_fallback(tmp_path: Pat
     assert files.read(f"{pkg}[notes/compressed.txt]", limit=32) == compressed_data[:32]
   finally:
     files.close_archives()
-
-
-def test_predecode_byte_hash_deduplication_decodes_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-  """Four distinct file paths with identical compressed PNG bytes decode only once, share one
-  blob offset without post-write compaction moves, and read back identically."""
-  Image = pytest.importorskip("PIL.Image")
-  rng = np.random.default_rng(314)
-  pixels = rng.integers(0, 256, (16, 16, 4), dtype=np.uint8)
-  p0 = tmp_path / "copy0.png"
-  Image.fromarray(pixels).save(p0)
-  raw = p0.read_bytes()
-  paths = [p0]
-  for k in range(1, 4):
-    pk = tmp_path / f"copy{k}.png"
-    pk.write_bytes(raw)
-    paths.append(pk)
-
-  # Disable ahead decoding so decode_all's pre-decode dedup is exercised directly.
-  monkeypatch.setattr(blob, "AHEAD_BYTES", 0)
-  decode_calls: list[str] = []
-  orig_decode = blob.decode_base
-
-  def counted_decode(src: object, *args: object, **kwargs: object) -> tuple[np.ndarray, str]:
-    decode_calls.append(getattr(src, "path", ""))
-    return orig_decode(src, *args, **kwargs)  # type: ignore[arg-type]
-
-  monkeypatch.setattr(blob, "decode_base", counted_decode)
-  b = rw.SceneBuilder()
-  ids = [b.add_image(p) for p in paths]
-  scene = b.build(tmp_path / "dedup.rayw", mips=True)
-  assert len(decode_calls) == 1
-  offsets = [int(scene.images.offset[i]) for i in ids]
-  assert len(set(offsets)) == 1
-  for i in ids:
-    np.testing.assert_array_equal(scene.images.level(i, 0), pixels)
 
 
 # ---------------------------------------------------------------------------------------------

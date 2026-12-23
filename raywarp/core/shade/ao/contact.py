@@ -54,12 +54,12 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_HDR,
   OUT_HDR_SQRT,
   OUT_INDIRECT,
+  get3,
 )
 from raywarp.core.kernels.abi.rays import frame_scale
 from raywarp.core.kernels.abi.structs import WANT_RGB, Lens, OutputArrays, f16s, f32s, lens_coefficients, skipped, vec3hs, vec3s
-from raywarp.core.kernels.abi.tables import batched, exposure_at, instance_rgba, instance_shown
+from raywarp.core.kernels.abi.tables import batched, instance_rgba, instance_shown
 from raywarp.core.kernels.abi.toggles import out_half, out_on
-from raywarp.core.kernels.display import store_hdr
 from raywarp.core.pipeline.cameras import bundle_rays_for_lens
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.display.helpers import unit_world as _unit_world
@@ -330,10 +330,12 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   reach_limits: wp.vec3,
   # Out:
   hist: wp.array3d[wp.int32],
+  bucket: wp.array3d[wp.int32],
 ) -> None:
-  """Pass 1 of top-`MAX_PROXIES` selection for `raw_count > MAX_PROXIES`: histograms visible
-  proxies into `_SCORE_BUCKETS` logarithmic angular-size buckets per `(world, cam)`."""
+  """Pass 1 of top-`MAX_PROXIES` selection for `raw_count > MAX_PROXIES`: each proxy's logarithmic
+  angular-size bucket (-1: not visible) and their histogram per `(world, cam)`."""
   w, c, k = wp.tid()
+  bucket[w, c, k] = -1
   gi = ids[k]
   col = columns[k]
   if col < 0 or col >= instance_pos.shape[1] or instance_pos.shape[0] <= 0 or instance_rot.shape[0] <= 0:
@@ -359,6 +361,7 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
   c_view = view @ (pos + frame @ local - camera_pos[w % camera_pos.shape[0], c % camera_pos.shape[1]])
   b = _proxy_bucket(c_view, half * scale)
+  bucket[w, c, k] = b
   if b >= 0:
     wp.atomic_add(hist, w, c, b, 1)
 
@@ -369,61 +372,60 @@ def select_cutoff_kernel(
   hist: wp.array3d[wp.int32],
   cap: int,
   # Out:
-  cutoff: wp.array2d[wp.vec2i],
+  cutoff: wp.array2d[wp.vec3i],
 ) -> None:
-  """Pass 2 of top-`MAX_PROXIES` selection: picks `(b_cut, stride)` per `(world, cam)` so at most
-  `cap` highest-angular-size proxies are kept deterministically (0 host reads, graph safe)."""
+  """Pass 2: `(bucket, room, size)` per `(world, cam)`: every proxy above `bucket` is kept, and
+  `room` of the `size` ones in it, `cap` together. `bucket` -1: all fit. Reads nothing back."""
   w, c = wp.tid()
-  taken = int(0)
-  b_cut = int(0)
-  stride = int(1)
+  room = cap
+  cutoff[w, c] = wp.vec3i(-1, 0, 1)
   for rev in range(wp.static(_SCORE_BUCKETS)):
     b = wp.static(_SCORE_BUCKETS - 1) - rev
-    cnt = hist[w, c, b]
-    if taken + cnt > cap:
-      rem = cap - taken
-      if rem <= 0:
-        b_cut = b + 1
-        stride = 1
-      else:
-        b_cut = b
-        stride = wp.max((cnt + rem - 1) // rem, 1)
+    size = hist[w, c, b]
+    if size > room:
+      cutoff[w, c] = wp.vec3i(b, room, size)
       break
-    taken += cnt
-  cutoff[w, c] = wp.vec2i(b_cut, stride)
+    room -= size
+
+
+@wp.kernel
+def flag_kernel(
+  # In:
+  bucket: wp.array3d[wp.int32],
+  cutoff: wp.array2d[wp.vec3i],
+  # Out:
+  flags: wp.array4d[wp.int32],
+) -> None:
+  """Pass 3: 1 for the proxies above the cut bucket (`flags[0]`) and for those in it (`flags[1]`).
+  Their prefix sums rank the proxies in instance order, whatever the order the threads run in."""
+  w, c, k = wp.tid()
+  b, cut = bucket[w, c, k], cutoff[w, c][0]
+  flags[0, w, c, k] = int(b > cut)
+  flags[1, w, c, k] = int(b >= 0 and b == cut)
 
 
 @wp.kernel
 def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K cutoff filter
   # Model:
-  color_rule: int,
   instance_type: wp.array[int],
   instance_mesh: wp.array2d[int],
   instance_size: wp.array2d[wp.vec3],
-  instance_material: wp.array2d[int],
-  instance_color: wp.array2d[wp.vec4],
-  material_base_color: wp.array2d[wp.vec4],
-  visible_slot: wp.array[int],
   mesh_centre: wp.array[wp.vec3],
   mesh_half: wp.array[wp.vec3],
   mesh_round: wp.array[int],
   kinds: wp.array[int],
   # Data in:
-  instance_visible: wp.array2d[int],
   instance_pos: wp.array2d[wp.vec3],
   instance_rot: wp.array2d[wp.mat33],
   camera_pos: wp.array2d[wp.vec3],
   camera_rot: wp.array2d[wp.mat33],
   # In:
-  use_visible: int,
   ids: wp.array[int],
   columns: wp.array[int],
   cap: int,
-  cutoff: wp.array2d[wp.vec2i],
-  reference: wp.array[wp.vec3],
-  reach_limits: wp.vec3,
-  # In / Out:
-  write_idx: wp.array2d[wp.int32],
+  bucket: wp.array3d[wp.int32],
+  cutoff: wp.array2d[wp.vec3i],
+  rank: wp.array4d[wp.int32],
   # Out:
   centre_out: wp.array2d[wp.vec3],
   centre_reach2_out: wp.array2d[wp.vec4],
@@ -432,23 +434,25 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   ellipsoid_r_out: wp.array2d[float],
   kind_out: wp.array2d[int],
 ) -> None:
-  """Pass 3 of top-`MAX_PROXIES` selection: compacts `<= cap` accepted proxies into `[0, cap)`."""
+  """Pass 4: writes the kept proxies to the slots `[0, cap)` in instance order (`rank`: the prefix
+  sums of `flag_kernel`'s flags), those of the cut bucket evenly spread over it."""
   w, c, k = wp.tid()
+  cut = cutoff[w, c]
+  b = bucket[w, c, k]
+  if b < 0 or b < cut[0]:
+    return
+  # The cut bucket's proxies before this one, and how many of them are kept.
+  before = rank[1, w, c, k] - rank[1, w, c, 0]
+  kept = before * cut[1] // cut[2]
+  if b == cut[0] and (before + 1) * cut[1] // cut[2] == kept:
+    return
+  slot = rank[0, w, c, k] - rank[0, w, c, 0] + kept
   gi = ids[k]
   col = columns[k]
-  if col < 0 or col >= instance_pos.shape[1] or instance_pos.shape[0] <= 0 or instance_rot.shape[0] <= 0:
-    return
   pos = instance_pos[w % instance_pos.shape[0], col]
   frame = instance_rot[w % instance_rot.shape[0], col]
   size = instance_size[w % instance_size.shape[0], gi]
   scale = frame_scale(frame)
-  if scale <= 1.0e-12:
-    return
-  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits):
-    return
-  rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
-  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
-    return
   mesh = instance_mesh[w % instance_mesh.shape[0], gi]
   if mesh >= mesh_half.shape[0]:
     mesh = -1
@@ -461,17 +465,6 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
   c_view = view @ (pos + frame @ local - camera_pos[w % camera_pos.shape[0], c % camera_pos.shape[1]])
   half_scaled = half * scale
-  b = _proxy_bucket(c_view, half_scaled)
-  if b < 0:
-    return
-  cut = cutoff[w, c]
-  b_cut = cut[0]
-  stride = cut[1]
-  if b < b_cut or (b == b_cut and (k % stride) != 0):
-    return
-  slot = wp.atomic_add(write_idx, w, c, 1)
-  if slot >= cap:
-    return
   rot = frame * (1.0 / scale)
   i = c * cap + slot
   centre_out[w, i] = c_view
@@ -665,9 +658,7 @@ def group_rect_kernel(
   )
   window = camera.frustum(pix)
   if proxies.group_min.shape[0] > 0:
-    group_rects[w, slot] = _screen_rect_box(
-      pix, window, proxies.group_min[w, slot], proxies.group_max[w, slot], width, height
-    )
+    group_rects[w, slot] = _screen_rect_box(pix, window, proxies.group_min[w, slot], proxies.group_max[w, slot], width, height)
   else:
     group_rects[w, slot] = _screen_rect(pix, window, wp.vec3(sphere[0], sphere[1], sphere[2]), sphere[3], width, height)
 
@@ -782,6 +773,19 @@ def _morton_order(pos: np.ndarray) -> np.ndarray:
 
 
 @final
+class _Selection:
+  """The buffers that pick the `MAX_PROXIES` proxies of largest angular size of each camera."""
+
+  def __init__(self, nworld: int, ncam: int, count: int, device: wp.Device) -> None:
+    """Buffers for `count` instances seen by `ncam` cameras in `nworld` worlds."""
+    self.hist = wp.zeros((nworld, ncam, _SCORE_BUCKETS), dtype=wp.int32, device=device)
+    self.bucket = wp.zeros((nworld, ncam, count), dtype=wp.int32, device=device)
+    self.cutoff = wp.zeros((nworld, ncam), dtype=wp.vec3i, device=device)
+    self.flags = wp.zeros((2, nworld, ncam, count), dtype=wp.int32, device=device)
+    self.rank = wp.zeros_like(self.flags)
+
+
+@final
 class ProxySet:
   """The proxies of a Renderer's per-world instances (module doc) and their per-frame buffers.
 
@@ -851,11 +855,7 @@ class ProxySet:
     self.proxies.intrinsics = wp.zeros((1, ncam), dtype=wp.vec4, device=device)
     self.proxies.distortion = wp.zeros((1, ncam), dtype=lens_coefficients, device=device)
     self._init_bundle_placeholders(device)
-    self._hist = (
-      wp.zeros((nworld, ncam, _SCORE_BUCKETS), dtype=wp.int32, device=device) if self.raw_count > MAX_PROXIES else None
-    )
-    self._cutoff = wp.zeros((nworld, ncam), dtype=wp.vec2i, device=device) if self.raw_count > MAX_PROXIES else None
-    self._write_idx = wp.zeros((nworld, ncam), dtype=wp.int32, device=device) if self.raw_count > MAX_PROXIES else None
+    self._select = _Selection(nworld, ncam, self.raw_count, device) if self.raw_count > MAX_PROXIES else None
     self._init_reach(scene, layout, nworld, types.astype(np.int32), pad, device)
 
   def _init_bundle_placeholders(self, device: wp.Device) -> None:
@@ -917,9 +917,9 @@ class ProxySet:
           block_dim=lbvh.REDUCE_BLOCK,
           device=scene.device,
         )
-      if self.raw_count > MAX_PROXIES and self._hist is not None and self._cutoff is not None and self._write_idx is not None:
-        self._hist.zero_()
-        self._write_idx.zero_()
+      if self._select is not None:
+        select = self._select
+        select.hist.zero_()
         p.half.zero_()
         p.centre_reach2.zero_()
         wp.launch(
@@ -947,44 +947,44 @@ class ProxySet:
             self._reference,
             self._reach_limits,
           ],
-          outputs=[self._hist],
+          outputs=[select.hist, select.bucket],
           device=scene.device,
         )
         wp.launch(
           select_cutoff_kernel,
           dim=(nworld, self._ncam),
-          inputs=[self._hist, self.count],
-          outputs=[self._cutoff],
+          inputs=[select.hist, self.count],
+          outputs=[select.cutoff],
           device=scene.device,
         )
+        wp.launch(
+          flag_kernel,
+          dim=(nworld, self._ncam, self.raw_count),
+          inputs=[select.bucket, select.cutoff],
+          outputs=[select.flags],
+          device=scene.device,
+        )
+        wp.utils.array_scan(select.flags.flatten(), select.rank.flatten(), inclusive=False)
         wp.launch(
           gather_compact_kernel,
           dim=(nworld, self._ncam, self.raw_count),
           inputs=[
-            int(scene.color_rule),
             scene.instance_type,
             frame.instance_mesh,
             frame.instance_size,
-            frame.instance_material,
-            frame.instance_color,
-            frame.material_base_color,
-            self._visible_slot,
             *self._mesh_boxes,
             self._round,
             self._kinds,
-            frame.instance_visible,
             frame.instance_pos,
             frame.instance_rot,
             camera_pos,
             camera_rot,
-            self._use_visible,
             self._ids,
             self._columns,
             self.count,
-            self._cutoff,
-            self._reference,
-            self._reach_limits,
-            self._write_idx,
+            select.bucket,
+            select.cutoff,
+            select.rank,
           ],
           outputs=[p.centre, p.centre_reach2, p.axes, p.half, p.ellipsoid_r, p.kind],
           device=scene.device,
@@ -1073,7 +1073,7 @@ def depth_at(
   enough at a pixel's reach); 0 for a miss (zero, inf or beyond float16)."""
   z = float(0.0)
   if out_half(out.half, wp.static(OUT_DEPTH)):
-    z = float(f16s(out, out.table.depth16, 1)[world, adr])
+    z = float(f16s(out, out.table.depth, 1)[world, adr])
   else:
     z = f32s(out, out.table.depth)[world, adr]
   if not (z > 0.0 and z < 1.0e30):
@@ -1315,12 +1315,7 @@ def box_occlusion(
   # Fast path: entire silhouette hexagon lies strictly above the tangent plane (zero clipping).
   if d0 > 0.0 and d1 > 0.0 and d2 > 0.0 and d3 > 0.0 and d4 > 0.0 and d5 > 0.0:
     total = w * (
-      _edge(n, v0, v1)
-      + _edge(n, v1, v2)
-      + _edge(n, v2, v3)
-      + _edge(n, v3, v4)
-      + _edge(n, v4, v5)
-      + _edge(n, v5, v0)
+      _edge(n, v0, v1) + _edge(n, v1, v2) + _edge(n, v2, v3) + _edge(n, v3, v4) + _edge(n, v4, v5) + _edge(n, v5, v0)
     )
     return wp.max(total, 0.0) * wp.static(_INV_TWO_PI)
 
@@ -1494,14 +1489,7 @@ def _group_contains(
   if proxies.group_min.shape[0] > 0:
     gmin = proxies.group_min[world, slot]
     gmax = proxies.group_max[world, slot]
-    if (
-      p[0] < gmin[0]
-      or p[0] > gmax[0]
-      or p[1] < gmin[1]
-      or p[1] > gmax[1]
-      or p[2] < gmin[2]
-      or p[2] > gmax[2]
-    ):
+    if p[0] < gmin[0] or p[0] > gmax[0] or p[1] < gmin[1] or p[1] > gmax[1] or p[2] < gmin[2] or p[2] > gmax[2]:
       return False
   sphere = proxies.groups[world, slot]
   return wp.length_sq(wp.vec3(sphere[0], sphere[1], sphere[2]) - p) < sphere[3] * sphere[3]
@@ -1588,22 +1576,6 @@ def proxy_visibility(
 
 
 @wp.func
-def _read_vec3(
-  # In:
-  out: OutputArrays,
-  bit: int,
-  ptr32: wp.uint64,
-  ptr16: wp.uint64,
-  world: int,
-  adr: int,
-) -> wp.vec3:
-  """Reads a float32 or float16 vec3 output buffer at `(world, adr)`."""
-  if out_half(out.half, bit):
-    return wp.vec3(vec3hs(out, ptr16)[world, adr])
-  return vec3s(out, ptr32)[world, adr]
-
-
-@wp.func
 def _read_hdr(
   # In:
   out: OutputArrays,
@@ -1612,10 +1584,10 @@ def _read_hdr(
 ) -> wp.vec3:
   """Reads the unexposed HDR buffer at `(world, adr)`."""
   if out_on(out.bits, wp.static(OUT_HDR_SQRT)):
-    s = wp.vec3(vec3hs(out, out.table.hdr16)[world, adr])
+    s = wp.vec3(vec3hs(out, out.table.hdr)[world, adr])
     return wp.cw_mul(s, s)
   if out_half(out.half, wp.static(OUT_HDR)):
-    return wp.vec3(vec3hs(out, out.table.hdr16)[world, adr])
+    return wp.vec3(vec3hs(out, out.table.hdr)[world, adr])
   return vec3s(out, out.table.hdr)[world, adr]
 
 
@@ -1636,12 +1608,10 @@ def _indirect_share(
   has_indirect = out_on(out.bits, wp.static(OUT_INDIRECT))
   emis = wp.vec3(0.0)
   if out_on(out.bits, wp.static(OUT_EMISSION)):
-    emis = wp.max(_read_vec3(out, wp.static(OUT_EMISSION), out.table.emission, out.table.emission16, world, adr), wp.vec3(0.0))
+    emis = wp.max(get3(out, out_half(out.half, wp.static(OUT_EMISSION)), out.table.emission, world, adr), wp.vec3(0.0))
   if has_direct and has_indirect:
-    direct = wp.max(_read_vec3(out, wp.static(OUT_DIRECT), out.table.direct, out.table.direct16, world, adr), wp.vec3(0.0))
-    indirect = wp.max(
-      _read_vec3(out, wp.static(OUT_INDIRECT), out.table.indirect, out.table.indirect16, world, adr), wp.vec3(0.0)
-    )
+    direct = wp.max(get3(out, out_half(out.half, wp.static(OUT_DIRECT)), out.table.direct, world, adr), wp.vec3(0.0))
+    indirect = wp.max(get3(out, out_half(out.half, wp.static(OUT_INDIRECT)), out.table.indirect, world, adr), wp.vec3(0.0))
     total = direct + indirect + emis
     return wp.vec3(
       wp.where(total[0] > 1.0e-12, wp.clamp(indirect[0] / wp.max(total[0], 1.0e-12), 0.0, 1.0), 0.0),
@@ -1649,9 +1619,7 @@ def _indirect_share(
       wp.where(total[2] > 1.0e-12, wp.clamp(indirect[2] / wp.max(total[2], 1.0e-12), 0.0, 1.0), 0.0),
     )
   if has_indirect and out_on(out.bits, wp.static(OUT_HDR)):
-    indirect = wp.max(
-      _read_vec3(out, wp.static(OUT_INDIRECT), out.table.indirect, out.table.indirect16, world, adr), wp.vec3(0.0)
-    )
+    indirect = wp.max(get3(out, out_half(out.half, wp.static(OUT_INDIRECT)), out.table.indirect, world, adr), wp.vec3(0.0))
     hdr = wp.max(_read_hdr(out, world, adr), wp.vec3(0.0))
     return wp.vec3(
       wp.where(hdr[0] > 1.0e-12, wp.clamp(indirect[0] / wp.max(hdr[0], 1.0e-12), 0.0, 1.0), 0.0),
@@ -1659,7 +1627,7 @@ def _indirect_share(
       wp.where(hdr[2] > 1.0e-12, wp.clamp(indirect[2] / wp.max(hdr[2], 1.0e-12), 0.0, 1.0), 0.0),
     )
   if has_direct and out_on(out.bits, wp.static(OUT_HDR)):
-    direct = wp.max(_read_vec3(out, wp.static(OUT_DIRECT), out.table.direct, out.table.direct16, world, adr), wp.vec3(0.0))
+    direct = wp.max(get3(out, out_half(out.half, wp.static(OUT_DIRECT)), out.table.direct, world, adr), wp.vec3(0.0))
     hdr = wp.max(_read_hdr(out, world, adr), wp.vec3(0.0))
     indirect = wp.max(hdr - direct - emis, wp.vec3(0.0))
     return wp.vec3(
@@ -1669,7 +1637,7 @@ def _indirect_share(
     )
   lum = color.luminance(c)
   if out_on(out.bits, wp.static(OUT_ALBEDO)):
-    albedo = _read_vec3(out, wp.static(OUT_ALBEDO), out.table.albedo, out.table.albedo16, world, adr)
+    albedo = get3(out, out_half(out.half, wp.static(OUT_ALBEDO)), out.table.albedo, world, adr)
     alb_y = wp.clamp(color.luminance(albedo), 0.05, 1.0)
     irrad = lum / alb_y
     ref_irrad = wp.static(AMBIENT_LEVEL * 2.0)  # matches AMBIENT_LEVEL at 50 % albedo
@@ -2008,90 +1976,5 @@ def run_half_res_vis(
       dim=(nunit, hw * hh),
       inputs=[out, tmp, proxies, lens, c, c_adr, h_adr, width, height, hw, hh, worlds],
       outputs=[vis_out],
-      device=device,
-    )
-
-
-@wp.kernel
-def apply_hdr_kernel(
-  # In:
-  tmp: Temporal,
-  proxies: Proxies,
-  lens: wp.array1d[Lens],
-  exposure: wp.array1d[float],
-  auto_scale: wp.array2d[float],
-  strength: float,
-  cam: int,
-  cam_adr: int,
-  width: int,
-  height: int,
-  worlds: wp.array1d[int],
-  # In / Out:
-  out: OutputArrays,
-) -> None:
-  """Pre-TSR in-place jitter-matched contact AO on unexposed `out.hdr` (early-outs on empty
-  tiles and unoccluded pixels before reading `out.hdr`; `cam < 0`: batch `-cam` cameras)."""
-  uc, i = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c_id = uc - unit * ncam
-    c_adr = lens[c_id].adr
-  else:
-    unit = uc
-    c_id = cam
-    c_adr = cam_adr
-  w = _unit_world(worlds, unit)
-  if w < 0 or skipped(out, w) or (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
-    return
-  y = i // width
-  x = i - y * width
-  visible = pixel_visibility(out, proxies, lens[c_id], w, c_id, c_adr, x, y, width, height, tmp.jitter[w])
-  if visible >= 1.0:
-    return
-  adr = c_adr + i
-  cur_hdr = color.sanitize_hdr(_read_hdr(out, w, adr))
-  a_scale = auto_scale[w % auto_scale.shape[0], c_id % auto_scale.shape[1]]
-  manual_exp = exposure_at(exposure, w) * lens[c_id].exposure
-  exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
-  att = vis_to_attenuation(cur_hdr * exp_s, out, w, adr, visible, strength)
-  if att[0] < 1.0 or att[1] < 1.0 or att[2] < 1.0:
-    store_hdr(out, w, adr, wp.cw_mul(cur_hdr, att))
-
-
-def apply_hdr(
-  out: OutputArrays,
-  tmp: Temporal,
-  proxies: Proxies,
-  lens: wp.array[Lens, [int]],
-  sizes: list[tuple[int, int]],
-  adr: list[int],
-  exposure: wp.array[float, [int]],
-  auto_scale: wp.array[float, [int, int]],
-  strength: float,
-  worlds: wp.array[int, [int]],
-  nunit: int,
-  device: wp.Device,
-) -> None:
-  """Applies pre-TSR jitter-matched contact AO in-place onto `out.hdr` across all cameras."""
-  if strength <= 0.0 or proxies.count <= 0:
-    return
-  ncam = len(sizes)
-  if ncam >= 2 and all(sz == sizes[0] for sz in sizes):
-    width, height = sizes[0]
-    wp.launch(
-      apply_hdr_kernel,
-      dim=(nunit * ncam, width * height),
-      inputs=[tmp, proxies, lens, exposure, auto_scale, float(strength), -ncam, 0, width, height, worlds],
-      outputs=[out],
-      device=device,
-    )
-    return
-  for c, ((width, height), c_adr) in enumerate(zip(sizes, adr, strict=True)):
-    wp.launch(
-      apply_hdr_kernel,
-      dim=(nunit, width * height),
-      inputs=[tmp, proxies, lens, exposure, auto_scale, float(strength), c, c_adr, width, height, worlds],
-      outputs=[out],
       device=device,
     )

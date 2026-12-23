@@ -176,17 +176,44 @@ def test_sky_reaches_the_room_through_the_window_only():
   assert inside.any() and 0.0 < sky.mean() < 0.5
 
 
+@pytest.mark.parametrize("metal", [0.0, 1.0])
+def test_bounces_keep_their_energy(metal: float):
+  """In a closed room whose walls all glow and reflect 80 %, the light is 1 / (1 - 0.8) = 5 times
+  the glow everywhere, for matte and for metal walls, and stays there however many bounces."""
+  b = rw.SceneBuilder()
+  wall = b.add_material(
+    rw.Material(
+      base_color=(0.8, 0.8, 0.8),
+      base_metalness=metal,
+      specular_weight=metal,
+      specular_roughness=0.1,
+      emission_luminance=1.0,
+      emission_color=(1.0, 1.0, 1.0),
+    )
+  )
+  for axis in range(3):
+    size = np.full(3, 1.1)
+    size[axis] = 0.05
+    for side in (-1.05, 1.05):
+      b.add_instance("box", size=tuple(size), xform=np.c_[np.eye(3), np.eye(3)[axis] * side], material=wall)
+  light = []
+  for bounces in (1, 64):  # the first update meets the glow alone
+    _hdr, r = _render(b.build(), enabled=True, bake_updates=bounces)
+    assert r.debug.gi_volume is not None
+    light.append(float(r.debug.gi_volume.struct.irradiance.numpy()[..., :3].max()))  # inside: outside is dark
+  assert light[1] == pytest.approx(5.0 * light[0], rel=0.05)
+
+
 def test_probe_hits_use_the_clearcoat_lobe():
-  """B34: probe hits shade with the camera rays' lobes. A clearcoat on the walls reflects part
-  of the bounce light specularly and the base receives the rest (1 - coat albedo): the probes'
-  diffuse bounce drops. Probe shading used to ignore the coat (and the specular curve)."""
+  """The probe hits shade with the camera rays' lobes: a clearcoat over grey walls sends back its
+  own reflection besides the base's share of the light, so the room gets brighter."""
   irradiance = []
   for coat in (0.0, 1.0):
     _hdr, r = _render(_room(window=False, coat=coat), enabled=True, bake_updates=8)
     assert r.features.clearcoat == (coat > 0.0)
     assert r.debug.gi_volume is not None
     irradiance.append(float(r.debug.gi_volume.struct.irradiance.numpy()[..., :3].astype(np.float32).mean()))
-  assert irradiance[1] < 0.97 * irradiance[0], irradiance
+  assert irradiance[1] > 1.02 * irradiance[0], irradiance
 
 
 def test_probe_rays_cross_a_glass_pane_once():
@@ -598,8 +625,8 @@ def test_ambient_cube_resamples_the_probe_lookup():
     rng = np.random.default_rng(1)
     counts = np.asarray(c.counts)
     idx = rng.integers(1, counts - 1, size=(32, 3))
-    axes = np.concatenate([np.eye(3), -np.eye(3)])
-    normals = axes[rng.integers(0, 6, 32)]
+    face = np.array([0, 2, 4, 1, 3, 5])[rng.integers(0, 6, 32)]  # 2 a: +axis a, 2 a + 1: -axis a
+    normals = np.where(face[:, None] % 2 == 0, 1.0, -1.0) * np.eye(3)[face // 2]
     # The lookup is pushed one texel along the normal: query one texel behind the centre.
     centres = origin + (idx + 0.5) * cell
     points = centres - normals * c.bias
@@ -620,15 +647,13 @@ def test_ambient_cube_resamples_the_probe_lookup():
       inputs=[
         vol.struct,
         wp.array(centres.astype(np.float32), dtype=wp.vec3),
-        wp.array(normals.astype(np.float32), dtype=wp.vec3),
+        wp.array(face, dtype=int),
         wp.array(sight, dtype=int),
       ],
       outputs=[ref, seen],
     )
   valid = seen.numpy() >= cube.VISIBLE_MIN
   # The resample scales each face by its baked contact open share (`kernels.contact_open`).
-  axis = np.abs(normals).argmax(1)
-  face = 2 * axis + (normals[np.arange(32), axis] < 0)
   open_share = ao[idx[:, 2], idx[:, 1], idx[:, 0], face] / 255.0
   want = ref.numpy().copy()
   want[:, :3] *= open_share[:, None]
@@ -729,15 +754,15 @@ def test_back_faces_a_query_misses_are_recovered(monkeypatch):
 def _probe_lookups(
   vol: gi.Volume,
   points: wp.array[wp.vec3],
-  normals: wp.array[wp.vec3],
+  faces: wp.array[int],
   sight: wp.array[int],
   out: wp.array[wp.vec4],
   seen: wp.array[float],
 ):
   i = wp.tid()
   p = points[i]
-  p_back = p - normals[i] * vol.cube.bias
-  v, s = gi.probes.lookup(vol, 0, p_back, p, p, normals[i], sight[i])
+  p_back = p - gi.probes.face_axis(faces[i]) * vol.cube.bias
+  v, s = gi.probes.lookup(vol, 0, p_back, p, p, faces[i], sight[i])
   out[i] = gi.probes._unscale(vol, v)
   seen[i] = s
 
@@ -878,9 +903,9 @@ def _probe_groups(
   values: wp.array2d[wp.vec4],
 ):
   world, i = wp.tid()
-  up = wp.vec3(0.0, 0.0, 1.0)
-  p = points[i]
-  values[world, i] = gi.probes.irradiance_at(vol, gi.probes.group_row(vol, world), p, p + up * vol.normal_bias, up)
+  p = points[i] + wp.vec3(0.0, 0.0, vol.normal_bias)
+  value, _visible = gi.probes.lookup(vol, gi.probes.group_row(vol, world), points[i], p, p, 4, 255)  # 4: +z
+  values[world, i] = wp.vec4(value[0] / vol.scale, value[1] / vol.scale, value[2] / vol.scale, value[3])
 
 
 def test_probe_lookup_preserves_open_field_scale_groups_and_remapping():

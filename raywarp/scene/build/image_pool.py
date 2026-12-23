@@ -1,15 +1,14 @@
-"""The images of a `SceneBuilder`: registered once per source, read ahead, decoded at build.
+"""The builder's images: registered once per source, probed and decoded at build.
 
-Images are deduplicated by source, size limit and 8-bit transfer (files by absolute path, arrays
-by identity, derived images by their key, UDIM sets by their tiles). Registration starts the read
-ahead (`blob.Ahead`); `ImagePool.decode` lays out the texel blob and fills it through a `blob.Sink`.
+An image is identified by its source and decode options (`ImageKey`): a file added twice is one
+image. Files that are missing or of an unsupported format are reported and yield NO_IMAGE.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
-import weakref
-from collections.abc import Hashable, Sequence
+from collections.abc import Hashable, Iterator, Mapping, Sequence
 from typing import final
 
 import numpy as np
@@ -19,7 +18,7 @@ from raywarp.scene.images import decode as imaging
 from raywarp.scene.images.mips import Transfer
 from raywarp.scene.model import rayw
 from raywarp.scene.model.report import LoadReport
-from raywarp.scene.model.tables import Images
+from raywarp.scene.model.tables import DIGEST_BYTES, Images
 from raywarp.scene.model.types import NO_IMAGE, Array, ImageId
 
 # Image dedup key: (path, max size, transfer) for files, ("array", id, max size, transfer),
@@ -32,11 +31,21 @@ type ImageKey = (
 )
 
 
+def _file_paths(source: imaging.ImageSource) -> list[str]:
+  """The files on disk `source` is decoded from."""
+  if source.derived is not None:
+    return [path for s in source.derived.sources for path in _file_paths(s)]
+  if source.udim is not None:
+    return [files.container(path) for _, path in source.udim.tiles]
+  return [files.container(source.path)] if source.path else []
+
+
 @final
 class ImagePool:
-  """The images registered so far (image id = index), read ahead on a thread pool.
+  """The images registered so far.
 
   Attributes:
+    sources: the images, in id order.
     report: where missing / unsupported files and decode failures are reported.
     dependencies: the image files (missing ones included), shared with the builder's.
   """
@@ -47,27 +56,23 @@ class ImagePool:
     self.dependencies = dependencies
     self.sources: list[imaging.ImageSource] = []
     self._keys: dict[ImageKey, ImageId] = {}
-    self._ahead = blob.Ahead()
-    # A builder dropped before its build (an adapter's error) stops the reads ahead.
-    weakref.finalize(self, self._ahead.abort)
 
   def __len__(self) -> int:
     """Number of images."""
     return len(self.sources)
 
   def _register(self, key: ImageKey, source: imaging.ImageSource) -> ImageId:
-    """Id of the image of `key`, registering `source` (and starting its read) when new."""
+    """Id of the image of `key`, registering `source` when new."""
     if key not in self._keys:
       self._keys[key] = ImageId(len(self.sources))
       self.sources.append(source)
-      self._ahead.submit(source)
     return self._keys[key]
 
   def _usable(self, path: str) -> bool:
     """Whether image file `path` exists and has a supported format (else reported); a dependency."""
     self.dependencies.add(files.container(path))
     if not files.is_file(path):
-      self.report.drop("texture.missing_file", path)
+      self.report.missing_file(path, "a texture")
       return False
     if not imaging.supported(path):
       self.report.drop(f"texture.unsupported_format{files.suffix(path)}", path)
@@ -123,72 +128,70 @@ class ImagePool:
       key, imaging.ImageSource(transfer="srgb" if derived.encoding == "srgb" else "linear", derived=derived)
     )
 
-  def read_states(self) -> dict[str, rayw.Dependency]:
-    """`SceneBuilder.read_states`."""
-    return {p.state.path: p.state for p in self._ahead.results() if p.state is not None}
-
-  def layout(
-    self, *, mips: bool, fold_constant: Sequence[bool] | None = None
-  ) -> tuple[blob.BlobLayout, Images, list[blob.Probed], list[int]]:
-    """(the blob layout, the `Images` table (its blob still empty), the probed images, each
-    image's canonical index for pre-decode byte-hash dedup), once the reads ahead are done;
-    counts and downscales reported."""
-    try:
-      with self.report.timer("build.image_ahead"):
-        probed = self._ahead.results()
-    except BaseException:
-      self._ahead.abort()
-      raise
-    self._ahead.close()
-    infos = [p.info for p in probed]
-    seen_raw: dict[tuple[bytes, int | None, Transfer, int, int, int, int, bool], int] = {}
-    canonical: list[int] = []
-    for i, (src, p) in enumerate(zip(self.sources, probed, strict=True)):
-      if p.raw_digest and not p.info.error and not p.error:
-        fold_i = fold_constant[i] if fold_constant is not None else False
-        raw_key = (
-          p.raw_digest,
-          src.max_size,
-          src.transfer,
-          p.info.width,
-          p.info.height,
-          p.info.channels,
-          int(p.info.pixel),
-          fold_i,
-        )
-        canonical.append(seen_raw.setdefault(raw_key, i))
-      else:
-        canonical.append(i)
-    layout = blob.BlobLayout.of(infos, mips=mips, canonical=canonical)
-    names = [source.name for source in self.sources]
+  def probe(self, threads: int | None) -> list[imaging.ImageInfo]:
+    """Every image's layout from its header; counts and downscales reported."""
+    with self.report.timer("build.image_probe"):
+      infos = blob.parallel_map(imaging.probe, self.sources, threads)
     self.report.count("images", len(infos))
     self.report.count("texels", sum(i.width * i.height for i in infos))
-    for info, name in zip(infos, names, strict=True):
+    for info, source in zip(infos, self.sources, strict=True):
       if info.factor > 1:
-        self.report.approx("texture.downscaled", name)
-    return layout, layout.table(infos, names), probed, canonical
+        self.report.approx("texture.downscaled", source.name)
+    return infos
 
-  def decode(
+  def table(self, infos: list[imaging.ImageInfo]) -> Images:
+    """The `Images` table of the probed images; the decode sets the columns of
+    their texels (`levels`, `offset`, `digest`)."""
+    n = len(infos)
+    columns = {
+      "width": [i.width for i in infos],
+      "height": [i.height for i in infos],
+      "channels": [i.channels for i in infos],
+      "pixel": [int(i.pixel) for i in infos],
+      "levels": [1] * n,
+      "offset": [0] * n,
+      "digest": np.zeros((n, DIGEST_BYTES), np.uint8),
+    }
+    return Images.from_columns(columns, {"paths": [source.name for source in self.sources]})
+
+  def source_digests(self, fold: Sequence[bool]) -> list[str]:
+    """What each image is decoded from (files with their size and mtime, options), as a digest:
+    equal ones decode alike. "" for an array. `fold`: whether each image's constant is one texel."""
+    states = {d.path: d for d in rayw.stat_files(path for s in self.sources for path in _file_paths(s))}
+
+    def digest(i: int, source: imaging.ImageSource) -> str:
+      """The digest of image `i`."""
+      if source.array is not None:
+        return ""
+      identity = repr((source, [states[path] for path in _file_paths(source)], fold[i]))
+      return hashlib.blake2b(identity.encode(), digest_size=DIGEST_BYTES).hexdigest()
+
+    return [digest(i, source) for i, source in enumerate(self.sources)]
+
+  def decode(  # noqa: PLR0913  # the layouts and keyword-only decode options
     self,
-    layout: blob.BlobLayout,
-    probed: list[blob.Probed],
-    sink: blob.Sink,
+    infos: list[imaging.ImageInfo],
     *,
+    digests: list[str],
+    fold: Sequence[bool],
+    known: Mapping[str, blob.Decoded],
+    mips: bool,
     threads: int | None,
-    fold_constant: Sequence[bool] | None = None,
-    canonical: Sequence[int] | None = None,
-  ) -> None:
-    """Decodes every canonical image into `sink` (`blob.decode_all`), reporting the failures."""
-    with self.report.timer("build.image_decode"):
-      errors = blob.decode_all(
-        self.sources,
-        probed,
-        layout.levels,
-        sink=sink,
-        threads=threads,
-        fold_constant=fold_constant,
-        canonical=canonical,
-      )
-    for error, source in zip(errors, self.sources, strict=True):
-      if error:
-        self.report.drop(imaging.report_key(error), f"{source.name}: {error}")
+  ) -> Iterator[blob.Decoded]:
+    """Every image in order: the one `known` holds by source digest (`source_digests`), else
+    decoded (`blob.decode_all`); failures reported.
+
+    A failed image's entry in `digests` is cleared: the next build tries (and reports) it again.
+    """
+    fresh = [i for i, digest in enumerate(digests) if digest not in known]
+    self.report.count("images.decoded", len(fresh))
+    decoded = blob.decode_all([(self.sources[i], infos[i], fold[i]) for i in fresh], mips=mips, threads=threads)
+    for i, digest in enumerate(digests):
+      if digest in known:
+        yield known[digest]
+        continue
+      image = next(decoded)
+      if image.error:
+        digests[i] = ""
+        self.report.drop(imaging.report_key(image.error), f"{self.sources[i].name}: {image.error}")
+      yield image

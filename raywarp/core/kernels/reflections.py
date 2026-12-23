@@ -61,7 +61,6 @@ from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import brdf, material
 from raywarp.core.shade.materials.material import Lobes, MaterialTables
-from raywarp.core.trace.rays import seeds
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -69,8 +68,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 # it, skipping its ray): kept low (0.005) so dielectric puddles (F0 ~ 0.04) fade smoothly into
 # prefiltered IBL/GI without a hard binary cutout cliff while truly invisible rays still skip.
 MIN_WEIGHT: Final = 0.005
-# Golden-ratio uint32 stream mixer for VNDF Cranley-Patterson rotation (avoids int32 overflow).
-_GOLDEN_U32: Final = wp.constant(wp.uint32(0x9E3779B9))
 # The half-vector slope (tan theta_h) out to which the dominant ray stands for a GGX lobe: its
 # sharp core (`core_share`). The NDF holds half its projected mass within slope alpha, so a lobe
 # of alpha 0.026 (perceptual roughness 0.16) is half core, half the blurred environment term: a
@@ -84,29 +81,6 @@ _MIN_NOL: Final = 1.0e-4
 # A hit's sun visibility per unit of its sky fraction seen (`sun_visibility`): the inverse of the
 # least sky fraction a normal above the horizon sees over an open ground, (1 + sin(elevation)) / 2.
 SKY_TO_SUN: Final = 2.0
-# Runtime `Params.rt.glossy` code for 1-spp GGX VNDF spherical-cap sampling (`resolve.GLOSSY_VNDF`).
-GLOSSY_VNDF: Final = 2
-# Display-relative luminance ceiling for 1-spp VNDF indirect reflection firefly soft-clamp.
-VNDF_CLAMP_LUM: Final = 10.0
-
-
-@wp.func(inline=True)
-def soft_clamp_vndf(
-  # In:
-  radiance: wp.vec3,
-  exposure: float,
-) -> wp.vec3:
-  """Hue-preserving C1 luminance soft-clamp (`lum_max = VNDF_CLAMP_LUM` display-relative) for
-  1-spp VNDF indirect reflections: identity below `0.5 * lum_max`, smoothly compresses extreme
-  specular fireflies toward `lum_max` while preserving average energy."""
-  lum = color.luminance(radiance)
-  lum_max = wp.static(VNDF_CLAMP_LUM) / wp.max(exposure, 1.0e-6)
-  knee = 0.5 * lum_max
-  if lum <= knee:
-    return radiance
-  excess = lum - knee
-  clamped = knee + (knee * excess) / (knee + excess)
-  return radiance * (clamped / lum)
 
 
 @wp.func
@@ -214,9 +188,8 @@ def prepare_coat_ray[P: ReflectParamsFields](
 
 @specialize
 def make_prepare_dominant_ray(*, anisotropy: bool, bound: int):
-  """prepare_dominant_ray(p, lobes, outward, normal, view, spread, seed, stream) -> (weight,
-  direction, widened cone spread) for a base glossy reflection ray (dominant or 1-spp VNDF;
-  weight 0: skip)."""
+  """prepare_dominant_ray(p, lobes, outward, normal, view, spread) -> (weight, direction, widened
+  cone spread) for a base glossy reflection ray (weight 0: skip)."""
   gate = toggles.bound_on(bound)
   field = toggles.bound_on(bound, high=True)
 
@@ -230,51 +203,20 @@ def make_prepare_dominant_ray(*, anisotropy: bool, bound: int):
     normal: wp.vec3,
     view: wp.vec3,
     spread: float,
-    seed: int,
-    stream: int,
   ) -> tuple[float, wp.vec3, float]:
     """(weight, ray direction, widened cone spread) for a base glossy reflection ray."""
     alpha = lobes.alpha
-    vndf = p.rt.glossy == wp.static(GLOSSY_VNDF)
-    share = wp.where(vndf, 1.0, core_share(alpha))
-    w = shown_weight(p, lobes, share)
+    w = shown_weight(p, lobes, core_share(alpha))
     if w <= 0.0:
       return 0.0, wp.vec3(0.0), spread
-    d = wp.vec3(0.0)
-    cone_spread = spread + 2.0 * alpha
-    if vndf:
-      ax = alpha
-      ay = alpha
-      t = wp.vec3(0.0)
-      b = wp.vec3(0.0)
-      aniso_active = False
-      if wp.static(anisotropy):
-        aniso_active = (
-          gate(lobes.bits, wp.static(toggles.CLASS_LAYERS))
-          and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY))
-          and lobes.anisotropy > 0.0
-        )
-      if aniso_active:
-        t = lobes.tangent
-        b = lobes.bitangent
-        ax = lobes.alpha_t
-        ay = lobes.alpha_b
-      else:
-        t, b = brdf.orthonormal_basis(normal)
-      frame_idx = seeds.stream_frame(stream)
-      pixel_hash = wp.uint32(seed) ^ (wp.uint32(stream & wp.static(seeds.SUB_MASK)) * _GOLDEN_U32)
-      u = brdf.r2_sample_2d(pixel_hash, frame_idx)
-      d = brdf.sample_ggx_vndf_world(view, normal, t, b, ax, ay, u[0], u[1])
-      cone_spread = spread + 0.5 * alpha
-    else:
-      spec_normal = normal
-      if wp.static(anisotropy):
-        if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)) and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)):
-          spec_normal = material.bent_normal(lobes, normal, view)
-      d = brdf.dominant_direction(view, spec_normal, alpha)
+    spec_normal = normal
+    if wp.static(anisotropy):
+      if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)) and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)):
+        spec_normal = material.bent_normal(lobes, normal, view)
+    d = brdf.dominant_direction(view, spec_normal, alpha)
     if wp.dot(d, normal) <= wp.static(_MIN_NOL) or wp.dot(d, outward) <= 0.0:
       return 0.0, wp.vec3(0.0), spread
-    return w, d, cone_spread
+    return w, d, spread + 2.0 * alpha
 
   return prepare_dominant_ray
 
@@ -371,13 +313,10 @@ def _make_panel_emissive(f: Features):
             li = mats.instance_emitter_light[instance_id]
             if li >= 0:
               panel = punctual.fetch(lit, worldid, li)
-              planar = panel.shape == wp.static(area_lights.SHAPE_RECT) or panel.shape == wp.static(
-                area_lights.SHAPE_DISK
-              )
+              planar = panel.shape == wp.static(area_lights.SHAPE_RECT) or panel.shape == wp.static(area_lights.SHAPE_DISK)
               if panel.active and ((not planar) or wp.dot(origin - panel.pos, panel.dir) > 0.0):
                 if exact_light(geo, lit, worldid, li, origin, normal):
                   return wp.vec3(0.0)
     return emissive
 
   return panel_emissive
-

@@ -28,6 +28,19 @@ SOFT_BIT_LIT: Final = 1 << 1
 SOFT_BIT_DARK: Final = 1 << 2
 
 
+@wp.struct
+class Penumbra:
+  """A pixel's soft shadows, for the filter: their light with and without shadow, the width in
+  pixels weighted by the blocked light (`weight`), and whether any light is seen or blocked."""
+
+  lit: wp.vec3
+  unlit: wp.vec3
+  width: float
+  weight: float
+  any_lit: wp.bool
+  any_dark: wp.bool
+
+
 @wp.func(inline=True)
 def pack_vis_rgb8(v: wp.vec3) -> wp.uint32:
   """Packs RGB visibility in `[0, 1]^3` into 24 bits of a `uint32`."""
@@ -131,7 +144,7 @@ def soft_sample_ray(
   """Builds one blue-noise shadow ray for an area, sun-disc, or finite-radius punctual light.
 
   Returns `(do_trace, r_dir, r_max_d, d_lit, r_l, ray_w)`:
-  - `ray_w == 0.0`: area sample below receiver horizon (skipped in weighted average).
+  - `ray_w == 0.0`: area or sun sample below receiver horizon (skipped in weighted average).
   - `ray_w > 0.0` and `not do_trace`: unoccluded trivial sample (`vis = vec3(1.0)`).
   - `ray_w > 0.0` and `do_trace`: trace `(sh_origin, r_dir, r_max_d)` for `(vis_k, t_blk)`.
   """
@@ -145,14 +158,11 @@ def soft_sample_ray(
     if al.shape == wp.static(area_lights.SHAPE_RECT):
       base_v = al.center - sh_origin
       d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
-      to_t = (
-        base_v
-        + al.axis_x * ((2.0 * u0 - 1.0) * al.half[0])
-        + al.axis_y * ((2.0 * u1 - 1.0) * al.half[1])
-      )
+      to_t = base_v + al.axis_x * ((2.0 * u0 - 1.0) * al.half[0]) + al.axis_y * ((2.0 * u1 - 1.0) * al.half[1])
       r_l = 0.5 * (al.half[0] + al.half[1])
     else:
-      d2_ref = float(1.0)
+      base_v = al.center - sh_origin
+      d2_ref = wp.max(wp.dot(base_v, base_v), 1.0e-8)
       to_t = area_lights.sample_curved(al, sh_origin, wp.vec2(u0, u1)) - sh_origin
       r_l = wp.max(al.radius, al.half[0])
     d2 = wp.dot(to_t, to_t)
@@ -168,7 +178,7 @@ def soft_sample_ray(
       s_d = d2_ref / wp.max(d2, 1.0e-12)
       ray_w = cos_r * s_d * wp.sqrt(s_d)
     else:
-      ray_w = cos_r
+      ray_w = area_lights.curved_weight(al, cos_r, r_dir, d2, d2_ref)
   elif is_dir:
     r_l = light.radius
     one_m_c = 1.0 - wp.cos(light.radius)
@@ -177,14 +187,15 @@ def soft_sample_ray(
     cos_t = 1.0 - u0 * one_m_c
     sin_t = wp.sqrt(wp.max(1.0 - cos_t * cos_t, 0.0))
     r_dir = l_dir * cos_t + (t1 * wp.cos(phi) + t2 * wp.sin(phi)) * sin_t
-    do_r = wp.dot(r_dir, normal) > 0.0
+    if wp.dot(r_dir, normal) <= 0.0:
+      return False, r_dir, 0.0, d_lit, r_l, 0.0
   else:
     r_l = light.radius
     axis = wp.where(light.type == wp.static(punctual.LIGHT_COSINE), light.dir, l_dir)
     t1, t2 = texture.orthonormal_basis(axis)
     phi = wp.static(2.0 * wp.pi) * u1
     rad_s = light.radius * wp.sqrt(u0)
-    to_t = (light.pos - sh_origin) + (t1 * wp.cos(phi) + t2 * wp.sin(phi)) * rad_s
+    to_t = area_lights.punctual_ray(light, sh_origin, (t1 * wp.cos(phi) + t2 * wp.sin(phi)) * rad_s)
     d_lit = wp.length(to_t)
     if d_lit <= 1.0e-6:
       do_r = False

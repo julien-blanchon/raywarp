@@ -1,12 +1,11 @@
 """`raywarp`: the command line (the Python API first; this is a thin layer over it).
 
   raywarp view [SCENE ...]                the web viewer (`raywarp.viewer`)
-  raywarp session start|status|stop       persistent headless rendering daemon (`raywarp.session`)
   raywarp record SCENE OUT.mp4            an MP4 of a scene, the camera orbiting (`raywarp.video`)
-  raywarp convert IN.gltf OUT.usdc|.xml   glTF -> USD / MJCF (`raywarp.formats.gltf`)
+  raywarp convert IN.gltf OUT.xml         glTF -> MJCF (`raywarp.integrations.mujoco.from_gltf`)
   raywarp prepare IN.usd [-o OUT.rayw]    a USD stage baked to a `.rayw` scene file
-  raywarp warmup [--device D] [--rich]    compile and cache fixed inline fast kernels
-  raywarp profile [SCENE | --diff A B]    profile timings, VRAM, attribution, PTX spills, diffs
+  raywarp warmup [--device D]             compile every program for this machine, once
+  raywarp profile SCENE                   the time of each stage of a frame, the memory by owner
   raywarp cache info | prune --max-gb N   the disk caches (`raywarp.cache`)
   raywarp info                            the environment: GPU, driver, OptiX, Warp, caches
 
@@ -18,10 +17,10 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 
-from raywarp.cli import cache, convert, info, prepare, profile, record, session, view, warmup
+from raywarp.cli import cache, convert, info, prepare, profile, record, view, warmup
 
 # The subcommands in `--help` order; each module's `register` adds its parser.
-_COMMANDS = (view, session, record, convert, prepare, warmup, profile, cache, info)
+_COMMANDS = (view, record, convert, prepare, warmup, profile, cache, info)
 
 
 def parser() -> argparse.ArgumentParser:

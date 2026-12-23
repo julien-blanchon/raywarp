@@ -10,29 +10,28 @@ by a material of a rendered geom (every row of `m.mat_texid`). A texture bound b
 GPU textures: its color one at its MuJoCo id, its linear copy after the model's textures; the
 material table then remaps the data roles (`TexturePack.material_texture`), else `m.mat_texid`
 itself is the table (aliased, live).
+
+Normal maps are uncompressed: any row of the live table can pair one with another roughness map, so
+none of them can carry its spread (`core.pipeline.textures.pool.NormalStorage`).
 """
 
 from __future__ import annotations
 
 import dataclasses
-import functools
 import hashlib
 import os
-import sys
-from pathlib import Path
 from typing import Final, NewType, final
 
 import mujoco
 import numpy as np
 import warp as wp
 
-from raywarp._base import types as core_types
 from raywarp._base.types import COLOR_ROLES, NTEXROLE, TEX_LAYOUT_IDENTITY, TexRole
-from raywarp.cache.code_version import code_digest
+from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import cache_dir
 from raywarp.core.pipeline.platform.device import device_caps
-from raywarp.core.pipeline.textures import formats
 from raywarp.core.pipeline.textures import uploader as core_textures
+from raywarp.core.pipeline.textures.cache import CODE
 from raywarp.core.pipeline.textures.formats import DEFAULT_STORAGE, Level, TextureStorage
 from raywarp.core.pipeline.textures.uploader import (
   CoreTexture,
@@ -42,8 +41,6 @@ from raywarp.core.pipeline.textures.uploader import (
   host_texture,
   placeholder_texture,
 )
-from raywarp.core.post.grading import color as shade_color
-from raywarp.scene.images import mips
 
 type TexIds = np.ndarray[[int, int], np.dtype[np.int32]]
 
@@ -57,8 +54,7 @@ OPAQUE_U8: Final = 255
 PREPARE_THREADS: Final = min(8, os.cpu_count() or 1)
 
 _DATA_ROLES: Final = tuple(r for r in range(NTEXROLE) if r not in COLOR_ROLES)
-# The disk entries' format (`_Entry`) and the address mode of MuJoCo textures (they wrap).
-_ENTRY_FORMAT: Final = 1
+# The address mode of MuJoCo textures (they wrap).
 _WRAP: Final = (wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP)
 
 # An explicit `colorspace` -> whether the texels are sRGB ("auto": by the role read, `srgb`).
@@ -148,26 +144,15 @@ class _Request:
 
   srgb: bool
   weighted: bool  # coverage-weighted color mips (a base color with alpha, `_coverage`)
-  normal: bool = False  # tangent-space normal map (BC5 / RG8 storage + normal re-normalization)
-
-
-@functools.cache
-def _entry_code() -> str:
-  """`code_digest` of the modules deciding what a texture's texels become (this one's padding and
-  coverage, the formats, mips, layouts, and `compressed.py` read without importing Warp kernels)."""
-  modules = (sys.modules[__name__], core_textures, formats, shade_color, mips, core_types)
-  sources = [(f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None]
-  if core_textures.__file__ is not None:
-    compressed_path = Path(core_textures.__file__).with_name("compressed.py")
-    sources.insert(2, ("raywarp.core.pipeline.textures.compressed.py", compressed_path.read_bytes()))
-  return code_digest(sources)
+  normal: bool = False  # tangent-space normal map: its mips keep the length of their normals
 
 
 def _entry_key(texels: Level[np.uint8], request: _Request, storage: TextureStorage) -> str:
   """The digest of a texture's every input: its texels (content and shape), how they are stored
-  and the code making them (`_entry_code`)."""
+  and the code making them (padding and coverage here, the rest in `CODE`)."""
   digest = hashlib.blake2b(np.ascontiguousarray(texels).data, digest_size=20)
-  head = (_ENTRY_FORMAT, _entry_code(), texels.shape, repr(storage), request.srgb, request.weighted, request.normal)
+  code = code_version(*CODE, "raywarp.integrations.mujoco")
+  head = (code, texels.shape, repr(storage), request.srgb, request.weighted, request.normal)
   digest.update(repr(head).encode())
   return digest.hexdigest()
 

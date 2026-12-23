@@ -4,12 +4,13 @@ vignetting, photon shot and read noise, the ADC's quantisation, the camera respo
 noise and dropouts of a depth sensor (active stereo, or a range model of time-of-flight /
 structured-light sensors).
 
-Every field is runtime (R): turning an effect on or off never recompiles (the chromatic aberration
-under manual exposure aside; rolling shutter and motion blur read `outputs.motion`, whose kernels
-are a build form of their own: requesting that output can compile). Everything is off by
-default, and with everything off no pass runs (no cost). The effects run after the display is
-final (after the deferred display), on the "rgb" (and "luminance") and "depth" outputs; the
-scene-referred outputs (hdr, albedo, ...) stay clean.
+Every field is runtime (R): turning an effect on or off recompiles no kernel (the chromatic
+aberration under manual exposure aside; what the OptiX driver may still do: `runtime_field`).
+Rolling shutter and motion blur read `outputs.motion`, whose kernels are a build form of their own:
+requesting that output can compile. Everything is off by default, and with everything off no pass
+runs (no cost). The effects run after the display is final (after the deferred display), on the
+"rgb" (and "luminance") and "depth" outputs; the scene-referred outputs (hdr, albedo, ...) stay
+clean.
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ import math
 import numbers
 from typing import Final, Literal, final
 
-from raywarp.settings.fields import is_numbers, runtime_field, validate
+from raywarp.settings.fields import is_numbers, memory_field, runtime_field, validate
 from raywarp.settings.outputs import Outputs
 
 type DepthSensor = Literal["off", "stereo", "range"]
@@ -74,7 +75,7 @@ class Sensor:
   4. `noise`: photon shot noise (Poisson, of the photo-electrons) and read noise (Gaussian,
      `read_noise` electrons rms), with display white at `full_well` electrons: per pixel and
      channel, seeded by the render seed, the world, the pixel and the world's sensor frame
-     (`Renderer.reset_history` restarts it), so worlds are independent of the batch size.
+     (`Renderer.reset_worlds` restarts it), so worlds are independent of the batch size.
   5. `bits`: the ADC quantises the linear signal to 2^bits - 1 steps (display white the last);
      0: none (the output's own encoding still quantises, e.g. 8-bit sRGB).
   6. `response`: the camera response curve (toe, shoulder, center, gamma) on the sRGB-encoded
@@ -147,13 +148,13 @@ class Sensor:
 
   rolling_shutter: float = runtime_field(0.0, ge=0, le=1)
   motion_blur: float = runtime_field(0.0, ge=0, le=1)
-  vignette: tuple[float, float, float] = runtime_field((0.0, 0.0, 0.0))
+  vignette: tuple[float, float, float] = memory_field((0.0, 0.0, 0.0))
   noise: bool = runtime_field(default=False)
-  full_well: float = runtime_field(4000.0, gt=0, lt=math.inf)
-  read_noise: float = runtime_field(3.0, ge=0, lt=math.inf)
+  full_well: float = memory_field(4000.0, gt=0, lt=math.inf)
+  read_noise: float = memory_field(3.0, ge=0, lt=math.inf)
   bits: int = runtime_field(0, ge=0, le=16)
-  response: tuple[float, float, float, float] = runtime_field(IDENTITY_RESPONSE)
-  aberration: float = runtime_field(0.0, ge=0, le=0.1)
+  response: tuple[float, float, float, float] = memory_field(IDENTITY_RESPONSE)
+  aberration: float = memory_field(0.0, ge=0, le=0.1)
   depth: DepthSensor = runtime_field("off")  # noqa: RUF009  # a dataclasses.field
   baseline: float = runtime_field(0.05, gt=0, lt=math.inf)
   disparity_noise: float = runtime_field(0.08, ge=0, lt=math.inf)
@@ -214,7 +215,7 @@ class Sensor:
     """Raises ValueError for effects whose input or output `outputs` does not request."""
     if self.color() and outputs.rgb is None and outputs.luminance is None:
       raise ValueError("the sensor's color effects need outputs.rgb or outputs.luminance")
-    if (self.reads_motion() or (self.ray_rolling_shutter and self.rolling_shutter > 0)) and outputs.motion is None:
+    if (self.reads_motion() or self.traces_rows()) and outputs.motion is None:
       raise ValueError("sensor.rolling_shutter / sensor.motion_blur move along the motion vectors: request outputs.motion")
     if self.depth != "off" and outputs.depth is None:
       raise ValueError(f"sensor.depth={self.depth!r} needs outputs.depth")
@@ -222,3 +223,7 @@ class Sensor:
   def reads_motion(self) -> bool:
     """Whether an effect reads the motion vectors (post rolling shutter, motion blur)."""
     return (self.rolling_shutter > 0 and not self.ray_rolling_shutter) or self.motion_blur > 0
+
+  def traces_rows(self) -> bool:
+    """Whether the camera rays of each row leave from its own pose (traced rolling shutter)."""
+    return self.ray_rolling_shutter and self.rolling_shutter > 0

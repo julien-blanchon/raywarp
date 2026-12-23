@@ -51,14 +51,14 @@ def sun_disc[E: EnvFields](
     slot = base + k
     if slot >= env.env_sun.shape[0]:
       break
-    row = env.env_sun[slot]
-    if row[3] <= 0.0:
+    sun = env.env_sun[slot]
+    if sun.radius <= 0.0:
       break
-    toward = envmap.rotate_yaw(wp.vec3(row[0], row[1], row[2]), yaw)
+    toward = envmap.rotate_yaw(sun.toward, yaw)
     angle = 2.0 * wp.asin(wp.min(0.5 * wp.length(direction - toward), 1.0))  # exact near 0
-    cover = wp.clamp(0.5 + (row[3] - angle) * inv_spread, 0.0, 1.0)
+    cover = wp.clamp(0.5 + (sun.radius - angle) * inv_spread, 0.0, 1.0)
     if cover > 0.0:
-      total += env.env_sun_radiance[slot] * (cover * intensity)
+      total += sun.radiance * (cover * intensity)
   return total
 
 

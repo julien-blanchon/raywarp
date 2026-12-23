@@ -186,7 +186,8 @@ CUDA_CALLABLE inline BvhNode bvh_node_at(wp::uint64 lowers, wp::uint64 uppers, i
 CUDA_CALLABLE inline int bvh_primitive_at(wp::uint64 prims, int slot) { return ((const int*)prims)[slot]; }
 
 // Mesh BLAS queries: Warp's `mesh_query_ray(_anyhit)` traversal (near child first, the same
-// box tests and leaf order: hits identical) over packed children (below), with the watertight triangle test's per-ray shear
+// box tests and leaf order: the same hits, on CUDA up to the last bits of t, where the compiler fuses
+// another product of the shear) over packed children (below), with the watertight triangle test's per-ray shear
 // computed once per query (Warp's `intersect_ray_tri_woop` recomputes it, with 2-3 divisions, for
 // every triangle and indexes the vertices dynamically: local memory) and closest-hit stack entries
 // skipped unread once a nearer hit is known.

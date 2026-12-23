@@ -24,14 +24,6 @@ _MIN_DFG_ALBEDO: Final = 1.0e-4
 _F82_MU_BAR: Final = 1.0 / 7.0
 _F82_ONE_MINUS_MU_BAR_5: Final = (6.0 / 7.0) ** 5
 _F82_DENOM: Final = (1.0 / 7.0) * ((6.0 / 7.0) ** 6)
-# Roberts R2 low-discrepancy constants (1 / g, 1 / g^2 where g = 1.324717957244746) in exact
-# 32-bit unsigned fixed-point (`round(2^32 * c)`) so `r2_sample_2d` preserves full 24-bit float32
-# precision across 2^32 frames without mantissa collapse or 65,536-frame wraparound.
-_R2_U32_X: Final = wp.constant(wp.uint32(3242174889))
-_R2_U32_Y: Final = wp.constant(wp.uint32(2447445414))
-# Chris Wellons lowbias32 hash multipliers as uint32 constants (avoids int32 literal overflow).
-_R2_HASH_A: Final = wp.constant(wp.uint32(0x7FEB352D))
-_R2_HASH_B: Final = wp.constant(wp.uint32(0x846CA68B))
 
 
 @wp.func
@@ -545,24 +537,6 @@ def wrap_diffuse(
 
 
 @wp.func
-def thin_walled_translucency(
-  # In:
-  trans_coupling: wp.vec3,
-  subsurface_color: wp.vec3,
-  subsurface_weight: wp.float32,
-  nol: wp.float32,
-) -> wp.vec3:
-  """Thin-walled foliage back-lit diffuse transmission `(-NoL) / pi * weight * subsurface_color *
-  trans_coupling` for light arriving from behind the surface (`nol < 0`), where `trans_coupling`
-  is the dielectric transmission coupling `(1 - metallic) * (1 - E_spec)` (OpenPBR 1.1: translucent
-  albedo is `subsurface_color`, never `base_color * subsurface_color`)."""
-  back_cos = wp.max(-nol, 0.0)
-  return wp.cw_mul(trans_coupling, subsurface_color) * (
-    wp.clamp(subsurface_weight, 0.0, 1.0) * back_cos * wp.static(1.0 / wp.pi)
-  )
-
-
-@wp.func
 def dielectric_f0(
   # In:
   ior: wp.float32,
@@ -598,68 +572,3 @@ def orthonormal_basis(
   t = wp.vec3(1.0 + sign * n[0] * n[0] * a, sign * b, -sign * n[0])
   bt = wp.vec3(b, sign + n[1] * n[1] * a, -n[1])
   return t, bt
-
-
-@wp.func
-def r2_sample_2d(
-  # In:
-  pixel_hash: wp.uint32,
-  frame_idx: wp.int32,
-) -> wp.vec2:
-  """Cranley-Patterson rotated R2 low-discrepancy sample in [0, 1)^2 seeded by
-  `(pixel_hash, frame_idx)` using exact 32-bit fixed-point Kronecker arithmetic."""
-  h = pixel_hash
-  h = (h ^ (h >> wp.uint32(16))) * _R2_HASH_A
-  h = (h ^ (h >> wp.uint32(15))) * _R2_HASH_B
-  h = h ^ (h >> wp.uint32(16))
-  s = wp.uint32(frame_idx) + wp.uint32(1)
-  ux = ((h & wp.uint32(0xFFFF)) << wp.uint32(16)) + s * _R2_U32_X
-  uy = (h & wp.uint32(0xFFFF0000)) + s * _R2_U32_Y
-  return wp.vec2(
-    wp.float32(ux >> wp.uint32(8)) * wp.static(1.0 / 16777216.0),
-    wp.float32(uy >> wp.uint32(8)) * wp.static(1.0 / 16777216.0),
-  )
-
-
-@wp.func
-def sample_ggx_vndf_cap(
-  # In:
-  view_local: wp.vec3,
-  ax: wp.float32,
-  ay: wp.float32,
-  u1: wp.float32,
-  u2: wp.float32,
-) -> wp.vec3:
-  """Dupuy-Benyoub (2023) spherical-cap GGX VNDF microfacet normal in local tangent space.
-
-  `view_local` is a unit outgoing vector with `view_local[2] > 0`, `(ax, ay)` are the linear
-  roughnesses along tangent/bitangent, and `(u1, u2)` are uniform random numbers in [0, 1).
-  """
-  v = wp.normalize(wp.vec3(ax * view_local[0], ay * view_local[1], wp.max(view_local[2], 1.0e-5)))
-  phi = wp.static(2.0 * wp.pi) * u1
-  z = (1.0 - u2) * (1.0 + v[2]) - v[2]
-  sin_theta = wp.sqrt(wp.clamp(1.0 - z * z, 0.0, 1.0))
-  c = wp.vec3(sin_theta * wp.cos(phi), sin_theta * wp.sin(phi), z)
-  h_std = c + v
-  h_raw = wp.vec3(ax * h_std[0], ay * h_std[1], wp.max(h_std[2], 0.0))
-  len_h = wp.length(h_raw)
-  return wp.where(len_h > 1.0e-7, h_raw / wp.max(len_h, 1.0e-7), wp.vec3(0.0, 0.0, 1.0))
-
-
-@wp.func
-def sample_ggx_vndf_world(
-  # In:
-  view: wp.vec3,
-  normal: wp.vec3,
-  tangent: wp.vec3,
-  bitangent: wp.vec3,
-  ax: wp.float32,
-  ay: wp.float32,
-  u1: wp.float32,
-  u2: wp.float32,
-) -> wp.vec3:
-  """Samples a world-space reflected direction from the GGX VNDF spherical-cap distribution."""
-  v_local = wp.vec3(wp.dot(view, tangent), wp.dot(view, bitangent), wp.max(wp.dot(view, normal), 1.0e-5))
-  h_local = sample_ggx_vndf_cap(v_local, ax, ay, u1, u2)
-  h_world = wp.normalize(tangent * h_local[0] + bitangent * h_local[1] + normal * h_local[2])
-  return wp.normalize(h_world * (2.0 * wp.dot(view, h_world)) - view)

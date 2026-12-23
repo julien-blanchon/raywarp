@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import sys
 import threading
 import types
 import typing
@@ -72,11 +73,11 @@ def _hints(f: FunctionType, scope: dict[str, object]) -> dict[str, object]:
 
 
 def _defining_scope() -> dict[str, object]:
-  """The locals of the frame that applied the calling decorator (the factory defining `f`)."""
-  frame = inspect.currentframe()
-  decorator = frame.f_back if frame is not None else None
-  scope = decorator.f_back if decorator is not None else None
-  return dict(scope.f_locals) if scope is not None else {}
+  """The locals of the frame that applied the calling decorator (the factory defining `f`).
+
+  No local variable holds a frame: a frame that refers to itself keeps the locals of all its callers
+  (a Renderer and its scene) until a garbage collection."""
+  return dict(sys._getframe(2).f_locals)
 
 
 def device_generic[F: FunctionType](f: F) -> F:

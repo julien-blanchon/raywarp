@@ -195,7 +195,7 @@ def _user_kernel(
 
 
 def test_binding_module_kernels_are_not_compiled_without_permission(monkeypatch: pytest.MonkeyPatch) -> None:
-  features = SimpleNamespace(gi=False, culling=False, history=False, any_rgb=False, world_optics=False)
+  features = SimpleNamespace(gi=False, culling=False, history=False, any_rgb=False)
   # Only metadata read by first_frame is needed; no renderer/device buffers are constructed.
   context = cast(
     FrameContext,
@@ -210,6 +210,7 @@ def test_binding_module_kernels_are_not_compiled_without_permission(monkeypatch:
       layout=SimpleNamespace(per_world=np.zeros(1, bool), groups={}),
       per_world_fields=frozenset(),
       camera_model=PINHOLE,
+      carried_lights=(),
     ),
   )
   backend = cast(TraceBackend, SimpleNamespace(first_frame_kernels=lambda _features, _model, _caps: warmup.FirstFrame()))

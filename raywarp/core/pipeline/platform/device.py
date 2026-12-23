@@ -29,6 +29,7 @@ import os
 import sys
 import threading
 from collections.abc import Callable
+from pathlib import Path
 from typing import Final, Literal, final
 
 import numpy as np
@@ -103,7 +104,6 @@ def optix_rich_max_registers(
   *,
   program: str,
   coated: bool,
-  reflections: bool,
   area_lights: bool = False,
   light_grid: bool = False,
   textured: bool = False,
@@ -114,18 +114,13 @@ def optix_rich_max_registers(
     arch: CUDA SM version (`0` for generic default).
     program: OptiX raygen entrypoint name (`__raygen__fast_refl`, `__raygen__fast_glass`, etc.).
     coated: Whether clearcoat materials are active.
-    reflections: Whether reflections are enabled.
     area_lights: Whether LTC area lights are active.
     light_grid: Whether the light culling grid is active.
     textured: Whether material textures are active in the scene.
   """
+  if program == "__raygen__fast_glass_walk":
+    return 128
   if program == "__raygen__fast_glass":
-    return 255
-  if program == "__raygen__fast_spp":
-    if reflections or area_lights or light_grid:
-      return 128
-    return 96 if coated else 80
-  if program == "__raygen__fast_glass_opaque":
     if area_lights or light_grid or coated or (arch == _ADA_ARCH and textured):
       return 128
     return 96
@@ -181,6 +176,19 @@ def _query_cuda_hardware(device: wp.Device) -> tuple[int, int, int, int]:
   except Exception:  # noqa: BLE001
     pass
   return (l2_bytes, sm_count, max_smem, total_vram)
+
+
+def driver_version() -> str:
+  """The running NVIDIA driver's version (e.g. `"580.95.05"`; `""` when unknown)."""
+  try:
+    text = Path("/proc/driver/nvidia/version").read_text()
+  except OSError:
+    return ""
+  for word in text.split():
+    parts = word.split(".")
+    if len(parts) >= 2 and all(p.isdigit() for p in parts):
+      return word
+  return ""
 
 
 def has_rt_cores(arch: int) -> bool:
@@ -318,7 +326,6 @@ class DeviceCaps:
     *,
     program: str,
     coated: bool,
-    reflections: bool,
     area_lights: bool = False,
     light_grid: bool = False,
     textured: bool = False,
@@ -328,7 +335,6 @@ class DeviceCaps:
       self.arch if self.kind == "cuda" else 0,
       program=program,
       coated=coated,
-      reflections=reflections,
       area_lights=area_lights,
       light_grid=light_grid,
       textured=textured,
@@ -401,11 +407,7 @@ def host_copy(a: wp.array) -> np.ndarray:
   if not device.is_cuda or not a.ptr:
     return a.numpy()
   nbytes = int(a.capacity) if a.is_contiguous else 0
-  if (
-    a.is_contiguous
-    and _PINNED_STAGE_MIN_BYTES <= nbytes <= _PINNED_STAGE_MAX_BYTES
-    and not device_caps(device).capturing()
-  ):
+  if a.is_contiguous and _PINNED_STAGE_MIN_BYTES <= nbytes <= _PINNED_STAGE_MAX_BYTES and not device_caps(device).capturing():
     return pinned_host_copy(a, copy_out=True)
   out = wp.empty(a.shape, dtype=a.dtype, device="cpu")
   wp.copy(out, a, stream=device.null_stream)
@@ -617,7 +619,15 @@ def _process_mask() -> set[int] | None:
   return None
 
 
+_CGROUP_QUOTA: Final = Path("/sys/fs/cgroup/cpu.max")  # "<microseconds or max> <period>": a container's CPU limit
+
+
 def process_cores() -> int:
-  """The cores this process may run on (its affinity mask where the OS has one: Linux)."""
+  """The cores this process may use: its affinity mask, and its container's CPU limit (Linux)."""
   mask = _process_mask()
-  return len(mask) if mask is not None else os.cpu_count() or 1
+  cores = len(mask) if mask is not None else os.cpu_count() or 1
+  if _CGROUP_QUOTA.exists():
+    quota, period = _CGROUP_QUOTA.read_text().split()
+    if quota != "max":
+      cores = min(cores, max(1, int(quota) // int(period)))
+  return cores

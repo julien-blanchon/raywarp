@@ -47,7 +47,7 @@ def main() -> None:
 
   if Path(raywarp.__file__).is_relative_to(repo):
     raise SystemExit(f"mdl_smoke: raywarp was imported from the checkout ({raywarp.__file__}), not the wheel")
-  golden = json.loads((repo / "tests/data/converter_golden.json").read_text())["scenes"]
+  golden = json.loads((repo / "tests/data/converter_golden.json").read_text())
   failed = []
   for name in FIXTURES:
     own = repo / "tests/data/converter" / f"{name}.usda"

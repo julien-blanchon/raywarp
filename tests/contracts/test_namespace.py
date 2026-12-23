@@ -13,6 +13,7 @@ TOP_LEVEL = {
   "BALANCED",
   "FAST",
   "QUALITY",
+  "AssetCache",
   "CameraSpec",
   "DynamicTexture",
   "DynamicTextureBank",
@@ -24,11 +25,8 @@ TOP_LEVEL = {
   "Light",
   "Lighting",
   "Material",
-  "MeshLod",
   "Outputs",
   "PerWorld",
-  "RadarConfig",
-  "RadarSensor",
   "RenderGraph",
   "RenderOutputs",
   "RenderSettings",
@@ -37,12 +35,9 @@ TOP_LEVEL = {
   "SceneBuilder",
   "SceneOptions",
   "StaleBinding",
-  "UltrasonicConfig",
-  "UltrasonicSensor",
   "load_cube_lut",
   "lut_preset",
   "make_decal",
-  "oracle",
   "upload",
 }
 SUBMODULES = {
@@ -85,4 +80,4 @@ def test_settings_module_holds_every_group_and_spec() -> None:
   }
   public = {n: v for n, v in vars(rw.settings).items() if not n.startswith("_") and n != "annotations"}
   exported = {n for n, v in public.items() if not isinstance(v, types.ModuleType)}
-  assert exported == groups | specs | {"RenderSettings", "FAST", "BALANCED", "QUALITY"}
+  assert exported == groups | specs | {"RenderSettings", "FAST", "BALANCED", "QUALITY", "PRESETS"}

@@ -22,6 +22,8 @@ from raywarp.core.shade.materials.material import COAT_F0, Surface, coat_transmi
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
+# Faces of see-through surfaces a camera ray crosses at most.
+MAX_FACES: Final = 32
 # Stop compositing translucent layers once the remaining weight cannot change an 8-bit pixel.
 MIN_THROUGHPUT: Final = 1.0 / 255.0
 # The cone widening per unit alpha of a rough thin-walled transmissive layer: both interfaces of a
@@ -507,7 +509,7 @@ def make_coverage(f: Features, *, fold: bool):
         alpha = _folded(geo, hit.instance_id, alpha, surface.specular_only)
     c.opacity = wp.clamp(alpha, 0.0, 1.0)
     c.specular_only = surface.specular_only
-    c.roughness = surface.perceptual_roughness
+    c.roughness = surface.own_roughness
     c.base_color = surface.base_color
     if wp.static(transmissive):
       if surface.specular_only:

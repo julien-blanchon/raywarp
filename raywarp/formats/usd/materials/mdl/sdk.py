@@ -73,8 +73,6 @@ class Api:
   factory: IMdl_factory
   distiller: IMdl_distiller_api
   images: IImage_api
-  # Library directories every search ends with: the bundled SDK's (`::nvidia::core_definitions`).
-  system_paths: tuple[str, ...]
   # `IMaterial_instance::DEFAULT_OPTIONS` (instance compilation) and `Baker_resource::BAKE_ON_CPU`.
   instance_compilation: int
   bake_on_cpu: Named
@@ -144,7 +142,6 @@ def _start() -> Api:
     factory=neuray.get_api_component(bindings.IMdl_factory),
     distiller=neuray.get_api_component(bindings.IMdl_distiller_api),
     images=neuray.get_api_component(bindings.IImage_api),
-    system_paths=(str(bundle.MDL_DIR),),
     instance_compilation=instance,
     bake_on_cpu=bake_on_cpu,
   )

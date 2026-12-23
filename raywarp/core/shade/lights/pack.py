@@ -23,13 +23,16 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
+from raywarp._base.identity import Same
+from raywarp._base.types import CONE_MIN_WIDTH
+from raywarp.core.kernels.abi.structs import SunDisc
 from raywarp.core.kernels.abi.tables import batched, batched1d, in_table
 from raywarp.core.pipeline.platform.launches import CachedLaunch
 from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import ies as ies_lib
 from raywarp.core.shade.lights import punctual
-from raywarp.core.shade.lights.ies import IesLights, ies_table_with_bounds
+from raywarp.core.shade.lights.ies import IesLights, ies_table
 from raywarp.core.shade.lights.ies_table import IesTable
 from raywarp.core.shade.lights.punctual import Light, LightHot
 from raywarp.core.shade.materials.texture import orthonormal_basis
@@ -71,7 +74,7 @@ def cone(
     return wp.vec4(wp.static(punctual.NO_CONE), 0.0, 1.0, 1.0)
   outer = cutoff * wp.static(wp.pi / 180.0)
   start = outer * wp.clamp(inner, 0.0, 1.0)
-  return wp.vec4(wp.cos(outer), start, 1.0 / wp.max(outer - start, wp.static(punctual.CONE_MIN_WIDTH)), wp.cos(start))
+  return wp.vec4(wp.cos(outer), start, 1.0 / wp.max(outer - start, wp.static(CONE_MIN_WIDTH)), wp.cos(start))
 
 
 @wp.func
@@ -145,7 +148,6 @@ def sun_light(
   axis_x, axis_y = orthonormal_basis(light.dir)
   light.axis_x = axis_x
   light.axis_y = axis_y
-  light.tex_id = -1
   light.index = -1
   return light
 
@@ -171,7 +173,6 @@ def pack(
   suns: Suns,
   ies_profile: wp.array[int],
   ies: IesTable,
-  tex_ids: wp.array[int],
   worlds: wp.array1d[int],
   # Out:
   out: wp.array2d[Light],
@@ -213,7 +214,6 @@ def pack(
   light.axis_x = batched(axis, row, li)
   light.axis_y = wp.cross(light.dir, light.axis_x)
   light.ies = ies_profile[li] + 1
-  light.tex_id = tex_ids[li]
   light.index = li
   if light.ies != 0:
     # TILT=INCLUDE at the light's current orientation (moving lights; 1 without a table).
@@ -240,6 +240,9 @@ def derive_hot(
   hot[row, li] = punctual.hot_of(packed[row, li])
 
 
+type PackedLights = tuple[wp.array[Light, [int, int]], wp.array[LightHot, [int, int]]]
+
+
 @final
 class LightPack:
   """A Renderer's packed light table (`pack` once per frame; see the module doc).
@@ -259,7 +262,6 @@ class LightPack:
     *,
     ies: IesLights,
     visible: np.ndarray[[int, 2], np.dtype[np.int32]],
-    tex_ids: np.ndarray[[int], np.dtype[np.int32]] | None = None,
     device: wp.Device,
   ) -> None:
     """Sized for one row, on `device`; `nlight`: the lights shaded (the tables' then the suns,
@@ -272,20 +274,15 @@ class LightPack:
     profile = np.full(n, -1, np.int32)
     profile[: len(ies.light_profile)] = ies.light_profile
     self.ies_profile = wp.array(profile, dtype=int, device=device)
-    tids = np.full(n, -1, np.int32)
-    if tex_ids is not None and len(tex_ids):
-      k = min(len(tex_ids), n)
-      tids[:k] = tex_ids[:k]
-    self.tex_ids = wp.array(tids, dtype=int, device=device)
-    # The profile table (shared by every world; `Lights.ies`) and its host angular bounds
-    # `(cos_outer, cone_mean, max_bound, sph_mean)` for IES cone-bounded LightBVH construction.
-    self.ies, self.ies_bounds = ies_table_with_bounds(ies, device)
+    # The profile table (shared by every world; `Lights.ies`).
+    self.ies = ies_table(ies, device)
     self.nvisible = len(visible)
     rows = np.asarray(visible, np.int32).reshape(-1, 2) if len(visible) else np.zeros((1, 2), np.int32)
     self.visible = wp.array(rows, dtype=wp.vec2i, device=device)
     self.lights: wp.array[Light, [int, int]] = wp.zeros((1, n), dtype=Light, device=device)
     self.hot: wp.array[LightHot, [int, int]] = wp.zeros((1, n), dtype=LightHot, device=device)
     self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=device)
+    self._own: PackedLights | None = None  # `packed`
     self._launch = CachedLaunch()
     self._dirty = True
     self._packed_key: tuple[object, ...] | None = None
@@ -332,10 +329,10 @@ class LightPack:
       return grown
     tables = _tables(frame)
     key: tuple[object, ...] = (
-      *(id(t) for t in tables),
-      id(frame.env_id),
-      id(frame.env_intensity),
-      id(frame.env_yaw),
+      *(Same(t) for t in tables),
+      Same(frame.env_id),
+      Same(frame.env_intensity),
+      Same(frame.env_yaw),
       max(nenv, 1),
       env_lit,
     )
@@ -349,7 +346,7 @@ class LightPack:
     self._launch.launch(
       pack,
       (nunit, self.nlight),
-      inputs=[*tables, suns, self.ies_profile, self.ies, self.tex_ids, w_arr],
+      inputs=[*tables, suns, self.ies_profile, self.ies, w_arr],
       outputs=[self.lights, self.hot],
       device=dev,
     )
@@ -357,6 +354,20 @@ class LightPack:
     self._packed_key = key
     self.pack_version += 1
     return grown
+
+  def packed(self, frame: Frame, nenv: int, *, env_lit: bool) -> PackedLights:
+    """Row 0 of `frame`'s lights in tables of their own (`pack`'s arguments), kept and rewritten by
+    the next call: the lights the shared GI volume is baked with, which are not a world's."""
+    dev, shape = self.lights.device, (1, self.lights.shape[1])
+    if self._own is None:
+      self._own = wp.zeros(shape, dtype=Light, device=dev), wp.zeros(shape, dtype=LightHot, device=dev)
+    if self.nlight:
+      suns = self._suns
+      suns.env_id, suns.env_intensity, suns.env_yaw, suns.nenv = frame.env_id, frame.env_intensity, frame.env_yaw, max(nenv, 1)
+      suns.lit = env_lit
+      inputs = [*_tables(frame), suns, self.ies_profile, self.ies, self._no_worlds]
+      wp.launch(pack, dim=(1, self.nlight), inputs=inputs, outputs=list(self._own), device=dev)
+    return self._own
 
 
 def _sun_arrays(suns: EnvSuns, device: wp.Device) -> Suns:
@@ -403,23 +414,20 @@ def hot_records(packed: wp.array[Light, [int, int]]) -> wp.array[LightHot, [int,
   return hot
 
 
-def sun_discs(suns: EnvSuns, nenv: int, device: wp.Device) -> tuple[wp.array[wp.vec4, [int]], wp.array[wp.vec3, [int]]]:
-  """(`kernels.abi.structs.EnvironmentArrays.env_sun`, `env_sun_radiance`; drawn by
-  `background.sun_disc`) of `nenv` maps (at least one row) with `suns`: up to `MAX_ENV_LOBES`
-  slots per map (`e * MAX_ENV_LOBES + s`), each holding its lobe's direction (map frame) and
-  angular radius (0: empty), and the radiance of the uniform disc holding its irradiance
+def sun_discs(suns: EnvSuns, nenv: int, device: wp.Device) -> wp.array[SunDisc, [int]]:
+  """The discs `background.sun_disc` draws for `nenv` maps with `suns`: up to `MAX_ENV_LOBES` per
+  map (`e * MAX_ENV_LOBES + s`), each with the radiance that gives its sun's irradiance
   (E / (2 pi (1 - cos r)) = E / (4 pi sin^2(r / 2))). The disc covers the region cut out of the
   map (`EnvSuns.extent`), not the light's smaller disc (`angle`): a smaller disc left a ring of
   the refill around it, darker than the map's glow there."""
   n = max(nenv, 1)
-  disc = np.zeros((n * MAX_ENV_LOBES, 4), np.float32)
-  radiance = np.zeros((n * MAX_ENV_LOBES, 3), np.float32)
-  counts = np.zeros(n, np.int32)
+  discs = [SunDisc() for _ in range(n * MAX_ENV_LOBES)]
+  counts = [0] * n
   for k, e in enumerate(suns.env.tolist()):
     r = float(suns.extent[k])
     if r > 0.0 and 0 <= e < n and counts[e] < MAX_ENV_LOBES:
-      slot = e * MAX_ENV_LOBES + int(counts[e])
-      disc[slot] = (*suns.direction[k], r)
-      radiance[slot] = suns.irradiance[k] / (4.0 * np.pi * np.sin(0.5 * r) ** 2)
+      disc = discs[e * MAX_ENV_LOBES + counts[e]]
+      disc.toward, disc.radius = wp.vec3(*suns.direction[k]), r
+      disc.radiance = wp.vec3(*(suns.irradiance[k] / (4.0 * np.pi * np.sin(0.5 * r) ** 2)))
       counts[e] += 1
-  return wp.array(disc, dtype=wp.vec4, device=device), wp.array(radiance, dtype=wp.vec3, device=device)
+  return wp.array(discs, dtype=SunDisc, device=device)

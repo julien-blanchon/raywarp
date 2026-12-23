@@ -19,10 +19,9 @@ Shadow rays meet both faces of a closed solid and carry no distance: each face p
 exp(-sigma chord / 2) (`compose`), the volume's absorption over the instance's mean chord.
 
 The instance tables (shadow transmittance, optics rows, two-sided / closed-pane bits) are composed
-from per-material and per-instance inputs (`OpticsInputs`, `compose`): at upload from the authored
-materials, and per frame on the device from each world's (`core/pipeline/worlds/optics.py`, the same
-formulas) when a renderer switches materials per world. A material's volume class and depth stay
-the authored scene's (a material's look does not change with the objects another world gives it).
+once at upload from per-material and per-instance inputs (`OpticsInputs`, `compose`): every world
+sees the same glass. A renderer that chooses materials per world may swap materials of equal optics
+only (`optics_groups`, checked by `worlds/validator.py`).
 """
 
 from __future__ import annotations
@@ -120,9 +119,6 @@ class OpticsInputs:
     volume: (m,) volume materials (their instances' chords absorb shadow rays).
     see: (m, 3) the shadow transmittance of a blended material before its surface's Fresnel:
       clip(base color) x (1 - opacity) (`see_through` of `see_alpha` and `base`).
-    see_alpha: (m,) the opacity factor of a blended material's see-through part (-1: not
-      blended; `materials._see_alpha`): the per-world tables recompose `see` from the world's
-      base colors (`optics.compose_optics`).
     transmissive: (m,) transmissive materials (their surface reflects E_F(ior) of a shadow ray).
     base: (m, 4) the derived base color and opacity (an instance color tints them).
     color: (n, 4) the instances' authored colors.
@@ -136,7 +132,6 @@ class OpticsInputs:
   medium: Rows[np.float32, 4]
   volume: Column[np.bool_]
   see: Rows[np.float32, 3]
-  see_alpha: Column[np.float32]
   transmissive: Column[np.bool_]
   base: Rows[np.float32, 4]
   color: Rows[np.float32, 4]
@@ -144,30 +139,6 @@ class OpticsInputs:
   closed: Column[np.bool_]
   chord: Column[np.float32]
   material: Column[np.int32]
-
-  @property
-  def switchable(self) -> bool:
-    """Whether a per-world material choice can change an instance's tables (a solid, volume or
-    see-through material, or a see-through instance color)."""
-    return bool(
-      np.any(self.medium != 0.0) or np.any(self.see > 0.0) or np.any(self.base[:, 3] < 1.0) or np.any(self.color[:, 3] < 1.0)
-    )
-
-  @property
-  def solid(self) -> Column[np.bool_]:
-    """(n,) the instances of a solid material (a refraction index in the medium row): a per-world
-    `specular_ior` sets their rows and, through its sign, their two-sided bit."""
-    m = len(self.medium)
-    has = (self.material >= 0) & (self.material < m)
-    return has & (self.medium[np.where(has, self.material, 0), MEDIUM_IOR] > 0.0) if m else has
-
-  @property
-  def ior_dependent(self) -> bool:
-    """Whether a per-world `specular_ior` alone (the authored materials kept) changes an instance's
-    tables: one of a solid or transmissive material (its shadow rays lose the surface's Fresnel)."""
-    m = len(self.medium)
-    has = (self.material >= 0) & (self.material < m)
-    return bool(np.any(self.solid | (has & self.transmissive[np.where(has, self.material, 0)]))) if m else False
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
@@ -198,8 +169,7 @@ def optics_inputs(
   `base`; instances' `doubled`). Closed shapes: every primitive but planes (no test); a mesh
   instance only where its authored material needs it (a volume: its chord; doubled and
   see-through: a pane), each mesh tested once: testing every mesh doubled a 1k-instance
-  interior's upload (+0.6 s; a renderer choosing materials per world tests the others:
-  `optics.every_closed`). Chords of the closed ones where the scene has a volume material."""
+  interior's upload (+0.6 s). Chords of the closed ones where the scene has a volume material."""
   inst = scene.instances
   n = len(inst.material)
   m = len(optics.volume)
@@ -222,7 +192,6 @@ def optics_inputs(
     medium=optics.rows[:, ROW_MEDIUM].astype(np.float32),
     volume=optics.volume,
     see=see,
-    see_alpha=np.asarray(see_alpha, np.float32),
     transmissive=transmissive,
     base=base.astype(np.float32),
     color=color,
@@ -235,18 +204,25 @@ def optics_inputs(
 
 def see_through(base: Rows[np.float32, 4], see_alpha: Column[np.float32]) -> Rows[np.float32, 3]:
   """(m, 3) the shadow transmittance of blended materials before their surface's Fresnel: base
-  color x (1 - opacity x `see_alpha`), clipped (0 where `see_alpha` < 0: not blended);
-  `optics.compose_optics` computes the same per world."""
+  color x (1 - opacity x `see_alpha`), clipped (0 where `see_alpha` < 0: not blended)."""
   b = np.asarray(base, np.float32).reshape(-1, 4)
   a = np.asarray(see_alpha, np.float32)
   part = np.where(a >= 0.0, np.clip(1.0 - b[:, 3] * a, 0.0, 1.0), 0.0).astype(np.float32)
   return (np.clip(b[:, :3], 0.0, 1.0) * part[:, None]).astype(np.float32)
 
 
+def optics_groups(inputs: OpticsInputs) -> Column[np.int32]:
+  """(m,) the group of each material: materials of one group have the same optics, so a world may
+  give an instance any of them; 0: none (opaque)."""
+  parts = (inputs.medium, inputs.volume[:, None], inputs.see, inputs.transmissive[:, None])
+  rows = np.concatenate([np.zeros((1, 9), np.float32), np.concatenate(parts, axis=1, dtype=np.float32)])
+  group = np.unique(rows, axis=0, return_inverse=True)[1].reshape(-1)
+  return np.where(group == group[0], 0, group + 1)[1:].astype(np.int32)
+
+
 def compose(inputs: OpticsInputs, material: Column[np.int32], ior: Column[np.float32]) -> InstanceOptics:
   """The instance tables of material ids `material` (n,) (-1 or out of range: none) under the
-  materials' refraction indices `ior` (m,) (`specular_ior`): `optics.compose_optics` on the
-  device (one world)."""
+  materials' refraction indices `ior` (m,) (`specular_ior`)."""
   m = len(inputs.medium)
   has = (material >= 0) & (material < m)
   mid = np.where(has, material, 0)

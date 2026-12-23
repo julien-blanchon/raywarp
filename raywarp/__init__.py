@@ -5,11 +5,11 @@ The public surface is small: these names, three submodules and the adapters.
 * Scene: `Scene`, `SceneBuilder`, `Material`, `Light` (host, format-neutral) and the lighting rig
   added to any scene (`Lighting`, `Headlight`: an adapter's `lighting=`, `Scene.with_lighting`);
   `upload` builds the `GpuScene` the kernels read, with `SceneOptions` (texture storage, emissive
-  panels, environment sun). Enums, flags, texture references, IES profiles, `read_hdr` and the
-  `.rayw` cache: `rw.scene`.
+  panels, environment sun) and `AssetCache` (an edited scene reuses what did not change). Enums,
+  flags, texture references, IES profiles, `read_hdr` and the `.rayw` cache: `rw.scene`.
 * Rendering: `Renderer` (`render`, `capture` -> `RenderGraph`, `explain`, ...), `RenderSettings`
-  (`RenderSettings()`: the one default; `FAST`: the maximum-throughput field set,
-  `RenderSettings().replace(rw.FAST)`), `Outputs` (what is written) ->
+  and the presets `FAST`, `BALANCED` (the default) and `QUALITY`, plain dicts of fields
+  (`RenderSettings().replace(rw.FAST)`), `Outputs` (what is written) ->
   `RenderOutputs` (world-major arrays), `CameraSpec`, `PerWorld` (per-world randomisable tables),
   `StaleBinding`; `Renderer.warm` prepares a configuration ahead, in the background (every cache
   its first frame reads). Settings
@@ -24,13 +24,11 @@ The public surface is small: these names, three submodules and the adapters.
 """
 
 import importlib as _importlib
-import os as _os
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 
 if _TYPE_CHECKING:
   from raywarp import randomize as randomize
   from raywarp import scene as scene
-  from raywarp import session as session
   from raywarp import settings as settings
   from raywarp.core.outputs.render_outputs import RenderOutputs as RenderOutputs
   from raywarp.core.pipeline.gpu_scene.binding import StaleBinding as StaleBinding
@@ -40,8 +38,8 @@ if _TYPE_CHECKING:
   from raywarp.core.pipeline.renderer import Renderer as Renderer
   from raywarp.core.pipeline.textures.dynamic import DynamicTexture as DynamicTexture
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank as DynamicTextureBank
+  from raywarp.core.pipeline.upload.assets import AssetCache as AssetCache
   from raywarp.core.pipeline.upload.build import upload as upload
-  from raywarp.core.pipeline.upload.options import MeshLod as MeshLod
   from raywarp.core.pipeline.upload.options import SceneOptions as SceneOptions
   from raywarp.core.pipeline.worlds.sharing import PerWorld as PerWorld
   from raywarp.core.post.decals import make_decal as make_decal
@@ -50,27 +48,23 @@ if _TYPE_CHECKING:
   from raywarp.core.sensors.lidar import LidarConfig as LidarConfig
   from raywarp.core.sensors.lidar import LidarPattern as LidarPattern
   from raywarp.core.sensors.lidar import LidarSensor as LidarSensor
-  from raywarp.core.sensors.radar import RadarConfig as RadarConfig
-  from raywarp.core.sensors.radar import RadarSensor as RadarSensor
-  from raywarp.core.sensors.ultrasonic import UltrasonicConfig as UltrasonicConfig
-  from raywarp.core.sensors.ultrasonic import UltrasonicSensor as UltrasonicSensor
   from raywarp.scene import Light as Light
   from raywarp.scene import Material as Material
   from raywarp.scene import Scene as Scene
   from raywarp.scene import SceneBuilder as SceneBuilder
   from raywarp.scene.lighting.rig import Headlight as Headlight
   from raywarp.scene.lighting.rig import Lighting as Lighting
-  from raywarp.session.oracle import oracle as oracle
+  from raywarp.settings import BALANCED as BALANCED
   from raywarp.settings import FAST as FAST
+  from raywarp.settings import QUALITY as QUALITY
   from raywarp.settings import Outputs as Outputs
   from raywarp.settings import RenderSettings as RenderSettings
-  from raywarp.settings.render import BALANCED as BALANCED
-  from raywarp.settings.render import QUALITY as QUALITY
 
 # Public exports imported lazily on first access (`__getattr__`, PEP 562): `import raywarp`
 # and `raywarp --help` stay near-instant without eagerly loading NumPy, Warp, or GPU kernels.
 _LAZY: dict[str, tuple[str, str | None]] = {
-  "BALANCED": ("raywarp.settings.render", "BALANCED"),
+  "AssetCache": ("raywarp.core.pipeline.upload.assets", "AssetCache"),
+  "BALANCED": ("raywarp.settings", "BALANCED"),
   "CameraSpec": ("raywarp.core.pipeline.gpu_scene.gpu_scene", "CameraSpec"),
   "DynamicTexture": ("raywarp.core.pipeline.textures.dynamic", "DynamicTexture"),
   "DynamicTextureBank": ("raywarp.core.pipeline.textures.dynamic", "DynamicTextureBank"),
@@ -83,12 +77,9 @@ _LAZY: dict[str, tuple[str, str | None]] = {
   "Light": ("raywarp.scene", "Light"),
   "Lighting": ("raywarp.scene.lighting.rig", "Lighting"),
   "Material": ("raywarp.scene", "Material"),
-  "MeshLod": ("raywarp.core.pipeline.upload.options", "MeshLod"),
   "Outputs": ("raywarp.settings", "Outputs"),
   "PerWorld": ("raywarp.core.pipeline.worlds.sharing", "PerWorld"),
-  "QUALITY": ("raywarp.settings.render", "QUALITY"),
-  "RadarConfig": ("raywarp.core.sensors.radar", "RadarConfig"),
-  "RadarSensor": ("raywarp.core.sensors.radar", "RadarSensor"),
+  "QUALITY": ("raywarp.settings", "QUALITY"),
   "RenderGraph": ("raywarp.core.pipeline.graph", "RenderGraph"),
   "RenderOutputs": ("raywarp.core.outputs.render_outputs", "RenderOutputs"),
   "RenderSettings": ("raywarp.settings", "RenderSettings"),
@@ -97,32 +88,18 @@ _LAZY: dict[str, tuple[str, str | None]] = {
   "SceneBuilder": ("raywarp.scene", "SceneBuilder"),
   "SceneOptions": ("raywarp.core.pipeline.upload.options", "SceneOptions"),
   "StaleBinding": ("raywarp.core.pipeline.gpu_scene.binding", "StaleBinding"),
-  "UltrasonicConfig": ("raywarp.core.sensors.ultrasonic", "UltrasonicConfig"),
-  "UltrasonicSensor": ("raywarp.core.sensors.ultrasonic", "UltrasonicSensor"),
   "load_cube_lut": ("raywarp.core.post.grading.lut", "load_cube_lut"),
   "lut_preset": ("raywarp.core.post.grading.lut", "lut_preset"),
   "make_decal": ("raywarp.core.post.decals", "make_decal"),
-  "oracle": ("raywarp.session.oracle", "oracle"),
   "randomize": ("raywarp.randomize", None),
   "scene": ("raywarp.scene", None),
-  "session": ("raywarp.session", None),
   "settings": ("raywarp.settings", None),
   "upload": ("raywarp.core.pipeline.upload.build", "upload"),
-}
-
-# Names transparently routed to the Warp-free session client when `RAYWARP_SESSION` is set.
-_SESSION_HOOKS: dict[str, str] = {
-  "CameraSpec": "SessionCameraSpec",
-  "Renderer": "session_renderer",
-  "upload": "session_upload",
 }
 
 
 def __getattr__(name: str) -> object:
   """The lazily imported names of `_LAZY` (module attribute access, PEP 562)."""
-  if name in _SESSION_HOOKS and _os.environ.get("RAYWARP_SESSION", "").strip():
-    client_mod = _importlib.import_module("raywarp.session.client")
-    return getattr(client_mod, _SESSION_HOOKS[name])
   found = _LAZY.get(name)
   if found is None:
     raise AttributeError(f"module 'raywarp' has no attribute {name!r}")

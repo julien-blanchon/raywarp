@@ -233,3 +233,23 @@ def test_flex_materials_are_one_per_flex():
   )
   mjm = mujoco.MjModel.from_xml_string(xml)
   assert flex_materials(mjm).tolist() == [-1, mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_MATERIAL, "red")]
+
+
+@pytest.mark.parametrize("device", _DEVICES)
+@pytest.mark.parametrize("camera_moves", [False, True])
+def test_flex_motion_is_never_labelled_valid(scene, camera_moves, device):
+  """The cloth's own motion is not known: its pixels are UNKNOWN, while the plane's stay VALID. The
+  CPU runs the software tracer, a GPU with RT cores runs OptiX."""
+  with wp.ScopedDevice(device):
+    outputs = rw.Outputs(seg=rw.settings.IdOutput(), motion=rw.settings.MotionOutput(status=True))
+    s = scene(_XML.format(extra=_EXTRA["plane"]), cam_res=(48, 48), outputs=outputs).render()
+    s.d.flexvert_xpos.assign(s.d.flexvert_xpos.numpy() + np.array([0.05, 0.0, 0.0], np.float32))
+    if camera_moves:
+      s.d.cam_xpos.assign(s.d.cam_xpos.numpy() + np.array([0.02, 0.0, 0.0], np.float32))
+    s.render()
+    seg, status = s.seg()[0], s.r.outputs.flow_status.numpy().reshape(48, 48)
+    F = rw.RenderOutputs.FlowStatus
+    cloth, plane = seg == s.scene.flex_segment, seg == 0
+    assert cloth.sum() > 200 and plane.sum() > 200
+    assert (status[cloth] == F.UNKNOWN).all()
+    assert (status[plane] == F.VALID).mean() > 0.5

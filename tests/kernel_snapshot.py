@@ -189,14 +189,15 @@ def _timed() -> Generator[list[float]]:
 
 def pytest_configure(config: object) -> None:
   """With `LOG_ENV` set: times every Warp module build (`Module._compile`: called on each first
-  load, compiled or cached) and every OptiX PTX build (`pipeline.compile_once`)."""
+  load, compiled or cached) and every OptiX PTX compile (`ptx.compile_ptx`)."""
   del config
   if not os.environ.get(LOG_ENV):
     return
   Path(os.environ[LOG_ENV]).mkdir(parents=True, exist_ok=True)
+  import warp as wp
   import warp._src.context as warp_context
 
-  from raywarp.core.trace.optix import pipeline
+  from raywarp.core.trace.optix import ptx
 
   build = warp_context.Module._compile
 
@@ -207,23 +208,17 @@ def pytest_configure(config: object) -> None:
     _record("warp", self.name, Path(str(output_dir)).name, t[0], compiled)  # pyrefly: ignore[missing-attribute]
     return compiled
 
-  once = pipeline.compile_once
+  compile_once = ptx.compile_ptx
 
-  @functools.wraps(once)
-  def compile_ptx(path: Path | None, make: object) -> bytes:
-    made: list[bool] = []
-
-    def tracked() -> bytes:
-      made.append(True)
-      return make()  # pyrefly: ignore[not-callable]
-
+  @functools.wraps(compile_once)
+  def compile_ptx(module: wp.Module) -> bytes:
     with _timed() as t:
-      ptx = once(path, tracked)
-    _record("ptx", "optix.ptx", "" if path is None else path.name, t[0], bool(made))
-    return ptx
+      code = compile_once(module)
+    _record("ptx", module.name, "", t[0], True)
+    return code
 
   warp_context.Module._compile = compile_module
-  pipeline.compile_once = compile_ptx  # pyrefly: ignore[bad-assignment]
+  ptx.compile_ptx = compile_ptx
 
 
 def pytest_runtest_logstart(nodeid: str, location: object) -> None:

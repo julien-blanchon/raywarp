@@ -29,9 +29,9 @@
                            1, GEOMETRY_OPACITY from the opacity layer only (the rgba alpha is
                            ignored; without an opacity layer the surface is opaque: both reported)
 
-`m.mat_rgba`, `mat_specular`, `mat_emission`, `mat_texid`, `mat_texrepeat` and `mat_texuniform`
-stay aliased (their live meaning is the derived one); metalness, roughness and the cutoff
-are derived from these materials (`build.py`).
+`m.mat_rgba`, `mat_specular`, `mat_emission`, `mat_texid` and `mat_texrepeat` stay aliased (their
+live meaning is the derived one); metalness, roughness and the cutoff are derived from these
+materials, and `mat_texuniform` is read from the host model once (`build.py`).
 """
 
 from __future__ import annotations

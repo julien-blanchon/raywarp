@@ -1,0 +1,21 @@
+title = "A residential lobby with large windows, under a city sky"
+licence = "NVIDIA OpenUSD sample dataset (Residential Lobby); sky CC0-1.0 (Poly Haven)"
+source = "https://developer.nvidia.com/usd"
+data = "hf://buckets/blanchon/mujoco-warp-pbr/assets"
+parts = ["usdshowcase/lobby/lobby_city.usda", "usdshowcase/lobby/src/*", "hdri/canary_wharf_4k.hdr"]
+original = "usd"
+ev100 = 6.7
+
+[files]
+usd = "usdshowcase/lobby/lobby_city.usda"
+
+[camera]
+eye = [9.489, 21.743, 1.13]
+target = [12.489, 21.743, 1.13]
+fovy = 48.4
+
+[motion]  # in the temporal check: the stool in front
+usd = ["*/assets_lobby_furniture/CapriceBackless_B/*"]
+pivot = [12.1, 21.8, 0.0]
+turn = 40.0
+move = [-0.2, 0.2, 0.0]

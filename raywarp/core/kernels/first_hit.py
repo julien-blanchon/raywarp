@@ -110,18 +110,18 @@ def make_write_hit(f: Features):
       p = wp.vec3(0.0)
       if gi != -1:
         p = origin + direction * hit.dist
-      put3(out, out_half(out.half, wp.static(OUT_POSITION)), out.table.position, out.table.position16, worldid, adr, p)
+      put3(out, out_half(out.half, wp.static(OUT_POSITION)), out.table.position, worldid, adr, p)
     if out_on(out.bits, wp.static(OUT_UV | OUT_MATERIAL)):
       mat, uv = hit_material(geo, worldid, hit, origin + direction * hit.dist, direction)
       if out_on(out.bits, wp.static(OUT_MATERIAL)):
         i32s(out, out.table.material)[worldid, adr] = mat
       if out_on(out.bits, wp.static(OUT_UV)):
-        put2(out, out_half(out.half, wp.static(OUT_UV)), out.table.uv, out.table.uv16, worldid, adr, uv)
+        put2(out, out_half(out.half, wp.static(OUT_UV)), out.table.uv, worldid, adr, uv)
     if out_on(out.bits, wp.static(OUT_GEOMETRIC)):
       n = wp.vec3(0.0)
       if gi != -1:
         n = wp.where(wp.dot(hit.normal, direction) > 0.0, -hit.normal, hit.normal)
-      put3(out, out_half(out.half, wp.static(OUT_NORMAL)), out.table.normal, out.table.normal16, worldid, adr, n)
+      put3(out, out_half(out.half, wp.static(OUT_NORMAL)), out.table.normal, worldid, adr, n)
 
   return write_hit
 

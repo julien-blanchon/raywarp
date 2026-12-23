@@ -4,9 +4,8 @@ world with its lights' colours and intensities and its environment intensity, wi
 Light transport is linear in emission: the indirect light of a cell and direction is the sum of
 each source's contribution, and scaling a source scales its contribution. The relit volume's
 coarse cells (`relight.py`) therefore get, at the bake, the **share** of each slot in each cell and
-axis direction: K light slots (one per light, the lights beyond MAX_LIGHT_SLOTS - 1 by baked power
-sharing the last one) and one *rest* slot (the environment, emissive surfaces and the ambient
-fill). A slot's share comes from the relit volume's fixed probe rays shaded with that slot's
+axis direction: one slot per light and one *rest* slot (the environment, emissive surfaces and the
+ambient fill). A slot's share comes from the relit volume's fixed probe rays shaded with that slot's
 sources only, PASSES passes: the first direct only, the next ones bouncing the shared cube times the
 slot's own share at the hit (the share of the slot in the light arriving there), the classic
 iteration of a light's own inter-reflection at the cells' resolution.
@@ -16,18 +15,17 @@ everything but `LINEAR_INPUTS`) are the authored ones (AUTHORED) gets its tint a
 
   ratio(cell, dir) = sum_k  weight_k(world) * share_k(cell, dir)
 
-with weight_k the per-channel ratio of the world's slot power (sum over its lights of colour x
-intensity x active, the packed lights') to the authored one, and the rest slot's weight the ratio
+with weight_k the per-channel ratio of the world's slot power (its light's colour x intensity x
+active, the packed light's) to the authored one, and the rest slot's weight the ratio
 of its environment intensity: exact at the cells' resolution for any colour, intensity or on / off
 change of a slot lit at the bake, at the cost of a few multiply-adds per cell. A slot dark at the
-bake (its lights off or of zero power in the authored frame, or a dark environment) has no share to
+bake (its light off or of zero power in the authored frame, or a dark environment) has no share to
 scale: a world that lights it is re-lit by rays (`split_linear`). A world whose other inputs differ
 is re-lit by rays (`relight.Relight`) once; while they stay those of that re-light (TRACED: a
 material randomised per episode, the lights per frame), its traced ratio is rescaled by the
 recombination at its slot powers now over the one at its traced powers (`recombine`; the shares
 are the authored scene's: an approximation when its materials moved the light between slots).
-Light positions follow the relight's quantised digest. Aggregated lights (beyond
-MAX_LIGHT_SLOTS - 1) are exact when they scale together, otherwise weighted by their summed power.
+Light positions follow the relight's quantised digest.
 """
 
 from __future__ import annotations
@@ -43,8 +41,6 @@ from raywarp.core.shade.lights.punctual import Light, LightHot
 
 wp.set_module_options({"enable_backward": False})
 
-# Light slots at most (the last one aggregates the weakest lights); plus the rest slot.
-MAX_LIGHT_SLOTS: Final = 8
 # The Frame fields a recombination handles (the rest re-light by rays).
 LINEAR_INPUTS: Final = frozenset({"light_color", "light_strength", "light_active", "env_intensity"})
 # The rest slot's index in the slot-of-light table: no light is in it.
@@ -60,23 +56,12 @@ TRACED: Final = 2
 _DARK_RATIO: Final = 1.0e-6
 
 
-def assign(
-  power: np.ndarray[[int], np.dtype[np.float32]], dynamic: tuple[int, ...]
-) -> tuple[np.ndarray[[int], np.dtype[np.int32]], int]:
-  """(slot of each light (NO_SLOT for the dynamic ones), light slots) from the lights' baked
-  luminous power `power` (nlight,): the strongest MAX_LIGHT_SLOTS - 1 get their own slot when
-  there are more lights than MAX_LIGHT_SLOTS, the others share the last one."""
-  n = len(power)
-  slot = np.full(n, NO_SLOT, np.int32)
-  skipped = set(dynamic)
-  live = np.array([i for i in range(n) if i not in skipped], np.int64)
-  if not len(live):
-    return slot, 0
-  order = live[np.argsort(-power[live], kind="stable")]
-  nslot = min(len(order), MAX_LIGHT_SLOTS)
-  for rank, light in enumerate(order):
-    slot[light] = min(rank, nslot - 1)
-  return slot, nslot
+def assign(nlight: int, dynamic: tuple[int, ...]) -> tuple[np.ndarray[[int], np.dtype[np.int32]], int]:
+  """(slot of each of `nlight` lights (NO_SLOT for the dynamic ones), light slots)."""
+  slot = np.full(nlight, NO_SLOT, np.int32)
+  static = np.setdiff1d(np.arange(nlight), dynamic)
+  slot[static] = np.arange(len(static))
+  return slot, len(static)
 
 
 @wp.kernel

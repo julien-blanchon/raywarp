@@ -22,7 +22,6 @@ from raywarp.core.kernels import wf_common
 from raywarp.core.kernels.abi import output_layout, structs
 from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, no_hit
 from raywarp.core.trace.accel import instances, primitives, query
-from raywarp.core.trace.optix import dispatch as wf_dispatch
 from raywarp.core.trace.rays import bundle as bundle_lib
 from raywarp.core.trace.rays import camera as cam_lib
 from raywarp.core.trace.rays import primary as primary_lib
@@ -234,8 +233,8 @@ def test_p0_4_ray_bundle_jitter_grazing_and_swapped_res() -> None:
 @wp.kernel(module="unique", enable_backward=False)
 def _k_half_clamp(out: structs.OutputArrays):
   display_lib.store_hdr(out, 0, 0, wp.vec3(1.0e6, -1.0e6, 42.0))
-  output_layout.put3(out, True, wp.uint64(0), out.table.albedo16, 0, 0, wp.vec3(2.0e5, -2.0e5, 1.5))
-  output_layout.put2(out, True, wp.uint64(0), out.table.uv16, 0, 0, wp.vec2(9.0e4, -9.0e4))
+  output_layout.put3(out, True, out.table.albedo, 0, 0, wp.vec3(2.0e5, -2.0e5, 1.5))
+  output_layout.put2(out, True, out.table.uv, 0, 0, wp.vec2(9.0e4, -9.0e4))
 
 
 def test_p0_5_half_float_stores_clamp_finite_values() -> None:
@@ -248,9 +247,9 @@ def test_p0_5_half_float_stores_clamp_finite_values() -> None:
   out.half = output_layout.OUT_HDR
   out.rows = 1
   out.row = 1
-  out.table.hdr16 = wp.uint64(hdr16.ptr or 0)
-  out.table.albedo16 = wp.uint64(alb16.ptr or 0)
-  out.table.uv16 = wp.uint64(uv16.ptr or 0)
+  out.table.hdr = wp.uint64(hdr16.ptr or 0)
+  out.table.albedo = wp.uint64(alb16.ptr or 0)
+  out.table.uv = wp.uint64(uv16.ptr or 0)
   wp.launch(_k_half_clamp, dim=1, inputs=[], outputs=[out], device="cpu")
   h = hdr16.numpy()[0, 0].astype(np.float32)
   a = alb16.numpy()[0, 0].astype(np.float32)
@@ -387,55 +386,6 @@ def test_p0_8_tinted_shadows_false_produces_grayscale_shadow() -> None:
       f"force_wf={force_wf}: translucent='clear' still tinted shadow: {gray}"
     )
     assert float(red[0]) > 2.0 * float(red[1]), f"force_wf={force_wf}: translucent='transmittance' lost tint: {red}"
-
-
-# ---------------------------------------------------------------------------
-# P0-21 & P1-1: can_use_sw_inline_fast gates + FAST shiny materials perf win
-# ---------------------------------------------------------------------------
-
-
-def test_p0_21_p1_1_sw_inline_fast_dispatch_gates() -> None:
-  """`FAST`-preset scenes with shiny/mirror materials qualify for SW inline fast (inverted
-  `not r.enabled` fixed), while ray DoF, ray rolling shutter, `shadow_samples > 8`, and
-  `light_cap > 8` with `nlight > 8` fall through cleanly."""
-  b = rw.SceneBuilder()
-  mirror = b.add_material(rw.Material(base_color=(0.9, 0.9, 0.9), specular_roughness=0.05, base_metalness=1.0))
-  b.add_instance("plane", material=mirror, size=(5.0, 5.0, 0.1), xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
-  for k in range(14):
-    b.add_light(
-      rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=5.0, radius=0.05, xform=np.c_[np.eye(3), [0.2 * k, 0.0, 2.0]])
-    )
-  gpu = rw.upload(b.build(), device="cpu")
-
-  fast_cfg = rw.RenderSettings.fast(gi=NO_GI).replace(
-    performance=rw.settings.Performance(traversal="software"),
-    shadows=rw.settings.Shadows(max_casters=None),
-  )
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(8, 8), settings=fast_cfg) as r:
-    assert wf_dispatch.can_use_sw_inline_fast(r.context()) is True
-
-  # Ray DoF must disable SW inline fast.
-  dof_cfg = fast_cfg.replace(post=rw.settings.Post(dof_mode="ray", dof_aperture=0.05))
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(8, 8), settings=dof_cfg) as r:
-    assert wf_dispatch.can_use_sw_inline_fast(r.context()) is False
-
-  # Ray rolling shutter must disable SW inline fast.
-  rs_cfg = fast_cfg.replace(
-    sensor=rw.settings.Sensor(rolling_shutter=0.5, ray_rolling_shutter=True),
-    outputs=rw.Outputs(rgb=rw.settings.ColorOutput(), motion=rw.settings.MotionOutput()),
-  )
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(8, 8), settings=rs_cfg) as r:
-    assert wf_dispatch.can_use_sw_inline_fast(r.context()) is False
-
-  # shadow_samples > 8 must disable SW inline fast.
-  sh_cfg = fast_cfg.replace(shadows=rw.settings.Shadows(enabled=True, samples=16))
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(8, 8), settings=sh_cfg) as r:
-    assert wf_dispatch.can_use_sw_inline_fast(r.context()) is False
-
-  # light_cap > 8 with nlight == 10 (> 8) must disable SW inline fast.
-  cap_cfg = fast_cfg.replace(lighting=rw.settings.Lights(max_exact=12))
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(8, 8), settings=cap_cfg) as r:
-    assert wf_dispatch.can_use_sw_inline_fast(r.context()) is False
 
 
 # ---------------------------------------------------------------------------

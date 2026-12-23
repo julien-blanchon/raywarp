@@ -33,7 +33,6 @@ from typing import Final
 import warp as wp
 
 from raywarp._base.types import ShapeType
-from raywarp.core.kernels.abi.rays import world_entry
 from raywarp.core.kernels.abi.tables import batched, instance_rgba, instance_shown
 from raywarp.core.kernels.generic import specialize
 from raywarp.core.trace.accel import reach
@@ -45,7 +44,8 @@ BIG: Final = 1.0e30
 # Bounds entries per world (`world_bounds`): lower xyz, upper xyz of its members in reach, its
 # reference position, and caster-only shadow lower xyz, upper xyz.
 BOUNDS: Final = 15
-# Threads per world for tiled block reduction in `world_bounds`.
+# Threads per block of every launch of this module: one world's in the tiled reduction
+# (`world_bounds`). Another size would compile the module a second time.
 BOUNDS_BLOCK: Final = 128
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "block_dim": BOUNDS_BLOCK})
@@ -147,12 +147,11 @@ def _make_pose(*, shared: bool):
 
 
 @specialize
-def _make_tri_instance(*, world_optics: bool, scale_rot: bool = True):
+def _make_tri_instance(*, scale_rot: bool = True):
   """`@wp.func` building an `OptixInstance` record for triangle instance `gi`."""
 
   @wp.func
   def build_tri_instance(
-    instance_type: wp.array1d[int],
     instance_mesh: wp.array2d[int],
     mesh_handle: wp.array1d[wp.uint64],
     mesh_frame_t: wp.array1d[wp.mat33],
@@ -195,10 +194,7 @@ def _make_tri_instance(*, world_optics: bool, scale_rot: bool = True):
     inst.instance_id = wp.uint32(gi)
     inst.sbt_offset = wp.uint32(0)
     inst.visibility_mask = wp.where(visible, instance_mask[gi], wp.uint32(0))
-    if wp.static(world_optics):
-      inst.flags = instance_flags[world_entry(instance_type.shape[0], worldid, gi)]
-    else:
-      inst.flags = instance_flags[gi]
+    inst.flags = instance_flags[gi]
     inst.handle = handle
     return inst
 
@@ -206,16 +202,15 @@ def _make_tri_instance(*, world_optics: bool, scale_rot: bool = True):
 
 
 @specialize
-def write_instances(*, shared: bool, world_optics: bool = False):
+def write_instances(*, shared: bool) -> wp.Kernel:
   """Kernel writing the triangle instance of (world, k): mesh or box instance `ids[k]` (see the
-  module doc); `world_optics` (Features.world_optics): the instance flags are the world's
-  (`group.InstanceTables.flags`).
+  module doc).
 
   A mesh instance maps its GAS frame to the world (rot @ R^T) and references its mesh's GAS (or its
   own, `instance_handle`); a box instance scales the unit cube to the box's half sizes.
   """
   pose = _make_pose(shared=shared)
-  build_tri = _make_tri_instance(world_optics=world_optics, scale_rot=not shared)
+  build_tri = _make_tri_instance(scale_rot=not shared)
 
   @wp.kernel(module="unique", enable_backward=False)
   def triangle_instances(
@@ -256,13 +251,10 @@ def write_instances(*, shared: bool, world_optics: bool = False):
     col = cols[k]
     rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
     size = batched(instance_size, worldid, gi)
-    pos, rot, ok = pose(
-      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
-    )
+    pos, rot, ok = pose(instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits)
     visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
     scale = 1.0 if wp.static(shared) else rt_trace.world_scale(cell, worldid)
     instances_out[worldid * ids.shape[0] + k] = build_tri(
-      instance_type,
       instance_mesh,
       mesh_handle,
       mesh_frame_t,
@@ -286,7 +278,7 @@ def write_instances(*, shared: bool, world_optics: bool = False):
 
 
 @specialize
-def write_curves(*, shared: bool):
+def write_curves(*, shared: bool) -> wp.Kernel:
   """Kernel writing the linear-curve segment (world, k) of sphere / capsule `ids[k]`: its axis, of
   its radius.
 
@@ -366,7 +358,7 @@ def padded_aabb(
 
 
 @specialize
-def write_primitive_bounds(*, shared: bool):
+def write_primitive_bounds(*, shared: bool) -> wp.Kernel:
   """Kernel writing the box of custom primitive (world, k), ellipsoid / cylinder `ids[k]`, and its
   code.
 
@@ -540,9 +532,7 @@ def _reduce_world_bounds(
             col = cols[k]
             pos = wp.vec3(instance_pos_in[worldid, col])
             if (
-              reach.placed_in(
-                pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]), cell_limit
-              )
+              reach.placed_in(pos, wp.mat33(instance_rot_in[worldid, col]), batched(instance_size, worldid, ids[k]), cell_limit)
               and pos[axis] <= mid
             ):
               c += 1
@@ -728,7 +718,7 @@ def shared_translucent_bounds(
   # Out:
   aabb_out: wp.array1d[wp.vec3],
 ):
-  """Merged world-space AABB of shared translucent shadow casters (`AR-6` slab bypass)."""
+  """The box around the translucent shadow casters all worlds share: rays that miss it skip them."""
   lo = wp.vec3(wp.static(BIG))
   hi = wp.vec3(-wp.static(BIG))
   n = ids.shape[0]
@@ -776,7 +766,7 @@ def world_translucent_bounds(
   # Out:
   aabb_out: wp.array1d[wp.vec3],
 ):
-  """Per-world merged AABB of translucent shadow casters (`AR-6` slab bypass, 1 thread/world)."""
+  """Each world's box around its translucent shadow casters: rays that miss it skip them."""
   w = wp.tid()
   lo = wp.vec3(wp.static(BIG))
   hi = wp.vec3(-wp.static(BIG))
@@ -896,12 +886,12 @@ def update_cell(
 
 
 @specialize
-def write_world_fused(*, world_optics: bool = False):
+def write_world_fused() -> wp.Kernel:
   """Single-launch fused per-world setup kernel for triangle-only scenes (`ntri <=
   FUSED_SETUP_MAX_WORLD_INSTANCES` and `nworld <= FUSED_SETUP_MAX_WORLDS`): computes world bounds,
   caster-only shadow bounds, cell transform (`update_cell`), and per-world `OptixInstance` records
   (`write_instances`) in one block per world."""
-  build_tri = _make_tri_instance(world_optics=world_optics)
+  build_tri = _make_tri_instance()
 
   @wp.kernel(
     module="unique",
@@ -985,7 +975,6 @@ def write_world_fused(*, world_optics: bool = False):
       crot = rot if ok else wp.mat33(0.0)
       visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
       instances_out[worldid * n + k] = build_tri(
-        instance_type,
         instance_mesh,
         mesh_handle,
         mesh_frame_t,
@@ -1009,7 +998,7 @@ def write_world_fused(*, world_optics: bool = False):
 
 
 @specialize
-def write_world_fused_mixed(*, world_optics: bool = False):
+def write_world_fused_mixed() -> wp.Kernel:
   """Single-launch fused per-world setup kernel for scenes with any mix of triangle (mesh/SDF/
   hfield/box), linear-curve (sphere/capsule), and custom-primitive (ellipsoid/cylinder) instances
   (`ntri + ncurve + nprim <= FUSED_SETUP_MAX_WORLD_INSTANCES` and `nworld <=
@@ -1019,7 +1008,7 @@ def write_world_fused_mixed(*, world_optics: bool = False):
 
   `ids` and `cols` hold `tri_ids + curve_ids + prim_ids` in exact group order (`ntri`, `ncurve`,
   `nprim`)."""
-  build_tri = _make_tri_instance(world_optics=world_optics)
+  build_tri = _make_tri_instance()
 
   @wp.kernel(
     module="unique",
@@ -1112,7 +1101,6 @@ def write_world_fused_mixed(*, world_optics: bool = False):
       gtype = instance_type[gi]
       if k < ntri:
         instances_out[worldid * ntri + k] = build_tri(
-          instance_type,
           instance_mesh,
           mesh_handle,
           mesh_frame_t,

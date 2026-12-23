@@ -15,10 +15,9 @@ from raywarp.core.post.grading.lut import (
   LUT_PRESETS,
   CubeLUT,
   Lut3DParams,
-  apply_lut_3d_hdr,
-  apply_lut_3d_u8,
   load_cube_lut,
   lut_preset,
+  sample_lut_3d_tetrahedral,
   save_cube_lut,
 )
 
@@ -157,6 +156,12 @@ def test_presets_and_grading_settings_hashable() -> None:
     rw.settings.Grading(lut_strength=1.5)
 
 
+@wp.kernel
+def _sample_lut(table: wp.array2d[wp.vec3], params: Lut3DParams, rgb: wp.array1d[wp.vec3]) -> None:
+  i = wp.tid()
+  rgb[i] = sample_lut_3d_tetrahedral(table, 0, params.size, rgb[i], params.domain_min, params.inv_span)
+
+
 def test_tetrahedral_interpolation_exact_on_affine_across_all_6_tetrahedra() -> None:
   """Exact 6-tetrahedra interpolation reproduces an arbitrary affine transform on all 6 simplex
   orderings of `(dr, dg, db)` and respects custom `DOMAIN_MIN`/`DOMAIN_MAX`."""
@@ -192,33 +197,14 @@ def test_tetrahedral_interpolation_exact_on_affine_across_all_6_tetrahedra() -> 
   expected = (pts @ mat.T) + bias
 
   table_wp = wp.array(lut_arr.reshape(1, n * n * n, 3), dtype=wp.vec3, device=dev)
-  idx_wp = wp.array([-1], dtype=wp.int32, device=dev)
   p = Lut3DParams()
   p.size = n
-  p.count = 1
-  p.strength = 1.0
   p.domain_min = wp.vec3(*dmin)
   p.inv_span = wp.vec3(*(1.0 / (hi - lo) for lo, hi in zip(dmin, dmax, strict=True)))
-  params_wp = wp.array([p], dtype=Lut3DParams, device=dev)
 
-  hdr_wp = wp.array(pts.reshape(1, len(pts), 3), dtype=wp.vec3, device=dev)
-  wp.launch(apply_lut_3d_hdr, dim=(1, len(pts)), inputs=[table_wp, idx_wp, params_wp], outputs=[hdr_wp], device=dev)
-  np.testing.assert_allclose(hdr_wp.numpy()[0], expected, atol=1e-5)
-
-  # Standalone u8 identity check preserves RGBA bit-for-bit (including non-255 alpha).
-  id_table = wp.array(lut_preset("identity", size=17).reshape(1, 17**3, 3), dtype=wp.vec3, device=dev)
-  p_id = Lut3DParams()
-  p_id.size = 17
-  p_id.count = 1
-  p_id.strength = 1.0
-  p_id.domain_min = wp.vec3(0.0, 0.0, 0.0)
-  p_id.inv_span = wp.vec3(1.0, 1.0, 1.0)
-  params_wp.assign([p_id])
-  rng = np.random.default_rng(7)
-  rgba_in = rng.integers(0, 256, (1, 128, 4), dtype=np.uint8)
-  rgba_wp = wp.array(rgba_in, dtype=wp.vec4ub, device=dev)
-  wp.launch(apply_lut_3d_u8, dim=(1, 128), inputs=[id_table, idx_wp, params_wp], outputs=[rgba_wp], device=dev)
-  np.testing.assert_array_equal(rgba_wp.numpy(), rgba_in)
+  rgb = wp.array(pts, dtype=wp.vec3, device=dev)
+  wp.launch(_sample_lut, dim=len(pts), inputs=[table_wp, p], outputs=[rgb], device=dev)
+  np.testing.assert_allclose(rgb.numpy(), expected, atol=1e-5)
 
 
 # -------------------------------------------------------------------------------------------------
@@ -253,6 +239,17 @@ def test_identity_lut_and_strength_blending(scene) -> None:
   assert float(np.abs(half_u8[..., :3].astype(np.float32) - expected_mid).max()) <= 1.01
   # Alpha untouched.
   np.testing.assert_array_equal(half_u8[..., 3], base_u8[..., 3])
+
+
+def test_unknown_look_is_refused_every_time_and_names_the_setting(scene) -> None:
+  """A look that is no built-in and no file raises naming `grading.lut`, also when set again."""
+  s = scene(SCENE_XML, cam_res=RES, outputs=rw.Outputs.of("rgb"), **UNLIT)
+  before = s.render().out.rgb.numpy().copy()
+  for _ in range(2):
+    with pytest.raises(FileNotFoundError, match=r"grading\.lut='nonsense'"):
+      s.r.update_settings({"grading.lut": "nonsense"})
+    assert s.r.settings.grading.lut is None
+  np.testing.assert_array_equal(s.render().out.rgb.numpy(), before)
 
 
 def test_builtin_presets_produce_expected_color_shifts(scene, tmp_path) -> None:
@@ -307,15 +304,15 @@ def test_live_set_lut_swaps_zero_recompile_and_inplace_buffer_reuse(scene) -> No
   # First LUT render compiles the LUT kernel module once (if not already cached).
   s.r.set_lut("warm")
   warm_u8 = s.render().out.rgb.numpy().copy()
-  assert s.r.features is features
-  assert s.r._lut is not None and s.r._lut.table is not None
-  table_ptr = s.r._lut.table.ptr
+  assert s.r.features == features
+  assert s.r._display.lut.table is not None
+  table_ptr = s.r._display.lut.table.ptr
   version_before = s.r._graph_version()
 
   # Live swap warm -> cool (same (1, 33)) is in-place: same ptr, same graph version, zero loads.
   with module_loads() as loads:
     s.r.set_lut("cool")
-    assert s.r._lut.table.ptr == table_ptr
+    assert s.r._display.lut.table.ptr == table_ptr
     assert s.r._graph_version() == version_before
     cool_u8 = s.render().out.rgb.numpy().copy()
 
@@ -328,7 +325,7 @@ def test_live_set_lut_swaps_zero_recompile_and_inplace_buffer_reuse(scene) -> No
     warm_again_u8 = s.render().out.rgb.numpy().copy()
 
   assert not loads, f"unexpected kernel compiles during live LUT swaps: {loads}"
-  assert s.r.features is features
+  assert s.r.features == features
   np.testing.assert_array_equal(off_u8, base_u8)
   np.testing.assert_array_equal(warm_again_u8, warm_u8)
   assert (warm_u8[..., 0].astype(np.float32) - warm_u8[..., 2].astype(np.float32)).mean() > (
@@ -404,12 +401,12 @@ def test_lut_supports_all_color_output_layouts_and_preserves_alpha(scene, rgb_sp
 def test_fused_lut_in_deferred_display_and_log_hdr(scene, monkeypatch: pytest.MonkeyPatch) -> None:
   """When `deferred_display` is active, 3D LUT is fused into `deferred_display` (zero separate
   `_apply_lut_3d_outputs` launch) and supports `"log_hdr"` log2-encoded scene-linear HDR input."""
-  # 1. Deferred display (`grading.enabled=True`): LUT is fused into `deferred_display`.
+  # 1. Deferred display (an aberration too small to see): LUT is fused into `deferred_display`.
   s_fused = scene(
     SCENE_XML,
     cam_res=RES,
     outputs=rw.Outputs.of("rgb"),
-    **{**UNLIT, "grading.enabled": True, "grading.lut": "warm", "grading.lut_strength": 1.0},
+    **{**UNLIT, "sensor.aberration": 1e-9, "grading.lut": "warm", "grading.lut_strength": 1.0},
   )
   fused_u8 = s_fused.render().out.rgb.numpy().copy()
 

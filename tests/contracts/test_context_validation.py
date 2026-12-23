@@ -8,7 +8,7 @@ import mujoco
 import mujoco_warp as mjw
 import numpy as np
 import pytest
-from conftest import LIBRARY_GI, recipe, required
+from conftest import LIBRARY_DEFAULT, recipe, required
 
 import raywarp as rw
 import raywarp.integrations.mujoco
@@ -38,10 +38,13 @@ BAD_SETTINGS = [
   ({"post.tone_mapper": "filmic"}, r"post\.tone_mapper must be one of"),
   ({"performance.render_order": "row"}, r"performance\.render_order must be one of"),
   ({"aa.spp": 0}, r"aa\.spp must be at least 1"),
-  ({"shadows.samples": 0}, r"shadows\.samples must be at least 1"),
+  ({"shadows.samples": 0}, r"shadows\.samples must be in \[1, 256\]"),
   ({"transparency.max_layers": 0}, r"transparency\.max_layers must be at least 1"),
-  ({"shadows.max_casters": 0}, r"shadows\.max_casters must be in \[1, 16\]"),
-  ({"lighting.max_exact": 0}, r"lighting\.max_exact must be in \[1, 16\]"),
+  ({"shadows.max_casters": 0}, r"shadows\.max_casters must be in \[1, 8\]"),
+  ({"shadows.max_casters": 9}, r"shadows\.max_casters must be in \[1, 8\], or None for every light, got 9"),
+  ({"lighting.max_exact": 0}, r"lighting\.max_exact must be in \[1, 8\]"),
+  ({"lighting.max_exact": 9}, r"lighting\.max_exact must be in \[1, 8\], or None for every light, got 9"),
+  ({"reflections.max_exact": 9}, r"reflections\.max_exact must be in \[1, 8\]"),
   ({"lighting.light_grid_cell": 0.0}, r"lighting\.light_grid_cell must be positive"),
   ({"lighting.light_grid_cell": float("inf")}, r"lighting\.light_grid_cell must be positive and finite"),
   ({"gi.spacing": float("inf")}, r"gi\.spacing must be positive and finite"),
@@ -110,7 +113,7 @@ def test_settings_replace_groups_and_dotted_keys() -> None:
 
 
 def test_settings_flat_and_diff_round_trip() -> None:
-  a = recipe("default")
+  a = recipe("balanced")
   b = recipe("rtx_look")
   d = a.diff(b)
   assert d and all("." in k for k in d) and d["post.tone_mapper"] == "aces_rtx"
@@ -130,109 +133,14 @@ def test_fields_table_metadata() -> None:
   assert not table["shadows.enabled"].runtime and table["exposure.ev100"].runtime
 
 
-# B65: the field defaults before they became `balanced` (now the default), and each named
-# configuration's values over them then (recorded at a39f3e1; the presets were removed in
-# W9-PRESET-IMPL: `tools/recipes.py`), adjusted below for later approved decisions.
-OLD_DEFAULTS = {
-  "shadows.max_casters": None,
-  "shadows.translucent": "off",
-  "lighting.area_lights": "point",
-  "lighting.light_grid": False,
-  "reflections.enabled": False,
-  "surfaces.anisotropy": 1,
-  "lighting.max_exact": None,
-  "reflections.max_exact": None,
-  "gi.enabled": False,
-  "gi.spacing": None,  # W4-A: derived from the scene (scale-free)
-  "gi.rays": 256,
-  "gi.bake_updates": 8,
-  "post.tone_mapper": "pbr_neutral",
-  # The old field defaults of the fields training_fast changes (W3-1: training_fast became the
-  # field defaults, user decision Q-15).
-  "transparency.max_layers": 4,
-}
-# Post-release decisions (user): balanced had RTX's ACES approximation for a while; since
-# 2026-10-28 (robotics defaults) every preset but omniverse tone maps with PBR Neutral.
-# Phase A decision 1 (user): coarse probe GI in balanced; quality / omniverse / reference keep the
-# 0.5 m / 128 rays / 16 updates grid, training_fast / fastest stayed without GI.
-# Robotics defaults item 7 (user, 2026-10-28): balanced keeps that grid but GI off (opt-in).
-# W2-3 / D3 (autonomous, 2026-11-03): probe GI on in balanced; one grid for every preset with GI
-# and for training_fast's sky occlusion: 0.5 m / 256 rays / 8 updates (the OLD_DEFAULTS above).
-_COARSE_GI = {"gi.enabled": True}
-_FINE_GI = {"gi.enabled": True}
-_BALANCED_OLD = {
-  "shadows.max_casters": 8,  # R2-A6 Pareto preset upgrade (4 -> 8)
-  "shadows.translucent": "transmittance",
-  "lighting.area_lights": "ltc",
-  "lighting.light_grid": "auto",  # robotics defaults: on from 8 lights
-  "reflections.enabled": True,
-  "reflections.shadows": "sun",  # R2-A6 Pareto preset upgrade ("off" -> "sun")
-  "surfaces.anisotropy": 4,  # R2-A6 Pareto preset upgrade (8 -> 4, 0.00 dB loss)
-  "lighting.max_exact": 8,  # R2-A6 Pareto preset upgrade (4 -> 8)
-  "reflections.max_exact": 2,
-  **_COARSE_GI,
-}
-_QUALITY_OLD = {
-  **_BALANCED_OLD,
-  "aa.spp": 2,
-  "shadows.samples": 8,
-  "shadows.max_casters": 16,
-  "lighting.max_exact": 8,
-  "reflections.max_exact": 4,
-  "reflections.shadows": "sun",
-  "transparency.max_layers": 8,
-  **_FINE_GI,
-  "post.tone_mapper": "pbr_neutral",
-}
-# Post-release decision (user, 2026-10-28): quality's shadow samples 8 -> 2 (same FLIP vs
-# reference, up to 44 % less frame time); reference keeps the values it inherited from the old
-# quality.
-_QUALITY = {**_QUALITY_OLD, "shadows.samples": 2}
-OLD_PRESETS = {
-  "fast": {
-    "shadows.max_casters": 2,
-    "lighting.max_exact": 4,  # W8 fleet sweep: cap FAST exact lights <= BALANCED so FAST beats BALANCED at 256-4k lights
-    "lighting.light_grid": "auto",  # robotics defaults: on from 8 lights
-    "reflections.enabled": False,
-    "transparency.max_layers": 2,
-    "lighting.visible_lights": False,  # W10-SPEED, user-approved: FAST draws no light surfaces
-    **_COARSE_GI,  # W3-1: probe GI in training_fast (no measurable frame cost on static scenes)
-  },
-  "default": _BALANCED_OLD,
-  "quality": _QUALITY,
-  "rtx_look": {
-    "shadows.max_casters": 8,
-    "shadows.translucent": "clear",
-    "lighting.area_lights": "ltc",
-    "lighting.light_grid": "auto",  # robotics defaults: on from 8 lights
-    "lighting.light_grid_cell": 0.5,
-    "reflections.enabled": True,
-    "reflections.shadows": "sun",
-    "gi.enabled": True,
-    "gi.normal_bias": 0.3,
-    "post.tone_mapper": "aces_rtx",
-    "surfaces.anisotropy": 4,
-  },
-  "reference": {
-    **_QUALITY_OLD,
-    "lighting.max_exact": None,
-    "reflections.max_exact": None,
-    "reflections.enabled": True,
-  },
-}
-
-
-def test_default_and_recipes_keep_their_values() -> None:
-  """One default (W9-PRESET-IMPL): `RenderSettings()` is the old balanced; `FAST` and the recipes
-  keep the old training_fast / quality / omniverse / reference values; approved changes are
-  pinned."""
-  # The test session's GI default is off (conftest.py); `recipe` keeps the library's.
-  assert rw.RenderSettings(gi=LIBRARY_GI) == recipe("default")
-  assert recipe("quality").aa.spp == 2
-  assert recipe("reference").aa.spp == 2
-  old = rw.RenderSettings().replace(**OLD_DEFAULTS)
-  for name, values in OLD_PRESETS.items():
-    assert recipe(name) == old.replace(**values), name
+def test_presets_are_plain_dicts_over_the_same_fields() -> None:
+  """Applying a preset over another switches completely, and the default is `BALANCED`."""
+  for preset in rw.settings.PRESETS.values():
+    assert preset.keys() == rw.BALANCED.keys()
+    for start in rw.settings.PRESETS.values():
+      assert LIBRARY_DEFAULT.replace(start).replace(preset) == LIBRARY_DEFAULT.replace(preset)
+    LIBRARY_DEFAULT.replace(preset).check()
+  assert LIBRARY_DEFAULT.replace(rw.BALANCED) == LIBRARY_DEFAULT
 
 
 BAD_LIGHTING = [
@@ -282,7 +190,7 @@ def test_invalid_renderer_arguments(mjm: mujoco.MjModel) -> None:
   with pytest.raises(KeyError, match="shared by every world"):
     r.per_world["instance.pos"]
   with pytest.raises(
-    KeyError, match=r"not declared; declare it: Renderer\(\.\.\., per_world=rw\.PerWorld\(material=\['color'\]\)\)"
+    KeyError, match=r"not declared; declare it: Renderer\(\.\.\., per_world=rw\.PerWorld\(material=\['instance\.color'\]\)\)"
   ):
     r.per_world["instance.color"]
   with pytest.raises(KeyError, match="not declared"):

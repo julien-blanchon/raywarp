@@ -42,8 +42,9 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
+from raywarp._base.identity import Same
 from raywarp._base.types import TWO_SIDED, ShapeType
-from raywarp.core.kernels.abi.rays import FlexPart, world_entry
+from raywarp.core.kernels.abi.rays import FlexPart
 from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
 from raywarp.core.pipeline.platform.device import host_copy, stream_handle
 from raywarp.core.trace import omm_sources
@@ -108,16 +109,12 @@ class OptixScene:
       instances only, `tables.flags`; the custom primitives' and planes' is in their intersection
       programs and queries).
     cut_gases: the GASes with opacity micromaps of the static cut-out meshes
-      (`omm/micromaps.py`; None: none), `has_omm` whether there are any (the pipeline allows
-      micromaps).
+      (`omm/micromaps.py`; None: none), `has_omm` whether there are any.
     shared_visible: shared instances have a per-world visibility (`PerWorld.visible`): their
       triangle records enforce the any-hit program, the shared curves' too when one of them is
       declared (`visible_curves`), and the shared intersection programs test it.
     clear: per instance, a translucent shadow caster (`_translucent`; none without translucent
-      shadows; with per-world optics any instance may be one).
-    optics: the per-world optics' shadow transmittance and two-sided tables (world-major,
-      `world_optics.WorldOptics`: Features.world_optics), None without: the instance flags are
-      then per world, written each frame (`world_flags`) from `base_flags`.
+      shadows).
     tables: what the instance writers read (meshes, flags, masks, the cell, `grid`).
     bounds: `instances.BOUNDS` values per world: lower xyz, upper xyz of its per-world members in
       reach in the current frame (its independent cell transform), its reference position;
@@ -147,7 +144,6 @@ class OptixScene:
     translucent_shadows: bool = False,
     cut_all: bool = False,
     opacity_micromaps: bool = False,
-    optics: tuple[wp.array[wp.vec3, [int]], wp.array[int, [int]]] | None = None,
     alpha_varies: bool = True,
   ) -> None:
     """Builds the static GASes and allocates the groups on `device`'s OptiX context (`mesh_used`:
@@ -165,10 +161,10 @@ class OptixScene:
     self.stale = False
     self._shared_tables: tuple[tuple[str, str], ...] = _SHARED_TABLES if alpha_varies else _SHARED_GEOM_TABLES
     self._static_tables = {slot: scene.tables.get(slot) for slot, _ in self._shared_tables}
-    self._shared_written_key: tuple[int, ...] | None = None
+    self._shared_written_key: tuple[object, ...] | None = None
     self._shared_needs_build = True
     self._shared_static = False
-    self._worlds_written_key: tuple[int, ...] | None = None
+    self._worlds_written_key: tuple[object, ...] | None = None
     self._worlds_needs_build = True
     self._worlds_static = False
     instance_type = np.asarray(host_copy(scene.instance_type), np.int32)
@@ -191,10 +187,7 @@ class OptixScene:
     self.visible_curves = any(declared[g] for g in members["shared"][1])
     # Translucent shadow casters (`trace.make_shadow`): their any-hit programs (triangles, curves)
     # or intersection programs (custom primitives) multiply a shadow ray's transmittance in.
-    self.optics = optics
     clear = _translucent(scene) if translucent_shadows else np.zeros(len(instance_type), bool)
-    if optics is not None and translucent_shadows:
-      clear = np.ones(len(instance_type), bool)
     self.clear = clear
     world_clear, shared_clear = (any(clear[g] for g in members[k][1]) for k in ("worlds", "shared"))
     self.translucent_curves: tuple[bool, bool] = (world_clear, shared_clear)
@@ -248,7 +241,7 @@ class OptixScene:
     *,
     translucent_shadows: bool,
   ) -> None:
-    """Initializes merged translucent-caster AABB tables for the `AR-6` slab bypass."""
+    """Prepares the boxes around the translucent casters: shadow rays that miss them skip those."""
     sh_free = shadow_free(scene) if ninst else np.zeros(0, bool)
     clear_caster = self.clear[:ninst] & ~sh_free[:ninst] if ninst else np.zeros(0, bool)
     tw_ids = [g for g in per_world_ids if clear_caster[g]]
@@ -259,7 +252,7 @@ class OptixScene:
     self._trans_shared_ids = device_ids(ts_ids, dev) if ts_ids else None
     self._trans_shared_cols = device_ids([int(slots[g]) for g in ts_ids], dev) if ts_ids else None
     self.translucent_aabb: wp.array1d[wp.vec3] | None = None
-    if translucent_shadows and self.optics is None and self.deformables is None:
+    if translucent_shadows and self.deformables is None:
       ta_init = np.empty((self.nworld * 2 + 2, 3), dtype=np.float32)
       ta_init[0::2] = ops.BIG
       ta_init[1::2] = -ops.BIG
@@ -309,15 +302,10 @@ class OptixScene:
     # Translucent shadow casters: the any-hit program multiplies a shadow ray's transmittance in
     # (camera rays disable it by ray flag); the opaque instances keep it disabled.
     self.translucent_triangles = bool(np.any(self.clear[tri_ids])) if tri_ids else False
-    if self.optics is None:
-      flags[:ninstance][self.clear] = api.INSTANCE_FLAG_ENFORCE_ANYHIT
-      # Double-sided instances (USD doubleSided) are never back-face culled.
-      culling = np.where((scene.instance_twosided & TWO_SIDED) != 0, api.INSTANCE_FLAG_DISABLE_TRIANGLE_FACE_CULLING, 0)
-      flags[:ninstance] |= culling.astype(np.uint32)
-    else:
-      # Each world's: these flags with its translucent casters' and two-sided instances' (`write`).
-      self.base_flags = wp.array(flags, dtype=wp.uint32, device=self.device)
-      flags = np.tile(flags, self.nworld)
+    flags[:ninstance][self.clear] = api.INSTANCE_FLAG_ENFORCE_ANYHIT
+    # Double-sided instances (USD doubleSided) are never back-face culled.
+    culling = np.where((scene.instance_twosided & TWO_SIDED) != 0, api.INSTANCE_FLAG_DISABLE_TRIANGLE_FACE_CULLING, 0)
+    flags[:ninstance] |= culling.astype(np.uint32)
     # Mesh GASes: meshes and SDFs. Triangles with a face normal from the hit program: those, height
     # fields and deformables (`programs.py`, the `has_mesh` the programs read).
     mesh_gases = any(int(instance_type[g]) in (int(ShapeType.MESH), int(ShapeType.SDF)) for g in tri_ids)
@@ -349,7 +337,6 @@ class OptixScene:
       # The worlds' cells, then the shared IAS's box (`trace.shared_span`) and shared shadow box.
       cell=wp.array(cell_init, dtype=wp.vec3, device=dev),
       grid=wp.vec3i(*self.grid),
-      world_flags=self.optics is not None,
       reach_limits=reach.scene_limits(scene.bound_radius, scene.init_pose.pos, instance_type),
     )
 
@@ -421,7 +408,7 @@ class OptixScene:
 
   def _shared_is_static(self, f: Frame) -> bool:
     """Whether every table read by `_write_shared(f)` is a static scene/layout buffer."""
-    if self.optics is not None or not self.layout.compact:
+    if not self.layout.compact:
       return False
     for slot, attr in self._shared_tables:
       arr = getattr(f, attr)
@@ -430,13 +417,13 @@ class OptixScene:
         return False
     return True
 
-  def _shared_key(self, f: Frame) -> tuple[int, ...]:
+  def _shared_key(self, f: Frame) -> tuple[object, ...]:
     """Identity key of the arrays and height-field revision read by `_write_shared(f)`."""
     shared_pos, shared_rot = f.shared_poses(self.layout)
     return (
-      id(shared_pos),
-      id(shared_rot),
-      *(id(getattr(f, attr)) for _, attr in self._shared_tables),
+      Same(shared_pos),
+      Same(shared_rot),
+      *(Same(getattr(f, attr)) for _, attr in self._shared_tables),
       self.hfields.meshes.hfield_revision if self._shared_has_hfield else 0,
     )
 
@@ -461,14 +448,14 @@ class OptixScene:
         return False
     return True
 
-  def _worlds_key(self, f: Frame, *, visibility: bool) -> tuple[int, ...]:
+  def _worlds_key(self, f: Frame, *, visibility: bool) -> tuple[object, ...]:
     """Identity key of the arrays and height-field revision read by per-world `write`."""
     return (
-      id(f.instance_pos),
-      id(f.instance_rot),
-      id(f.instance_visible),
+      Same(f.instance_pos),
+      Same(f.instance_rot),
+      Same(f.instance_visible),
       int(visibility),
-      *(id(getattr(f, attr)) for _, attr in self._shared_tables),
+      *(Same(getattr(f, attr)) for _, attr in self._shared_tables),
       self.hfields.meshes.hfield_revision if self._worlds_has_hfield else 0,
     )
 
@@ -528,11 +515,7 @@ class OptixScene:
         block_dim=ops.BOUNDS_BLOCK,
         device=self.device,
       )
-    if (
-      self.translucent_aabb is not None
-      and self._trans_shared_ids is not None
-      and self._trans_shared_cols is not None
-    ):
+    if self.translucent_aabb is not None and self._trans_shared_ids is not None and self._trans_shared_cols is not None:
       m = self.tables.meshes
       wp.launch(
         ops.shared_translucent_bounds,
@@ -552,6 +535,7 @@ class OptixScene:
           self.nworld * 2,
         ],
         outputs=[self.translucent_aabb],
+        block_dim=ops.BOUNDS_BLOCK,
         device=self.device,
       )
 
@@ -564,14 +548,6 @@ class OptixScene:
     `poses_unchanged` is True and per-world inputs have not changed since the last build, per-world
     writes and refits are skipped as well.
     """
-    if self.optics is not None:
-      wp.launch(
-        write_world_flags,
-        dim=(self.nworld, self.base_flags.shape[0]),
-        inputs=[self.base_flags, self.tables.handle, *self.optics],
-        outputs=[self.tables.flags],
-        device=self.device,
-      )
     if not self.shared.empty:
       static = self._shared_is_static(f)
       key = self._shared_key(f)
@@ -587,22 +563,17 @@ class OptixScene:
     can_skip_worlds = (
       poses_unchanged
       and tables_static
-      and self.optics is None
       and self.deformables is None
       and self.worlds.built
       and not self.stale
       and not self.rebuild_due()
       and self._worlds_written_key == wkey
     )
-    self._worlds_static = poses_unchanged and tables_static and self.optics is None and self.deformables is None
+    self._worlds_static = poses_unchanged and tables_static and self.deformables is None
     if can_skip_worlds:
       self._worlds_needs_build = False
       return
-    if (
-      self.translucent_aabb is not None
-      and self._trans_world_ids is not None
-      and self._trans_world_cols is not None
-    ):
+    if self.translucent_aabb is not None and self._trans_world_ids is not None and self._trans_world_cols is not None:
       m_t = self.tables.meshes
       wp.launch(
         ops.world_translucent_bounds,
@@ -624,6 +595,7 @@ class OptixScene:
           self._trans_world_cols,
         ],
         outputs=[self.translucent_aabb],
+        block_dim=ops.BOUNDS_BLOCK,
         device=self.device,
       )
     m, flex = self.tables.meshes, self.deformables
@@ -631,7 +603,7 @@ class OptixScene:
       t = self.tables
       if self.worlds.tri_ids and not self.worlds.curve_ids and not self.worlds.prim_ids:
         wp.launch_tiled(
-          ops.write_world_fused(world_optics=t.world_flags),
+          ops.write_world_fused(),
           dim=(self.nworld,),
           inputs=[
             t.instance_type,
@@ -667,7 +639,7 @@ class OptixScene:
         )
       else:
         wp.launch_tiled(
-          ops.write_world_fused_mixed(world_optics=t.world_flags),
+          ops.write_world_fused_mixed(),
           dim=(self.nworld,),
           inputs=[
             t.instance_type,
@@ -715,7 +687,7 @@ class OptixScene:
       self._worlds_needs_build = True
       return
     if not self.bounds_members:  # deformables only
-      wp.launch(ops.no_bounds, dim=self.nworld, outputs=[self.bounds], device=self.device)
+      wp.launch(ops.no_bounds, dim=self.nworld, outputs=[self.bounds], block_dim=ops.BOUNDS_BLOCK, device=self.device)
     else:
       wp.launch_tiled(
         ops.world_bounds,
@@ -749,7 +721,12 @@ class OptixScene:
     if flex is not None:
       flex.write_world(f, self.bounds, cell_limit=float(self.tables.reach_limits[1]))
     wp.launch(
-      ops.update_cell, dim=self.nworld, inputs=[self.bounds, self.tables.grid], outputs=[self.tables.cell], device=self.device
+      ops.update_cell,
+      dim=self.nworld,
+      inputs=[self.bounds, self.tables.grid],
+      outputs=[self.tables.cell],
+      block_dim=ops.BOUNDS_BLOCK,
+      device=self.device,
     )
     if flex is not None:
       flex.write_cells(f, self.tables.color_rule, self.tables.cell)
@@ -819,42 +796,10 @@ class OptixScene:
     self.__dict__.update(worlds=None, shared=None, hfields=None)
     self.deformables = None
     self.cut_gases = None
-    self.optics = None
     self.tables = None  # type: ignore[assignment]
     self.bounds = None  # type: ignore[assignment]
     self.flex_part = None  # type: ignore[assignment]
     self.flex_normal = None  # type: ignore[assignment]
-
-
-# The OptiX instance flag bits a translucent caster keeps (any-hit disabled cleared).
-_KEEP_ANYHIT: Final = ~api.INSTANCE_FLAG_DISABLE_ANYHIT
-
-
-@wp.kernel(enable_backward=False, module="unique")
-def write_world_flags(
-  # Model:
-  base: wp.array1d[wp.uint32],
-  _handle: wp.array1d[wp.uint64],
-  # Data in:
-  shadow_transmit: wp.array1d[wp.vec3],
-  twosided: wp.array1d[int],
-  # Out:
-  flags_out: wp.array1d[wp.uint32],
-):
-  """The OptiX instance flags of every (world, instance) (`trace.optix.group.InstanceTables.flags`,
-  world-major): `base` (no face-culling bit; any-hit as cut-out and shared visibility ask), plus
-  face culling disabled where world w's instance is two-sided and the any-hit program enforced
-  where it is a non-OMM translucent shadow caster."""
-  w, i = wp.tid()
-  # The flags are small bit sets: int arithmetic.
-  f = int(base[i])
-  e = world_entry(base.shape[0], w, i)
-  t = shadow_transmit[e]
-  if wp.max(t[0], wp.max(t[1], t[2])) > 0.0:
-    f = (f & wp.static(_KEEP_ANYHIT)) | wp.static(api.INSTANCE_FLAG_ENFORCE_ANYHIT)
-  if (twosided[e] & wp.static(TWO_SIDED)) != 0:
-    f = f | wp.static(api.INSTANCE_FLAG_DISABLE_TRIANGLE_FACE_CULLING)
-  flags_out[e] = wp.uint32(f)
 
 
 def rendered_planes(rendered: Ids[int], instance_type: Ids[int]) -> tuple[InstanceId, ...]:

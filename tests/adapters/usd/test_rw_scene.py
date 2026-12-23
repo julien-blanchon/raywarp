@@ -14,9 +14,9 @@ from rw_helpers import write_hdr, write_png
 
 import raywarp as rw
 from raywarp.core.pipeline.textures import formats
-from raywarp.core.pipeline.upload.lights import derive_lights
 from raywarp.scene.images import decode as imaging
 from raywarp.scene.images import mips
+from raywarp.scene.lighting.derive import derive_lights
 from raywarp.scene.model import geometry, rayw, xform
 from raywarp.scene.model.rayw import read_header
 from raywarp.scene.model.table import Table
@@ -60,13 +60,13 @@ def test_corner_indexed_attributes():
 
 
 def test_material_and_texture_dedupe(tmp_path):
-  b = rw.SceneBuilder()
+  b = rw.SceneBuilder(missing_files="report")
   png = write_png(tmp_path / "a.png", np.zeros((4, 4, 3), np.uint8))
   t0 = b.add_texture(png)
   assert b.add_texture(str(png)) == t0
   assert b.add_texture(png, colorspace="linear") != t0  # same file, other image (color space)
   assert b.add_texture(tmp_path / "missing.png") == -1
-  assert b.report.dropped["texture.missing_file"] == 1
+  assert list(b.report.missing) == [str(tmp_path / "missing.png")]
   ref = rw.scene.TextureRef(t0, channel=3, scale=(2, 2, 2, 1), bias=(-1, -1, -1, 0))
   red = rw.Material(base_color=(1.0, 0.0, 0.0), ext=rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND))
   m = red.with_texture(rw.scene.Slot.GEOMETRY_OPACITY, ref)
@@ -167,7 +167,7 @@ def test_rayw_round_trip(tmp_path):
 @pytest.mark.parametrize("to_file", [False, True])
 def test_images_of_equal_content_share_their_bytes(tmp_path, to_file):
   """Images of equal content (two arrays, two files of one image) are stored once: one offset,
-  the blob of the distinct contents only (in memory and in a `.rayw`, laid out last), every level
+  the blob of the distinct contents only (in memory and in a `.rayw`), every level
   read back as decoded; the build counts them."""
   rng = np.random.default_rng(7)
   a, c = (rng.integers(0, 256, (8, 16, 4), dtype=np.uint8) for _ in range(2))
@@ -184,7 +184,6 @@ def test_images_of_equal_content_share_their_bytes(tmp_path, to_file):
   assert s.report.counts["images.shared_content"] == 3
   if to_file:
     layout = rayw._layout(read_header(tmp_path / "s.rayw"))
-    assert max(layout, key=lambda n: layout[n][2]) == "images.data"
     assert layout["images.data"][1] == [img.blob_size]
 
 
@@ -210,23 +209,24 @@ def test_rayw_keeps_the_optional_corner_rows_of_their_meshes_only(tmp_path):
 def test_images_layout_and_mips(tmp_path):
   b = rw.SceneBuilder()
   rgb = np.full((8, 4, 3), 200, np.uint8)
+  rgb[:, ::2] = 100
   b.add_texture(rgb)  # RGB is padded to RGBA
-  b.add_texture(np.full((4, 4), 7, np.uint8), colorspace="linear")
-  hdr = write_hdr(tmp_path / "sky.hdr", np.full((2, 16, 3), 3.0))
+  b.add_texture(np.arange(16).astype(np.uint8).reshape(4, 4), colorspace="linear")
+  hdr = write_hdr(tmp_path / "sky.hdr", np.repeat([2.0, 3.0], 48).reshape(2, 16, 3))
   b.add_texture(hdr, colorspace="linear")
   s = b.build(mips=True)
   img = s.images
   assert img.level(0).shape == (8, 4, 4) and np.all(img.level(0)[..., 3] == 255)
   assert int(img.levels[0]) == 4 and img.level(0, 3).shape == (1, 1, 4)
-  np.testing.assert_array_equal(img.level(0, 2)[..., :3], 200)  # constant image: every mip identical
+  np.testing.assert_array_equal(img.level(0, 2)[..., :3], img.level(0, 1)[:2, :1, :3])  # stripes average out
   assert img.level(1).shape == (4, 4, 1)
   assert img.pixel[2] == rw.scene.PixelType.F32
-  np.testing.assert_allclose(img.level(2)[..., :3], 3.0, rtol=1e-2)
+  np.testing.assert_allclose(img.level(2)[1, ..., :3], 3.0, rtol=1e-2)
 
 
 def test_max_texture_size_downscales():
   b = rw.SceneBuilder()
-  b.add_texture(np.zeros((64, 32, 4), np.uint8), max_size=16)
+  b.add_texture(np.random.default_rng(0).integers(0, 256, (64, 32, 4), np.uint8), max_size=16)
   s = b.build()
   assert s.images.level(0).shape == (16, 8, 4)
   assert s.report.approximated["texture.downscaled"] == 1
@@ -282,7 +282,7 @@ def test_packed_data_texture_downscale_ignores_alpha(tmp_path):
   b.add_texture(write_png(tmp_path / "orm_e.png", packed), colorspace="linear", max_size=2)
   b.add_texture(write_png(tmp_path / "la.png", grey_alpha), colorspace="linear", max_size=2)
   s = b.build(threads=1)
-  np.testing.assert_array_equal(s.images.level(0), np.broadcast_to(packed[:2, :2], (2, 2, 4)))
+  np.testing.assert_array_equal(s.images.level(0), packed[:1, :1])  # constant: one texel
   np.testing.assert_array_equal(s.images.level(1)[..., 0], 120)
 
 
@@ -293,7 +293,7 @@ def test_png_decode(tmp_path):
   b = rw.SceneBuilder()
   b.add_texture(write_png(tmp_path / "rgba.png", pixels))
   b.add_texture(write_png(tmp_path / "rgb.png", pixels[..., :3]))
-  b.add_texture(write_png(tmp_path / "big.png", np.zeros((32, 32, 3), np.uint8)), max_size=8)
+  b.add_texture(write_png(tmp_path / "big.png", rng.integers(0, 255, (32, 32, 3), dtype=np.uint8)), max_size=8)
   s = b.build(threads=2)
   np.testing.assert_array_equal(s.images.level(0), pixels)  # single-IDAT fast path is exact
   np.testing.assert_array_equal(s.images.level(1)[..., :3], pixels[..., :3])
@@ -301,22 +301,49 @@ def test_png_decode(tmp_path):
 
 
 def test_triangulate_fan_holes_winding():
+  angles = np.concatenate([np.linspace(0.0, 2.0 * np.pi, n, endpoint=False) for n in (3, 4, 5, 2)])
+  points = np.stack([np.cos(angles), np.sin(angles), np.zeros_like(angles)], axis=1)
   counts = np.array([3, 4, 5, 2])
   indices = np.arange(14)
-  tris, _, face = geometry.triangulate(counts, indices, holes=np.array([0]))
+  tris, _, face = geometry.triangulate(points, counts, indices, holes=np.array([0]))
   assert len(tris) == 2 + 3  # hole face 0 and the 2-gon are skipped
   np.testing.assert_array_equal(face, [1, 1, 2, 2, 2])
   np.testing.assert_array_equal(tris[0], [3, 4, 5])
-  left, _, _ = geometry.triangulate(counts, indices, left_handed=True)
+  left, _, _ = geometry.triangulate(points, counts, indices, left_handed=True)
   np.testing.assert_array_equal(left[0], [0, 2, 1])
+
+
+@pytest.mark.parametrize(
+  ("outline", "area"),
+  [
+    ([(0, 0), (4, 0), (1, 1), (0, 4)], 4.0),  # an arrowhead
+    ([(0, 0), (3, 0), (3, 3), (2, 3), (2, 1), (1, 1), (1, 3), (0, 3)], 7.0),  # a U
+  ],
+)
+@pytest.mark.parametrize("start", [0, 1, 3])
+@pytest.mark.parametrize("flip", [False, True])
+def test_triangulate_covers_a_concave_face_once(outline, area, start, flip):
+  """A concave face next to a convex one, from any first corner, in either winding: its triangles
+  all face its way and add up to its area."""
+  flat = np.roll(np.array(outline, np.float64), start, axis=0)[:: -1 if flip else 1]
+  points = np.stack([np.full(len(flat), 2.0), flat[:, 0], flat[:, 1]], axis=1)  # facing +x
+  n = len(points)
+  points = np.concatenate([points, [[2, 9, 9], [2, 10, 9], [2, 10, 10], [2, 9, 10]]])
+  tris, corners, face = geometry.triangulate(points, [n, 4], np.arange(n + 4))
+  np.testing.assert_array_equal(face, [0] * (n - 2) + [1, 1])
+  np.testing.assert_array_equal(tris, corners)
+  a, b, c = points[tris[: n - 2]].transpose(1, 0, 2)
+  areas = 0.5 * np.cross(b - a, c - a)[:, 0] * (-1.0 if flip else 1.0)
+  assert areas.min() > 0.0 and areas.sum() == pytest.approx(area)
 
 
 def test_triangulate_ignores_hole_indices_naming_no_face():
   """A hole index outside [0, F) skips nothing (as Hydra): -1 does not wrap to the last face, and
   an index past the faces does not fail the mesh."""
+  points = np.array([[0.0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]])
   counts, indices = np.array([3, 3]), np.array([0, 1, 2, 0, 2, 3])
   for holes in ([-1], [2], [-1, 7, 1]):
-    _, _, face = geometry.triangulate(counts, indices, holes=np.array(holes))
+    _, _, face = geometry.triangulate(points, counts, indices, holes=np.array(holes))
     np.testing.assert_array_equal(face, [0] if 1 in holes else [0, 1])
 
 
@@ -474,61 +501,3 @@ def test_point_light_has_no_direction():
   frames = b.build().lights.xform
   np.testing.assert_allclose(frames[0], np.c_[np.eye(3), [1.0, 2.0, 3.0]])
   np.testing.assert_allclose(-frames[1][:, 2], [0.0, 0.0, -1.0], atol=1e-6)
-
-
-@pytest.mark.parametrize("budget", [0, 1 << 30])
-def test_images_read_ahead_match_a_build_decode(tmp_path, monkeypatch, budget):
-  """Images decoded ahead (during the walk) or at build (over the budget) give the same blob,
-  with mips, and the read file states are the files' stat."""
-  from PIL import Image
-
-  from raywarp.scene.images import blob
-  from raywarp.scene.model import rayw
-
-  rng = np.random.default_rng(1)
-  files = [write_png(tmp_path / "a.png", (rng.random((16, 8, 3)) * 255).astype(np.uint8))]
-  files.append(tmp_path / "b.jpg")
-  Image.fromarray((rng.random((8, 8, 3)) * 255).astype(np.uint8)).save(files[1])
-  files.append(write_png(tmp_path / "c.png", (rng.random((4, 4, 4)) * 255).astype(np.uint8)))
-
-  def build(ahead_bytes: int) -> rw.Scene:
-    monkeypatch.setattr(blob, "AHEAD_BYTES", ahead_bytes)
-    b = rw.SceneBuilder()
-    for f in files:
-      b.add_texture(f)
-      b.add_texture(f, colorspace="linear", max_size=4)
-    assert b.read_states() == {str(f): rayw.stat_files([str(f)])[0] for f in files}
-    return b.build(mips=True)
-
-  ahead, at_build = build(budget), build(0)
-  np.testing.assert_array_equal(ahead.images.data, at_build.images.data)
-  np.testing.assert_array_equal(ahead.images.offset, at_build.images.offset)
-
-
-def test_images_decoded_ahead_are_released_after_build(tmp_path, monkeypatch):
-  """The decoded top levels held for the build are freed once written (not kept by the builder)."""
-  import gc
-  import weakref
-
-  from raywarp.scene.images import blob
-
-  refs: list[weakref.ref] = []
-  decode = blob.decode_base
-
-  def tracked(*args, **kwargs):
-    """`decode_base`, remembering its arrays."""
-    base, error = decode(*args, **kwargs)
-    if args[0].path:  # an array source's base is the caller's array itself
-      refs.append(weakref.ref(base))
-    return base, error
-
-  monkeypatch.setattr(blob, "decode_base", tracked)
-  b = rw.SceneBuilder()
-  rng = np.random.default_rng(2)
-  for name in ("a", "b", "c"):
-    b.add_texture(write_png(tmp_path / f"{name}.png", (rng.random((8, 8, 3)) * 255).astype(np.uint8)))
-  b.add_texture(np.zeros((4, 4, 4), np.uint8))  # an array: probed and decoded at build
-  scene = b.build(tmp_path / "s.rayw")
-  gc.collect()
-  assert len(refs) == 3 and all(r() is None for r in refs)
-  assert scene.nimage == 4 and all(p.base is None for p in b._images._ahead.results())

@@ -146,6 +146,28 @@ def test_hfield_blas_is_built_on_the_device_with_mujocos_triangles_and_refits_li
   np.testing.assert_allclose(depth, 3.0 - 0.5, atol=1e-3)
 
 
+def test_a_height_field_casts_its_shadow(scene):
+  """A slanted light puts the shadow of a raised height field beside it: the shadow rays leave the
+  floor upwards and meet the terrain's underside."""
+  xml = """
+<mujoco>
+  <visual><headlight active="0" ambient="0 0 0" diffuse="0 0 0" specular="0 0 0"/></visual>
+  <asset><hfield name="h" nrow="5" ncol="5" size="0.5 0.5 0.5 0.1"/></asset>
+  <worldbody>
+    <light type="directional" dir="1 0 -1"/>
+    <camera name="shaded" pos="1 0 3" xyaxes="1 0 0 0 1 0" fovy="5"/>
+    <camera name="lit" pos="1 1.5 3" xyaxes="1 0 0 0 1 0" fovy="5"/>
+    <geom type="plane" size="5 5 0.1"/>
+    <geom type="hfield" hfield="h" pos="0 0 1"/>
+  </worldbody>
+</mujoco>
+"""
+  frame = scene(xml, cameras=["shaded", "lit"], cam_res=(4, 4), outputs=rw.Outputs.of("hdr")).render()
+  shaded, lit = (frame.hdr(camera).max() for camera in (0, 1))
+  assert lit > 0.0
+  assert shaded < 0.01 * lit
+
+
 def test_a_height_field_shown_in_one_world_only_gets_its_blas():
   """A per-world `m.geom_dataid` row showing another height field builds that field's BLAS too
   (every batched row is scanned): world 1 sees the raised terrain, not nothing."""
@@ -511,7 +533,7 @@ def test_flex_material_alpha_scans_every_batched_row():
 def test_one_slot_table_in_the_core_vocabulary():
   """The MuJoCo Warp map is one table keyed by the core's slots (no slot outside `SLOTS`): model
   and data slots are disjoint, each in the core's slot order."""
-  from raywarp.core.pipeline.gpu_scene.binding import SLOTS
+  from raywarp.core.pipeline.frame import ATTRIBUTES as SLOTS
   from raywarp.integrations.mujoco import binding as bind
 
   assert set(bind.MODEL_SLOTS) | set(bind.DATA_SLOTS) <= set(SLOTS)

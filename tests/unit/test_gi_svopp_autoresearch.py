@@ -202,7 +202,7 @@ def test_compact_solids_rejects_45deg_wall_and_accepts_sofa() -> None:
   nz, ny, nx = 20, 24, 24
   walls = np.full((nz, ny, nx, 4), 0xFFFF, dtype=np.uint16)
   walls[..., 3] = 0x00FF
-  inside_flag = 0x00FF | (1 << gi_cube.INSIDE_BIT)
+  inside_flag = 0x00FF | (1 << gi_cube.INSIDE_BIT) | (1 << gi_cube.FILLED_BIT)
   # 1. 45-degree diagonal wall: i + j in {22, 23}, all z in [0, 19] (long in Z and along (1,-1,0))
   for k in range(nz):
     for j in range(ny):

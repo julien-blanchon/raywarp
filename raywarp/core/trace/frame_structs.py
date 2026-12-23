@@ -21,6 +21,8 @@ from raywarp._base.types import MaterialUvMapping
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.pipeline.frame import ATTRIBUTES
+from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import ltc, punctual
@@ -28,6 +30,8 @@ from raywarp.core.shade.materials import material
 from raywarp.core.trace.accel import packed
 
 if TYPE_CHECKING:
+  from shape_extensions import IntVar
+
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.shade.lights.grid import Grid
   from raywarp.core.trace.context import FrameContext
@@ -51,6 +55,19 @@ class Inputs:
     return [self.geo, self.mats, self.lit, self.cams, self.env]
 
 
+@functools.cache
+def _frame_members(struct: type) -> tuple[str, ...]:
+  """The members of a Warp struct type named like a `Frame` field."""
+  return tuple(name for name in ATTRIBUTES.values() if name in bake_cache.struct_vars(struct))
+
+
+def fill(struct: object, f: Frame) -> None:
+  """Sets every member of `struct` named like a `Frame` field to the frame's array. The members
+  that need more than a copy are set after it, by name."""
+  for name in _frame_members(type(struct)):
+    setattr(struct, name, getattr(f, name))
+
+
 def _common[G: rays.GeometryFields](
   geo: G, ctx: FrameContext, f: Frame, *, live_uv: bool = False, cut: material.MaterialTables | None = None
 ) -> G:
@@ -60,22 +77,15 @@ def _common[G: rays.GeometryFields](
   `geo`'s)."""
   scene = ctx.scene
   toggles.store(geo, word(ctx))
+  fill(geo, f)
   geo.instance_type = scene.instance_type
-  geo.instance_mesh = f.instance_mesh
-  geo.instance_material = f.instance_material
-  geo.instance_size = f.instance_size
-  geo.instance_color = f.instance_color
-  geo.material_base_color = f.material_base_color
   geo.color_rule = int(scene.color_rule)
   geo.rt = ctx.params.rt
-  geo.instance_pos = f.instance_pos
-  geo.instance_rot = f.instance_rot
   geo.instance_shadow_transmit = ctx.tables.shadow_transmit
   geo.instance_twosided = ctx.tables.twosided
   geo.mesh_instance = scene.mesh_instances.table
   geo.pose_slot = ctx.tables.pose_slot
   geo.shared_pos, geo.shared_rot = f.shared_poses(ctx.layout)
-  geo.instance_visible = f.instance_visible
   geo.visible_slot = ctx.tables.visible_slot
   geo.nmesh = ctx.software.mesh_bvh_id.shape[0]
   geo.flex_uv = scene.deformables.corner_uv
@@ -86,19 +96,25 @@ def _common[G: rays.GeometryFields](
 
 def geometry(ctx: FrameContext, f: Frame) -> rays.SoftwareFields:
   """The software kernels' geometry struct of the frame (traversal fields from `ctx.software`)."""
+  # The software kernels' layout: the scene's live UV mappings (an OptiX tier build compiles them
+  # in for every scene, its software helper kernels the scene's: `features.software_view`).
+  live = ctx.effective.live_material_uv
+  return fill_software(rays.software_geometry_type(live_uv=live)(), ctx, f, live_uv=live)
+
+
+def fill_software[G: rays.SoftwareFields](
+  geo: G, ctx: FrameContext, f: Frame, *, live_uv: bool = False, cut: material.MaterialTables | None = None
+) -> G:
+  """`geo` with every field of the software traversal; `live_uv`, `cut`: see `_common`."""
   scene = ctx.scene
   flex = scene.deformables
   sw = ctx.software
   rot_trace = sw.rot_trace if sw.rot_trace is not None else f.instance_rot
-  # The software kernels' layout: the scene's live UV mappings (an OptiX tier build compiles them
-  # in for every scene, its software helper kernels the scene's: `features.software_view`).
-  live = ctx.effective.live_material_uv
-  geo = _common(rays.software_geometry_type(live_uv=live)(), ctx, f, live_uv=live)
+  _common(geo, ctx, f, live_uv=live_uv, cut=cut)
   geo.plane_ids = ctx.tables.planes
   geo.flex_vertadr = flex.vertadr
   geo.flex_edge = flex.edge
   geo.flex_radius = flex.radius
-  geo.flex_vert = f.flex_vert
   geo.instance_rot_trace = rot_trace
   if sw.bvh is not None:
     sw.bvh.fill_geometry(geo)
@@ -113,6 +129,7 @@ def geometry(ctx: FrameContext, f: Frame) -> rays.SoftwareFields:
   geo.mesh_bvh_id = ctx.software.mesh_bvh_id
   geo.mesh_nodes = packed.packed_nodes(ctx.software.mesh_bvh_id)
   geo.flex_prim_flexid = flex.prim_flexid
+  geo.instance_shadow_links = ctx.tables.links.instance_shadow
   geo.flex_prim_edgeid = flex.prim_edgeid
   return geo
 
@@ -144,11 +161,8 @@ def cutout_struct(ctx: FrameContext, f: Frame, *, live_uv: bool) -> rays.Cutout 
     cut = active
   else:
     cut = rays.Cutout()
+  fill(cut, f)
   cut.material_alpha_cutoff = alpha_cutoffs(ctx, f)
-  cut.material_texture = f.material_texture
-  cut.material_tex_repeat = f.material_tex_repeat
-  cut.material_tex_uniform = f.material_tex_uniform
-  cut.material_uv_world = f.material_uv_world
   cut.mesh_adr = meshes.adr
   cut.mesh_facetexcoord = meshes.facetexcoord
   cut.mesh_texcoord = meshes.texcoord
@@ -169,29 +183,17 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   """The material struct of the frame (mesh shading data, textures, per-world material tables)."""
   meshes = ctx.scene.meshes
   mats = _carrier(ctx, f)
+  fill(mats, f)
   mats.bits = word(ctx) & toggles.HALF  # the first half (`GeometryFields.bits2` the second)
   mats.mesh_adr = meshes.adr
   mats.mesh_vert = meshes.vert
   mats.mesh_normal = meshes.normal
   mats.mesh_face = meshes.face
-  mats.material_texture = f.material_texture
-  mats.material_tex_affine = f.material_tex_affine
-  mats.material_tex_variation = f.material_tex_variation
-  mats.material_tex_uniform = f.material_tex_uniform
   mats.texture_taps = ctx.params.rt.anisotropy
-  mats.material_tex_repeat = f.material_tex_repeat
-  mats.material_uv_world = f.material_uv_world
-  mats.material_emission = f.material_emission
   mats.mesh_facetexcoord = meshes.facetexcoord
   mats.mesh_facenormal = meshes.facenormal
   mats.mesh_texcoord = meshes.texcoord
-  mats.material_shading = ctx.tables.material_shading
-  mats.instance_shading = f.instance_shading  # read only with clearcoat / transmissive / unlit / vertex_colors
-  mats.material_base_metalness, mats.material_specular_roughness, mats.material_reflectance = (
-    f.material_base_metalness,
-    f.material_specular_roughness,
-    f.material_reflectance,
-  )
+  mats.material_model = ctx.tables.material_model
   mats.instance_emitter_light = ctx.tables.emitter_light
   mats.textures = ctx.scene.texture_array
   mats.tex_size = ctx.scene.tex_size
@@ -205,6 +207,22 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   mats.instance_optics = ctx.tables.optics
   mats.surface_ext = ctx.tables.surface_ext if ctx.tables.surface_ext is not None else ctx.tables.no_surface_ext
   return mats
+
+
+def opacity_varies[S, NWorld: IntVar, NColumn: IntVar](ctx: FrameContext[S], frame: Frame[NWorld, NColumn]) -> bool:
+  """Whether appearance tables may change shared occluders' cut-outs independently per world
+  (colors do not count: `baked._bake_dynamic`)."""
+  fields = (
+    ("instance.material", frame.instance_material),
+    ("material.texture", frame.material_texture),
+    ("material.alpha_cutoff", frame.material_alpha_cutoff),
+    ("material.tex_affine", frame.material_tex_affine),
+    ("material.tex_variation", frame.material_tex_variation),
+    ("material.tex_repeat", frame.material_tex_repeat),
+    ("material.tex_uniform", frame.material_tex_uniform),
+    ("material.uv_world", frame.material_uv_world),
+  )
+  return any(name in ctx.per_world_fields or values.shape[0] > 1 for name, values in fields)
 
 
 def alpha_cutoffs(ctx: FrameContext, f: Frame) -> wp.array2d[float]:
@@ -259,20 +277,12 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
   tables = ctx.tables
   if ctx.features.layered and tables.layers is None:
     raise RuntimeError("layered material tables were not prepared")
-  if ctx.features.diffuse_roughness and tables.diffuse_source is None:
-    raise RuntimeError("EON material source was not prepared")
   mats = material.LayeredMaterials()
-  mats.material_specular_anisotropy = f.material_specular_anisotropy
-  mats.material_fuzz = f.material_fuzz
-  mats.material_fuzz_color = f.material_fuzz_color
-  mats.material_coat_color = f.material_coat_color
   mats.material_coat_ior = f.material_coat_eta
   mats.material_layer, mats.mesh_tangent, mats.cloth_lut = (
     tables.layers if tables.layers is not None else empty_layers(str(wp.get_device(ctx.scene.device)))
   )
   mats.material_diffuse_roughness = f.material_base_diffuse_roughness
-  mats.material_specular_weight = f.material_specular_weight
-  mats.material_diffuse_source = tables.diffuse_source if tables.diffuse_source is not None else tables.no_diffuse_source
   return mats
 
 
@@ -296,7 +306,7 @@ def lights_struct(ctx: FrameContext, grid: Grid | None) -> punctual.Lights:
   # `lighting.visible_lights` off or non-emission AOV-only: the camera rays test none.
   show_visible = ctx.settings.lighting.visible_lights and ctx.effective.visible_lights
   lit.nvisible = ctx.tables.light_pack.nvisible if show_visible else 0
-  lit.extras = ctx.tables.extras_for(ctx.light_bvh, ctx.scene.texture_array)
+  lit.links = ctx.tables.light_links
   toggles.store(lit, word(ctx))
   if grid is not None:
     light_grid.wire(lit, grid)
@@ -310,21 +320,15 @@ def environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays
   """The environment struct of the frame (exposure, ambient, maps, GI volume, sky grid, Params)."""
   maps = ctx.scene.environment.maps
   env = kernel_structs.EnvironmentArrays()
+  fill(env, f)
   toggles.store(env, word(ctx))
-  env.exposure = f.exposure
   env.ambient_radiance = f.ambient
   env.background = ctx.background
   env.dfg_lut = ctx.tables.dfg
   env.env_radiance = maps.radiance
   env.env_prefiltered = maps.prefiltered
-  env.env_sh = maps.sh
-  env.env_scale = maps.scale
-  env.env_id = f.env_id
-  env.env_intensity = f.env_intensity
-  env.env_yaw = f.env_yaw
-  env.env_sun, env.env_sun_radiance = ctx.tables.sun_discs
-  env.fog_color = f.fog_color
-  env.fog_range = f.fog_range
+  env.env_maps = maps.table
+  env.env_sun = ctx.tables.sun_discs
   env.look = ctx.tables.grading.look
   env.view_exposure = ctx.view_exposure if ctx.view_exposure is not None else ctx.tables.no_view
   env.gi = ctx.gi.struct if ctx.gi is not None else ctx.tables.no_gi

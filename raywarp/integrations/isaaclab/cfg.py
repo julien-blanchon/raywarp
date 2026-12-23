@@ -16,7 +16,7 @@ from raywarp.scene.lighting.rig import Lighting
 @configclass
 class RaywarpRendererCfg(RendererCfg):
   """raywarp's renderer for Isaac Lab cameras
-  (`TiledCameraCfg(renderer_cfg=RaywarpRendererCfg())`).
+  (`CameraCfg(renderer_cfg=RaywarpRendererCfg())`).
 
   Attributes:
     settings: dotted overrides of the default settings (`{"shadows.enabled": False}`;
@@ -27,6 +27,8 @@ class RaywarpRendererCfg(RendererCfg):
       model-only source uses a default key/fill when no lighting is supplied.
     load_textures: load model mesh textures. The USD path always prepares authored textures;
       False on that path is reported as an unsupported override.
+    missing_files: what a file the stage names but that cannot be found does: "raise" (the default)
+      one error listing them all, "report" an entry of the load report.
     depth_clipping_behavior: depth of rays that hit nothing or beyond the far clip: "none" inf
       (Isaac RTX's), "zero" 0, "max" the far clip.
     semantic_filter: which UsdSemantics labels the segmentation outputs keep (Isaac's grammar,
@@ -41,6 +43,7 @@ class RaywarpRendererCfg(RendererCfg):
   settings: dict[str, object] = {}  # noqa: RUF012  # configclass copies mutable defaults per instance
   lighting: Lighting | None = None
   load_textures: bool = True
+  missing_files: Literal["raise", "report"] = "raise"
   depth_clipping_behavior: Literal["max", "zero", "none"] = "none"
   semantic_filter: str | list[str] = "*:*"
   use_cuda_graph: bool = True

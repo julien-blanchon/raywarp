@@ -31,29 +31,28 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
-from raywarp._base.types import LightShape, LightType, ShapeType
+from raywarp._base.types import ShapeType
 from raywarp.core.kernels.abi.features import software_view
 from raywarp.core.pipeline import bake_keys
-from raywarp.core.pipeline.frame import Frame
-from raywarp.core.pipeline.gpu_scene import binding as bind
+from raywarp.core.pipeline.derive import fields as derived_fields
+from raywarp.core.pipeline.frame import ATTRIBUTES, Frame, fields_changing, public_name
 from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_transmit
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.shade import gi as gi_lib
-from raywarp.core.shade.gi import basis as gi_basis
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import groups as gi_groups
-from raywarp.core.shade.gi import slots as gi_slots
-from raywarp.core.shade.gi import volume as gi_volume
-from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import pack
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import deformable_bvh
+from raywarp.core.trace.optix import gi_rays
 from raywarp.scene.images.colorspace import REC709_Y
 from raywarp.settings.fields import exposure_from_ev100
 
 if TYPE_CHECKING:
+  from collections.abc import Callable
+
   from shape_extensions import IntVar
 
   from raywarp._base.dims import AnyDeviceArray, AnyHostArray
@@ -64,22 +63,6 @@ if TYPE_CHECKING:
   from raywarp.core.shade.lights.punctual import Light, Lights
   from raywarp.core.trace.backend import GridTracer, TraceBackend
   from raywarp.core.trace.context import FrameContext
-
-
-# Light fields that change where a light reaches: declared per world, the grid cannot cull.
-GRID_FIELDS: Final = frozenset(
-  {
-    "light.pos",
-    "light.dir",
-    "light.range",
-    "light.type",
-    "light.cutoff",
-    "light.cone_inner",
-    "light.shape",
-    "light.axis",
-    "light.size",
-  }
-)
 
 
 def _every_light_on(packed: wp.array[Light, [int, int]]) -> wp.array[Light, [int, int]]:
@@ -105,10 +88,6 @@ class Baked:
     """Nothing built."""
     self.grid: light_grid.Grid | None = None
     self.grid_built_for: tuple[object, ...] = ()
-    self.light_bvh: bvh_lib.LightBVH | None = None
-    self.bvh_built_for: tuple[object, ...] = ()
-    self._bvh_refit_version: int = -1
-    self._basis_ticks: int = 0
     self.gi: gi_lib.ProbeVolume | None = None
     self.schedule: gi_lib.Schedule | None = None
     self.probes_built_for: tuple[object, ...] = ()
@@ -118,7 +97,7 @@ class Baked:
     # What the GI digests skip (the hidden instances, the dynamic lights) and the probes' lights
     # (`gi.StaticLights`: the dynamic ones off); built with the static mask.
     self._skips: gi_groups.Skips[int] | None = None
-    self._static_lights: gi_lib.StaticLights | None = None
+    self._static_lights: dict[bool, gi_lib.StaticLights] = {}  # by whether it holds the authored lights
     # The relight kernel's inputs of the last frames (`_relit_inputs`: the authored and the worlds'
     # frame), each with its frame, generation and light grid.
     self._relit: list[tuple[Frame, tuple[int, int], light_grid.Grid | None, gi_lib.ProbeInputs]] = []
@@ -132,12 +111,6 @@ class Baked:
     # New per-world GI inputs appeared after a bake (an overflow): the worlds are randomised
     # continuously, every later bake is relit (`gi.Relight`) instead of re-baking per new variant.
     self._continuous = False
-    # Whether an untracked (`nworld == 1`) frozen volume saw dynamic light/yaw changes and switched
-    # to smooth in-place incremental probe updates instead of full rebake storms.
-    self._dynamic_shared = False
-    # Set by `prepare_for_capture` for `nworld == 1` with per-world GI fields so capture records
-    # device-gated incremental probe updates instead of raising `SHARED_CHANGED` on in-place writes.
-    self._capture_dynamic_shared = False
     # Set by `Renderer._reset_worlds` outside graph capture so the next `probes()` checks GI
     # overflow synchronously before rendering Frame 0 (eliminating the 1-frame stale GI lag on
     # episode reset / `active=` resume without adding any host sync to steady-state frames).
@@ -158,9 +131,8 @@ class Baked:
     self._last_spacing: float | None = None
 
   def drop_grid(self) -> None:
-    """Rebuilds the light grid / light BVH on its next use."""
+    """Rebuilds the light grid on its next use."""
     self.grid = None
-    self.light_bvh = None
 
   def mark_reset(self) -> None:
     """Marks that one or more worlds just reset their temporal state so the next eager `probes()`
@@ -170,47 +142,19 @@ class Baked:
   def prepare_for_capture(
     self,
     *,
-    nworld: int,
     per_world_fields: frozenset[str],
-    gi_basis: bool,
   ) -> bool:
     """Prepares GI state for an explicit CUDA graph capture (`Renderer.capture`) so in-place
     `PerWorld` material/light mutations execute on device inside the graph instead of triggering
     group overflow (`StaleBinding`). Returns True if an existing static volume was dropped."""
-    has_gi_pw = any(gi_lib.gi_slot(name) for name in per_world_fields)
-    if not has_gi_pw:
+    if not any(gi_lib.gi_slot(name) for name in per_world_fields):
       return False
-    if nworld > 1:
-      self._continuous = True
-      if self.gi is not None and self.gi.relight is None and self.gi.basis is None:
-        self.drop_probes(gi_lib.Reason.NEW_VARIANT)
-        self.generation += 1
-        return True
+    self._continuous = True
+    if self.gi is None or self.gi.relight is not None:
       return False
-    if not gi_basis:
-      self._capture_dynamic_shared = True
-      vol = self.gi
-      if vol is not None and not self._dynamic_shared and vol.relight is None and vol.basis is None:
-        vol.groups.overflow.zero_()
-        vol.groups.host_overflow.zero_()
-        vol.groups._replaced = False
-        vol.ray_buffers()
-        vol.cascade_buffers()
-        vol.cube.staging()
-        self._dynamic_shared = True
-    return False
-
-  def needs_dynamic_shared_reset(self) -> bool:
-    """Whether an explicit reset occurred while `nworld=1` dynamic shared GI is active (needs an
-    eager Frame-0 cold in-place re-bake, with zero host syncs)."""
-    return (
-      self._reset_pending
-      and self._dynamic_shared
-      and self.gi is not None
-      and self._skips is not None
-      and self.gi.relight is None
-      and self.gi.basis is None
-    )
+    self.drop_probes(gi_lib.Reason.NEW_VARIANT)
+    self.generation += 1
+    return True
 
   def needs_reset_check(self, *, has_per_world_gi: bool = True) -> bool:
     """Whether an explicit reset occurred while GI is on a tracked multi-world static group volume
@@ -222,7 +166,6 @@ class Baked:
       and self.gi is not None
       and self._skips is not None
       and self.gi.relight is None
-      and self.gi.basis is None
       and self.gi.groups.tracked
     )
 
@@ -253,7 +196,6 @@ class Baked:
     if reason != gi_lib.Reason.NEW_VARIANT:
       self._authored.clear()
       self._authored_colors = None
-    self._dynamic_shared = False
     self._static_gi_ok = False
     self._static_gi_state = None
     # Set by `Renderer._reset_worlds` outside graph capture so the next `probes()` checks GI
@@ -269,159 +211,23 @@ class Baked:
   def current(self, ctx: FrameContext) -> FrameContext:
     """`ctx` with this object's structures."""
     return dataclasses.replace(
-      ctx, light_grid=self.grid, light_bvh=self.light_bvh, gi=self.gi, generation=(ctx.generation[0], self.generation)
-    )
-
-  def _build_light_bvh(self, ctx: FrameContext) -> bvh_lib.LightBVH:
-    """Builds the 48-byte-per-node SAOH Light BVH across all worlds' packed lights (max flux and
-    union bounds so world-0 dark lights never cull world-1 bright lights; 0 build rays)."""
-    n = ctx.scene.nlight
-    packed = host_copy(ctx.tables.light_pack.lights)[:, :n]
-    nrows = packed.shape[0]
-    pos_all = np.asarray(record_field(packed, "pos"), dtype=np.float32).reshape(nrows, n, 3)
-    dir_all = np.asarray(record_field(packed, "dir"), dtype=np.float32).reshape(nrows, n, 3)
-    col_all = np.asarray(record_field(packed, "color"), dtype=np.float32).reshape(nrows, n, 3)
-    int_all = np.asarray(record_field(packed, "intensity"), dtype=np.float32).reshape(nrows, n)
-    act_all = np.asarray(record_field(packed, "active"), dtype=bool).reshape(nrows, n)
-    ci_all = np.asarray(record_field(packed, "color_intensity"), dtype=np.float32).reshape(nrows, n, 3)
-    ci_act = np.where(act_all[:, :, None], np.maximum(ci_all, 0.0), 0.0).astype(np.float32)
-    lum_all = 0.2126 * col_all[:, :, 0] + 0.7152 * col_all[:, :, 1] + 0.0722 * col_all[:, :, 2]
-    flux = np.max(np.where(act_all, np.maximum(lum_all * int_all, 0.0), 0.0), axis=0).astype(np.float32)
-    per_world_emission = nrows > 1 and bool(ctx.per_world_fields & bake_keys.EMISSION_FIELDS)
-    # For `nrows == 1`, GPU `LightBVH.refit()` keeps `node_flux_rgb` exact on every frame/graph
-    # replay even when live emission slots vary; disable clustering only when worlds differ in RGB.
-    rgb_exact = (not per_world_emission) and (
-      nrows == 1 or np.allclose(ci_act, ci_act[:1], rtol=1.0e-4, atol=1.0e-6)
-    )
-    inv_r2_all = np.asarray(record_field(packed, "inv_range_sq"), dtype=np.float32).reshape(nrows, n)
-    att_all = np.asarray(record_field(packed, "attenuation"), dtype=np.float32).reshape(nrows, n, 3)
-    ies_all = np.asarray(record_field(packed, "ies"), dtype=np.int32).reshape(nrows, n)
-    is_classic = np.any(
-      (np.abs(att_all[:, :, 0] - 1.0) > 1.0e-6)
-      | (np.abs(att_all[:, :, 1]) > 1.0e-6)
-      | (np.abs(att_all[:, :, 2]) > 1.0e-6),
-      axis=0,
-    )
-    ies_ids = ies_all[0]
-    has_ies = ies_ids > 0
-    ies_bounds = ctx.tables.light_pack.ies_bounds
-    ies_safe_idx = np.clip(ies_ids - 1, 0, max(len(ies_bounds) - 1, 0))
-    ies_cos_outer = np.where(has_ies, ies_bounds[ies_safe_idx, 0], -1.0).astype(np.float32)
-    ies_cone_mean = np.where(has_ies, ies_bounds[ies_safe_idx, 1], 1.0).astype(np.float32)
-    ies_max_bound = np.where(has_ies, ies_bounds[ies_safe_idx, 2], 1.0).astype(np.float32)
-    ies_sph_mean = np.where(has_ies, ies_bounds[ies_safe_idx, 3], 1.0).astype(np.float32)
-    # Keep `flux` (`max_fl`) conservative via peak IES bound while weighting cluster `flux_rgb`
-    # by the IES cone/sphere mean so Barnes-Hut far-field irradiance conserves energy.
-    flux = (flux * ies_max_bound).astype(np.float32)
-    if per_world_emission:
-      flux = np.where(flux > 0.0, flux, 1.0).astype(np.float32)
-
-    pos_min = pos_all.min(axis=0)
-    pos_max = pos_all.max(axis=0)
-    pos = (0.5 * (pos_min + pos_max)).astype(np.float32)
-    rad_all = np.asarray(record_field(packed, "radius"), dtype=np.float32).reshape(nrows, n)
-    half_all = np.asarray(record_field(packed, "half"), dtype=np.float32).reshape(nrows, n, 2)
-    half_norm = np.linalg.norm(half_all, axis=-1)
-    extent = np.maximum(rad_all, half_norm).max(axis=0)
-    radius = (extent + 0.5 * np.linalg.norm(pos_max - pos_min, axis=1)).astype(np.float32)
-    direction = dir_all[0]
-    cos_all = np.asarray(record_field(packed, "cos_outer"), dtype=np.float32).reshape(nrows, n)
-    shape_all = np.asarray(record_field(packed, "shape"), dtype=np.int32).reshape(nrows, n)
-    type_all = np.asarray(record_field(packed, "type"), dtype=np.int32).reshape(nrows, n)
-    one_sided = (
-      (shape_all == int(LightShape.RECT))
-      | (shape_all == int(LightShape.DISK))
-      | (type_all == int(LightType.COSINE))
-    )
-    cos_all = np.where(one_sided, np.maximum(cos_all, 0.0), cos_all)
-    cos_outer = cos_all.min(axis=0).astype(np.float32)
-    dir_varies = (
-      np.any(np.abs(dir_all - dir_all[:1]) > 1.0e-5, axis=(0, 2))
-      if nrows > 1
-      else np.zeros(n, dtype=bool)
-    )
-    is_tube = np.any(type_all == int(LightType.TUBE), axis=0)
-    can_ies_cone = has_ies & (~is_tube) & (~dir_varies) & (ies_cos_outer >= 0.0)
-    cos_outer = np.where(can_ies_cone, np.maximum(cos_outer, ies_cos_outer), cos_outer).astype(np.float32)
-    if nrows > 1:
-      cos_outer = np.where(dir_varies, -3.0, cos_outer).astype(np.float32)
-    ies_rgb_scale = np.where(has_ies, np.where(can_ies_cone, ies_cone_mean, ies_sph_mean), 1.0).astype(np.float32)
-    flux_rgb = (ci_act[0] * ies_rgb_scale[:, None]).astype(np.float32)
-
-    inv_range_sq = np.where(is_classic, -1.0, inv_r2_all[0]).astype(np.float32)
-    if nrows > 1 and not np.allclose(inv_r2_all, inv_r2_all[:1], rtol=1.0e-4, atol=1.0e-6):
-      inv_range_sq = np.where(
-        np.any(np.abs(inv_r2_all - inv_r2_all[:1]) > 1.0e-5, axis=0), -1.0, inv_range_sq
-      ).astype(np.float32)
-    # Preserve authored finite `inv_range_sq > 0` for IES lights and derive a conservative
-    # effective range for physically unbounded (`inv_range_sq == 0`) IES lights instead of
-    # poisoning them with `-1.0`.
-    eff_ies_ir2 = np.minimum(
-      bvh_lib.IES_RANGE_EPS / np.maximum(flux, 1.0e-12),
-      bvh_lib.IES_MAX_INV_RANGE_SQ,
-    ).astype(np.float32)
-    inv_range_sq = np.where(has_ies & (inv_range_sq == 0.0), eff_ies_ir2, inv_range_sq).astype(np.float32)
-    ltype = type_all[0].reshape(n)
-    return bvh_lib.LightBVH(
-      pos,
-      direction,
-      flux,
-      cos_outer,
-      radius,
-      light_types=ltype,
-      flux_rgb=flux_rgb,
-      inv_range_sq=inv_range_sq,
-      rgb_exact=rgb_exact,
-      ies_profiles=ctx.tables.light_pack.ies.profiles,
-      device=wp.get_device(ctx.scene.device),
+      ctx,
+      light_grid=self.grid,
+      gi=self.gi,
+      lights_in_place=self.gi is not None and self.gi.groups.in_place,
+      generation=(ctx.generation[0], self.generation),
     )
 
   def grid_for(self, ctx: FrameContext, frame: Frame, backend: TraceBackend) -> light_grid.Grid | None:
-    """The frame's light grid or Light BVH, built when needed; None without `lighting.light_grid`,
-    or when footprint fields are declared per world without a movable-light hint. Scenes with
-    `nlight > LIGHT_BVH_MIN_LIGHTS` (or `lighting.light_bvh=True`) build the SAOH Light BVH and
-    bypass `grid.py` to avoid per-cell OOM."""
-    nlight = 0 if ctx.effective.nlight == 0 else ctx.scene.nlight
-    bvh_opt = ctx.settings.lighting.light_bvh
-    dr_blocks_bvh = bool(ctx.per_world_fields & GRID_FIELDS) and bvh_opt != True  # noqa: E712
-    use_bvh = not dr_blocks_bvh and (
-      (bvh_opt is True) or (bvh_opt == "auto" and nlight > bvh_lib.LIGHT_BVH_MIN_LIGHTS)
-    )
-    if use_bvh and nlight > 0:
-      if self.grid is not None:
-        self.grid = None
-        self.generation += 1
-      bvh_key = (
-        ctx.scene.nlight,
-        ctx.tables.light_pack.lights.ptr,
-        ctx.tables.light_pack.lights.shape[0],
-        bake_keys.grid_key(ctx),
-        bool(ctx.per_world_fields & bake_keys.EMISSION_FIELDS),
-      )
-      capturing = device_caps(ctx.scene.device).capturing()
-      if self.light_bvh is None or (self.bvh_built_for != bvh_key and not capturing):
-        self.light_bvh = self._build_light_bvh(ctx)
-        self.bvh_built_for = bvh_key
-        self._bvh_refit_version = ctx.tables.light_pack.pack_version
-        self.generation += 1
-      elif capturing or self._bvh_refit_version != ctx.tables.light_pack.pack_version:
-        per_world_em = ctx.tables.light_pack.lights.shape[0] > 1 and bool(
-          ctx.per_world_fields & bake_keys.EMISSION_FIELDS
-        )
-        self.light_bvh.refit(ctx.tables.light_pack.lights, floor_dark=per_world_em)
-        self._bvh_refit_version = ctx.tables.light_pack.pack_version
-      return None
-    if self.light_bvh is not None:
-      self.light_bvh = None
-      self.bvh_built_for = ()
-      self.generation += 1
-    if not ctx.effective.culling or (ctx.per_world_fields & GRID_FIELDS and not ctx.dynamic_lights):
+    """The frame's light grid, built when needed; None without `lighting.light_grid`, or when
+    footprint fields are declared per world without a movable-light hint."""
+    if not ctx.effective.culling or (ctx.per_world_fields & fields_changing("light_reach") and not ctx.dynamic_lights):
       if self.grid is not None and not device_caps(ctx.scene.device).capturing():
         self.grid = None
         self.grid_built_for = ()
         self.generation += 1
       return None
-    key = (bake_keys.grid_key(ctx), _variable_opacity(ctx, frame))
+    key = (bake_keys.grid_key(ctx), frame_structs.opacity_varies(ctx, frame))
     if self.grid is None or self.grid_built_for != key:
       self.grid = self._build_grid(ctx, frame, backend)
       self.grid_built_for = key
@@ -493,7 +299,7 @@ class Baked:
       radius=radius,
       cell=ctx.settings.lighting.light_grid_cell,
       tracer=tracer,
-      dynamic_lights=ctx.dynamic_lights,
+      dynamic_lights=tuple(sorted({*ctx.dynamic_lights, *ctx.carried_lights})),
       flood_dark=ctx.emission_varies,
       allow_far=not ctx.tables.linking_active,
     )
@@ -509,57 +315,12 @@ class Baked:
       self.gi is not None
       and self._skips is not None
       and self.gi.relight is None
-      and self.gi.basis is None
       and self.gi.groups.tracked
       and any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
     ):
       self.gi.groups.track(frame, self._skips, shared=True)
       wp.synchronize_device(ctx.scene.device)
     return True
-
-  def _rebake_shared_in_place(self, ctx: FrameContext, frame: Frame, backend: TraceBackend) -> None:
-    """Cold multi-bounce irradiance re-bake in place on a reset frame for `nworld=1` dynamic
-    shared GI (zeros irradiance & cube texture and resets ray rotation counter so the result
-    matches a fresh cold bake with zero stale blotches)."""
-    vol = self.gi
-    if vol is None or self._skips is None:
-      return
-    geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
-    self.grid_for(ctx, frame, backend)
-    inputs = self._probe_inputs(ctx, frame, geo, backend)
-    vol.reset_irradiance()
-    vol.bake(inputs, inputs.lights(), ctx.settings.gi.bake_updates)
-    vol.groups.sync_shared_baked(frame, self._skips)
-    vol.groups.snapshot_dynamic(ctx.tables.light_pack.lights, ctx.scene.nlight, frame.env_intensity, frame.env_yaw)
-
-  def _step_dynamic_shared(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, *, reset_now: bool) -> None:
-    """Runs either a cold multi-bounce in-place re-bake on reset or a device-gated incremental
-    update with adaptive hysteresis for `nworld=1` dynamic shared GI."""
-    if reset_now:
-      self._rebake_shared_in_place(ctx, frame, backend)
-      return
-    vol = self.gi
-    if vol is None or self._skips is None:
-      return
-    geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
-    vol.groups.track_shared_gate(frame, self._skips)
-    self.grid_for(ctx, frame, backend)
-    inputs = self._probe_inputs(ctx, frame, geo, backend)
-    lit = inputs.lights()
-    hyst_buf = vol.groups.step_dynamic_hysteresis(
-      lit.lights,
-      ctx.scene.nlight,
-      self._skips.lights,
-      frame.env_intensity,
-      frame.env_yaw,
-      float(np.min(vol.spacing)),
-    )
-    vol.update(
-      inputs,
-      lit,
-      step=gi_volume.UpdateStep(hysteresis=gi_groups.DYNAMIC_HYST_MAX, hysteresis_buf=hyst_buf),
-      gate=vol.groups.shared_gate,
-    )
 
   def _cached_probe_key(self, ctx: FrameContext) -> tuple[object, ...]:
     """Caches `bake_keys.probe_key(ctx)` across unchanged frames (invalidates on any settings,
@@ -571,7 +332,7 @@ class Baked:
     self._probe_key_cache = (ctx.generation[0], ctx.settings, ctx.effective, key)
     return key
 
-  def probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:  # noqa: C901, PLR0915 (GI probe dispatch & dynamic shared fast path)
+  def probes(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, force: int = 0) -> None:  # noqa: C901 (GI probe dispatch)
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
     (`force`: that many updates now, none on the bake's frame). A change of `probe_key` drops the
     volume first (re-baked)."""
@@ -584,7 +345,6 @@ class Baked:
       and static_state is not None
       and not force
       and not self._reset_pending
-      and not self._dynamic_shared
       and self.gi is not None
       and self.schedule is not None
       and ctx.settings.gi.update_every <= 0
@@ -597,32 +357,12 @@ class Baked:
     ):
       return
     tracked = gi_tracked(ctx, frame)
-    key = (self._cached_probe_key(ctx), _variable_opacity(ctx, frame), tracked)
-    reset_now = self._consume_reset_pending(ctx, frame)
-    allow_dyn_shared = _allow_dynamic_shared(ctx)
+    key = (self._cached_probe_key(ctx), frame_structs.opacity_varies(ctx, frame), tracked)
+    self._consume_reset_pending(ctx, frame)
     # A world's inputs that match no group re-classify the worlds (`shade.gi.groups`): one re-bake.
     code = self.gi.groups.overflow_code() if self.gi is not None else 0
     overflowed = code != 0
     self._continuous = self._continuous or code == gi_groups.NEW_VARIANT
-    # Single-world / shared-only dynamic light or env.yaw changes (declared via `PerWorld`): switch
-    # in place to device-gated incremental probe updates (or cold multi-bounce re-bake on reset).
-    # Direct simulator table flips without `PerWorld` GI fields (e.g. `m.light_active`) fall through
-    # to a full cold re-bake matching multi-world (`nworld >= 2`) behavior.
-    if (
-      key == self.probes_built_for
-      and code == gi_groups.SHARED_CHANGED
-      and self.gi is not None
-      and not tracked
-      and allow_dyn_shared
-      and self.gi.relight is None
-      and self.gi.basis is None
-    ):
-      self.gi.groups.reset_shared_overflow()
-      self._dynamic_shared = True
-      overflowed = False
-      if reset_now:
-        self._rebake_shared_in_place(ctx, frame, backend)
-        return
     if key != self.probes_built_for or overflowed:
       if self.gi is not None:
         self.drop_probes(_drop_reason(key == self.probes_built_for, code))
@@ -633,41 +373,15 @@ class Baked:
     schedule, vol = self.schedule, self.gi
     periodic = ctx.settings.gi.update_every > 0
     frozen = vol is not None and schedule is not None and not force and not periodic
-    if vol is not None and vol.basis is not None:
-      # Linear Light-Group Basis GI updates per-world weights on device with 0 relight rays
-      # regardless of whether periodic probe updates are enabled. Do NOT return before tracking
-      # non-linear shared inputs or servicing `update_gi()` / periodic ticks.
-      vol.basis.update_weights(ctx.tables.light_pack.lights, frame.env_intensity)
-      if force:
-        self.log.updates += force
-        self.drop_probes(gi_lib.Reason.SETTINGS)
-        self.generation += 1
-        self._bake(ctx, frame, backend, tracked=tracked)
-        return
-      if periodic and not device_caps(vol.device).capturing():
-        self._basis_ticks += 1
-        if self._basis_ticks >= ctx.settings.gi.update_every:
-          self._basis_ticks = 0
-          self.log.updates += 1
-          self.drop_probes(gi_lib.Reason.PERIODIC)
-          self.generation += 1
-          self._bake(ctx, frame, backend, tracked=tracked)
-          return
-    if frozen and not tracked and not self._dynamic_shared:
+    if frozen and not tracked:
       # A frozen bake: check shared inputs; react immediately on the same frame (0-frame lag,
       # 0 extra CUDA syncs) whenever a host-replaced table or CPU in-place digest changed.
       if vol is not None and self._skips is not None:
         if (
           self._static_gi_ok
           and vol.relight is None
-          and vol.basis is None
           and not vol.groups._replaced  # noqa: SLF001
-          and {
-            name: a.ptr
-            for name, a in gi_groups.shared_inputs(frame)
-            if name not in vol.groups._ignore_shared  # noqa: SLF001
-          }
-          == vol.groups._shared_arrays  # noqa: SLF001
+          and vol.groups.holds_shared(frame, self._skips.declared)
         ):
           self._static_gi_state = (ctx.generation[0], ctx.settings, ctx.effective, ctx.scene.texture_version, frame)
           return
@@ -675,17 +389,10 @@ class Baked:
         changed_now = vol.groups._replaced or (
           device_caps(vol.device).kind == "cpu" and vol.groups.overflow_code() == gi_groups.SHARED_CHANGED
         )
-        if changed_now and vol.relight is None and vol.basis is None and allow_dyn_shared:
-          vol.groups.reset_shared_overflow()
-          self._dynamic_shared = True
-          self._step_dynamic_shared(ctx, frame, backend, reset_now=reset_now)
-        elif changed_now:
+        if changed_now:
           self.drop_probes(gi_lib.Reason.SHARED)
           self.generation += 1
           self._bake(ctx, frame, backend, tracked=tracked)
-      return
-    if frozen and not tracked and self._dynamic_shared and vol is not None and self._skips is not None:
-      self._step_dynamic_shared(ctx, frame, backend, reset_now=reset_now)
       return
     if vol is not None and vol.released and periodic and not force:
       # Periodic updates switched on after a frozen bake released the cube's staging arrays:
@@ -697,13 +404,6 @@ class Baked:
       # Tracked but frozen with shared groups: a world only moves between the baked groups (an
       # unseen input overflows and re-bakes): no probe work this frame.
       vol.groups.track(frame, self._skips, shared=True)
-      changed_now = vol.groups._replaced or (
-        device_caps(vol.device).kind == "cpu" and vol.groups.overflow_code() == gi_groups.SHARED_CHANGED
-      )
-      if changed_now and vol.basis is not None:
-        self.drop_probes(gi_lib.Reason.SHARED)
-        self.generation += 1
-        self._bake(ctx, frame, backend, tracked=tracked)
       return
     if vol is None or schedule is None:
       self._bake(ctx, frame, backend, tracked=tracked)
@@ -723,15 +423,15 @@ class Baked:
     else:
       schedule.step(inputs)
 
-  def _bake(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, *, tracked: bool) -> None:  # noqa: PLR0915  # GI placement + probe/basis/relight bake
+  def _bake(self, ctx: FrameContext, frame: Frame, backend: TraceBackend, *, tracked: bool) -> None:  # noqa: PLR0915  # GI placement + probe/relight bake
     """Places a new GI volume over the worlds' groups and bakes it (the light grid first: the
     probes' lights read it); the placed, baked volume comes from the bake cache when it holds it
     (looked up before any BVH is built: a frozen bake then never builds one).
 
     `tracked`: the radiance inputs can differ per world: the groups come from the frame's
     digests (`shade.gi.groups`, one host read here); mostly distinct worlds (`groups.relit`), or
-    worlds that met new inputs after an earlier bake, get one shared volume of world 0's inputs and
-    their tint (`gi.Relight`, computed here).
+    worlds that met new inputs after an earlier bake, get one shared volume of the authored inputs
+    and their tint (`gi.Relight`, computed here).
     """
     hidden = self._hidden(ctx, frame)
     self._warn_moving_lights(ctx)
@@ -742,24 +442,21 @@ class Baked:
     init_spacing = ctx.settings.gi.spacing if ctx.settings.gi.spacing is not None else self._last_spacing
     init_quantum = gi_groups.POSITION_QUANTUM * float(init_spacing) if init_spacing is not None else 0.0
     digests = _digests(ctx, frame, skips, quantum=init_quantum) if tracked else None
-    basis_linear_only = ctx.settings.gi.basis and not _has_nonlinear_gi_dr(ctx, frame)
-    relit = digests is not None and not basis_linear_only and (self._continuous or gi_groups.relit(digests))
-    groups = gi_lib.Groups(
-      ctx.nworld, digests=None if (relit or basis_linear_only) else digests, device=wp.get_device(ctx.scene.device)
-    )
+    relit = digests is not None and (self._continuous or gi_groups.relit(digests))
+    groups = gi_lib.Groups(ctx.nworld, digests=None if relit else digests, device=wp.get_device(ctx.scene.device))
     # The shared tables written in place: the source's live slots and the declared per-world ones
-    # (one row with one world: `Renderer.per_world`). When Linear Basis GI is active, linear
-    # light/env inputs are updated directly via basis weights without triggering a shared rebake.
-    live = frozenset(name.replace(".", "_") for name in (*ctx.scene.binding.slots(None), *ctx.per_world_fields))
-    if ctx.settings.gi.basis and not _has_nonlinear_gi_dr(ctx, frame):
-      live = live - gi_slots.LINEAR_INPUTS
+    # (one row with one world: `Renderer.per_world`).
+    live = frozenset(name.replace(".", "_") for name in ctx.scene.binding.slots(None)) | _declared_inputs(ctx)
     see_host, see, walls_see = _see_through_split(ctx)
     # A relit volume is baked with the authored inputs, the groups with their worlds' own.
     source = self._authored_frame(ctx, frame) if relit else frame
-    key = bake_keys.gi_key(ctx, source, groups, see_host=see_host, hidden=hidden)
+    self.grid_for(ctx, frame, backend)
+    ctx = self.current(ctx)
+    lit = self._lights_of(ctx, source, None, authored=relit)
+    key = bake_keys.gi_key(ctx, source, lit, groups, see_host=see_host, hidden=hidden)
     stored = bake_cache.load(key)
-    # The bake's probe and static rays through Wavefront (`WavefrontGiRays`).
-    rays = backend.gi_tracer(ctx, frame)
+    # The bake's probe and static rays (`gi_rays.ProbeTracer`), over what the key names: the source.
+    rays = backend.gi_tracer(ctx, source)
     if rays is None:
       raise RuntimeError("Baked._bake requires a Wavefront GiRays tracer from the trace backend")
     geo = None
@@ -767,11 +464,12 @@ class Baked:
       vol = _new_volume(ctx, (stored["box"][0], stored["box"][1], float(stored["grid"][0]), float(stored["grid"][1])), groups)
     else:
       geo = self._probe_geometry(ctx, frame, backend, traverse=False)
-      placement = rays.placement(geo.instance_color)
+      placed = self._authored_geometry(ctx, source) if relit else geo
+      placement = rays.placement(placed.instance_color)
       vol = _new_volume(ctx, _probe_grid(ctx, hidden, see, placement), groups)
       vol.place(
         see,
-        _emitters(frame, see_host),
+        _emitters(source, see_host),
         walls_see_through=walls_see,
         rays=placement,
       )
@@ -783,7 +481,7 @@ class Baked:
       relit
       and not self._continuous
       and init_quantum == 0.0
-      and any(name in ("light_pos", "light_dir") for name, _ in gi_groups.per_world_inputs(frame))
+      and any(n in gi_groups.MOTION_INPUTS - skips.declared for n, _ in gi_groups.per_world_inputs(frame, skips.declared))
     ):
       q_digests = _digests(ctx, frame, skips, quantum=gi_groups.POSITION_QUANTUM * self._last_spacing)
       if len(np.unique(q_digests, axis=0)) == 1:
@@ -801,61 +499,28 @@ class Baked:
       live,
       skips,
       quantum=gi_groups.POSITION_QUANTUM * float(np.min(vol.spacing)),
-      ignore=gi_slots.LINEAR_INPUTS if basis_linear_only else frozenset(),
     )
-    groups.snapshot_dynamic(ctx.tables.light_pack.lights, ctx.scene.nlight, frame.env_intensity, frame.env_yaw)
-    self._basis_ticks = 0
+    groups.in_place = relit and self._lights_in_place(ctx, frame)
     self.gi = vol
     self.generation += 1
-    self.grid_for(ctx, frame, backend)
     self.schedule = gi_lib.Schedule(vol, ctx.settings.gi)
     if stored is not None:
       vol.restore(stored)
     elif geo is not None:  # always: probed above without a stored bake
       shared = self._authored_geometry(ctx, source) if relit else geo
-      self.schedule.bake(self._inputs_of(self.current(ctx), source, shared, rays))
+      self.schedule.bake(self._inputs_of(self.current(ctx), source, shared, rays, authored=relit))
       bake_cache.save(key, vol.state())
-    nonlinear = _has_nonlinear_gi_dr(ctx, frame)
-    basis_on = ctx.settings.gi.basis and not (relit and nonlinear)
-    if basis_on:
-      # Linear Light-Group Basis GI: 1 shared geometry trace bakes all K <= 8 unit-white basis
-      # cubes sharing `vol.cube.walls`, with 0 per-world relight rays for linear lighting DR.
+    if relit and digests is not None:
       if geo is None:
         geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=True)
-      basis_vol = gi_lib.BasisVolume(vol, ctx.nworld, ctx.scene.nlight, _light_power(ctx), ctx.dynamic_lights)
-      basis_geo = self._authored_geometry(ctx, source) if relit else geo
-      assert basis_geo is not None
-      basis_inputs = self._inputs_of(self.current(ctx), source, basis_geo, None)
-      basis_tracer_fn = getattr(rays, "basis_tracer", None)
-      if basis_tracer_fn is None:
-        raise RuntimeError("Wavefront GiRays tracer must provide basis_tracer for Basis GI")
-      basis_vol.bake(
-        vol,
-        basis_inputs,
-        ctx.settings.gi.bake_updates,
-        env_intensity=source.env_intensity,
-        trace_fn=basis_tracer_fn(source=source, colors=basis_geo.instance_color),
-        all_lights=ctx.tables.light_pack.lights,
-      )
-      basis_vol.update_weights(ctx.tables.light_pack.lights, frame.env_intensity)
-    elif relit and digests is not None:
-      if geo is None:
-        geo = self._probe_geometry(ctx, frame, backend, traverse=False, refit=True)
-      slot_of, nslot = gi_lib.assign_slots(_light_power(ctx), ctx.dynamic_lights)
+      slot_of, nslot = gi_lib.assign_slots(ctx.scene.nlight, ctx.dynamic_lights)
       vol.relight = gi_lib.Relight(vol, digests, self.log.counter(ctx.nworld, wp.get_device(ctx.scene.device)), slot_of, nslot)
       vol.relight.adopt(frame, skips, source)
       vol.relight.bake(gi_lib.relit_inputs(self._probe_inputs(ctx, frame, geo, backend)))
-    self._finalize_baked_volume(ctx, frame, backend, vol, geo=geo, tracked=tracked, rays=rays)
-    has_live_shared = any(name in live for name, _ in gi_groups.shared_inputs(frame))
+    self._finalize_baked_volume(ctx, frame, backend, vol, geo=geo, rays=rays)
+    has_live_shared = any(name in live for name, _ in gi_groups.shared_inputs(frame, skips.declared))
     self._static_gi_ok = (
-      ctx.nworld == 1
-      and not tracked
-      and not has_live_shared
-      and not self._dynamic_shared
-      and not self._capture_dynamic_shared
-      and vol.relight is None
-      and vol.basis is None
-      and ctx.settings.gi.update_every <= 0
+      ctx.nworld == 1 and not tracked and not has_live_shared and vol.relight is None and ctx.settings.gi.update_every <= 0
     )
     self._static_gi_state = (
       (ctx.generation[0], ctx.settings, ctx.effective, ctx.scene.texture_version, frame) if self._static_gi_ok else None
@@ -869,20 +534,10 @@ class Baked:
     vol: gi_lib.ProbeVolume,
     *,
     geo: trace.SoftwareGeometry | None,
-    tracked: bool,
-    rays: gi_lib.GiRays | None = None,
+    rays: gi_lib.GiRays,
   ) -> None:
-    """Keeps or releases probe staging buffers after `_bake` depending on update & capture mode."""
-    if self._capture_dynamic_shared and not tracked and vol.relight is None and vol.basis is None:
-      # Captured `nworld=1` graph with per-world GI fields: keep staging/ray buffers allocated
-      # and arm device-gated dynamic updates before graph recording starts.
-      vol.prepare_update()
-      self._dynamic_shared = True
-      if geo is None:
-        self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
-        if rays is not None and hasattr(rays, "prepare"):
-          rays.prepare(vol.chunk * vol.nprobe * vol.rays)
-    elif ctx.settings.gi.update_every <= 0:
+    """Keeps the update buffers after `_bake` with periodic updates, else releases them."""
+    if ctx.settings.gi.update_every <= 0:
       vol.release()
     elif geo is None:
       # Restored from disk cache with periodic GI updates enabled: prepare the probe geometry /
@@ -890,7 +545,7 @@ class Baked:
       # inside a CUDA graph capture does not trigger host_copy, allocations, or pipeline builds.
       self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
       vol.prepare_update()
-      if rays is not None and hasattr(rays, "prepare"):
+      if hasattr(rays, "prepare"):
         rays.prepare(vol.chunk * vol.nprobe * vol.rays)
 
   def _probe_inputs(
@@ -899,27 +554,28 @@ class Baked:
     """The frame for the probe rays (a new light struct per `lights()` call): its own, or for a
     relit volume the authored inputs (`_authored_frame`) with the frame's own as `worlds` (the
     worlds' tints), and the Wavefront relight tracers as `relit`."""
-    now, rays = self.current(ctx), backend.gi_tracer(ctx, frame)
+    now = self.current(ctx)
+    rays = backend.gi_tracer(now, frame)
     if rays is None:
       raise RuntimeError("Baked._probe_inputs requires a Wavefront GiRays tracer")
-    worlds = self._inputs_of(now, frame, geo, rays)
+    worlds = self._inputs_of(now, frame, geo, rays, authored=False)
     if self.gi is None or self.gi.relight is None:
       return worlds
     authored = self._authored_frame(ctx, frame)
     shared = self._authored_geometry(ctx, authored)
     relit_worlds = worlds._replace(relight_tracer=rays.relight_tracer(source=frame, colors=geo.instance_color))
-    relit_authored = self._inputs_of(now, authored, shared, rays)._replace(
+    relit_authored = self._inputs_of(now, authored, shared, rays, authored=True)._replace(
       worlds=relit_worlds,
       relight_tracer=rays.relight_tracer(source=authored, colors=shared.instance_color),
     )
-    return self._inputs_of(now, authored, shared, rays)._replace(worlds=worlds, relit=relit_authored)
+    return self._inputs_of(now, authored, shared, rays, authored=True)._replace(worlds=worlds, relit=relit_authored)
 
   def _inputs_of(
-    self, now: FrameContext, frame: Frame, geo: trace.SoftwareGeometry, rays: gi_lib.GiRays | None
+    self, now: FrameContext, frame: Frame, geo: trace.SoftwareGeometry, rays: gi_lib.GiRays | None, *, authored: bool
   ) -> gi_lib.ProbeInputs:
-    """`ProbeInputs` of `frame` (`rays`: the backend's hardware probe rays, None: the software
-    kernel; with the probe geometry `geo`'s colors)."""
-    current = self._current_lights(now)
+    """`ProbeInputs` of `frame` (`authored`: it is `_authored_frame`'s; `rays`: the backend's
+    hardware probe rays, None: the software kernel; with the probe geometry `geo`'s colors)."""
+    current = self._current_lights(now, frame, authored=authored)
     hardware = None
     if rays is not None:
 
@@ -936,8 +592,8 @@ class Baked:
       rays=hardware,
     )
 
-  def _current_lights(self, now: FrameContext):
-    """A factory of the probes' light struct of `now` read when called: the light grid and the
+  def _current_lights(self, now: FrameContext, frame: Frame, *, authored: bool) -> Callable[[], Lights]:
+    """A factory of the probes' light struct of `frame` read when called: the light grid and the
     static lights as they are then (a grid rebuilt after the factory was made is the one used).
     It holds a weak reference to this `Baked`, not `self`: the probe inputs that keep it are kept
     by `self` (no reference cycle)."""
@@ -948,15 +604,26 @@ class Baked:
       baked = owner()
       if baked is None:
         raise RuntimeError("the renderer's bakes were released: its probe inputs are no longer valid")
-      return baked._probe_lights(now).of(frame_structs.lights_struct(now, baked.grid))
+      return baked._probe_lights(now, authored=authored).of(baked._lights_of(now, frame, baked.grid, authored=authored))
 
     return lights
 
-  def _probe_lights(self, ctx: FrameContext) -> gi_lib.StaticLights:
-    """The probes' view of the lights: the dynamic ones (`PerWorld.dynamic_lights`) off."""
-    lights = self._static_lights
+  def _lights_of(self, ctx: FrameContext, frame: Frame, grid: light_grid.Grid | None, *, authored: bool) -> Lights:
+    """The light struct of `frame`: the worlds' packed lights, or its own when it is the `authored`
+    one (`_authored_frame`): the packed table's first row is world 0's."""
+    lit = frame_structs.lights_struct(ctx, grid)
+    if authored:
+      nenv = len(ctx.scene.environment.maps.table)
+      lit.lights, lit.hot = ctx.tables.light_pack.packed(frame, nenv, env_lit=ctx.effective.env_lit)
+    return lit
+
+  def _probe_lights(self, ctx: FrameContext, *, authored: bool = False) -> gi_lib.StaticLights:
+    """The probes' view of the worlds' or the `authored` lights: the dynamic ones
+    (`PerWorld.dynamic_lights`) off. One each: a relight reads both at once."""
+    lights = self._static_lights.get(authored)
     if lights is None or lights.ids != ctx.dynamic_lights:
-      lights = self._static_lights = gi_lib.StaticLights(ctx.scene.nlight, ctx.dynamic_lights, wp.get_device(ctx.scene.device))
+      lights = gi_lib.StaticLights(ctx.scene.nlight, ctx.dynamic_lights, wp.get_device(ctx.scene.device))
+      self._static_lights[authored] = lights
     return lights
 
   def _warn_moving_lights(self, ctx: FrameContext) -> None:
@@ -975,18 +642,25 @@ class Baked:
       )
 
   def _authored_frame(self, ctx: FrameContext, frame: Frame) -> Frame:
-    """`frame` with its per-world GI input tables replaced by the authored ones: the scene's
-    own one-row table of that slot (`GpuScene.tables`: what the worlds start from, whatever
-    their history or world 0's randomisation), else world 0's rows at the first GI bake
-    (`_authored`: a table first seen now is taken from this frame)."""
+    """`frame` with its per-world GI input tables replaced by the authored ones, whatever the
+    worlds' history or world 0's randomisation: the scene's own one-row table of that slot
+    (`GpuScene.tables`), else the declared table's row before any write
+    (`FrameContext.per_world_starts`), else (undeclared simulator state) world 0's row at the
+    first GI bake (`_authored`: a table first seen now is taken from this frame)."""
     rows: dict[str, AnyDeviceArray] = {}
-    for name, table in gi_lib.per_world_inputs(frame):
+    for name, table in gi_lib.per_world_inputs(frame, _declared_inputs(ctx)):
       kept = self._authored.get(name)
       if kept is None or kept.shape[1:] != table.shape[1:] or kept.dtype != table.dtype:
-        scene_table = bind.slot(ctx.scene.tables, _SLOT_OF.get(name, ""))
-        if scene_table is not None and scene_table.shape == (1, *table.shape[1:]) and scene_table.dtype == table.dtype:
-          kept = scene_table[:1]
-        else:
+        field = public_name(name)
+        kept = next(
+          (
+            row
+            for row in (ctx.scene.tables.get(field), ctx.per_world_starts.get(field))
+            if row is not None and row.shape == (1, *table.shape[1:]) and row.dtype == table.dtype
+          ),
+          None,
+        )
+        if kept is None:
           kept = wp.clone(table[:1])
         self._authored[name] = kept
       rows[name] = kept
@@ -1009,13 +683,31 @@ class Baked:
         self._probe_lights(ctx).mask,
         wp.zeros(0, dtype=wp.int32, device=dev),
         motion_mask,
+        _declared_inputs(ctx),
       )
     return hidden
+
+  @staticmethod
+  def _lights_in_place(ctx: FrameContext, frame: Frame) -> bool:
+    """Whether every world has the lights the probes see where world 0 has them, and no simulator
+    moves one: then a relit bake traces their shadow rays once (host reads: once a bake; later
+    frames are checked on the device, `Groups.in_place`). False where the worlds cannot share
+    those rays anyway, or have one row of poses: nothing to check."""
+    if not gi_rays.shares_shadows(ctx, frame):
+      return False
+    seen = np.ones(ctx.scene.nlight, bool)
+    seen[list(ctx.dynamic_lights)] = False
+    moving = [*ctx.scene.binding.moving_lights(), *ctx.carried_lights]
+    if np.any(seen[moving]):
+      return False
+    rows = [host_copy(table)[:, : len(seen)][:, seen] for table in gi_groups.light_poses(frame)]
+    return bool(rows) and all(bool(np.all(a == a[:1])) for a in rows)
 
   def _motion_light_skip_mask(self, ctx: FrameContext) -> wp.array[wp.int32, [int]]:
     """Per-light skip mask for per-world (`rows > 1`) `light_pos`/`light_dir` digests: skips
     `ctx.dynamic_lights` plus simulator-driven tracking lights (`Binding.moving_lights()`, e.g.
-    MuJoCo `mode="track"` / `trackcom`) when the caller did not declare per-world `light.pos` or
+    MuJoCo `mode="track"` / `trackcom`) and the lights of moving instances
+    (`ctx.carried_lights`) when the caller did not declare per-world `light.pos` or
     `light.dir` DR, so physics-step light motion across quantization cells never triggers a
     synchronous multi-world GI probe / `Relight` rebuild while keeping Frame-0 GI intact."""
     n = ctx.scene.nlight
@@ -1024,7 +716,7 @@ class Baked:
       if 0 <= li < n:
         mask[li] = 1
     if ctx.nworld > 1 and "light.pos" not in ctx.per_world_fields and "light.dir" not in ctx.per_world_fields:
-      for li in ctx.scene.binding.moving_lights():
+      for li in (*ctx.scene.binding.moving_lights(), *ctx.carried_lights):
         if 0 <= li < n:
           mask[li] = 1
     return wp.array(mask, dtype=wp.int32, device=ctx.scene.device)
@@ -1098,10 +790,6 @@ def _drop_reason(same_key: bool, code: int) -> gi_lib.Reason:
   return gi_lib.Reason.NEW_VARIANT if code == gi_groups.NEW_VARIANT else gi_lib.Reason.SHARED
 
 
-# Frame field -> its slot ("material_base_color" -> "material.base_color", `binding.SLOTS`).
-_SLOT_OF: Final = {field: slot for slot, field in bind.SLOTS.items()}
-
-
 @wp.kernel(enable_backward=False)
 def _mask_colors(
   # In:
@@ -1129,25 +817,9 @@ def _bake_dynamic(ctx: FrameContext, frame: Frame) -> np.ndarray[[int], np.dtype
   with `instance.visible`, which makes it dynamic).
   """
   dynamic = _dynamic(ctx.layout)
-  if _variable_opacity(ctx, frame):
+  if frame_structs.opacity_varies(ctx, frame):
     dynamic[:] = True
   return dynamic
-
-
-def _variable_opacity[S, NWorld: IntVar, NColumn: IntVar](ctx: FrameContext[S], frame: Frame[NWorld, NColumn]) -> bool:
-  """Whether appearance tables may change shared occluders' cut-outs independently per world
-  (colors do not count: `_bake_dynamic`)."""
-  fields = (
-    ("instance.material", frame.instance_material),
-    ("material.texture", frame.material_texture),
-    ("material.alpha_cutoff", frame.material_alpha_cutoff),
-    ("material.tex_affine", frame.material_tex_affine),
-    ("material.tex_variation", frame.material_tex_variation),
-    ("material.tex_repeat", frame.material_tex_repeat),
-    ("material.tex_uniform", frame.material_tex_uniform),
-    ("material.uv_world", frame.material_uv_world),
-  )
-  return any(name in ctx.per_world_fields or values.shape[0] > 1 for name, values in fields)
 
 
 def _see_through_split(
@@ -1172,7 +844,7 @@ def _see_through_split(
 
 def _light_power(ctx: FrameContext) -> np.ndarray[[int], np.dtype[np.float32]]:
   """(nlight,) max luminous power across worlds of the packed lights (luminance of colour x
-  intensity, 0 when off): the linear re-light / basis slot ranking."""
+  intensity, 0 when off): the linear re-light slot ranking."""
   rows = host_copy(ctx.tables.light_pack.lights)[:, : ctx.scene.nlight]
   color = np.asarray(record_field(rows, "color"), np.float32).reshape(rows.shape[0], -1, 3)
   intensity = np.asarray(record_field(rows, "intensity"), np.float32).reshape(rows.shape[0], -1)
@@ -1183,8 +855,8 @@ def _light_power(ctx: FrameContext) -> np.ndarray[[int], np.dtype[np.float32]]:
 
 def _emitters(frame: Frame, see: np.ndarray[[int], np.dtype[np.int32]]) -> wp.array[wp.int32, [int]]:
   """(ninstance,) int32 1 for the instances the contact occlusion's rays pass (`gi.ao_kernel`):
-  `see` (`_see_through_split`) and world-0 emissive instances (an emitter next to a surface lights
-  it; it does not occlude it). A host read of world 0's material rows (once per placement)."""
+  `see` (`_see_through_split`) and the first row's emissive instances (an emitter next to a surface
+  lights it; it does not occlude it). A host read of the first material row (once a placement)."""
   out = see.copy()
   device = frame.instance_material.device
   if frame.instance_material.size == 0 or frame.material_emission.size == 0:
@@ -1251,38 +923,20 @@ def _probe_box(lo: Point, hi: Point, spacing: float) -> tuple[Point, Point]:
   return np.where(short, centre - half, lo), np.where(short, centre + half, hi)
 
 
-def _has_nonlinear_gi_dr(ctx: FrameContext, frame: Frame) -> bool:
-  """Whether any non-linear GI input (materials, geometry colors, light positions/shapes,
-  environment map/yaw) varies across worlds beyond linear light color/strength/active and
-  `env.intensity`."""
-  linear_slots = frozenset({"light.color", "light.strength", "light.active", "env.intensity"})
-  linear_fields = frozenset({"light_color", "light_strength", "light_active", "env_intensity"})
-  for name in ctx.per_world_fields:
-    if gi_lib.gi_slot(name) and name not in linear_slots:
-      return True
-  ignore_motion = (
-    ctx.nworld > 1
-    and bool(ctx.scene.binding.moving_lights())
-    and "light.pos" not in ctx.per_world_fields
-    and "light.dir" not in ctx.per_world_fields
-  )
-  skip_fields = linear_fields | (frozenset({"light_pos", "light_dir"}) if ignore_motion else frozenset())
-  return any(name not in skip_fields for name, _ in gi_lib.per_world_inputs(frame))
-
-
-def _allow_dynamic_shared(ctx: FrameContext) -> bool:
-  """Whether untracked (`nworld == 1`) shared GI changes should use device-gated incremental
-  updates instead of a full cold re-bake: only when the caller declared `PerWorld` GI fields.
-  Direct mutations of shared simulator tables (`per_world=None`, e.g. `m.light_active`) trigger a
-  full re-bake matching multi-world (`nworld >= 2`) behavior."""
-  return any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
+def _declared_inputs(ctx: FrameContext) -> frozenset[str]:
+  """The Frame fields holding what is declared per world (`Renderer.per_world_fields`): the declared
+  tables' and those derived from them (`derive.fields`)."""
+  names = {d.slot for name in ctx.per_world_fields for d in derived_fields.slots_of(name)} | ctx.per_world_fields
+  if "instance.material" in names:
+    names |= {derived_fields.SHADING_SLOT.slot}
+  return frozenset(ATTRIBUTES[name] for name in names if name in ATTRIBUTES)
 
 
 def gi_tracked(ctx: FrameContext, frame: Frame) -> bool:
   """Whether the worlds' GI radiance inputs can differ (`shade.gi.groups`): declared per world, or a
-  table of the frame with more than one row (metadata only)."""
-  declared = any(gi_lib.gi_slot(name) for name in ctx.per_world_fields)
-  return ctx.nworld > 1 and (declared or bool(gi_lib.per_world_inputs(frame)))
+  table of the frame with more than one row (metadata only). One world declaring them is treated
+  as one of many: its image is the one it has in a batch."""
+  return bool(gi_lib.per_world_inputs(frame, _declared_inputs(ctx)))
 
 
 def _digests(
@@ -1361,10 +1015,6 @@ def _new_volume(
   """A probe volume over `grid` (box corners, target spacing, largest texel: `_probe_grid`) and
   `groups` (None: one)."""
   s = ctx.settings
-  basis_groups = 0
-  if s.gi.basis:
-    n_static = max(ctx.scene.nlight - len(ctx.dynamic_lights), 0)
-    basis_groups = min(n_static, gi_basis.MAX_LIGHT_BASES) + 2
   return gi_lib.ProbeVolume(
     grid[0],
     grid[1],
@@ -1375,5 +1025,4 @@ def _new_volume(
     device=wp.get_device(ctx.scene.device),
     groups=groups,
     portals=ctx.tables.portals,
-    basis_groups=basis_groups,
   )

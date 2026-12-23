@@ -238,13 +238,19 @@ def test_capture_and_stale_binding():
 
 
 def test_slot_vocabulary():
-  """Kernel fields are the slot names with "." -> "_"; the MuJoCo table maps only core slots."""
-  from raywarp.core.pipeline.gpu_scene.binding import FIXED_SLOTS, SLOTS
+  """The MuJoCo tables map only fields of the frame; every declarable float field has limits (the
+  exposure has its own check)."""
+  from raywarp.core.pipeline.frame import ATTRIBUTES, FIELDS
   from raywarp.integrations.mujoco.binding import DATA_SLOTS, MODEL_SLOTS
 
-  assert all(field == slot.replace(".", "_") for slot, field in SLOTS.items())
-  assert FIXED_SLOTS <= SLOTS.keys()
-  assert MODEL_SLOTS.keys() | DATA_SLOTS.keys() <= SLOTS.keys()
+  assert MODEL_SLOTS.keys() | DATA_SLOTS.keys() <= ATTRIBUTES.keys()
+  poses = {"instance.pos", "instance.rot"}  # written through views, checked by the pose validation
+  floats = {
+    name
+    for name, spec in FIELDS.items()
+    if spec.declarable and getattr(spec.dtype, "_wp_scalar_type_", spec.dtype) in (float, wp.float32)
+  }
+  assert {name for name in floats if FIELDS[name].limits is None} == {"exposure", *poses}
 
 
 _BATCH_XML: Final = XML.replace(

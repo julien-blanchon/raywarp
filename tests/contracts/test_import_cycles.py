@@ -23,9 +23,8 @@ ROOT: Final = REPO / "raywarp"
 
 # The cycles that remain through deferred imports, by their modules (under raywarp.), with why.
 ALLOWED: Final = {
-  # C4: the host scene evaluates "flux as rendered" through the upload's light derivation. Kept
-  # until `pipeline/upload/lights.py` is reworked (the light derivation then moves into `scene/`).
-  "C4": frozenset({"core.pipeline.upload.lights", "scene.model.lights", "scene.lighting.photometry"}),
+  # C4: `Light.with_power` (public API) solves "flux as rendered" from the derived light table.
+  "C4": frozenset({"scene.lighting.derive", "scene.model.lights", "scene.lighting.photometry"}),
   # C5: `Scene.with_lighting` (public API) builds through `scene.lighting.rig` -> `SceneBuilder`.
   # Kept by decision: one deferred import is cheaper than a worse API.
   "C5": frozenset({"scene.build.builder", "scene.lighting.rig", "scene.model.scene"}),
@@ -156,10 +155,8 @@ def test_deferred_import_cycles_are_the_allowed_ones() -> None:
 
 # The top-level layers (under raywarp.): a package imports its own layer's and lower ones only;
 # the scene formats, then the simulator and framework integrations (those reading a format), then
-# the app sit on the library. Inside `core`, the device band (kernel_code.PTX_PACKAGES: trace.rays /
-# accel / optix.device, shade, post's display passes, kernels) reads the host band (pipeline,
-# build, outputs, the trace backends, post.aa / sensor) only through kernel_code.HOST_ONLY /
-# HOST_CONSTANTS names (tests/contracts/test_kernel_code.py).
+# the app sit on the library. Inside `core`, the device band is trace.rays / accel /
+# optix.device, shade, post's display passes and kernels; the rest is the host band.
 LAYERS: Final = {
   "_base": 0,
   "_native": 0,
@@ -178,13 +175,6 @@ LAYERS: Final = {
   "viewer": 6,
   "cli": 7,
 }
-# The deferred imports allowed upwards, (importer, imported) under raywarp.: C4 above.
-UPWARD: Final = frozenset(
-  {
-    ("scene.lighting.photometry", "core.shade.lights.punctual"),
-    ("scene.lighting.photometry", "core.pipeline.upload.lights"),
-  }
-)
 
 
 def _upward(graph: Graph) -> set[tuple[str, str]]:
@@ -200,5 +190,4 @@ def _upward(graph: Graph) -> set[tuple[str, str]]:
 
 
 def test_layers() -> None:
-  assert not _upward(_graph(deferred=False))
-  assert _upward(_graph(deferred=True)) == UPWARD
+  assert not _upward(_graph(deferred=True))

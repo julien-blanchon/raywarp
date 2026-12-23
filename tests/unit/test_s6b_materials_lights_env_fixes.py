@@ -11,22 +11,18 @@ import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp._base.types import OPTICS_ROWS, ShapeType
+from raywarp._base.types import OPTICS_ROWS
 from raywarp.core.kernels import ambient, layer
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
-from raywarp.core.shade.ao import contact as contact_ao
 from raywarp.core.shade.environment import envmap, ibl
 from raywarp.core.shade.lights import area as area_lights
-from raywarp.core.shade.lights import bvh as bvh_lib
-from raywarp.core.shade.lights import evaluators, ltc, pack, portals, punctual, sources, visible
+from raywarp.core.shade.lights import evaluators, ltc, pack, portals, punctual, sources
 from raywarp.core.shade.lights import grid as light_grid
-from raywarp.core.shade.materials import material, octahedral, shape_normal, texture
+from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.material import Lobes, Surface
 from raywarp.core.shade.reflections import fade as refl_fade
-from raywarp.core.trace.accel import reach
-from raywarp.scene import liquid as liquid_lib
 from raywarp.scene.images import latlong
 
 # -------------------------------------------------------------------------------------------------
@@ -198,13 +194,13 @@ def test_solid_glass_exit_cos_t_fresnel_and_tir_flag() -> None:
 
 
 # -------------------------------------------------------------------------------------------------
-# 3. Volumetric SSS reflection IBL energy conservation & GI specular sky separation
+# 3. GI specular sky separation
 # -------------------------------------------------------------------------------------------------
 
 
-def test_volumetric_sss_hit_ambient_and_gi_lobe_ambient_energy_conservation() -> None:
-  """`hit_ambient` does not double-count volumetric SSS diffuse IBL, and `lobe_ambient` does not
-  double-count sky irradiance inside GI probes while preserving exact white-furnace energy."""
+def test_gi_lobe_ambient_energy_conservation() -> None:
+  """`lobe_ambient` does not double-count
+  sky irradiance inside GI probes while preserving exact white-furnace energy."""
   dev = wp.get_device("cpu")
   white_img = np.ones((8, 16, 3), dtype=np.float32)
   env_tex = envmap.build_environments([white_img], device=dev)
@@ -212,8 +208,7 @@ def test_volumetric_sss_hit_ambient_and_gi_lobe_ambient_energy_conservation() ->
   env = EnvironmentArrays()
   env.env_radiance = env_tex.radiance
   env.env_prefiltered = env_tex.prefiltered
-  env.env_sh = env_tex.sh
-  env.env_scale = env_tex.scale
+  env.env_maps = env_tex.table
   env.env_id = wp.zeros(1, dtype=int, device=dev)
   env.env_yaw = wp.zeros(1, dtype=float, device=dev)
   env.env_intensity = wp.ones(1, dtype=float, device=dev)
@@ -232,13 +227,9 @@ def test_volumetric_sss_hit_ambient_and_gi_lobe_ambient_energy_conservation() ->
   def _check_lobe(env_in: EnvironmentArrays, out: wp.array[wp.vec3]):
     n = wp.vec3(0.0, 0.0, 1.0)
     # 0: half-occluded black cavity under white sky -> probes = (0.5, 0.5, 0.5, sky_vis=0.5).
-    c_cav, _ = lobe_amb(
-      env_in, 0, wp.vec3(0.0), n, n, n, 1.0, 0.25, 0.5, wp.vec3(0.0), wp.vec4(0.5, 0.5, 0.5, 0.5), 1.0, 0.0
-    )
+    c_cav, _ = lobe_amb(env_in, 0, wp.vec3(0.0), n, n, n, 1.0, 0.25, 0.5, wp.vec3(0.0), wp.vec4(0.5, 0.5, 0.5, 0.5), 1.0, 0.0)
     # 1: white furnace -> probes = (1.0, 1.0, 1.0, sky_vis=0.5).
-    c_fur, _ = lobe_amb(
-      env_in, 0, wp.vec3(0.0), n, n, n, 1.0, 0.25, 0.5, wp.vec3(0.0), wp.vec4(1.0, 1.0, 1.0, 0.5), 1.0, 0.0
-    )
+    c_fur, _ = lobe_amb(env_in, 0, wp.vec3(0.0), n, n, n, 1.0, 0.25, 0.5, wp.vec3(0.0), wp.vec4(1.0, 1.0, 1.0, 0.5), 1.0, 0.0)
     out[0] = c_cav
     out[1] = c_fur
 
@@ -250,49 +241,14 @@ def test_volumetric_sss_hit_ambient_and_gi_lobe_ambient_energy_conservation() ->
   # White furnace: must stay ~1.0.
   np.testing.assert_allclose(res[1], [1.0, 1.0, 1.0], atol=2e-2)
 
-  # Volumetric SSS reflection IBL (`hit_ambient`): white wax must not exceed 1.0!
-  f_sss = _make_features(env_lit=True, gi=False)
-  hit_amb = ambient.make_hit_ambient(f_sss)
-
-  @wp.kernel
-  def _check_hit_sss(env_in: EnvironmentArrays, out_sss: wp.array[wp.vec3]):
-    n = wp.vec3(0.0, 0.0, 1.0)
-    surf = Surface()
-    surf.occlusion = 1.0
-    surf.ambient_normal = n
-    surf.outward = n
-    lobes = Lobes()
-    lobes.diffuse_color = wp.vec3(1.0, 1.0, 1.0)
-    lobes.spec_albedo = wp.vec3(0.0)
-    lobes.energy_comp = wp.vec3(1.0)
-    lobes.alpha = 0.25
-    lobes.perceptual_roughness = 0.5
-    lobes.thin_walled = False
-    lobes.subsurface_weight = 1.0
-    lobes.subsurface_color = wp.vec3(1.0, 1.0, 1.0)
-    r_white, _s0, _p0 = hit_amb(env_in, 0, lobes, surf, wp.vec3(0.0), n, n, 1.0, 0.0)
-    # Volumetric SSS already folds `subsurface_color` into `diffuse_color` in `derive`;
-    # `hit_ambient` must NOT multiply by `subsurface_color` a second time (no squaring).
-    lobes.diffuse_color = wp.vec3(0.8, 0.2, 0.1)
-    lobes.subsurface_color = wp.vec3(0.8, 0.2, 0.1)
-    r_tinted, _s1, _p1 = hit_amb(env_in, 0, lobes, surf, wp.vec3(0.0), n, n, 1.0, 0.0)
-    out_sss[0] = r_white
-    out_sss[1] = r_tinted
-
-  out_sss = wp.zeros(2, dtype=wp.vec3, device=dev)
-  wp.launch(_check_hit_sss, dim=1, inputs=[env], outputs=[out_sss], device=dev)
-  sss_res = out_sss.numpy()
-  np.testing.assert_allclose(sss_res[0], [1.0, 1.0, 1.0], atol=2e-2)
-  np.testing.assert_allclose(sss_res[1], [0.8, 0.2, 0.1], atol=2e-2)
-
 
 # -------------------------------------------------------------------------------------------------
-# 4. Thin-walled LTC back-lit translucency & `sample_rect` sin(au)==0 guard
+# 4. `sample_rect` sin(au)==0 guard
 # -------------------------------------------------------------------------------------------------
 
 
-def test_area_light_thin_walled_translucency_and_sample_rect_center_guard() -> None:
-  """LTC area lights illuminate back-lit thin-walled leaves, and `sample_rect` handles `u[0]=0.5`
+def test_area_light_below_the_horizon_and_sample_rect_center_guard() -> None:
+  """An LTC area light behind a surface leaves it dark, and `sample_rect` handles `u[0]=0.5`
   (`sin(-pi) == 0`) on centered symmetric rects with zero NaNs."""
   dev = wp.get_device("cpu")
   eval_area = area_lights.make_eval_area_light(clearcoat=False)
@@ -301,7 +257,7 @@ def test_area_light_thin_walled_translucency_and_sample_rect_center_guard() -> N
 
   @wp.kernel
   def _check_area(holder: _LtcHolder, out_rad: wp.array[wp.vec3], out_pt: wp.array[wp.vec3]):
-    # Leaf at origin with normal +z, rect light behind it at z = -1 emitting toward +z.
+    # Surface at origin with normal +z, rect light behind it at z = -1 emitting toward +z.
     al = area_lights.AreaLight()
     al.shape = wp.static(area_lights.SHAPE_RECT)
     al.center = wp.vec3(0.0, 0.0, -1.0)
@@ -312,7 +268,6 @@ def test_area_light_thin_walled_translucency_and_sample_rect_center_guard() -> N
     al.radius = 0.5
     al.radiance = wp.vec3(10.0, 10.0, 10.0)
     al.range = 0.0
-    al.tex_id = -1
 
     lobes = Lobes()
     lobes.perceptual_roughness = 0.5
@@ -321,10 +276,6 @@ def test_area_light_thin_walled_translucency_and_sample_rect_center_guard() -> N
     lobes.f90 = wp.vec3(1.0)
     lobes.energy_comp = wp.vec3(1.0)
     lobes.diffuse_color = wp.vec3(0.1, 0.2, 0.05)
-    lobes.thin_walled_diffuse = wp.vec3(0.5, 0.8, 0.2)
-    lobes.subsurface_weight = 0.8
-    lobes.subsurface_color = wp.vec3(0.9, 1.0, 0.4)
-    lobes.thin_walled = True
 
     n = wp.vec3(0.0, 0.0, 1.0)
     fr = make_fr(holder, lobes, n, n, 1.0)
@@ -344,7 +295,7 @@ def test_area_light_thin_walled_translucency_and_sample_rect_center_guard() -> N
   wp.launch(_check_area, dim=1, inputs=[holder], outputs=[out_rad, out_pt], device=dev)
   rad = out_rad.numpy()[0]
   pt = out_pt.numpy()[0]
-  assert np.all(np.isfinite(rad)) and rad[1] > 0.5
+  np.testing.assert_array_equal(rad, 0.0)
   assert np.all(np.isfinite(pt))
   np.testing.assert_allclose(pt, [0.0, 0.0, 1.0], atol=1e-5)
 
@@ -404,59 +355,6 @@ def test_latlong_extract_sun_conserves_energy_per_channel() -> None:
   assert float(rem[30, 62, 2]) == 0.0
 
 
-def test_light_bvh_back_hemisphere_support_and_area_aabb_extent() -> None:
-  """LightBVH retains positive importance for back-lit lights, and `_build_light_bvh` includes
-  area-light `half` extents in bounding spheres."""
-  dev = wp.get_device("cpu")
-  # Single light strictly behind shading normal (+z): light at z = -2.
-  pos = np.array([[0.0, 0.0, -2.0]], dtype=np.float32)
-  direction = np.array([[0.0, 0.0, 1.0]], dtype=np.float32)
-  flux = np.array([10.0], dtype=np.float32)
-  cos_outer = np.array([-2.0], dtype=np.float32)
-  bvh = bvh_lib.LightBVH(pos, direction, flux, cos_outer, device=dev)
-  extras = bvh_lib.build_light_extras(device=dev, bvh=bvh)
-
-  @wp.kernel
-  def _check_back_bvh(ex: wp.array1d[bvh_lib.LightExtras], out_li: wp.array[int], out_pmf: wp.array[float]):
-    li, pmf = bvh_lib.sample_bvh_light(ex[0], wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0), 0.5)
-    out_li[0] = li
-    out_pmf[0] = pmf
-
-  out_li = wp.zeros(1, dtype=int, device=dev)
-  out_pmf = wp.zeros(1, dtype=float, device=dev)
-  wp.launch(_check_back_bvh, dim=1, inputs=[extras], outputs=[out_li, out_pmf], device=dev)
-  assert int(out_li.numpy()[0]) == 0
-  assert float(out_pmf.numpy()[0]) == pytest.approx(1.0)
-
-  # RectLight (4m x 4m -> half = (2, 2)) must have BVH bounding radius >= hypot(2, 2).
-  b = rw.SceneBuilder()
-  b.add_instance("box", size=(1.0, 1.0, 0.1), xform=np.eye(4, dtype=np.float32))
-  b.add_light(
-    rw.Light(
-      kind=rw.scene.LightKind.RECT,
-      intensity=50.0,
-      width=4.0,
-      height=4.0,
-      xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]],
-    )
-  )
-  gpu = rw.upload(b.build(), device="cpu")
-  s = rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace(
-    {"lighting.light_bvh": True, "performance.traversal": "software"}
-  )
-  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=s) as r:
-    r.render()
-    bvh_built = r._baked.light_bvh  # noqa: SLF001
-    assert bvh_built is not None
-    from raywarp._base.records import record_field
-
-    nodes_np = bvh_built.nodes.numpy()
-    bmin = np.asarray(record_field(nodes_np, "bounds_min")[0], dtype=np.float32)
-    bmax = np.asarray(record_field(nodes_np, "bounds_max")[0], dtype=np.float32)
-    half_ext = 0.5 * (bmax - bmin)
-    assert float(half_ext.min()) >= math.hypot(2.0, 2.0) - 1e-3
-
-
 def test_light_grid_skips_flooding_directional_lights() -> None:
   """`light_grid.build` skips tracing flood rays for directional lights while still marking them
   visible in every cell."""
@@ -464,7 +362,12 @@ def test_light_grid_skips_flooding_directional_lights() -> None:
   b.add_instance("box", size=(2.0, 2.0, 0.1), xform=np.eye(4, dtype=np.float32))
   b.add_light(rw.Light.sun(direction=(0.0, 0.0, -1.0), illuminance=5.0))
   gpu = rw.upload(b.build(), device="cpu")
-  s = rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)).replace({"performance.traversal": "software"})
+  s = (
+    rw.RenderSettings()
+    .replace(rw.FAST)
+    .replace(gi=rw.settings.GI(enabled=False))
+    .replace({"performance.traversal": "software"})
+  )
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=s) as r:
     calls = 0
 
@@ -492,9 +395,7 @@ def test_f82_tint_in_ibl_and_ltc_and_coat_zero_safe() -> None:
   dev = wp.get_device("cpu")
   dfg_lut = ibl.dfg_texture(dev)
   ltc_minv, ltc_mag = ltc.ltc_textures(dev)
-  shading_lobes = material.make_shading_lobes(
-    clearcoat=False, specular_layers=False, specular_weight=True
-  )
+  shading_lobes = material.make_shading_lobes(clearcoat=False, specular_layers=False, specular_weight=True)
   make_fr = ltc.make_frame_func(clearcoat=False, specular_weight=True)
 
   @wp.kernel
@@ -543,148 +444,8 @@ def test_f82_tint_in_ibl_and_ltc_and_coat_zero_safe() -> None:
   np.testing.assert_allclose(r[4], [1.0, 1.0, 1.0], atol=1e-6)
 
 
-def test_visible_rect_light_textured_camera_ray() -> None:
-  """`visible.closest_textured` samples `RectLight` texture on primary camera rays."""
-  dev = wp.get_device("cpu")
-  tex_img = np.zeros((4, 4, 4), dtype=np.float32)
-  tex_img[..., 0] = 0.25
-  tex_img[..., 1] = 0.75
-  tex_img[..., 2] = 0.5
-  tex_img[..., 3] = 1.0
-  tex = wp.Texture2D(tex_img, device=dev)
-  tex_arr = wp.array([tex], dtype=wp.Texture2D, device=dev)
-  extras = bvh_lib.build_light_extras(device=dev, textures=tex_arr)
-
-  light = punctual.Light()
-  light.active = True
-  light.shape = area_lights.SHAPE_RECT
-  light.pos = wp.vec3(0.0, 0.0, 2.0)
-  light.dir = wp.vec3(0.0, 0.0, -1.0)
-  light.axis_x = wp.vec3(1.0, 0.0, 0.0)
-  light.axis_y = wp.vec3(0.0, 1.0, 0.0)
-  light.half = wp.vec2(1.0, 1.0)
-  light.radius = 1.0
-  light.color = wp.vec3(1.0, 1.0, 1.0)
-  light.intensity = 4.0
-  light.radiance = wp.vec3(1.0, 1.0, 1.0)
-  light.cos_outer = punctual.NO_CONE
-  light.tex_id = 0
-
-  table = wp.array([light], dtype=punctual.Light, device=dev).reshape((1, 1))
-  vis = wp.array([wp.vec2i(0, area_lights.SHAPE_RECT)], dtype=wp.vec2i, device=dev)
-
-  @wp.kernel
-  def _check_vis(
-    t: wp.array2d[punctual.Light],
-    v: wp.array[wp.vec2i],
-    ex: wp.array1d[punctual.LightExtras],
-    out: wp.array[wp.vec4],
-  ):
-    out[0] = visible.closest_textured(t, v, 1, ex, 0, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), 10.0)
-
-  out = wp.zeros(1, dtype=wp.vec4, device=dev)
-  wp.launch(_check_vis, dim=1, inputs=[table, vis, extras], outputs=[out], device=dev)
-  res = out.numpy()[0]
-  np.testing.assert_allclose(res[:3], [0.25, 0.75, 0.5], atol=1e-4)
-  assert res[3] == pytest.approx(2.0, abs=1e-5)
-
-
-def test_misc_guards() -> None:
-  """Verifies `texture_lod` geometric mean, flat cylinder caps, `octahedral.pack_uvs_host`
-  empty-group fallback, `contact_ao` zero-scale guard, and `liquid` even-clamp + unnamed
-  material `medium_priority`."""
-  dev = wp.get_device("cpu")
-
-  # 1. `texture_lod` uses geometric mean sqrt(w * h) instead of max(w, h).
-  # 3. Cylinder end cap curvature is 0.0, side curvature is 1 / radius.
-  @wp.kernel
-  def _check_misc(geo: _CurvGeo, out: wp.array[float]):
-    out[0] = texture.texture_lod(1.0, 1.0, wp.vec2(1024.0, 64.0))
-    out[1] = shape_normal.primitive_curvature(geo, 0, 0, int(ShapeType.CYLINDER), wp.vec3(0.0, 0.0, 1.0))
-    out[2] = shape_normal.primitive_curvature(geo, 0, 0, int(ShapeType.CYLINDER), wp.vec3(1.0, 0.0, 0.0))
-
-  cgeo = _CurvGeo()
-  cgeo.instance_size = wp.array([[wp.vec3(0.5, 1.0, 0.0)]], dtype=wp.vec3, device=dev)
-  out = wp.zeros(3, dtype=float, device=dev)
-  wp.launch(_check_misc, dim=1, inputs=[cgeo], outputs=[out], device=dev)
-  vals = out.numpy()
-  assert vals[0] == pytest.approx(8.0, abs=1e-4)  # log2(sqrt(1024 * 64)) = log2(256) = 8
-  assert vals[1] == 0.0
-  assert vals[2] == pytest.approx(2.0, abs=1e-5)
-
-  # 4. `octahedral.pack_uvs_host` empty-groups fallback updates `ranges`.
-  pts = np.array([[2.0, 3.0], [4.0, 5.0]], dtype=np.float32)
-  _q, rng = octahedral.pack_uvs_host(pts, [(-1, 0)])
-  assert rng.shape == (1, 4)
-  assert rng[0, 0] == pytest.approx(3.0) and rng[0, 1] == pytest.approx(4.0)
-  assert rng[0, 2] == pytest.approx(1.0 / 32767.0, rel=1e-5)
-
-  # 5. `contact_ao.gather_kernel` zero-scale guard produces finite zeros.
-  zero_rot = wp.zeros((1, 1), dtype=wp.mat33, device=dev)
-  c_out = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
-  cr2_out = wp.zeros((1, 1), dtype=wp.vec4, device=dev)
-  a_out = wp.zeros((1, 1), dtype=wp.mat33, device=dev)
-  h_out = wp.zeros((1, 1), dtype=wp.vec3, device=dev)
-  r_out = wp.zeros((1, 1), dtype=float, device=dev)
-  k_out = wp.zeros((1, 1), dtype=int, device=dev)
-  wp.launch(
-    contact_ao.gather_kernel,
-    dim=(1, 1, 1),
-    inputs=[
-      0,
-      wp.array([int(ShapeType.BOX)], dtype=int, device=dev),
-      wp.full((1, 1), -1, dtype=int, device=dev),
-      wp.array([[wp.vec3(1.0, 1.0, 1.0)]], dtype=wp.vec3, device=dev),
-      wp.full((1, 1), -1, dtype=int, device=dev),
-      wp.array([[wp.vec4(1.0, 1.0, 1.0, 1.0)]], dtype=wp.vec4, device=dev),
-      wp.array([[wp.vec4(1.0, 1.0, 1.0, 1.0)]], dtype=wp.vec4, device=dev),
-      wp.full(1, -1, dtype=int, device=dev),
-      wp.zeros(1, dtype=wp.vec3, device=dev),
-      wp.zeros(1, dtype=wp.vec3, device=dev),
-      wp.zeros(1, dtype=int, device=dev),
-      wp.zeros(1, dtype=int, device=dev),
-      wp.ones((1, 1), dtype=int, device=dev),
-      wp.zeros((1, 1), dtype=wp.vec3, device=dev),
-      zero_rot,
-      wp.zeros((1, 1), dtype=wp.vec3, device=dev),
-      wp.array(np.eye(3, dtype=np.float32).reshape(1, 1, 3, 3), dtype=wp.mat33, device=dev),
-      0,
-      wp.zeros(1, dtype=int, device=dev),
-      wp.zeros(1, dtype=int, device=dev),
-      1,
-      wp.zeros(1, dtype=wp.vec3, device=dev),
-      reach.default_limits(),
-    ],
-    outputs=[c_out, cr2_out, a_out, h_out, r_out, k_out],
-    device=dev,
-  )
-  assert np.all(np.isfinite(a_out.numpy())) and np.all(h_out.numpy() == 0.0)
-
-  # 6. `liquid._clamp_counts_only` clamps odd `max_tris` to even & `add_liquid_mesh` keeps
-  # `medium_priority` on unnamed `Material()`.
-  vc = wp.array([10], dtype=int, device=dev)
-  tc = wp.array([9], dtype=int, device=dev)
-  wp.launch(liquid_lib._clamp_counts_only, dim=1, inputs=[10, 5], outputs=[vc, tc], device=dev)  # noqa: SLF001
-  assert int(tc.numpy()[0]) == 4
-
-  mesh = liquid_lib.LiquidMesh(
-    vertices=wp.array([wp.vec3(0.0, 0.0, 0.0), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0)], dtype=wp.vec3, device=dev),
-    normals=wp.array([wp.vec3(0.0, 0.0, 1.0)] * 3, dtype=wp.vec3, device=dev),
-    triangles=wp.array([wp.vec3i(0, 1, 2)], dtype=wp.vec3i, device=dev),
-    vertex_count=wp.array([3], dtype=int, device=dev),
-    triangle_count=wp.array([1], dtype=int, device=dev),
-  )
-  sb = rw.SceneBuilder()
-  liquid_lib.add_liquid_mesh(sb, mesh, material=rw.Material(transmission_weight=1.0), medium_priority=3, name="fluid")
-  ext_meta = sb.meta.get("surface_ext")
-  assert isinstance(ext_meta, dict)
-  fluid_ext = ext_meta.get("fluid_liquid_mat")
-  assert isinstance(fluid_ext, dict) and fluid_ext["medium_priority"] == 3
-
-
-def test_sources_backlit_ranking_and_bvh_ris_unbiased_single_bright_light() -> None:
-  """`sources._make_estimate` gives back-lit lights positive rank with 0 front remainder, and
-  independent-split LightBVH RIS eliminates the +12.5% positive clamp bias on 1-bright + N-dim."""
+def test_a_back_lit_light_ranks_but_leaves_no_remainder() -> None:
+  """`sources._make_estimate` gives back-lit lights positive rank with 0 front remainder."""
   dev = wp.get_device("cpu")
   # Verify `_make_estimate` back-lit ranking vs front remainder.
   est_fn = sources._make_estimate(has_spot=False, bound=0)  # noqa: SLF001

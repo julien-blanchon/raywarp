@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 428" width="1000" height="428" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img">
+  <title>One frame: read the state, update the structures, trace and shade, filter, display, write the outputs</title>
+  <style>
+    .bg { fill: #ffffff; }
+    .given { fill: #eef1f5; stroke: #8a94a6; }
+    .main { fill: #e6f0ff; stroke: #3b6fd8; }
+    .store { fill: #fff4e5; stroke: #d98a1c; }
+    .out { fill: #e8f6ee; stroke: #2f9e5b; }
+    .given, .main, .store, .out { stroke-width: 1.4; }
+    .off { fill: none; stroke: #8a94a6; stroke-width: 1.2; stroke-dasharray: 4 3; }
+    .t { fill: #1c2230; font-size: 14px; font-weight: 600; }
+    .s { fill: #4a5468; font-size: 12px; }
+    .h { fill: #1c2230; font-size: 13px; font-weight: 700; }
+    .e { stroke: #6b7486; stroke-width: 1.4; fill: none; marker-end: url(#a); }
+    .ed { stroke: #6b7486; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#a); }
+    .ah { fill: #6b7486; }
+    .lane { stroke: #c8ceda; stroke-width: 1; stroke-dasharray: 2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; }
+      .given { fill: #1b2230; stroke: #7d8799; }
+      .main { fill: #142544; stroke: #6f9bf0; }
+      .store { fill: #33260f; stroke: #e0a24a; }
+      .out { fill: #12301f; stroke: #4cc282; }
+      .off { stroke: #7d8799; }
+      .t, .h { fill: #e6edf3; }
+      .s { fill: #a8b3c4; }
+      .e, .ed { stroke: #8b95a7; }
+      .ah { fill: #8b95a7; }
+      .lane { stroke: #39414f; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="ah" d="M0 0 L8 4 L0 8 z"/></marker>
+  </defs>
+  <rect class="bg" width="1000" height="428"/>
+  <text class="h" x="30" y="34" text-anchor="start">One call to render(state)</text>
+  <rect class="given" x="665.6" y="22" width="14" height="14" rx="3"/>
+  <text class="s" x="685.6" y="33" text-anchor="start">prepare</text>
+  <rect class="main" x="756" y="22" width="14" height="14" rx="3"/>
+  <text class="s" x="776" y="33" text-anchor="start">rays</text>
+  <rect class="store" x="824.8" y="22" width="14" height="14" rx="3"/>
+  <text class="s" x="844.8" y="33" text-anchor="start">image</text>
+  <rect class="out" x="900.8" y="22" width="14" height="14" rx="3"/>
+  <text class="s" x="920.8" y="33" text-anchor="start">output</text>
+  <rect class="given" x="30" y="56" width="205" height="88" rx="8"/>
+  <text class="t" x="132.5" y="88" text-anchor="middle">1. Read the state</text>
+  <text class="s" x="132.5" y="106" text-anchor="middle">poses, lights, tables,</text>
+  <text class="s" x="132.5" y="123" text-anchor="middle">for every world</text>
+  <rect class="given" x="275" y="56" width="205" height="88" rx="8"/>
+  <text class="t" x="377.5" y="88" text-anchor="middle">2. Pose the cameras</text>
+  <text class="s" x="377.5" y="106" text-anchor="middle">and keep the last poses,</text>
+  <text class="s" x="377.5" y="123" text-anchor="middle">for motion</text>
+  <rect class="given" x="520" y="56" width="205" height="88" rx="8"/>
+  <text class="t" x="622.5" y="88" text-anchor="middle">3. Update the trees</text>
+  <text class="s" x="622.5" y="106" text-anchor="middle">that rays are traced</text>
+  <text class="s" x="622.5" y="123" text-anchor="middle">against</text>
+  <rect class="given" x="765" y="56" width="205" height="88" rx="8"/>
+  <text class="t" x="867.5" y="88" text-anchor="middle">4. Indirect light</text>
+  <text class="s" x="867.5" y="106" text-anchor="middle">baked again only if</text>
+  <text class="s" x="867.5" y="123" text-anchor="middle">something changed</text>
+  <path class="e" d="M235 100 H273"/>
+  <path class="e" d="M480 100 H518"/>
+  <path class="e" d="M725 100 H763"/>
+  <rect class="main" x="30" y="188" width="205" height="88" rx="8"/>
+  <text class="t" x="132.5" y="220" text-anchor="middle">5. Camera rays</text>
+  <text class="s" x="132.5" y="238" text-anchor="middle">one or more per pixel,</text>
+  <text class="s" x="132.5" y="255" text-anchor="middle">through glass if needed</text>
+  <rect class="main" x="275" y="188" width="205" height="88" rx="8"/>
+  <text class="t" x="377.5" y="220" text-anchor="middle">6. Light each hit</text>
+  <text class="s" x="377.5" y="238" text-anchor="middle">shadow rays to the</text>
+  <text class="s" x="377.5" y="255" text-anchor="middle">strongest lights</text>
+  <rect class="main" x="520" y="188" width="205" height="88" rx="8"/>
+  <text class="t" x="622.5" y="220" text-anchor="middle">7. Reflections</text>
+  <text class="s" x="622.5" y="238" text-anchor="middle">one more ray on</text>
+  <text class="s" x="622.5" y="255" text-anchor="middle">smooth surfaces</text>
+  <rect class="store" x="765" y="188" width="205" height="88" rx="8"/>
+  <text class="t" x="867.5" y="220" text-anchor="middle">8. Temporal filter</text>
+  <text class="s" x="867.5" y="238" text-anchor="middle">blends earlier frames,</text>
+  <text class="s" x="867.5" y="255" text-anchor="middle">builds the full size</text>
+  <path class="e" d="M235 232 H273"/>
+  <path class="e" d="M480 232 H518"/>
+  <path class="e" d="M725 232 H763"/>
+  <rect class="store" x="30" y="320" width="205" height="88" rx="8"/>
+  <text class="t" x="132.5" y="352" text-anchor="middle">9. Display</text>
+  <text class="s" x="132.5" y="370" text-anchor="middle">contact shadows, bloom,</text>
+  <text class="s" x="132.5" y="387" text-anchor="middle">exposure, tone mapping</text>
+  <rect class="main" x="275" y="320" width="205" height="88" rx="8"/>
+  <text class="t" x="377.5" y="352" text-anchor="middle">10. Exact labels</text>
+  <text class="s" x="377.5" y="370" text-anchor="middle">depth and ids at the</text>
+  <text class="s" x="377.5" y="387" text-anchor="middle">centre of each pixel</text>
+  <rect class="store" x="520" y="320" width="205" height="88" rx="8"/>
+  <text class="t" x="622.5" y="352" text-anchor="middle">11. Sensor effects</text>
+  <text class="s" x="622.5" y="370" text-anchor="middle">noise, blur, depth errors,</text>
+  <text class="s" x="622.5" y="387" text-anchor="middle">if turned on</text>
+  <rect class="out" x="765" y="320" width="205" height="88" rx="8"/>
+  <text class="t" x="867.5" y="352" text-anchor="middle">Outputs</text>
+  <text class="s" x="867.5" y="370" text-anchor="middle">the requested arrays,</text>
+  <text class="s" x="867.5" y="387" text-anchor="middle">in place</text>
+  <path class="e" d="M235 364 H273"/>
+  <path class="e" d="M480 364 H518"/>
+  <path class="e" d="M725 364 H763"/>
+  <path class="e" d="M867 144 V166 H132 V186"/>
+  <path class="e" d="M867 276 V298 H132 V318"/>
+</svg>

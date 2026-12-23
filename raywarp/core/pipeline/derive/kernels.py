@@ -1,9 +1,8 @@
 """The derive kernels of the per-world OpenPBR fields (`derived_fields.py`): the upload's
 formulas (`core/pipeline/derive/materials.py`) per world, in float64 from the float32 tables.
 
-Every input is read through `_read`: a value that is not finite or outside its range (`RANGES`)
-derives from the scene's value instead (the validation reports it:
-`validator_kernels.Word.DERIVED`).
+Every input is read through `_read`: a value outside its range (`FieldSpec.limits`) derives from
+the scene's value instead (the validation reports it: `validator_kernels.Word.DERIVED`).
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import warp as wp
 
 from raywarp._base.types import COAT_ROUGHNESS_SHIFT, COAT_WEIGHT_SHIFT
 from raywarp.core.pipeline.derive.materials import GLTF_COAT_IOR, MAX_REFLECTANCE
+from raywarp.core.pipeline.frame import LUMINANCE, NON_NEGATIVE, POSITIVE, UNIT
 
 # fuse_fp off: no FMA contraction on CUDA, so the float64 derivation rounds as the host
 # upload's does (bit for bit).
@@ -22,23 +22,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "
 # The coat bytes of `instance.shading` (`types.pack_clearcoat`).
 _COAT_BITS: Final = (255 << COAT_WEIGHT_SHIFT) | (255 << COAT_ROUGHNESS_SHIFT)
 _BYTE: Final = 255.0
-# Valid per-world values, (low, high): an IOR is > 0 (the smallest normal float32), a weight or a
-# roughness in [0, 1], a specular weight or a luminance >= 0 (the largest float32: any finite).
-_MIN_POSITIVE: Final = 1.17549435e-38
-_MAX_FINITE: Final = 3.4028235e38
-_UNIT: Final = (0.0, 1.0)
-_NON_NEGATIVE: Final = (0.0, _MAX_FINITE)
-_POSITIVE: Final = (_MIN_POSITIVE, _MAX_FINITE)
-# A luminance [nits] at most 1e30: luminance x peak color stays a finite float32.
-_LUMINANCE: Final = (0.0, 1.0e30)
-RANGES: Final = {
-  "material.specular_weight": _NON_NEGATIVE,
-  "material.specular_ior": _POSITIVE,
-  "material.coat_weight": _UNIT,
-  "material.coat_ior": _POSITIVE,
-  "material.coat_roughness": _UNIT,
-  "material.emission_luminance": _LUMINANCE,
-}
 
 
 @wp.func
@@ -52,7 +35,7 @@ def _read(
   high: float,
 ) -> wp.float64:
   """World w's value of material m in a (1 or nworld, nmat) table, the scene's where it is not
-  finite or outside [low, high] (`RANGES`; the validation reports it: `Word.DERIVED`)."""
+  finite or outside [low, high] (`FieldSpec.limits`; the validation reports it: `Word.DERIVED`)."""
   x = table[w % table.shape[0], m]
   if not (wp.isfinite(x) and x >= low and x <= high):
     x = scene[m]
@@ -90,9 +73,9 @@ def derive_reflectance(
   `thin` (`derive._ior_scale` / `thin_wall_scale` / `_reflectance`, float64, rounded once). The
   inputs are (1 or nworld, nmat) tables (`_read`: the scene's value where invalid)."""
   w, m = wp.tid()
-  eta = _read(ior, ior_scene, w, m, wp.static(_POSITIVE[0]), wp.static(_POSITIVE[1]))
-  cw = _read(coat_weight, coat_weight_scene, w, m, wp.static(_UNIT[0]), wp.static(_UNIT[1]))
-  ratio = eta / _read(coat_ior, coat_ior_scene, w, m, wp.static(_POSITIVE[0]), wp.static(_POSITIVE[1]))
+  eta = _read(ior, ior_scene, w, m, wp.static(POSITIVE[0]), wp.static(POSITIVE[1]))
+  cw = _read(coat_weight, coat_weight_scene, w, m, wp.static(UNIT[0]), wp.static(UNIT[1]))
+  ratio = eta / _read(coat_ior, coat_ior_scene, w, m, wp.static(POSITIVE[0]), wp.static(POSITIVE[1]))
   if ratio < wp.float64(1.0):
     ratio = wp.float64(1.0) / ratio
   if _coupled(cw, gltf[m]):
@@ -102,7 +85,7 @@ def derive_reflectance(
   f0 = q * q
   one = wp.float64(1.0)
   scale = scale * wp.sqrt(one + wp.float64(thin[m]) * (one - f0) / (one + f0))
-  sw = _read(weight, weight_scene, w, m, wp.static(_NON_NEGATIVE[0]), wp.static(_NON_NEGATIVE[1]))
+  sw = _read(weight, weight_scene, w, m, wp.static(NON_NEGATIVE[0]), wp.static(NON_NEGATIVE[1]))
   r = wp.sqrt(sw / wp.float64(4.0)) * scale
   reflectance[w, m] = wp.float32(wp.min(r, wp.float64(MAX_REFLECTANCE)))
 
@@ -139,9 +122,9 @@ def derive_roughness(
   r + (min(1, 2 c^4 + r^4)^(1/4) - r) x coat_weight (`derive._roughness`, float64)."""
   w, m = wp.tid()
   r = wp.float64(base[m])
-  cw = _read(coat_weight, coat_weight_scene, w, m, wp.static(_UNIT[0]), wp.static(_UNIT[1]))
+  cw = _read(coat_weight, coat_weight_scene, w, m, wp.static(UNIT[0]), wp.static(UNIT[1]))
   if roughenable[m] and _coupled(cw, gltf[m]):
-    c = _read(coat_roughness, coat_roughness_scene, w, m, wp.static(_UNIT[0]), wp.static(_UNIT[1]))
+    c = _read(coat_roughness, coat_roughness_scene, w, m, wp.static(UNIT[0]), wp.static(UNIT[1]))
     r = roughen_under_coat(r, cw, c)
   roughness[w, m] = wp.float32(r)
 
@@ -206,9 +189,9 @@ def derive_shading(
     if m >= 0 and m < material_shading.shape[0]:
       bits = material_shading[m] & wp.static(~_COAT_BITS)
   if m >= 0 and m < gltf.shape[0]:
-    k = _read(coat_weight, coat_weight_scene, w, m, wp.static(_UNIT[0]), wp.static(_UNIT[1]))
+    k = _read(coat_weight, coat_weight_scene, w, m, wp.static(UNIT[0]), wp.static(UNIT[1]))
     if k > wp.float64(0.0):
-      cr = _read(coat_roughness, coat_roughness_scene, w, m, wp.static(_UNIT[0]), wp.static(_UNIT[1]))
+      cr = _read(coat_roughness, coat_roughness_scene, w, m, wp.static(UNIT[0]), wp.static(UNIT[1]))
       bits = bits | (_byte(k) << wp.static(COAT_WEIGHT_SHIFT)) | (_byte(cr) << wp.static(COAT_ROUGHNESS_SHIFT))
   shading[w, i] = bits
 
@@ -225,7 +208,7 @@ def derive_coat_eta(
   """eta[w, m]: the coat IOR of material m's own Fresnel law in world w (Features.coat_layer):
   `coat_ior`, or 1.5 for a glTF clearcoat (`derive._layers`)."""
   w, m = wp.tid()
-  ci = wp.max(_read(coat_ior, coat_ior_scene, w, m, wp.static(_POSITIVE[0]), wp.static(_POSITIVE[1])), wp.float64(1.0))
+  ci = wp.max(_read(coat_ior, coat_ior_scene, w, m, wp.static(POSITIVE[0]), wp.static(POSITIVE[1])), wp.float64(1.0))
   if gltf[m]:
     ci = wp.float64(GLTF_COAT_IOR)
   eta[w, m] = wp.float32(ci)
@@ -243,7 +226,7 @@ def derive_emission(
   """emission[w, m] = luminance x peak_color[m] (the host's float64 product of the two float32
   values, rounded once, is this float32 product; `_read`: the scene's luminance where invalid)."""
   w, m = wp.tid()
-  lum = _read(luminance, luminance_scene, w, m, wp.static(_LUMINANCE[0]), wp.static(_LUMINANCE[1]))
+  lum = _read(luminance, luminance_scene, w, m, wp.static(LUMINANCE[0]), wp.static(LUMINANCE[1]))
   emission[w, m] = wp.float32(lum) * peak_color[m]
 
 

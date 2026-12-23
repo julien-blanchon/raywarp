@@ -13,7 +13,7 @@ import dataclasses
 import math
 from typing import Final, Literal, final
 
-from raywarp.settings.fields import DEFAULT_EV100, is_rgb, rgb_tuple, runtime_field, validate
+from raywarp.settings.fields import DEFAULT_EV100, is_rgb, memory_field, rgb_tuple, runtime_field, validate
 
 type ExposureMode = Literal["auto", "manual"]
 type MeteringMode = Literal["average", "center", "spot"]
@@ -57,7 +57,7 @@ class Exposure:
 
   `adaptation` says how a camera's EV evolves over frames (per world and camera):
   - "locked" (the default): the first frame with any metered pixel is metered, displayed at its own
-    EV, and the EV is kept; `Renderer.reset_history(worlds)` (episode resets, re-randomisation,
+    EV, and the EV is kept; `Renderer.reset_worlds(worlds)` (episode resets, re-randomisation,
     camera cuts) re-meters the next frame. Later frames do not meter (no metering cost).
   - "continuous": every frame is metered and the EV follows the metered one exponentially, EV +=
     (target - EV) (1 - exp(-frame_time x speed)), 3 / s when the scene gets brighter and 1 / s when
@@ -80,7 +80,7 @@ class Exposure:
   """
 
   mode: ExposureMode = runtime_field("auto")  # noqa: RUF009  # a dataclasses.field
-  ev100: float = runtime_field(DEFAULT_EV100, gt=-math.inf, lt=math.inf)
+  ev100: float = memory_field(DEFAULT_EV100, gt=-math.inf, lt=math.inf)
   metering: MeteringMode = runtime_field("average")  # noqa: RUF009  # a dataclasses.field
   key: float = runtime_field(MIDDLE_GREY, gt=0, lt=math.inf)
   compensation: float = runtime_field(0.0, gt=-math.inf, lt=math.inf)
@@ -121,36 +121,30 @@ class Grading:
   (`PerWorld(env=["grading.white_balance", "grading.saturation", "grading.lift",
   "grading.gamma", "grading.gain"])`: (kelvin, tint), saturation, rgb, rgb, rgb).
 
+  The image is graded when one of these values grades something (`on`) or is declared per world:
+  that turns the deferred display on, at run time (its graded code is prebuilt). The identity
+  values, the defaults, cost nothing.
+
   Attributes:
-    enabled: grade the image with scene-referred white balance, lift / gamma / gain and saturation:
-      the switch of `kelvin`, `tint`, `lift`, `gamma`, `gain`, `saturation` and their per-world
-      tables (off: those are ignored, every world ungraded; on: applied, identity values grading
-      nothing at the pass's cost). Independent of `lut`, which applies whenever `lut is not None`.
-      Run time (R): it selects the deferred display's graded kernel (both prebuilt) and turns that
-      pass on, the render kernels writing the HDR image it reads as with automatic exposure (a new
-      output word under manual exposure). Not derived from the values: per-world values may start
-      at identity and be randomised later.
     kelvin, tint: the white balance (R).
     lift, gamma, gain: rgb (R; gamma > 0).
     saturation: scale of the chroma around the luminance, 1: unchanged, 0: grey (R).
     lut: optional 3D color-grading LUT preset name (`"filmic"`, `"warm"`, `"cool"`, ...) or path
-      to an Adobe `.cube` file applied after tone mapping on display RGB whenever `lut is not None`,
-      regardless of `enabled` (R; zero recompilation).
+      to an Adobe `.cube` file applied after tone mapping on display RGB (R; zero recompilation).
     lut_strength: blend strength of the post-display 3D LUT in `[0, 1]` (R; 0: identity, 1: full).
     lut_input_space: input space for the 3D LUT: `"display"` (sRGB display RGB after tone mapping,
       default) or `"log_hdr"` (log2-encoded scene-linear HDR `[-10, +6]` EV fused into the deferred
       display pass) (R).
   """
 
-  enabled: bool = runtime_field(False)
-  kelvin: float = runtime_field(D65_KELVIN, ge=1000, le=40000)
-  tint: float = runtime_field(0.0, ge=-1, le=1)
-  lift: tuple[float, float, float] = runtime_field((0.0, 0.0, 0.0))
-  gamma: tuple[float, float, float] = runtime_field((1.0, 1.0, 1.0))
-  gain: tuple[float, float, float] = runtime_field((1.0, 1.0, 1.0))
-  saturation: float = runtime_field(1.0, ge=0, le=4)
-  lut: str | None = runtime_field(None)
-  lut_strength: float = runtime_field(1.0, ge=0.0, le=1.0)
+  kelvin: float = memory_field(D65_KELVIN, ge=1000, le=40000)
+  tint: float = memory_field(0.0, ge=-1, le=1)
+  lift: tuple[float, float, float] = memory_field((0.0, 0.0, 0.0))
+  gamma: tuple[float, float, float] = memory_field((1.0, 1.0, 1.0))
+  gain: tuple[float, float, float] = memory_field((1.0, 1.0, 1.0))
+  saturation: float = memory_field(1.0, ge=0, le=4)
+  lut: str | None = memory_field(None)
+  lut_strength: float = memory_field(1.0, ge=0.0, le=1.0)
   lut_input_space: LutInputSpace = runtime_field("display")  # noqa: RUF009  # a dataclasses.field
 
   def __post_init__(self) -> None:
@@ -166,6 +160,18 @@ class Grading:
     if self.lut is not None and (not isinstance(self.lut, str) or not self.lut.strip()):
       raise ValueError(f"grading.lut must be a non-empty preset name or .cube path (or None), got {self.lut!r}")
 
+  @property
+  def on(self) -> bool:
+    """Whether these values grade anything, the LUT apart (it applies whenever it is set)."""
+    return self._values() != _UNGRADED
+
+  def _values(self) -> tuple[object, ...]:
+    """What the graded display reads."""
+    return (self.kelvin, self.tint, self.lift, self.gamma, self.gain, self.saturation)
+
+
+_UNGRADED: Final = Grading()._values()
+
 
 def deferred(
   *,
@@ -173,30 +179,21 @@ def deferred(
   aberration: float,
   grading: Grading,
   contact_ao: float,
-  area_rays: int,
   bloom: float = 0.0,
-  sss: float = 0.0,
-  dof: float = 0.0,
-  denoiser: bool = False,
   taa: bool = False,
   soft_filter: bool = False,
 ) -> bool:
   """Whether these settings read the frame's HDR image (the deferred display pass): automatic
-  exposure, chromatic aberration, the grading, the contact AO, the soft area shadows, HDR bloom,
-  screen-space SSS, post linear-HDR DoF, temporal denoising (SVGF), TAA or
-  1-ray blocker-distance penumbra filtering (the render kernels' display is the plain transform: a
-  look change compiles no render kernel)."""
+  exposure, chromatic aberration, the grading, the contact AO, HDR bloom,
+  TAA or 1-ray blocker-distance penumbra filtering (the render kernels' display is the plain
+  transform: a look change compiles no render kernel)."""
   return (
     auto_exposure
     or aberration > 0.0
-    or grading.enabled
+    or grading.on
     or (grading.lut is not None and grading.lut_input_space == "log_hdr")
     or contact_ao > 0.0
-    or area_rays > 0
     or bloom > 0.0
-    or sss > 0.0
-    or dof > 0.0
-    or denoiser
     or taa
     or soft_filter
   )

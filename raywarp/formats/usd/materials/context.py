@@ -51,22 +51,23 @@ def uv_primvar_set(name: str) -> int | None:
   if name in UV1_PRIMVARS:
     return 1
   return None
+
+
 # Custom attribute of a UsdShade.Material naming a vertex-color primvar that multiplies the base
-# color (written by the glTF converter, `raywarp.formats.gltf.to_usd`, for COLOR_0;
-# UsdPreviewSurface cannot express it).
+# color (UsdPreviewSurface cannot express it).
 VERTEX_COLOR_ATTR: Final = "raywarp:vertexColor"
 # Custom bool attribute of a UsdShade.Material: an unlit material (`MaterialFlags.UNLIT`: its base
-# color and emission shown display-relative, no light), written by the glTF converter for
-# KHR_materials_unlit (UsdPreviewSurface cannot express it).
+# color and emission shown display-relative, no light; UsdPreviewSurface cannot express it).
 UNLIT_ATTR: Final = "raywarp:unlit"
 # Custom bool attribute of a UsdShade.Material: its emission is display-relative
-# (`MaterialFlags.DISPLAY_EMISSION`: 1 is the brightest LDR value, not 1 nit), written by the glTF
-# converter for an `emissiveFactor` (UsdPreviewSurface's `emissiveColor` is a radiance).
+# (`MaterialFlags.DISPLAY_EMISSION`: 1 is the brightest LDR value, not 1 nit;
+# UsdPreviewSurface's `emissiveColor` is a radiance).
 DISPLAY_EMISSION_ATTR: Final = "raywarp:displayEmission"
 # The MaterialX unlit surface's nodedef prefix (`ND_surface_unlit`): its color is its emission.
 MTLX_UNLIT: Final = "ND_surface_unlit"
 
 type UvMatrix = np.ndarray[[2, 3], np.dtype[np.float64]]
+IDENTITY_UV: Final[UvMatrix] = np.array([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], dtype=np.float64)
 # A (2, 3) affine UV map as TextureRef.uv_xform rows.
 type UvRows = tuple[tuple[float, float, float], tuple[float, float, float]]
 
@@ -135,6 +136,14 @@ def with_flags(mat: Material, flags: MaterialFlags) -> Material:
   return set_ext(mat, flags=mat.ext.flags | int(flags))
 
 
+def blend_subsurface(mat: Material, color: tuple[float, float, float], weight: float) -> Material:
+  """`mat` with its base color lerped to a subsurface `color` by `weight` (OpenPBR's LOD rule: the
+  core has no subsurface transport; the caller reports the approximation)."""
+  w = min(max(weight, 0.0), 1.0)
+  r, g, b = (a + (min(max(c, 0.0), 1.0) - a) * w for a, c in zip(mat.base_color, color, strict=True))
+  return dataclasses.replace(mat, base_color=(r, g, b))
+
+
 def gltf_coat(mat: Material, *, base_normal: bool) -> Material:
   """`mat`'s coat, if any, as glTF's (UsdPreviewSurface's): COAT_GLTF at IOR 1.5, the base
   unchanged under it (coat_darkening 0 in extras the material has); `base_normal`: the coat
@@ -181,8 +190,10 @@ class ShadeContext:
   # UDIM sets found so far, by (anchoring layer, authored template): a set is resolved and its
   # directory listed once per read (a set is read by many nodes: 4258 nodes, 358 sets in ALab).
   udims: dict[tuple[str, str], UdimSet | None] = dataclasses.field(default_factory=dict)
-  # Resolved UDIM sets indexed by their normalized template path (shared with MaterialX / MDL).
-  udim_sets: dict[str, UdimSet] = dataclasses.field(default_factory=dict)
+
+  def udim_sets(self) -> dict[str, UdimSet]:
+    """The UDIM sets found so far, by resolved template."""
+    return {tiles.template: tiles for tiles in self.udims.values() if tiles is not None}
 
   def texture(
     self,

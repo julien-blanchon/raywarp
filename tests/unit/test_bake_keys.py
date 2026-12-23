@@ -5,7 +5,10 @@ world 0 is traced, so a run with another world count missed a warm cache."""
 
 from __future__ import annotations
 
+import dataclasses
+import warnings
 from collections.abc import Callable, Mapping
+from typing import Final
 
 import numpy as np
 import pytest
@@ -13,7 +16,10 @@ import warp as wp
 
 import raywarp as rw
 from raywarp._base.warp_structs import warp_struct
+from raywarp.core.pipeline import bake_keys
+from raywarp.core.pipeline.gpu_scene.gpu_scene import Meshes
 from raywarp.core.pipeline.platform import bake_cache
+from raywarp.scene.model.types import InstanceFlags
 
 
 @pytest.fixture
@@ -40,9 +46,9 @@ def lookups(monkeypatch: pytest.MonkeyPatch) -> Callable[[str], list[str]]:
   return lambda kind: [event for k, event in seen if k == kind]
 
 
-def _scene(turned: bool) -> rw.Scene:
+def _scene(turned: bool, flags: InstanceFlags = InstanceFlags.DEFAULT) -> rw.Scene:
   """A floor, a two-sided square at z = 1 (turned 45 degrees about z: same vertex count, faces,
-  UVs and bounding radius), a point light above it, a constant sky."""
+  UVs and bounding radius; with `flags`), a point light above it, a constant sky."""
   b = rw.SceneBuilder()
   quad = np.array([[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]])
   if turned:
@@ -51,15 +57,18 @@ def _scene(turned: bool) -> rw.Scene:
   tris = np.array([[0, 1, 2], [0, 2, 3], [0, 2, 1], [0, 3, 2]])
   mat = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
   b.add_instance("plane", material=mat, size=(3.0, 3.0, 0.0))
-  b.add_instance("mesh", mesh=b.add_mesh(quad, tris), material=mat, xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]])
+  above = np.c_[np.eye(3), [0.0, 0.0, 1.0]]
+  b.add_instance("mesh", mesh=b.add_mesh(quad, tris), material=mat, xform=above, flags=flags)
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=1.0e4, radius=0.01, xform=np.c_[np.eye(3), [0.0, 0.0, 1.5]]))
   b.add_environment(rw.scene.EnvironmentLight(intensity=0.5))
   return b.build()
 
 
-def _bake(host: rw.Scene, nworld: int, **settings: object) -> None:
+def _bake(
+  host: rw.Scene, nworld: int, per_world: rw.PerWorld | None = None, *, device: str = "cpu", **settings: object
+) -> None:
   """One render of `host` (software traversal, light grid on, `settings`), which bakes."""
-  with wp.ScopedDevice("cpu"):
+  with wp.ScopedDevice(device):
     s = rw.RenderSettings().replace(
       **{
         "outputs": rw.Outputs.of("hdr"),
@@ -70,24 +79,80 @@ def _bake(host: rw.Scene, nworld: int, **settings: object) -> None:
         **settings,
       }
     )
-    r = rw.Renderer(rw.upload(host), nworld=nworld, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(8, 8), settings=s)
+    r = rw.Renderer(
+      rw.upload(host),
+      nworld=nworld,
+      cameras=[rw.CameraSpec(fovy=60.0)],
+      resolution=(8, 8),
+      settings=s,
+      per_world=per_world or rw.PerWorld(),
+    )
     r.camera_pose.assign(np.array([[[0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0]]] * nworld, np.float32))
     r.render()
 
 
+_GI: Final = {"environment.enabled": True, "gi.enabled": True, "gi.max_probes": 32, "gi.rays": 16, "gi.bake_updates": 2}
+_KINDS: Final = [("light_grid", {}), ("gi", _GI)]
+
+
 @pytest.mark.parametrize(
-  ("kind", "settings"),
+  "module",
   [
-    ("light_grid", {}),
-    ("gi", {"environment.enabled": True, "gi.enabled": True, "gi.max_probes": 32, "gi.rays": 16, "gi.bake_updates": 2}),
+    "core.pipeline.baked",
+    "core.pipeline.bake_keys",
+    "core.pipeline.worlds.tables",
+    "core.pipeline.derive.fields",
+    "core.pipeline.gpu_scene.gpu_scene",
+    "core.build.variants.resolve",
+    "scene.lighting.derive",
   ],
 )
+def test_the_code_that_makes_and_names_a_bake_is_in_its_key(module):
+  """A bake of older code is not read again: these modules decide what a bake reads and its key."""
+  assert any(f"raywarp.{module}".startswith(f"{package}.") for package in bake_cache.CODE_PACKAGES)
+
+
+@pytest.mark.parametrize("flag", [InstanceFlags.VISIBLE, InstanceFlags.CAST_SHADOW, InstanceFlags.DOUBLE_SIDED])
+@pytest.mark.parametrize(("kind", "settings"), _KINDS)
+def test_keys_read_what_is_drawn(kind, settings, flag, tmp_path, monkeypatch, lookups):
+  """Two scenes that differ in one flag of one instance (drawn, casting shadows, two-sided) are two
+  bakes; the same scene again is one."""
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
+  _bake(_scene(False), 1, **settings)
+  _bake(_scene(False, InstanceFlags.DEFAULT ^ flag), 1, **settings)
+  _bake(_scene(False), 1, **settings)
+  assert lookups(kind) == ["miss", "save", "miss", "save", "hit"]
+
+
+@pytest.mark.parametrize(("kind", "settings"), _KINDS)
 def test_keys_hash_mesh_vertices(kind, settings, tmp_path, monkeypatch):
   """N2: a mesh turned in place is another bake."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
   _bake(_scene(False), 1, **settings)
   _bake(_scene(True), 1, **settings)
   assert len(list((tmp_path / "bakes" / kind).glob("*.npz"))) == 2
+
+
+@pytest.mark.skipif(not wp.is_cuda_available(), reason="OptiX needs CUDA")
+@pytest.mark.parametrize(("kind", "settings"), _KINDS)
+def test_tracers_do_not_share_a_bake(kind, settings, tmp_path, monkeypatch, lookups):
+  """Each tracer bakes with its own rays, which are not the same to the last hit: neither reads the
+  other's bake."""
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
+  for tracer in ("software", "optix", "software", "optix"):
+    _bake(_scene(False), 1, None, device="cuda:0", **{**settings, "performance.traversal": tracer})
+  assert lookups(kind) == ["miss", "save", "miss", "save", "hit", "hit"]
+
+
+def test_the_probe_key_holds_the_tracer() -> None:
+  """The features that name the indirect light's bake tell the tracers apart."""
+  with wp.ScopedDevice("cpu"):
+    r = rw.Renderer(rw.upload(_scene(False)), nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8))
+    ctx = r.context()
+    other = dataclasses.replace(ctx, effective=dataclasses.replace(ctx.effective, traversal="optix"))
+    assert ctx.effective.traversal == "software"
+    assert bake_keys.probe_features(ctx) != bake_keys.probe_features(other)
+    r.close()
 
 
 def test_grid_key_ignores_the_world_count(tmp_path, monkeypatch, lookups):
@@ -97,6 +162,55 @@ def test_grid_key_ignores_the_world_count(tmp_path, monkeypatch, lookups):
   _bake(_scene(False), 3)
   assert len(list((tmp_path / "bakes" / "light_grid").glob("*.npz"))) == 1
   assert lookups("light_grid") == ["miss", "save", "hit"]
+
+
+def test_gi_key_reads_how_the_lights_are_found(tmp_path, monkeypatch, lookups):
+  """The probe hits find their lights in the light grid, or go through all of them (a declared light
+  position switches the grid off): two bakes."""
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
+  gi = {"environment.enabled": True, "gi.enabled": True, "gi.max_probes": 32, "gi.rays": 16, "gi.bake_updates": 2}
+  _bake(_scene(False), 1, **gi)
+  _bake(_scene(False), 1, rw.PerWorld(light=("pos",)), **gi)
+  assert lookups("gi") == ["miss", "save", "miss", "save"]
+
+
+def test_probe_hits_use_every_light(tmp_path, monkeypatch):
+  """The probe light of forty equal lamps is that of one forty times as strong: the cap on exact
+  lights is the camera's, it drops none of the bake's shadow rays."""
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
+
+  def probe_light(count: int) -> float:
+    b = rw.SceneBuilder()
+    mat = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
+    b.add_instance("box", material=mat, size=(3.0, 3.0, 0.1))
+    lamp = rw.Light(
+      kind=rw.scene.LightKind.SPHERE, intensity=1.0e5 / count, radius=0.01, xform=np.c_[np.eye(3), [0.0, 0.0, 1.5]]
+    )
+    for _ in range(count):
+      b.add_light(lamp)
+    with wp.ScopedDevice("cpu"):
+      s = rw.RenderSettings().replace(
+        **{
+          "outputs": rw.Outputs.of("hdr"),
+          "lighting.light_grid": False,
+          "lighting.max_exact": 2,
+          "gi.enabled": True,
+          "shadows.enabled": True,
+          "performance.traversal": "software",
+          "gi.max_probes": 32,
+          "gi.rays": 1024,
+          "gi.bake_updates": 1,
+        }
+      )
+      r = rw.Renderer(rw.upload(b.build()), nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(8, 8), settings=s)
+      r.camera_pose.assign(np.array([[[0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+      r.render()
+      assert r._baked.gi is not None
+      return float(r._baked.gi.struct.irradiance.numpy()[..., :3].astype(np.float64).mean())
+
+  one = probe_light(1)
+  assert one > 0.0
+  assert probe_light(40) == pytest.approx(one, rel=1e-3)
 
 
 # Every per-world declaration a bake struct reads: per-world poses (no shared scenery), material
@@ -166,6 +280,7 @@ def test_key_row_names_are_struct_fields():
   from raywarp.core.kernels.abi import rays as trace
   from raywarp.core.kernels.abi import structs
   from raywarp.core.pipeline import bake_keys
+  from raywarp.core.shade.gi import probes
   from raywarp.core.shade.lights import punctual
   from raywarp.core.shade.materials import material
 
@@ -177,6 +292,7 @@ def test_key_row_names_are_struct_fields():
     material.Materials,
     structs.EnvironmentArrays,
     structs.Params,
+    probes.Volume,
   ):
     names |= set(warp_struct(struct).vars)
   assert bake_keys.UNHASHED <= names
@@ -221,13 +337,30 @@ def test_registered_arrays_key_by_content_digest() -> None:
 
 
 def test_upload_registers_the_mesh_tables() -> None:
-  """The upload registers its mesh tables with the content digests of their host copies."""
-  from raywarp.core.pipeline.platform import bake_cache
+  """The upload registers its mesh tables for the bake keys: positions and triangles by the digest
+  of their contents, the packed normals and UVs by one that every change of their inputs changes."""
+  quad = np.array([[-0.5, -0.5, 0.0], [0.5, -0.5, 0.0], [0.5, 0.5, 0.0], [-0.5, 0.5, 0.0]], np.float32)
 
-  gpu = rw.upload(_scene(turned=False))
-  m = gpu.meshes
-  for table in (m.vert, m.face, m.normal, m.texcoord):
+  def upload(
+    tilt: float = 0.0, stretch: float = 1.0, tris: tuple[tuple[int, int, int], ...] = ((0, 1, 2), (0, 2, 3))
+  ) -> Meshes:
+    normals = np.tile(np.array([tilt, 0.0, 1.0], np.float32) / np.hypot(tilt, 1.0), (4, 1))
+    b = rw.SceneBuilder()
+    b.add_instance("mesh", mesh=b.add_mesh(quad, np.array(tris), normals=normals, uvs=(quad[:, :2] + 0.5) * stretch))
+    return rw.upload(b.build(), "cpu").meshes
+
+  def derived(m: Meshes) -> list[tuple[str | None, bytes]]:
+    return [(bake_cache._registered(t), t.numpy().tobytes()) for t in (m.normal, m.texcoord)]
+
+  meshes = upload()
+  for table in (meshes.vert, meshes.face):
     assert bake_cache._registered(table) == bake_cache.array_digest(table.numpy())
+  base = derived(meshes)
+  assert derived(upload()) == base and base[0][0] is not None and base[0][0] != base[1][0]
+  tilted, stretched = derived(upload(tilt=0.5)), derived(upload(stretch=2.0))
+  assert tilted[0][1] != base[0][1] and tilted[0][0] != base[0][0]
+  assert stretched[1][0] != base[1][0]
+  assert derived(upload(tris=((0, 1, 2),)))[0][0] != base[0][0]
 
 
 def test_probe_key_follows_the_exposure_of_display_relative_emission() -> None:
@@ -253,3 +386,30 @@ def test_probe_key_follows_the_exposure_of_display_relative_emission() -> None:
     return dataclasses.replace(c, scene=dataclasses.replace(c.scene, capabilities=caps))
 
   assert bake_keys.probe_key(relative(other)) != bake_keys.probe_key(relative(ctx))
+
+
+def test_a_moved_light_among_many_warns_that_the_grid_is_off() -> None:
+  """Per-world light positions switch the light grid off: a warning names the lights that then
+  shine through walls and `dynamic_lights`, which keeps the grid. None with few lights."""
+
+  def grid_kept(count: int, per_world: rw.PerWorld) -> bool:
+    b = rw.SceneBuilder()
+    b.add_instance("plane", size=(3.0, 3.0, 0.0))
+    for k in range(count):
+      b.add_light(
+        rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=10.0, radius=0.01, xform=np.c_[np.eye(3), [0.1 * k, 0, 1]])
+      )
+    settings = rw.RenderSettings().replace(**{"performance.traversal": "software", "gi.enabled": False})
+    camera = [rw.CameraSpec(fovy=60.0)]
+    scene = rw.upload(b.build(), device="cpu")
+    with rw.Renderer(scene, nworld=1, cameras=camera, resolution=(8, 8), per_world=per_world, settings=settings) as r:
+      r.camera_pose.assign(np.array([[[0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+      r.render()
+      return r._baked.grid is not None
+
+  with pytest.warns(RuntimeWarning, match=r"light\.pos switches the light grid off.*20 lights.*dynamic_lights"):
+    assert not grid_kept(20, rw.PerWorld(light=["pos"]))
+  with warnings.catch_warnings():
+    warnings.simplefilter("error", RuntimeWarning)
+    assert grid_kept(20, rw.PerWorld(light=["pos"], dynamic_lights=[0]))
+    grid_kept(4, rw.PerWorld(light=["pos"]))

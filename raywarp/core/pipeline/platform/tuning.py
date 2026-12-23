@@ -66,9 +66,7 @@ class Tuning:
     if self.max_registers is not None and not 0 <= self.max_registers <= MAX_REGISTERS:
       raise ValueError(f"tuning max_registers must be in [0, {MAX_REGISTERS}], got {self.max_registers}")
     if self.small_workload_software_max_pixels < 0:
-      raise ValueError(
-        f"tuning small_workload_software_max_pixels must be >= 0, got {self.small_workload_software_max_pixels}"
-      )
+      raise ValueError(f"tuning small_workload_software_max_pixels must be >= 0, got {self.small_workload_software_max_pixels}")
 
 
 # The Warp BVH builder of the mesh BLASes (read at each build: tests swap it).

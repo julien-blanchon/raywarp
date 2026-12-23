@@ -19,11 +19,9 @@ does not have are reported (`mtlx.input:<node>.<input>`) and left out.
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
 import functools
 import hashlib
-import os
 import re
 from pathlib import Path
 from typing import Final, final
@@ -33,12 +31,11 @@ from MaterialX import PyMaterialXGenMdl as genmdl
 from MaterialX import PyMaterialXGenShader as genshader
 from pxr import Sdf, Usd, UsdShade
 
-from raywarp.cache.paths import remove_stale, tmp_name
 from raywarp.formats.usd import util
 from raywarp.formats.usd.materials import udim
 from raywarp.formats.usd.materials.context import MaterialXError, uv_primvar_set
-from raywarp.formats.usd.materials.mdl.load import Input
-from raywarp.formats.usd.materials.mtlx_direct import EXT_INPUTS, extensions
+from raywarp.formats.usd.materials.mdl.modules import Input
+from raywarp.formats.usd.materials.mtlx_direct import EXT_INPUTS
 from raywarp.formats.usd.options import MDL_LIBRARY
 from raywarp.scene.images import colorspace, files
 from raywarp.scene.images.colorspace import ColorSpace
@@ -54,8 +51,6 @@ _LINEAR: Final = frozenset({"", "lin_rec709"})
 _COLOR_TYPES: Final = frozenset({"color3", "color4"})
 _RGB: Final = 3
 _MODULE_PREFIX: Final = "mx_"
-# Re-exported for callers importing from `materialx` (implemented pxr-only in `mtlx_direct`).
-__all_ext__ = (EXT_INPUTS, extensions)
 # The sheen color of a glTF PBR surface without sheen (`_gltf_sheen`).
 _NO_SHEEN: Final = 1e-6
 # MaterialX type names: the first token of a nodedef id starting with one ends its node category
@@ -143,7 +138,7 @@ class _UsdReader:
 
   doc: mx.Document
   report: LoadReport
-  udim_cache: dict[tuple[str, str], UdimSet | None] | None = None
+  found: dict[tuple[str, str], UdimSet | None]  # `ShadeContext.udims`
   udims: dict[str, UdimSet] = dataclasses.field(default_factory=dict)
   names: dict[Sdf.Path, str] = dataclasses.field(default_factory=dict)
   pending: list[Usd.Prim] = dataclasses.field(default_factory=list)
@@ -173,7 +168,7 @@ class _UsdReader:
     name = inp.GetBaseName()
     declared = nodedef.getActiveInput(name)
     if name in EXT_INPUTS and nodedef.getType() == SURFACE:
-      return  # raywarp's extensions (`extensions`)
+      return  # raywarp's extensions (`mtlx_direct.extensions`)
     if declared is None:
       self.report.drop(f"mtlx.input:{nodedef.getNodeString()}.{name}", inp.GetAttr())
       return
@@ -202,21 +197,14 @@ class _UsdReader:
     """The resolved path of a file value (resolved UDIM template when tiles exist, "" when
     unresolved: reported)."""
     if udim.is_template(value.path):
-      if attr is not None and self.udim_cache is not None:
-        layer = udim.template_layer(attr)
-        if layer is not None:
-          key = (layer.identifier, value.path)
-          if key not in self.udim_cache:
-            self.udim_cache[key] = udim.tile_set(value.path, layer, (0.0, 0.0, 0.0, 1.0))
-          tiles = self.udim_cache[key]
-          if tiles is not None:
-            self.udims[tiles.template] = tiles
-            self.report.count("mtlx.image.udim")
-            return tiles.template
-      self.report.drop("mtlx.image.udim", attr)
-      return ""
-    if not value.resolvedPath and value.path:
-      self.report.drop("mtlx.image.missing", attr)
+      tiles = None if attr is None else udim.find(self.found, value.path, attr)
+      if tiles is None:
+        self.report.missing_file(value.path, attr)
+        return ""
+      self.udims[tiles.template] = tiles
+      self.report.count("mtlx.image.udim")
+      return tiles.template
+    util.report_unresolved(value, attr, self.report)
     return value.resolvedPath or ""
 
 
@@ -278,7 +266,7 @@ def from_shader(
     MaterialXError: a shader of the network is no nodedef of the standard libraries.
   """
   doc = new_document()
-  reader = _UsdReader(doc, report, udim_cache=udims)
+  reader = _UsdReader(doc, report, {} if udims is None else udims)
   surface = reader.node(shader.GetPrim())
   while reader.pending:
     reader.read(reader.pending.pop())
@@ -356,64 +344,20 @@ def _color_file(inp: mx.Input) -> bool:
   return True
 
 
-def _scale_udim_texcoord(inp: mx.Input, tiles: UdimSet) -> None:
-  """Scales the `texcoord` of an `image` / `tiledimage` node reading UDIM atlas `tiles` by
-  `(1 / cols, 1 / rows)` so UV `(u, v)` addresses the corresponding tile in the packed atlas."""
-  cols, rows = tiles.grid
-  if cols == 1 and rows == 1:
-    return
-  parent = inp.getParent()
-  if not isinstance(parent, mx.Node):
-    return
-  graph = parent.getParent()
-  if not isinstance(graph, (mx.Document, mx.NodeGraph)):
-    return
-  tc = parent.getInput("texcoord")
-  mul_nd = library().getNodeDef("ND_multiply_vector2")
-  tc_nd = library().getNodeDef("ND_texcoord_vector2")
-  if mul_nd is None or tc_nd is None:
-    return
-  mul = graph.addNodeInstance(mul_nd, graph.createValidChildName(f"{parent.getName()}_udim_uv"))
-  in1 = mul.addInputFromNodeDef("in1")
-  in1.removeAttribute("value")
-  if tc is not None and tc.getNodeName():
-    in1.setNodeName(tc.getNodeName())
-    if tc.getOutputString():
-      in1.setOutputString(tc.getOutputString())
-  elif tc is not None and tc.hasInterfaceName():
-    in1.setInterfaceName(tc.getInterfaceName())
-  else:
-    uv_node = graph.addNodeInstance(tc_nd, graph.createValidChildName(f"{parent.getName()}_udim_tc"))
-    uv_node.setInputValue("index", 0)
-    in1.setNodeName(uv_node.getName())
-  mul.setInputValue("in2", mx.Vector2(1.0 / cols, 1.0 / rows))
-  target = tc if tc is not None else parent.addInputFromNodeDef("texcoord")
-  target.removeAttribute("value")
-  target.removeAttribute("interfacename")
-  target.removeAttribute("output")
-  target.setNodeName(mul.getName())
-
-
 def _files(network: Network, report: LoadReport, where: object) -> dict[str, tuple[str, ColorSpace | None]]:
   """The file inputs (by element path: path and color space), their values cleared (the module
   takes them as arguments). A non-color image (a normal, roughness or metalness map) is data:
-  linear, whatever color space the document or the input names; a resolved UDIM set scales its
-  image node's UVs onto the packed atlas, while an unresolved UDIM set or missing file is
-  reported and left unbound."""
+  linear, whatever color space the document or the input names; an unresolved UDIM set or missing
+  file is reported and left unbound."""
   out: dict[str, tuple[str, ColorSpace | None]] = {}
   for inp in _own_inputs(network.document):
     if inp.getType() != "filename" or not inp.getValueString():
       continue
     name = inp.getResolvedValueString()
     inp.setValueString("")
-    tiles = network.udims.get(name)
-    if tiles is not None:
-      _scale_udim_texcoord(inp, tiles)
-    elif "<UDIM>" in name:
-      report.drop("mtlx.image.udim", where)
-      continue
-    elif not files.is_file(name):  # e.g. a `fileprefix` doubling the folder: the input's default
-      report.drop("mtlx.image.missing", f"{util.describe(where)}: {name}")
+    # Not a file, e.g. a `fileprefix` doubling the folder: the input's default.
+    if name not in network.udims and not files.is_file(name):
+      report.missing_file(name, where)
       continue
     color = _color_file(inp)
     space = util.colorspace_named(inp.getActiveColorSpace(), report=report, where=where) if color else ColorSpace.LIN_REC709
@@ -426,9 +370,7 @@ def _max_vendored_mdl_minor() -> int:
   """Highest MDL 1.<minor> stdlib bundled in `MDL_LIBRARY / 'mdl' / 'materialx'` (default 10)."""
   mtlx_dir = MDL_LIBRARY / "mdl" / "materialx"
   minors = [
-    int(m.group(1))
-    for p in mtlx_dir.glob("stdlib_1_*.mdl")
-    if (m := re.fullmatch(r"stdlib_1_(\d+)\.mdl", p.name)) is not None
+    int(m.group(1)) for p in mtlx_dir.glob("stdlib_1_*.mdl") if (m := re.fullmatch(r"stdlib_1_(\d+)\.mdl", p.name)) is not None
   ]
   return max(minors, default=10)
 
@@ -504,19 +446,8 @@ def generate(network: Network, report: LoadReport, where: object) -> Generated:
 
 
 def module_file(directory: Path, source: str) -> Path:
-  """The module file of generated `source` in `directory` (named by its content; written once)."""
-  digest = hashlib.sha256(source.encode()).hexdigest()[:24]
-  file = directory / f"{_MODULE_PREFIX}{digest}.mdl"
-  if file.is_file():
-    with contextlib.suppress(OSError):
-      os.utime(file)  # in use: `memo.prune` removes the modules unused for a week
-  else:
-    directory.mkdir(parents=True, exist_ok=True)
-    remove_stale(file)  # the temporary files of crashed writers
-    tmp = file.with_name(tmp_name(file))  # this writer's own: concurrent readers see a whole module
-    try:
-      tmp.write_text(source)
-      tmp.replace(file)
-    finally:
-      tmp.unlink(missing_ok=True)
+  """The module file of generated `source` in `directory`, named by its content: the bakes and
+  conversions that name it do not depend on when it was written."""
+  file = directory / f"{_MODULE_PREFIX}{hashlib.sha256(source.encode()).hexdigest()[:24]}.mdl"
+  file.write_text(source)
   return file

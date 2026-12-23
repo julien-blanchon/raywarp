@@ -21,12 +21,12 @@ aliases `m`, MuJoCo Warp's `RenderContext` needs only `mjm`); `rc.renderer` is t
 everything beyond MuJoCo Warp's API (settings, per-world tables, outputs). Arguments map to
 `RenderSettings` over `settings` (default `RenderSettings()`; `RenderSettings().replace(rw.FAST)`
 for maximum throughput): `use_shadows`, `use_textures`, `samples_per_pixel`,
-`enable_backface_culling`, `background_color`, `render_skybox` and `enabled_geom_groups` when
-given; its execution hints (`use_fast_math`, `use_precomputed_rays`, `deterministic`) have no
-effect, its shading-model options are accepted at their defaults only and splats raise
-(`create_render_context`). Per-camera `render_rgb` /
-`render_depth` / `render_seg` lists render the union for every camera (one output set per
-Renderer). `refit_bvh` is not needed: `render` refits.
+`enable_backface_culling`, `background_color`, `render_skybox` and `enabled_geom_groups` when given;
+its execution hints (`use_fast_math`, `use_precomputed_rays`, `deterministic`) have no effect and
+warn off their defaults, its shading-model options are accepted at their defaults only and splats
+raise (`create_render_context`). Per-camera `render_rgb` / `render_depth` / `render_seg` lists
+render the union for every camera (one output set per Renderer). `refit_bvh` is not needed: `render`
+refits.
 
 The policy path skips `get_rgb`'s float vec3 expansion: `color=ColorOutput(channels=3,
 planar=True)` renders channels-first uint8 (or float16) planes and `bind_outputs(m, rc,
@@ -51,6 +51,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import operator
+import warnings
 from collections.abc import Callable, Sequence
 from typing import Final, cast, final
 
@@ -87,6 +88,8 @@ type Flags = Sequence[bool] | bool | None
 # Channels of MuJoCo Warp's `background_color`.
 _RGBA: Final = 4
 
+# MuJoCo Warp's execution hints and their defaults.
+_MJW_HINTS: Final = {"use_fast_math": True, "use_precomputed_rays": True, "deterministic": False}
 # MuJoCo Warp's shading-model options and their defaults (`create_render_context` accepts these
 # values only: they leave MuJoCo Warp's full model on, which raywarp's PBR shading replaces).
 # Final[dict[str, bool | float]]: the values mix bools and a float; the annotation types them.
@@ -273,10 +276,10 @@ def create_render_context(  # noqa: PLR0913, PLR0917  # MuJoCo Warp's first 7 pa
   samples_per_pixel: int | None = None,
   settings: RenderSettings | None = None,
   color: ColorOutput | None = None,
-  # MuJoCo Warp's execution hints: no effect on what raywarp renders.
-  use_fast_math: bool = True,  # noqa: ARG001  # MuJoCo Warp's signature
-  use_precomputed_rays: bool = True,  # noqa: ARG001  # MuJoCo Warp's signature
-  deterministic: bool = False,  # noqa: ARG001  # MuJoCo Warp's signature
+  # MuJoCo Warp's execution hints: no effect on what raywarp renders (`_MJW_HINTS`).
+  use_fast_math: bool = True,  # MuJoCo Warp's signature
+  use_precomputed_rays: bool = True,  # MuJoCo Warp's signature
+  deterministic: bool = False,  # MuJoCo Warp's signature
   # MuJoCo Warp's shading model: only its defaults (`_MJW_SHADING`).
   use_ambient_lighting: bool = True,  # MuJoCo Warp's signature
   enable_per_light_ambient: bool = True,  # MuJoCo Warp's signature
@@ -295,16 +298,16 @@ def create_render_context(  # noqa: PLR0913, PLR0917  # MuJoCo Warp's first 7 pa
   """MuJoCo Warp's `create_render_context` (same parameters), rendering with raywarp (see the
   module doc).
 
-  `settings`: the base settings (default `RenderSettings()`; `RenderSettings().replace(rw.FAST)`
-  for maximum throughput); the mapped arguments given (not None) override them. `color`: the
-  color storage (e.g. channels-first planes for `bind_outputs(rgb=...)`; default packed RGBA,
-  read by `get_rgb`). Per-camera `render_*` lists render their union for every camera (one output
-  set per Renderer). `render_skybox` defaults to True (MuJoCo Warp: False): the model's skybox is
-  the background. MuJoCo Warp's execution hints (`use_fast_math`, `use_precomputed_rays`,
-  `deterministic`) have no effect. Its shading-model options (ambient terms, flex smoothing,
-  shadow light fraction, vertex normals, specular, emission) are accepted at MuJoCo Warp's
-  defaults only: raywarp shades with its own PBR model, configured by `settings`. Gaussian splats
-  are not rendered.
+  `settings`: the base settings (default `RenderSettings()`; `RenderSettings().replace(rw.FAST)` for
+  maximum throughput); the mapped arguments given (not None) override them. `color`: the color
+  storage (e.g. channels-first planes for `bind_outputs(rgb=...)`; default packed RGBA, read by
+  `get_rgb`). Per-camera `render_*` lists render their union for every camera (one output set per
+  Renderer). `render_skybox` defaults to True (MuJoCo Warp: False): the model's skybox is the
+  background. MuJoCo Warp's execution hints (`use_fast_math`, `use_precomputed_rays`,
+  `deterministic`) have no effect: one off its default warns. Its shading-model options (ambient
+  terms, flex smoothing, shadow light fraction, vertex normals, specular, emission) are accepted at
+  MuJoCo Warp's defaults only: raywarp shades with its own PBR model, configured by `settings`.
+  Gaussian splats are not rendered.
 
   Raises:
     ValueError: for nworld that is not an integer >= 1, an unknown camera, mismatched
@@ -321,6 +324,10 @@ def create_render_context(  # noqa: PLR0913, PLR0917  # MuJoCo Warp's first 7 pa
     "enable_specular": enable_specular,
     "enable_emission": enable_emission,
   }
+  hints = {"use_fast_math": use_fast_math, "use_precomputed_rays": use_precomputed_rays, "deterministic": deterministic}
+  ignored = [f"{name}={value!r}" for name, value in hints.items() if value != _MJW_HINTS[name]]
+  if ignored:
+    warnings.warn(f"create_render_context: {', '.join(ignored)} has no effect in raywarp", stacklevel=2)
   splats = (splat_position, splat_rotation, splat_scale, splat_rgba, splat_adr, splat_group_id)
   _check_unsupported(shading, splats, background_color)
   nworld = arguments.check_int("create_render_context: nworld", nworld, low=1)
@@ -335,6 +342,8 @@ def create_render_context(  # noqa: PLR0913, PLR0917  # MuJoCo Warp's first 7 pa
     "surfaces.textures": _truthy(use_textures),
     "surfaces.backface_culling": _truthy(enable_backface_culling),
     "aa.spp": samples_per_pixel,
+    # Asking for several samples asks for supersampling instead of temporal anti-aliasing.
+    "aa.mode": "none" if samples_per_pixel is not None and samples_per_pixel > 1 else None,
     "environment.background_color": None if background_color is None else tuple(float(c) for c in background_color[:3]),
   }
   base = settings if settings is not None else RenderSettings()
@@ -375,9 +384,7 @@ def render(m: mjw.Model, d: mjw.Data, rc: RenderContext) -> None:
   context_renderer(m, rc, d).render(d)
 
 
-def bind_outputs(
-  m: mjw.Model, rc: RenderContext, d: mjw.Data | None = None, **arrays: AnyDeviceArray
-) -> None:
+def bind_outputs(m: mjw.Model, rc: RenderContext, d: mjw.Data | None = None, **arrays: AnyDeviceArray) -> None:
   """Renders into the caller's arrays (`Renderer.bind_outputs`: e.g. `rgb` observation planes,
   `depth`), zero copy; builds the Renderer first if needed (pass `d` when mocap DR varies across
   worlds so mocap bodies are not frozen as static). Captured graphs become stale."""
@@ -506,7 +513,7 @@ def reset_history(
   | Sequence[int]
   | None = None,
 ) -> None:
-  """Resets temporal state (motion, TAA, SVGF, auto-exposure, sensor noise, GI relight) for
+  """Resets temporal state (motion, TAA, auto-exposure, sensor noise, GI relight) for
   the selected worlds (`None`: all worlds; no-op before the first `render`)."""
   if rc.renderer is not None:
     rc.renderer.reset_worlds(worlds)

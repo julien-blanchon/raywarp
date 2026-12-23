@@ -33,6 +33,7 @@ class Word(enum.IntEnum):
   CASTERS = 1 << 10
   CAMERA = 1 << 11
   WORLD_IDS = 1 << 12
+  MATERIAL_OPTICS = 1 << 13
 
 
 # Single-block tiled validation kernel settings (`validate_block`): clears `flags[0] = epoch[0]`
@@ -40,10 +41,10 @@ class Word(enum.IntEnum):
 VALIDATE_BLOCK: Final = 128
 VALIDATE_BLOCK_MAX_ITEMS: Final = 8192
 
-# The epoch above the 13 flag bits, 18 bits wide (sign bit clear). It wraps: a stale word would
-# need 2^18 new epochs between its copy and its read to pass for a current one.
-EPOCH_SHIFT: Final = 13
-EPOCH_MASK: Final = (1 << 18) - 1
+# The epoch above the 14 flag bits, 17 bits wide (sign bit clear). It wraps: a stale word would
+# need 2^17 new epochs between its copy and its read to pass for a current one.
+EPOCH_SHIFT: Final = 14
+EPOCH_MASK: Final = (1 << 17) - 1
 FLAG_MASK: Final = (1 << EPOCH_SHIFT) - 1
 
 
@@ -176,17 +177,26 @@ def check_material_id(
   # In:
   instance_material: wp.array2d[int],
   nmaterial: int,
+  material_optics: wp.array1d[int],
+  instance_optics: wp.array1d[int],
   w: int,
   k: int,
   # Out:
   flags: wp.array1d[wp.int32],
 ):
-  """Material id of instance k in table row w (each row once): -1 (none) or below `nmaterial`."""
+  """Material id of instance k in table row w (each row once): -1 (none) or below `nmaterial`,
+  of the optics group the instance was uploaded with (`material_optics`; empty: no glass)."""
   if w >= instance_material.shape[0] or k >= instance_material.shape[1]:
     return
   m = instance_material[w, k]
   if m < -1 or m >= nmaterial:
     raise_flag(wp.int32(Word.MATERIAL_ID), flags)
+  elif material_optics.shape[0] > 0 and k < instance_optics.shape[0]:
+    group = 0
+    if m >= 0:
+      group = material_optics[m]
+    if group != instance_optics[k]:
+      raise_flag(wp.int32(Word.MATERIAL_OPTICS), flags)
 
 
 @wp.func
@@ -311,6 +321,8 @@ def _validate_entry(
   instance_material: wp.array2d[int],
   check_material: bool,
   nmaterial: int,
+  material_optics: wp.array1d[int],
+  instance_optics: wp.array1d[int],
   material_texture: wp.array3d[int],
   check_texture: bool,
   ntexture: int,
@@ -346,7 +358,7 @@ def _validate_entry(
   if check_mesh:
     check_mesh_id(instance_type, instance_mesh, nmesh, nhfield, w, k, flags)
   if check_material:
-    check_material_id(instance_material, nmaterial, w, k, flags)
+    check_material_id(instance_material, nmaterial, material_optics, instance_optics, w, k, flags)
   if check_texture:
     check_texture_id(material_texture, ntexture, w, k, flags)
   if check_colors:
@@ -385,6 +397,8 @@ def validate(
   instance_material: wp.array2d[int],
   check_material: bool,
   nmaterial: int,
+  material_optics: wp.array1d[int],
+  instance_optics: wp.array1d[int],
   material_texture: wp.array3d[int],
   check_texture: bool,
   ntexture: int,
@@ -436,6 +450,8 @@ def validate(
     instance_material,
     check_material,
     nmaterial,
+    material_optics,
+    instance_optics,
     material_texture,
     check_texture,
     ntexture,
@@ -489,6 +505,8 @@ def validate_block(
   instance_material: wp.array2d[int],
   check_material: bool,
   nmaterial: int,
+  material_optics: wp.array1d[int],
+  instance_optics: wp.array1d[int],
   material_texture: wp.array3d[int],
   check_texture: bool,
   ntexture: int,
@@ -557,6 +575,8 @@ def validate_block(
       instance_material,
       check_material,
       nmaterial,
+      material_optics,
+      instance_optics,
       material_texture,
       check_texture,
       ntexture,

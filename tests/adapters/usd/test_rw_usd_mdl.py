@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from rw_helpers import bind, new_stage, quad, write_png
+from rw_helpers import bind, new_stage, quad, texel, write_png
 from rw_helpers import material_named as _material
 from rw_helpers import mdl_material as _shader
 
@@ -20,7 +20,7 @@ from pxr import Sdf, UsdShade
 
 import raywarp as rw
 import raywarp.formats.usd
-from raywarp.formats.usd.materials.mdl.baker import ERROR
+from raywarp.formats.usd.materials.mdl.converter import ERROR
 
 S = rw.scene.Slot
 F = Sdf.ValueTypeNames.Float
@@ -126,6 +126,48 @@ def test_textured_base_color_binds_the_file_through_its_tiling(tmp_path):
   ref = _material(builder, "/Looks/T").texture(S.BASE_COLOR)
   assert ref is not None and ref.uv_xform == ((4.0, 0.0, 0.0), (0.0, 2.0, 0.0))
   assert "mdl.baked" not in builder.report.counts
+
+
+_UDIM_BODY = """mdl 1.6;
+import ::df::*;
+import ::state::*;
+import ::tex::*;
+export material Tiles(uniform texture_2d T = texture_2d(), uniform texture_2d P = texture_2d())
+ = let {
+  float2 UV = float2(state::texture_coordinate(0).x, state::texture_coordinate(0).y);
+  color C = tex::lookup_color(T, UV)%s;
+} in material(surface: material_surface(scattering: df::diffuse_reflection_bsdf(tint: C)));
+"""
+
+
+@pytest.mark.parametrize("tiles", [(1001, 1002, 1011, 1012), (1001, 1002, 1004, 1011)])
+@pytest.mark.parametrize("factor", ["", " * tex::lookup_color(P, UV)"])
+def test_a_udim_set_on_an_input_shows_each_tile_in_its_place(tmp_path, tiles, factor):
+  """Bound as its atlas, or baked with a texture that repeats in every tile; tile numbers may
+  have gaps."""
+  colors = dict(zip(tiles, [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)], strict=True))
+  for tile, rgb in colors.items():
+    write_png(tmp_path / f"wood.{tile}.png", np.full((32, 32, 3), rgb, np.uint8))
+  half = np.full((32, 32, 3), 255, np.uint8)
+  half[:16] = 0
+  write_png(tmp_path / "half.png", half)  # black in the upper half of every tile
+  (tmp_path / "Tiles.mdl").write_text(_UDIM_BODY % factor)
+  stage = new_stage(tmp_path)
+  asset = Sdf.ValueTypeNames.Asset
+  bind(quad(stage, "/Q"), _shader(stage, "/Looks/M", "Tiles.mdl", "Tiles", T=(asset, "wood.<UDIM>.png"), P=(asset, "half.png")))
+  builder = _read(stage)
+  assert builder.report.missing == {} and builder.report.counts["mdl.baked"] == bool(factor)
+  for tile, rgb in colors.items():
+    v, u = divmod(tile - 1001, 10)
+    np.testing.assert_array_equal(texel(builder, "/Looks/M", (u + 0.5, v + 0.25)), rgb)
+    np.testing.assert_array_equal(texel(builder, "/Looks/M", (u + 0.5, v + 0.75)), (0, 0, 0) if factor else rgb)
+
+
+def test_a_udim_set_without_a_tile_is_a_missing_file(tmp_path):
+  stage = new_stage(tmp_path)
+  file = (Sdf.ValueTypeNames.Asset, "./none.<UDIM>.png")
+  bind(quad(stage, "/Q"), _shader(stage, "/Looks/M", "OmniPBR.mdl", "OmniPBR", diffuse_texture=file))
+  assert list(_read(stage).report.missing) == ["./none.<UDIM>.png"]
 
 
 def test_glass_and_coat_lobes(tmp_path):
@@ -312,6 +354,7 @@ def test_unresolved_module_and_unknown_material_are_errors(tmp_path):
   builder = _read(stage)
   assert _material(builder, "/Looks/U").base_color == ERROR.base_color
   assert any(k.startswith("mdl.load_failed:Nowhere") for k in builder.report.dropped)
+  assert list(builder.report.missing) == ["Nowhere.mdl"]
   assert builder.report.dropped["mdl.unknown_material:NoSuchMaterial(error)"] == 1
 
 
@@ -682,14 +725,13 @@ export material Skin() = material(
 
 
 def test_a_subsurface_takes_its_volume_albedo(tmp_path):
-  """A diffuse transmission over a scattering volume (OmniSurface skin) is a subsurface whose
-  colour is the volume's multiple-scattering albedo (van de Hulst), not the white tint."""
+  """A diffuse transmission over a scattering volume (OmniSurface skin) is approximated by the
+  base colour: the volume's multiple-scattering albedo (van de Hulst), not the white tint."""
   stage = new_stage(tmp_path)
   (tmp_path / "Skin.mdl").write_text(SKIN_BODY)
   bind(quad(stage, "/A"), _shader(stage, "/Looks/S", "Skin.mdl", "Skin"))
   m = _material(_read(stage), "/Looks/S")
-  assert m.extras is not None and m.extras.subsurface_weight == pytest.approx(1.0)
-  assert m.extras.subsurface_color == pytest.approx((0.598, 0.310, 0.170), abs=0.01)
+  assert m.base_color == pytest.approx((0.598, 0.310, 0.170), abs=0.01)
 
 
 def test_a_conversion_is_replayed_from_the_disk_cache_until_its_files_change(tmp_path):
@@ -852,7 +894,7 @@ def test_empty_texture_inputs_are_no_texture_and_unresolved_ones_are_named(tmp_p
   builder = _read(stage)
   dropped = builder.report.dropped
   assert not any(k.startswith("mdl.input:") for k in dropped)
-  assert dropped["mdl.texture.unresolved:reflectionroughness_texture(parameter default)"] == 1
+  assert builder.report.missing == {"textures/missing_rough.png": "/Looks/P/Shader.inputs:reflectionroughness_texture"}
   assert _material(builder, "/Looks/P").base_color == pytest.approx((0.6, 0.2, 0.1), abs=1e-6)
 
 

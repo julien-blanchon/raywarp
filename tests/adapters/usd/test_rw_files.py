@@ -190,7 +190,7 @@ def test_a_texture_in_a_nested_usdz_loads_end_to_end(tmp_path):
   stage.GetRootLayer().Save()
   package = _package(tmp_path / "outer.usdz", outer, ("scene.usda", "inner.usdz"))
   builder = rw.formats.usd.read(Usd.Stage.Open(str(package)))
-  assert "texture.missing_file" not in builder.report.dropped
+  assert not builder.report.missing
   images = builder.build().images
   assert list(images.paths) == [f"{package}[inner.usdz[tex/c.png]]"]
   assert images.data[int(images.offset[0]) : int(images.offset[0]) + 4].tolist() == [0, 0, 255, 255]

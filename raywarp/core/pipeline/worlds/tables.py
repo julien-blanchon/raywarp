@@ -9,29 +9,23 @@ are in place: a captured CUDA graph keeps reading the same tables.
 
 from __future__ import annotations
 
-import dataclasses
 import math
 from collections.abc import Iterator, Mapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, cast, final
+from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
 import warp as wp
 
-from raywarp._base.named import construct_named, field_value
-from raywarp._base.types import NOPENPBR_TEXROLE, NTEXROLE, SPOT_INNER_FRACTION, TEX_IDENTITY, tex_affine, uv_xform
-from raywarp.core.kernels.abi.structs import lens_coefficients
+from raywarp._base.named import construct_named
+from raywarp._base.types import NOPENPBR_TEXROLE, NTEXROLE, TEX_IDENTITY, tex_affine
 from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.derive import fields as derived_fields
 from raywarp.core.pipeline.derive.fields import DERIVED_FIELDS, DERIVED_SLOTS, SHADING_SLOT, SHININESS_SLOT, DerivedTables
-from raywarp.core.pipeline.frame import Frame
-from raywarp.core.pipeline.gpu_scene import binding as bind
-from raywarp.core.pipeline.gpu_scene.binding import SLOTS
-from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
+from raywarp.core.pipeline.frame import ATTRIBUTES, FIELDS, Frame
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds import sharing
-from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics, every_closed, switched
+from raywarp.core.pipeline.worlds.carried_lights import CarriedLights
 from raywarp.core.pipeline.worlds.validator import Range
-from raywarp.core.post.grading.look import LOOK_FIELDS
 from raywarp.settings.fields import exposure_from_ev100
 
 if TYPE_CHECKING:
@@ -45,144 +39,23 @@ if TYPE_CHECKING:
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
-# Renderer-level per-world fields: name -> kernel field (`Frame` field, `Defaults` attribute).
-RENDERER_FIELDS: Final = {
-  "exposure": "exposure",
-  "ambient": "ambient",
-  "env.id": "env_id",
-  "env.intensity": "env_intensity",
-  "env.yaw": "env_yaw",
-  "camera.fovy": "camera_fovy",
-  "camera.intrinsics": "camera_intrinsics",
-  "camera.distortion": "camera_distortion",
-  "fog.color": "fog_color",
-  "fog.range": "fog_range",
-  **{name: name.replace(".", "_") for name in LOOK_FIELDS},
-  "sensor.noise": "sensor_noise",
-  "sensor.vignette": "sensor_vignette",
-  "sensor.response": "sensor_response",
-}
 
-
-# Not slots: `value` reads fields by name through `named.field_value` (`vars`).
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class Defaults:
-  """The renderer-level per-world fields' values when not declared per world (one row each,
-  written in place by the Renderer when its settings change).
-
-  Attributes:
-    exposure: (1,) photometric exposure of `Exposure.render_ev100()`.
-    ambient: (1,) the scene's constant ambient radiance; `no_ambient` (1,) zero (environment-lit
-      scenes: the environment is the ambient term).
-    env_id, env_intensity, env_yaw: (1,) environment map, its scale and rotation.
-    camera_fovy, camera_intrinsics, camera_distortion: (1, ncam) the cameras' (`CameraRig.fovy` /
-      `intrinsics` / `coefficients`).
-    fog_color, fog_range: (1,) the fog color (linear x exposure) and (start, end, haze) of
-      `settings.Atmosphere` (`fog`).
-    grading_*, sensor_aberration: (1,) the look's per-world fields (`grading.PER_WORLD_FIELDS`).
-    sensor_*: (1,) the sensor pass's per-world fields (`sensor.PER_WORLD_FIELDS`).
-  """
-
-  exposure: wp.array[float, [int]]
-  ambient: wp.array[wp.vec3, [int]]
-  no_ambient: wp.array[wp.vec3, [int]]
-  env_id: wp.array[int, [int]]
-  env_intensity: wp.array[float, [int]]
-  env_yaw: wp.array[float, [int]]
-  camera_fovy: wp.array[float, [int, int]]
-  camera_intrinsics: wp.array[wp.vec4, [int, int]]
-  camera_distortion: wp.array[lens_coefficients, [int, int]]
-  fog_color: wp.array[wp.vec3, [int]]
-  fog_range: wp.array[wp.vec3, [int]]
-  grading_white_balance: wp.array[wp.vec2, [int]]
-  grading_saturation: wp.array[float, [int]]
-  grading_lift: wp.array[wp.vec3, [int]]
-  grading_gamma: wp.array[wp.vec3, [int]]
-  grading_gain: wp.array[wp.vec3, [int]]
-  sensor_aberration: wp.array[float, [int]]
-  sensor_noise: wp.array[wp.vec2, [int]]
-  sensor_vignette: wp.array[wp.vec3, [int]]
-  sensor_response: wp.array[wp.vec4, [int]]
-
-  @staticmethod
-  def of[S](scene: GpuScene[S], rig: CameraRig, *, ev100: float) -> Defaults:
-    """The defaults of a renderer of `scene` with cameras `rig` and exposure `ev100`, on the
-    scene's device (the fog and look rows zero: the Renderer writes them from its settings)."""
-    env = scene.environment
-    dev = scene.device
-    return Defaults(
-      exposure=wp.array([exposure_from_ev100(ev100)], dtype=float, device=dev),
-      ambient=wp.array([env.ambient], dtype=wp.vec3, device=dev),
-      no_ambient=wp.zeros(1, dtype=wp.vec3, device=dev),
-      env_id=wp.zeros(1, dtype=int, device=dev),
-      env_intensity=wp.array([env.intensity], dtype=float, device=dev),
-      env_yaw=wp.array([env.yaw], dtype=float, device=dev),
-      camera_fovy=rig.fovy,
-      camera_intrinsics=rig.intrinsics,
-      camera_distortion=rig.coefficients,
-      fog_color=wp.zeros(1, dtype=wp.vec3, device=dev),
-      fog_range=wp.zeros(1, dtype=wp.vec3, device=dev),
-      grading_white_balance=wp.zeros(1, dtype=wp.vec2, device=dev),
-      grading_saturation=wp.zeros(1, dtype=float, device=dev),
-      grading_lift=wp.zeros(1, dtype=wp.vec3, device=dev),
-      grading_gamma=wp.zeros(1, dtype=wp.vec3, device=dev),
-      grading_gain=wp.zeros(1, dtype=wp.vec3, device=dev),
-      sensor_aberration=wp.zeros(1, dtype=float, device=dev),
-      sensor_noise=wp.zeros(1, dtype=wp.vec2, device=dev),
-      sensor_vignette=wp.zeros(1, dtype=wp.vec3, device=dev),
-      sensor_response=wp.zeros(1, dtype=wp.vec4, device=dev),
-    )
-
-  def value(self, field: str, *, env_lit: bool) -> AnyDeviceArray:
-    """The default of renderer-level field `field` ("ambient": none when environment-lit)."""
-    key = RENDERER_FIELDS[field]
-    if key == "ambient" and env_lit:
-      return self.no_ambient
-    return cast("AnyDeviceArray", field_value(self, key))
-
-
-# Bounds of the float tables of the per-world fields, (low, high) inclusive, checked on the device
-# every frame they are declared (`Validator.ranges`; a value outside raises at the next render):
-# no kernel clamps them, and a NaN, an inf or a negative value would make the world's image NaN,
-# inf or negative radiance. Colors, strengths and intensities are >= 0 (the largest float32: any
-# finite), unit quantities in [0, 1] (OpenPBR), a field of view > 0 (degrees, or an orthographic
-# camera's extent in metres: no upper bound), angles, positions and offsets finite; a light's
-# falloff window `light.range` may be inf (no window: the inverse square law at every distance, the
-# upload's value for lights without one).
-# The largest and the smallest normal float32.
-_MAX_FINITE: Final = 3.4028235e38
-_NON_NEGATIVE: Final = (0.0, _MAX_FINITE)
-_UNIT: Final = (0.0, 1.0)
-_FINITE: Final = (-_MAX_FINITE, _MAX_FINITE)
-_POSITIVE: Final = (1.17549435e-38, _MAX_FINITE)
-TABLE_RANGES: Final = {
-  "material.base_color": _NON_NEGATIVE,
-  "instance.color": _NON_NEGATIVE,
-  "material.base_diffuse_roughness": _UNIT,
-  "material.base_metalness": _UNIT,
-  "material.specular_roughness": _UNIT,
-  "material.tex_variation": _FINITE,
-  "light.strength": _NON_NEGATIVE,
-  "light.color": _NON_NEGATIVE,
-  "light.radius": _NON_NEGATIVE,
-  "light.range": (0.0, math.inf),
-  "light.attenuation": _NON_NEGATIVE,
-  "light.cutoff": (0.0, 180.0),
-  "light.cone_inner": _UNIT,
-  "light.pos": _FINITE,
-  "light.dir": _FINITE,
-  "light.axis": _FINITE,
-  "light.size": _NON_NEGATIVE,
-  "camera.fovy": _POSITIVE,
-  "camera.intrinsics": _FINITE,
-  "camera.distortion": _FINITE,
-  "ambient": _NON_NEGATIVE,
-  "env.intensity": _NON_NEGATIVE,
-  "env.yaw": _FINITE,
-  "fog.color": _NON_NEGATIVE,
-  "fog.range": _NON_NEGATIVE,
-  "instance.size": _NON_NEGATIVE,
-}
+def renderer_defaults[S](scene: GpuScene[S], rig: CameraRig, *, ev100: float) -> Slots:
+  """The fields the renderer gives when they are not declared per world, one row each, on the
+  scene's device: the exposure, the scene's environment, the cameras; the look, fog and sensor rows
+  are zero until the Renderer writes them from its settings."""
+  env = scene.environment
+  dev = scene.device
+  world = {name: wp.zeros(1, dtype=f.dtype, device=dev) for name, f in FIELDS.items() if f.columns == "world"}
+  return world | {
+    "exposure": wp.array([exposure_from_ev100(ev100)], dtype=float, device=dev),
+    "ambient": wp.array([env.ambient], dtype=wp.vec3, device=dev),
+    "env.intensity": wp.array([env.intensity], dtype=float, device=dev),
+    "env.yaw": wp.array([env.yaw], dtype=float, device=dev),
+    "camera.fovy": rig.fovy,
+    "camera.intrinsics": rig.intrinsics,
+    "camera.distortion": rig.coefficients,
+  }
 
 
 def _components(table: AnyDeviceArray) -> wp.array[float, [int, int]]:
@@ -204,35 +77,26 @@ def _components(table: AnyDeviceArray) -> wp.array[float, [int, int]]:
   return view
 
 
-def absent_slots(*, nworld: int, nlight: int, ninstance: int, nmaterial: int, device: wp.Device) -> Slots:
-  """Placeholders of the optional slots (`frame.Frame`): one row of neutral values (no shading
-  bit, visible, no layer, no cut-out, mesh UVs) per instance / material / light, so that a build
-  compiling a reader in (a scene-free tier build, `core/build/variants/tiers.py`) reads the neutral
-  value of every instance and material the scene has."""
-  n, ni, nm = max(nlight, 1), max(ninstance, 1), max(nmaterial, 1)
-  return {
-    "instance.shading": wp.zeros((1, ni), dtype=int, device=device),
-    "instance.visible": wp.ones((1, ni), dtype=int, device=device),
-    "shared.pos": wp.zeros(1, dtype=wp.vec3, device=device),
-    "shared.rot": wp.zeros(1, dtype=wp.mat33, device=device),
-    "material.base_diffuse_roughness": wp.empty((1, 0), dtype=float, device=device),
-    "material.specular_weight": wp.empty((1, 0), dtype=float, device=device),
-    "material.specular_anisotropy": wp.zeros((1, nm), dtype=wp.vec2, device=device),
-    "material.fuzz": wp.zeros((1, nm), dtype=wp.vec2, device=device),
-    "material.fuzz_color": wp.ones((1, nm), dtype=wp.vec3, device=device),
-    "material.coat_color": wp.ones((1, nm), dtype=wp.vec3, device=device),
-    "material.coat_eta": wp.full((1, nm), 1.5, dtype=float, device=device),
-    "material.alpha_cutoff": wp.zeros((1, nm), dtype=float, device=device),
-    "material.uv_world": wp.zeros((1, nm), dtype=uv_xform, device=device),
-    "light.cone_inner": wp.full((1, n), SPOT_INNER_FRACTION, dtype=float, device=device),
-    "light.attenuation": wp.array(np.tile([1.0, 0.0, 0.0], (1, n, 1)).astype(np.float32), dtype=wp.vec3, device=device),
-    "light.shape": wp.zeros((1, n), dtype=int, device=device),
-    "light.axis": wp.array(np.tile([1.0, 0.0, 0.0], (1, n, 1)).astype(np.float32), dtype=wp.vec3, device=device),
-    "light.size": wp.zeros((1, n), dtype=wp.vec2, device=device),
-    "camera.pos": wp.zeros((nworld, 1), dtype=wp.vec3, device=device),
-    "camera.rot": wp.zeros((nworld, 1), dtype=wp.mat33, device=device),
-    "flex.vert": wp.zeros((nworld, 0), dtype=wp.vec3, device=device),
+def placeholders[S](scene: GpuScene[S], nworld: int) -> Slots:
+  """The neutral values of the fields a scene may leave out (`FieldSpec.neutral`), one per
+  instance / material / light: a kernel compiled with a field's reader finds every column the
+  scene has."""
+  shapes = {
+    "instance": (1, max(scene.ninstance, 1)),
+    "material": (1, max(scene.nmaterial, 1)),
+    "light": (1, max(scene.source_lights, 1)),
+    "shared": (1,),
+    "mount": (nworld, 1),
+    "flex": (nworld, 0),
   }
+  out: Slots = {}
+  for name in ATTRIBUTES:
+    spec = FIELDS[name]
+    if spec.empty:
+      out[name] = wp.empty((1, 0), dtype=spec.dtype, device=scene.device)
+    elif spec.neutral is not None:
+      out[name] = wp.full(shapes[spec.columns], spec.neutral, dtype=spec.dtype, device=scene.device)
+  return out
 
 
 # Light fields a simulator binding supplies per call only (MuJoCo: d.light_xpos / d.light_xdir).
@@ -240,16 +104,13 @@ _SIMULATOR_LIGHT: Final = frozenset({"light.pos", "light.dir"})
 
 
 def _declare_hint(field: str) -> str:
-  """How to declare per-world `field` (`sharing.PerWorld` group and short name, or instance
-  patterns for the geometry fields)."""
+  """How to declare per-world `field`: the `sharing.PerWorld` group, with instance patterns for the
+  geometry fields."""
   if field in sharing.FIELD_GROUP:
     return f"declare it: Renderer(..., per_world=rw.PerWorld({sharing.FIELD_GROUP[field]}=[...]))"
-  group, _, name = field.partition(".")
-  if field in ("exposure", "ambient") or group in ("fog", "grading", "sensor"):
-    group, name = "env", field
-  elif group in ("instance", "material"):
-    group = "material"
-  return f"declare it: Renderer(..., per_world=rw.PerWorld({group}=[{name!r}]))"
+  columns = FIELDS[field].columns
+  group = {"instance": "material", "world": "env"}.get(columns, columns)
+  return f"declare it: Renderer(..., per_world=rw.PerWorld({group}=[{field!r}]))"
 
 
 @wp.kernel
@@ -450,13 +311,13 @@ def _inner_shape(dtype: type) -> tuple[int, ...]:
 
 def _check_overridable(field: str) -> None:
   """Raises ValueError for a pose or an unknown per-world field."""
-  if field in bind.FIXED_SLOTS:
-    raise ValueError(f"{field} is a pose: write it through the simulator state or camera_pose")
   if field in DERIVED_SLOTS:
     raise ValueError(f"{field} is derived per frame from {DERIVED_SLOTS[field]}: declare and write that")
-  if field not in bind.SLOTS and field not in RENDERER_FIELDS and field not in DERIVED_FIELDS:
-    known = sorted(set(bind.SLOTS) - bind.FIXED_SLOTS - set(DERIVED_SLOTS) | set(RENDERER_FIELDS) | set(DERIVED_FIELDS))
+  if field not in FIELDS:
+    known = sorted(name for name, spec in FIELDS.items() if spec.declarable and name not in DERIVED_SLOTS)
     raise ValueError(f"unknown per-world field {field!r}; one of {known}")
+  if not FIELDS[field].declarable:
+    raise ValueError(f"{field} is a pose: write it through the simulator state or camera_pose")
 
 
 def _panels_off(scene: GpuScene) -> wp.array[bool, [int, int]] | None:
@@ -476,13 +337,17 @@ class PerWorldTables:
 
   Attributes:
     overrides: declared field -> its (nworld, n) table (wins over the scene / binding value).
-    defaults: the renderer-level fields' values when not declared.
+    starts: declared field or derived slot -> its first row as declared (`keep_starts`).
+    defaults: the values the renderer gives (`renderer_defaults`), written in place by it.
+    placeholders: the values of the fields the scene leaves out (`placeholders`).
     poses: the renderer's pose buffers of per-world instances (pose-writing bindings).
     visible: the (nworld, nvisible) "instance.visible" table by `Layout.visible_slot` (None when
       not declared).
     shared_table: the shared pose table of a compact layout ("shared.pos", "shared.rot").
     panels_off: the scene's "light.active" with its emissive-panel lights off
       (`lighting.emissive_lights`; None without panel lights).
+    carried_lights: the lights that follow their emissive instance (`CarriedLights`; None: every
+      one is where the scene has it).
     derived: the declared derived fields (`derived_fields.py`; their emission tint maps).
   """
 
@@ -492,7 +357,8 @@ class PerWorldTables:
     nworld: int,
     layout: sharing.Layout,
     names: Sequence[str],
-    defaults: Defaults,
+    defaults: Slots,
+    placeholders: Slots,
     poses: PoseBuffers | None,
     visible: wp.array[int, [int, int]] | None,
     derived: DerivedTables,
@@ -504,16 +370,18 @@ class PerWorldTables:
     self.layout = layout
     self.names = tuple(names)
     self.defaults = defaults
+    self.placeholders = placeholders
+    self._no_ambient = wp.zeros_like(defaults["ambient"])
     self.poses = poses
     self.visible = visible
     self.overrides: dict[str, AnyDeviceArray] = {}
+    self.starts: dict[str, AnyDeviceArray] = {}
     # The column views `get` made, by (field, patterns) (`bind` replaces a table: cleared).
     self._views: dict[tuple[str, object], InstanceColumns] = {}
     self.shared_table: tuple[wp.array[wp.vec3, [int]], wp.array[wp.mat33, [int]]] | None = None
     self.panels_off: wp.array[bool, [int, int]] | None = None
     self.live_cameras: LiveCameras | None = None
-    # The per-world instance optics (`worlds/optics.py`; None: the scene's one row).
-    self.optics: WorldOptics | None = None
+    self.carried_lights: CarriedLights | None = None
     # The per-world instance colors with the binding's hiding (`write_colors`; None: not
     # declared, or a binding that hides nothing) and the frame's slots it replaces.
     self.shown_color: wp.array[wp.vec4, [int, int]] | None = None
@@ -534,9 +402,8 @@ class PerWorldTables:
     layout: sharing.Layout,
     names: Sequence[str],
     declared: frozenset[str],
-    defaults: Defaults,
+    defaults: Slots,
     mount: Ids[int],
-    alpha: bool = False,
   ) -> PerWorldTables:
     """The tables of a renderer of `scene` on the scene's device: its binding's pose buffers
     (`Binding.allocate`), the shared pose table (compact layouts), the visibility table
@@ -549,7 +416,14 @@ class PerWorldTables:
     poses = binding.allocate(nworld, layout.columns, device=dev)
     derived = DerivedTables(scene, declared)
     t = PerWorldTables(
-      nworld=nworld, layout=layout, names=names, defaults=defaults, poses=poses, visible=visible, derived=derived
+      nworld=nworld,
+      layout=layout,
+      names=names,
+      defaults=defaults,
+      placeholders=placeholders(scene, nworld),
+      poses=poses,
+      visible=visible,
+      derived=derived,
     )
     t.mapped_diffuse = "material.base_diffuse_roughness" in declared and bool(
       declared & {"material.texture", "material.tex_affine"}
@@ -561,24 +435,21 @@ class PerWorldTables:
       if len(layout.shared):
         binding.write_shared(layout.shared, pos=pos, rot=rot, sim=None)
     t.panels_off = _panels_off(scene)
-    inputs = switched(scene, declared, alpha=alpha)
-    if inputs is not None:
-      t.optics = WorldOptics(
-        every_closed(scene, inputs),
-        shadow_free(scene),
-        nworld,
-        scene.ninstance,
-        dev,
-        color_rule=int(scene.color_rule),
-        alpha=alpha,
-      )
+    t.carried_lights = CarriedLights.of(scene, layout, nworld, t.shared_poses())
     if "instance.color" in declared and binding.hides_by_color:
       t.shown_color = wp.zeros((nworld, scene.ninstance), dtype=wp.vec4, device=dev)
     if np.any(np.asarray(mount) >= 0) and binding.cameras(None):
-      t.live_cameras = LiveCameras(
-        {"camera.fovy": defaults.camera_fovy, "camera.intrinsics": defaults.camera_intrinsics}, mount
-      )
+      t.live_cameras = LiveCameras({field: defaults[field] for field in ("camera.fovy", "camera.intrinsics")}, mount)
     return t
+
+  def shared_poses(self) -> tuple[wp.array[wp.vec3, [int]], wp.array[wp.mat33, [int]]]:
+    """The shared instances' poses of a compact layout (a placeholder without shared instances)."""
+    return self.shared_table or (self.placeholders["shared.pos"], self.placeholders["shared.rot"])
+
+  def write_lights[S](self, scene: GpuScene[S], sim: S | None) -> None:
+    """Places the lights that follow their instance at the call's poses (`carried_lights`)."""
+    if self.carried_lights is not None and self.poses is not None:
+      self.carried_lights.write({**scene.tables, **scene.binding.slots(sim)}, self.poses, self.shared_poses())
 
   def scene_slots[S](self, scene: GpuScene[S], sim: S | None, *, emissive_lights: bool) -> Slots:
     """The slots of a call without the per-world overrides (scene tables < binding < own
@@ -588,13 +459,16 @@ class PerWorldTables:
       slots["instance.pos"], slots["instance.rot"] = self.poses.pos, self.poses.rot
     if self.shared_table is not None:
       slots["shared.pos"], slots["shared.rot"] = self.shared_table
+    if self.carried_lights is not None:
+      slots.update(self.carried_lights.slots)
     if self.visible is not None:
       slots["instance.visible"] = self.visible
     if not emissive_lights and self.panels_off is not None:
       slots["light.active"] = self.panels_off
     if self.derived.emission_maps is not None:
       slots["material.texture"], slots["material.tex_affine"] = self.derived.emission_maps
-    return bind.merged(slots, self.derived.material_inputs())
+    slots.update(self.derived.material_inputs())
+    return slots
 
   def instance_material[S](self, scene: GpuScene[S], sim: S | None) -> AnyDeviceArray | None:
     """The call's `instance.material` table (the per-world one when declared; None: none)."""
@@ -609,7 +483,7 @@ class PerWorldTables:
     says), when the binding serves colors this call (nothing otherwise)."""
     if self.shown_color is None:
       return
-    live = bind.slot(scene.binding.slots(sim), "instance.color")
+    live = scene.binding.slots(sim).get("instance.color")
     if live is None:
       if self.composed:
         self.composed = {}
@@ -628,47 +502,22 @@ class PerWorldTables:
     over = self.composed[field] if field in self.composed else self.overrides.get(field)
     if over is not None:
       return over
-    found = bind.slot(live, field)
-    return found if found is not None else bind.slot(scene.tables, field)
-
-  def write_optics[S](self, scene: GpuScene[S], sim: S | None, translucent: Literal["off", "transmittance", "clear"]) -> None:
-    """Recomposes the per-world instance optics from the call's material choice, colors and
-    refraction indices (`optics`; nothing without them)."""
-    if self.optics is None:
-      return
-    live = scene.binding.slots(sim)
-    material = self._slot_table(scene, live, "instance.material")
-    color, base = self._slot_table(scene, live, "instance.color"), self._slot_table(scene, live, "material.base_color")
-    if material is None or color is None or base is None:
-      return
-    ior = self.derived.table("material.specular_ior")
-    self.optics.write(OpticsTables(material, color, base, ior), translucent)
-
-  def renderer_default(self, field: str) -> AnyDeviceArray:
-    """The (1,) default row of renderer-level field `field` (written by the Renderer)."""
-    return self.defaults.value(field, env_lit=False)
+    return live.get(field, scene.tables.get(field))
 
   def renderer_field(self, field: str) -> AnyDeviceArray:
-    """The table of renderer-level field `field` a frame reads: its per-world override, else its
-    default row."""
-    return self.overrides.get(field, self.renderer_default(field))
-
-  def camera_field(self, field: str) -> AnyDeviceArray:
-    """The table of camera field `field` ("camera.fovy", "camera.intrinsics",
-    "camera.distortion") a frame reads: its per-world override, else the live scene cameras'
-    (`LiveCameras`), else its default row (as `frame`)."""
+    """The table of field `field` a frame reads when the renderer gives its default
+    (`FieldSpec.from_settings`): the per-world one, else the live scene cameras' (`LiveCameras`),
+    else the default row."""
     live = self.live_cameras.tables if self.live_cameras is not None else {}
-    return self.overrides.get(field, live.get(field, self.renderer_default(field)))
+    return self.overrides.get(field, live.get(field, self.defaults[field]))
 
-  def frame(self, slots: Slots, *, absent: Slots, env_lit: bool) -> Frame:
-    """The kernel fields of a call: its `slots` over the `absent` placeholders, the per-world
-    overrides, and the renderer-level fields (override, else default). Cached across steady-state
-    frames when overrides, live camera tables, and slot array identities are unchanged."""
+  def frame(self, slots: Slots, *, env_lit: bool) -> Frame:
+    """The arrays of a call (`frame.Frame`), `slots` those of its scene and binding (`scene_slots`).
+    The previous result while every array is the same object (a steady state)."""
     live = self.live_cameras.tables if self.live_cameras is not None else {}
     cache_key: tuple[object, ...] = (
       self._version,
       env_lit,
-      id(absent),
       id(live.get("camera.fovy")),
       id(live.get("camera.intrinsics")),
       tuple((name, id(arr)) for name, arr in slots.items()),
@@ -676,25 +525,10 @@ class PerWorldTables:
     cached = self._frame_cache
     if cached is not None and cached[0] == cache_key:
       return cached[2]
-    over, d = self.overrides, self.defaults
-    # One plain dict read per slot (rebuilt only when slot identities or overrides change).
-    arrays = cast("dict[str, AnyDeviceArray]", {**absent, **slots})
-    arrays.update({name: a for name, a in over.items() if name in SLOTS})
-    arrays.update(self.composed)
-    out = construct_named(
-      Frame,
-      {field: arrays.get(name) for name, field in SLOTS.items()},
-      exposure=over.get("exposure", d.exposure),
-      ambient=over.get("ambient", d.value("ambient", env_lit=env_lit)),
-      env_id=over.get("env.id", d.env_id),
-      env_intensity=over.get("env.intensity", d.env_intensity),
-      env_yaw=over.get("env.yaw", d.env_yaw),
-      camera_fovy=over.get("camera.fovy", live.get("camera.fovy", d.camera_fovy)),
-      camera_intrinsics=over.get("camera.intrinsics", live.get("camera.intrinsics", d.camera_intrinsics)),
-      camera_distortion=over.get("camera.distortion", d.camera_distortion),
-      fog_color=over.get("fog.color", d.fog_color),
-      fog_range=over.get("fog.range", d.fog_range),
-    )
+    # The environment is the ambient term of the scenes it lights.
+    ambient = {"ambient": self._no_ambient} if env_lit else {}
+    arrays = {**self.placeholders, **self.defaults, **ambient, **live, **slots, **self.overrides, **self.composed}
+    out = construct_named(Frame, {attribute: arrays.get(name) for name, attribute in ATTRIBUTES.items()})
     self._frame_cache = (cache_key, tuple(slots.values()), out)
     return out
 
@@ -702,18 +536,21 @@ class PerWorldTables:
     """Allocates the per-world table of `field`, starting as its current value.
 
     Raises:
-      ValueError: for an unknown or pose field, or a slot the scene does not have.
+      ValueError: for an unknown or pose field, or a slot the scene does not have (a material field
+        of a scene without materials).
     """
     _check_overridable(field)
+    materials = scene_slots.get("material.base_color")
+    if field.startswith("material.") and materials is not None and not materials.shape[1]:
+      raise ValueError(f'{field} varies nothing: the scene has no materials (its colors are "instance.color")')
     if field in DERIVED_FIELDS:
       return self._declare_derived(field, scene_slots)
-    if field in bind.SLOTS:
-      base = bind.slot(scene_slots, field)
+    if not FIELDS[field].from_settings:
+      base = scene_slots.get(field)
       if field == "material.base_diffuse_roughness" and (base is None or base.shape[1] == 0):
-        colors = scene_slots.get("material.base_color")
-        if colors is None:
+        if materials is None:
           raise ValueError("diffuse roughness requires prepared material rows")
-        array = wp.zeros((self.nworld, colors.shape[1]), dtype=float, device=colors.device)
+        array = wp.zeros((self.nworld, materials.shape[1]), dtype=float, device=materials.device)
         self.overrides[field] = array
         self._bump_version()
         return array
@@ -721,7 +558,7 @@ class PerWorldTables:
         live = " (here it follows the simulator's state: randomise it there, e.g. MuJoCo's batched m.light_pos / m.light_dir)"
         raise ValueError(f"{field} is not available on this scene" + (live if field in _SIMULATOR_LIGHT else ""))
     else:
-      base = self.defaults.value(field, env_lit=env_lit)
+      base = self._no_ambient if field == "ambient" and env_lit else self.defaults[field]
     array = self.overrides[field] = self._rows(
       base, extra_texture_role=self.mapped_diffuse and field in {"material.texture", "material.tex_affine"}
     )
@@ -735,6 +572,10 @@ class PerWorldTables:
     (`derived_fields.reads_shininess`: the roughness from MuJoCo's batched shininess)."""
     if self.derived.shininess:
       self._declare_slot(SHININESS_SLOT, scene_slots)
+
+  def keep_starts(self) -> None:
+    """After every declaration, before the user's first write: keeps the first row of each table."""
+    self.starts = {field: wp.clone(table[:1]) for field, table in self.overrides.items()}
 
   def _rows(self, base: AnyDeviceArray, *, extra_texture_role: bool = False) -> AnyDeviceArray:
     """A (nworld, ...) copy of the scene's `base` table: one row repeated, nworld rows as they
@@ -758,13 +599,13 @@ class PerWorldTables:
     return wp.array(np.ascontiguousarray(values), dtype=base.dtype, device=base.device)
 
   def ranges(self) -> list[Range]:
-    """The ranges the validation checks: the derived fields' (`DerivedTables.ranges`) and every
-    declared table of `TABLE_RANGES` (its float components, `_components`)."""
-    ranges = self.derived.ranges()
-    for field, (low, high) in TABLE_RANGES.items():
-      table = self.overrides.get(field)
-      if table is not None and table.size and field not in self.derived.slots:
-        ranges.append(Range(field, _components(table), low, high))
+    """The valid values of every declared table (`FieldSpec.limits`), for the validation. Not the
+    derived slots': the validation checks the inputs they come from."""
+    ranges = []
+    for field, table in self.overrides.items():
+      limits = FIELDS[field].limits
+      if limits is not None and table.size and field not in self.derived.slots:
+        ranges.append(Range(field, _components(table), *limits))
     return ranges
 
   def bind(self, field: str, array: AnyDeviceArray) -> bool:
@@ -798,7 +639,7 @@ class PerWorldTables:
     inputs)."""
     if d.slot in self.overrides:
       return
-    base = bind.slot(scene_slots, d.slot)
+    base = scene_slots.get(d.slot)
     if base is None and d.slot == "instance.shading":  # MuJoCo has no initial shading bits.
       base = wp.zeros((1, len(self.names)), dtype=int, device=self.derived.device)
     if base is None:

@@ -4,7 +4,7 @@ scale of the UsdLux photometric inputs (`scaled_colors`).
 Ported from OpenUSD `pxr/usd/usdLux/blackbody.cpp` (Copyright 2016 Pixar, the Tomorrow Open Source
 Technology License 1.0 / Apache-2.0 modified, https://openusd.org/license), whose table comes from
 John Walker's "Colour Rendering of Spectra" (https://www.fourmilab.ch/documents/specrend/, public
-domain). `scene/` imports no pxr, so the host derivation (`core/pipeline/upload/lights.py`) uses
+domain). `scene/` imports no pxr, so the host derivation (`scene/lighting/derive.py`) uses
 this port.
 
 The arithmetic follows the C++ operation by operation in float32, so the result is bit-identical to

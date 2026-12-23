@@ -600,7 +600,7 @@ def test_live_absent_and_mapped_roles(channels: int, normal_mapped: bool) -> Non
     mapped_rows = rows.copy()
     mapped_rows[1, 0] = mapped_rows[0, 1]
     table.assign(mapped_rows)
-    renderer.reset_history(wp.array([False, True], dtype=bool, device="cpu"))
+    renderer.reset_worlds(wp.array([False, True], dtype=bool, device="cpu"))
     after = frame()
     for name in before:
       np.testing.assert_array_equal(after[name][0], before[name][0])
@@ -610,7 +610,7 @@ def test_live_absent_and_mapped_roles(channels: int, normal_mapped: bool) -> Non
     else:
       np.testing.assert_array_equal(after["normal"][1], before["normal"][1])
     table.assign(rows)
-    renderer.reset_history(wp.array([False, True], dtype=bool, device="cpu"))
+    renderer.reset_worlds(wp.array([False, True], dtype=bool, device="cpu"))
     reset = frame()
     for name in before:
       np.testing.assert_array_equal(reset[name], before[name])

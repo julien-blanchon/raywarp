@@ -1,0 +1,14 @@
+title = "Solid refractive glass"
+licence = "own test scene"
+source = "raywarp"
+data = "tests/data/scenes"
+original = "usd"
+ev100 = 15.0
+
+[files]
+usd = "layered_glass.usda"
+
+[camera]
+eye = [0.0, -3.6, 1.2]
+target = [0.0, 0.0, 0.85]
+fovy = 45.0

@@ -1,14 +1,13 @@
 """Generated tables of the docs: the source of truth is the code (the settings' field metadata,
-`RenderSettings.fields_table()`, so the docs cannot list a compiled-in setting as runtime (D1);
-the OpenPBR inputs' coverage, `scene.model.openpbr.COVERAGE`; the MuJoCo material mapping of
+`RenderSettings.fields_table()`; the OpenPBR inputs' coverage,
+`scene.model.openpbr.COVERAGE`; the MuJoCo material mapping of
 `raywarp.integrations.mujoco.materials`).
 
   python tools/settings_table.py          # check: exit 1 when a generated region is stale
   python tools/settings_table.py --write  # rewrite the regions in place
 
 Regions (between `<!-- <name>:begin ... -->` and `<!-- <name>:end -->` lines):
-  settings-table  docs/settings.md: every field, its default, compiled in or runtime, rebuilds
-  runtime-fields  docs/settings.md: the runtime fields, by group
+  settings-table    docs/settings.md: every field, its default, and what a change of it does
   openpbr-inputs    docs/scenes.md: every OpenPBR input, its record, default and coverage
   mujoco-materials  docs/scenes.md: MuJoCo material fields -> OpenPBR (`openpbr_materials`'s table)
 """
@@ -25,30 +24,13 @@ from raywarp.settings import RenderSettings
 
 ROOT = Path(__file__).resolve().parent.parent
 FILES = {
-  ROOT / "docs" / "settings.md": ("settings-table", "runtime-fields"),
+  ROOT / "docs" / "settings.md": ("settings-table",),
   ROOT / "docs" / "scenes.md": ("openpbr-inputs", "mujoco-materials"),
 }
 # Column where the meaning starts in the mapping table of `raywarp.integrations.mujoco.materials`'
 # docstring.
 _MEANING: Final = 27
-_REBUILDS = {"gi": "rebuilds the GI probe volume", "light_grid": "rebuilds the light grid"}
-# Compile-time fields (part of `Features`) that the prebuilt tier builds compile in and read at run
-# time: a change switches code on or off without another kernel (`core/build/variants/tiers.py`
-# `SWITCHES`, `SETTING_FIELDS`, the class bits; `reflections.enabled` a launch parameter; the
-# grading a deferred display module only, no render kernel).
-_TIER_SWITCHES: Final = frozenset({
-  "shadows.enabled",
-  "environment.background",
-  "lighting.emissive_lights",
-  "reflections.enabled",
-  "transparency.enabled",
-  "surfaces.textures",
-  "surfaces.backface_culling",
-  "grading.enabled",
-})  # fmt: skip
-# The output requests that change the build: the motion history (every other output is a bit of
-# the run-time output word).
-_BUILD_OUTPUTS: Final = frozenset({"outputs.motion"})
+_REBUILDS: Final = {"gi": "bakes the indirect light again", "light_grid": "builds the light grid again"}
 
 
 def _value(value: object) -> str:
@@ -59,31 +41,12 @@ def _value(value: object) -> str:
 
 
 def settings_table() -> str:
-  """The markdown table of every field."""
-  rows = ["| setting | default | kind | a change also |", "| --- | --- | --- | --- |"]
+  """The markdown table of every field; "in place": a change that a captured graph follows."""
+  rows = ["| setting | default | a change |", "| --- | --- | --- |"]
   for f in RenderSettings.fields_table():
-    kind = "runtime" if f.runtime else _compiled_kind(f.name)
-    rebuild = "" if f.rebuild is None else _REBUILDS[f.rebuild]
-    rows.append(f"| `{f.name}` | `{_value(f.default)}` | {kind} | {rebuild} |")
+    change = "in place" if f.in_memory else "" if f.rebuild is None else _REBUILDS[f.rebuild]
+    rows.append(f"| `{f.name}` | `{_value(f.default)}` | {change} |")
   return "\n".join(rows)
-
-
-def _compiled_kind(name: str) -> str:
-  """The kind of compile-time field `name`: an output (run-time output word but `_BUILD_OUTPUTS`),
-  a tier switch (`_TIER_SWITCHES`), else compiled in."""
-  if name.startswith("outputs.") and not name.startswith(tuple(_BUILD_OUTPUTS)):
-    return "output word"
-  return "tier switch" if name in _TIER_SWITCHES else "compiled in"
-
-
-def runtime_fields() -> str:
-  """The runtime fields as one bullet per group."""
-  groups: dict[str, list[str]] = {}
-  for f in RenderSettings.fields_table():
-    if f.runtime:
-      group, _, name = f.name.partition(".")
-      groups.setdefault(group, []).append(f"`{name}`" + (" (rebuilds)" if f.rebuild else ""))
-  return "\n".join(f"- `{group}`: {', '.join(names)}" for group, names in groups.items())
 
 
 def openpbr_inputs() -> str:
@@ -124,7 +87,6 @@ def mujoco_materials() -> str:
 
 GENERATORS = {
   "settings-table": settings_table,
-  "runtime-fields": runtime_fields,
   "openpbr-inputs": openpbr_inputs,
   "mujoco-materials": mujoco_materials,
 }

@@ -18,8 +18,10 @@ from conftest import DOWN, disc_visible_fraction, recipe, render_host, required
 import raywarp as rw
 import raywarp.formats.usd
 from raywarp._base import types as core_types
+from raywarp.core.pipeline.platform import tuning
 from raywarp.core.shade.materials import brdf
 from raywarp.scene.model.types import AlphaMode, Slot, TextureRef
+from raywarp.settings.fields import OutputKind
 
 DEVICE = "cpu"
 
@@ -145,6 +147,27 @@ def test_sun_disc_penumbra_matches_the_disc():
     v, r = _pixel(host, (x, 0.0, 0.5), settings, fovy=0.05)
     assert r.features.sun_disc
     assert v.mean() / lit.mean() == pytest.approx(disc_visible_fraction(t), abs=0.06), t
+
+
+@pytest.mark.parametrize("chunk", [1 << 20, 1500])
+def test_penumbra_filter_is_the_same_in_every_world(chunk: int) -> None:
+  """Worlds that share a camera are traced interleaved, four at a time: the filter read other
+  pixels' shadows there, and a chunk of rays (1500: less than two worlds) must hold all four."""
+  scene, view = _slab_scene(20.0), (0.0, 0.0, 1.0)
+  kinds = frozenset[OutputKind]({"hdr", "direct"})  # "direct": the staged tracer
+  shadows = {name: {"shadows": rw.settings.Shadows(filter=name, samples=2)} for name in ("off", "penumbra")}
+  alone = render_host(scene, view, fovy=60.0, res=32, kinds=kinds, settings=shadows["penumbra"])
+  want = required(alone.outputs.hdr).numpy()[0]
+  with tuning.override(wavefront_chunk_pixels=chunk):
+    batch = rw.Renderer(
+      rw.upload(scene, DEVICE), nworld=6, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(32, 32), settings=alone.settings
+    )
+    batch.camera_pose.assign(np.tile(np.array([*view, *DOWN], np.float32), (6, 1, 1)))
+    batch.render(seed=0)
+  for image in required(batch.outputs.hdr).numpy():
+    np.testing.assert_allclose(image, want, rtol=1e-5)
+  unfiltered = render_host(scene, view, fovy=60.0, res=32, kinds=kinds, settings=shadows["off"])
+  assert not np.allclose(required(unfiltered.outputs.hdr).numpy()[0], want, rtol=0.01)
 
 
 def test_sun_disc_off_without_angle_or_with_one_fixed_sample():
@@ -477,7 +500,7 @@ def test_probe_placement_passes_cutout_texels():
 # The shading counter packet records every resolved setting as valid JSON.
 
 
-@pytest.mark.parametrize("recipe_name", ("fast", "default"))
+@pytest.mark.parametrize("recipe_name", ("fast", "balanced"))
 def test_counter_settings_include_complete_output_specs(recipe_name: str) -> None:
   target = recipe(recipe_name).replace(outputs=rw.Outputs.of("rgb", "hdr"))
   payload = json.loads(json.dumps(dataclasses.asdict(target), allow_nan=False))

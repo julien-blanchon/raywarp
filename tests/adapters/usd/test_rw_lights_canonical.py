@@ -13,11 +13,11 @@ import pytest
 import raywarp as rw
 from raywarp._base.named import replace_named
 from raywarp._base.types import SPOT_INNER_FRACTION, LightShape, LightType
-from raywarp.core.pipeline.upload.lights import DerivedLights, derive_environments, derive_lights, light_arrays
 from raywarp.scene import EnvironmentLight, Light, LightExt, Shaping
 from raywarp.scene.lighting import emissive, rig
 from raywarp.scene.lighting.blackbody import blackbody_rgb
 from raywarp.scene.lighting.checks import MAX_EXPOSURE, check_light
+from raywarp.scene.lighting.derive import DerivedLights, derive_environments, derive_lights, light_arrays
 from raywarp.scene.model.lights import Lights
 
 hypothesis = pytest.importorskip("hypothesis")
@@ -152,7 +152,6 @@ _FIELDS = {
   "meters_per_unit": 0.0,
   "radius": -0.1,
   "angle": 181.0,
-  "texture": 3,
   "instance": 0,
   "shaping": Shaping(cone_angle=200.0),
   "ext": LightExt(range=0.0),
@@ -165,13 +164,13 @@ def test_check_light_rejects_each_bad_field(field):
   """`check_light` raises naming the field for each out-of-range value (design §6.5)."""
   light = replace_named(Light(kind=rw.scene.LightKind.SPHERE), {field: _FIELDS[field]})
   with pytest.raises(ValueError, match=field.split("_")[0]):
-    check_light(light, ntexture=0, ninstance=0, where="test")
+    check_light(light, ninstance=0, where="test")
 
 
 def test_a_rect_needs_area():
   """A rect without area is rejected."""
   with pytest.raises(ValueError, match="positive width and height"):
-    check_light(Light(kind=rw.scene.LightKind.RECT, width=0.0), ntexture=0, ninstance=0, where="test")
+    check_light(Light(kind=rw.scene.LightKind.RECT, width=0.0), ninstance=0, where="test")
 
 
 @given(
@@ -197,7 +196,7 @@ def test_valid_lights_pass_and_derive_finite(intensity, exposure, color, kelvin,
     shaping=Shaping(cone_angle=cone, cone_softness=softness),
   )
   try:
-    check_light(light, ntexture=0, ninstance=0, where="test")
+    check_light(light, ninstance=0, where="test")
   except ValueError as e:
     assert "exceeds float32" in str(e)
     return
@@ -217,7 +216,7 @@ def test_check_light_rejects_underivable_records(light):
   """An exposure beyond MAX_EXPOSURE stops, a radiance scale beyond float32 (it would derive to
   inf / NaN on the device) are rejected."""
   with pytest.raises(ValueError, match=r"exposure|float32"):
-    check_light(light, ntexture=0, ninstance=0, where="test")
+    check_light(light, ninstance=0, where="test")
 
 
 def test_environment_exposure_is_bounded():
@@ -247,10 +246,10 @@ def test_cone_angle_is_accepted_exactly_in_its_range(value):
   """A ShapingAPI cone half angle is valid iff it is finite and in [0, 180] deg."""
   light = Light(kind=rw.scene.LightKind.SPHERE, shaping=Shaping(cone_angle=value))
   if math.isfinite(value) and 0.0 <= value <= 180.0:
-    check_light(light, ntexture=0, ninstance=0, where="test")
+    check_light(light, ninstance=0, where="test")
   else:
     with pytest.raises(ValueError, match="cone_angle"):
-      check_light(light, ntexture=0, ninstance=0, where="test")
+      check_light(light, ninstance=0, where="test")
 
 
 # Conversions -------------------------------------------------------------------------------------

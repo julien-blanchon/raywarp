@@ -15,14 +15,23 @@ from pxr import Gf, Sdf, UsdGeom, UsdLux
 
 import raywarp as rw
 import raywarp.formats.usd
-from raywarp.core.pipeline.upload.lights import derive_environments, derive_lights, light_arrays
 from raywarp.scene.images import colorspace
+from raywarp.scene.lighting.derive import derive_environments, derive_lights, light_arrays
 
 K = rw.scene.LightKind
 
 
 def lights(stage, **options) -> rw.Scene:
   return rw.formats.usd.read(stage, adapter=rw.formats.usd.Options(**options)).build()
+
+
+def test_a_light_texture_is_reported_as_dropped(tmp_path):
+  """A rect light's image is not rendered: the light stays, the load report names the texture."""
+  stage = new_stage(tmp_path)
+  UsdLux.RectLight.Define(stage, "/Screen").CreateTextureFileAttr("screen.png")
+  s = lights(stage)
+  assert s.nlight == 1 and s.ntexture == 0
+  assert s.report.dropped["RectLight.texture:file"] == 1
 
 
 def test_light_kinds_sizes_and_units(tmp_path):
@@ -402,13 +411,16 @@ def test_camera(tmp_path):
 
 
 @pytest.mark.parametrize("name", ["inputs:texture:file", "texture:file"])
-def test_an_unresolved_dome_texture_is_reported_under_either_input_name(tmp_path, name):
-  """A DomeLight whose texture file does not resolve is reported, whether it uses the current
-  input name or the pre-21.02 one (both are read)."""
+def test_a_missing_dome_texture_raises_under_either_input_name(tmp_path, name):
+  """A DomeLight whose texture file does not resolve raises (or is reported, when asked), whether
+  it uses the current input name or the pre-21.02 one (both are read)."""
   stage = new_stage(tmp_path)
   dome = UsdLux.DomeLight.Define(stage, "/Dome")
   dome.GetPrim().CreateAttribute(name, Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath("missing.hdr"))
-  assert rw.formats.usd.read(stage).build().report.dropped["DomeLight.texture:file.unresolved"] == 1
+  with pytest.raises(FileNotFoundError, match=r"/Dome: missing\.hdr"):
+    rw.formats.usd.read(stage).build()
+  scene = rw.formats.usd.read(stage, options=rw.SceneOptions(missing_files="report")).build()
+  assert scene.report.missing == {"missing.hdr": "/Dome"}
 
 
 def test_declared_inputs_without_values_are_not_reported(tmp_path):

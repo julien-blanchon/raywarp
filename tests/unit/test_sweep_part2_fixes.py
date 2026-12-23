@@ -20,27 +20,9 @@ import warp as wp
 import raywarp as rw
 
 
-def test_rayw_pwrite_pread_fallback_and_cross_drive_dependency(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-  """Writer works without os.pwrite/os.pread and Dependency.to_json handles cross-drive relpath."""
+def test_dependency_on_another_drive_stays_absolute(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  """`Dependency.to_json` where no relative path exists (Windows drives)."""
   from raywarp.scene.model import rayw
-
-  monkeypatch.delattr(os, "pwrite", raising=False)
-  monkeypatch.delattr(os, "pread", raising=False)
-
-  path = tmp_path / "fallback.rayw"
-  arr = np.arange(32).astype(np.float32).reshape(8, 4)
-  blob = np.arange(64).astype(np.uint8)
-  writer = rayw.Writer(path, {"a": arr, "b": blob}, last="b")
-  writer.write("a", arr)
-  writer.write("b", blob)
-  # Move top half of b down to offset 0 (exercises _pread + pwrite fallback).
-  writer.move("b", 32, 0, 32)
-  writer.shrink("b", 32)
-  writer.close({"meta": {}})
-
-  loaded, _ = rayw.load(path)
-  np.testing.assert_array_equal(loaded["a"], arr)
-  np.testing.assert_array_equal(loaded["b"], (np.arange(32) + 32).astype(np.uint8))
 
   dep = rayw.Dependency(path="/other/file.png", mtime_ns=123, size=45)
 
@@ -163,8 +145,9 @@ def test_gltf_supported_extensions_and_squared_sheen_roughness(tmp_path: Path) -
 
 
 def test_emissive_buried_test_skips_zero_size_and_singular_boxes() -> None:
-  """Zero-thickness or singular boxes do not swallow emissive lights in _buried_test."""
-  from raywarp.scene.lighting.emissive import _buried_test
+  """Zero-thickness or singular boxes hide no emissive light."""
+  from raywarp.scene.lighting.emissive import _in_a_box
+  from raywarp.scene.model.lights import Lights
 
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
@@ -176,9 +159,8 @@ def test_emissive_buried_test_skips_zero_size_and_singular_boxes() -> None:
   b.add_instance("box", material=mat, size=(1.0, 1.0, 1.0), xform=singular)
   scene = b.build()
 
-  buried = _buried_test(scene)
   light = rw.Light(kind=rw.scene.LightKind.RECT, xform=np.c_[np.eye(3), [0.0, 0.0, 10.0]])
-  assert not buried(light, 99)
+  assert not _in_a_box(scene, Lights.from_records([light], bodies=[-1])).any()
 
 
 def test_displacement_all_degenerate_mesh_keeps_valid_mesh_id() -> None:
@@ -304,82 +286,6 @@ def test_texture_float16_sanitizes_nan_inf_and_clamps() -> None:
   np.testing.assert_allclose(f16[0, 1], [-65504.0, 0.5, 65504.0, -65504.0])
 
 
-def test_compose_optics_guards_invalid_specular_ior() -> None:
-  """compose_optics clamps non-finite or <= 0 specular_ior to 1.0."""
-  from raywarp.core.pipeline.worlds.optics import compose_optics
-
-  with wp.ScopedDevice("cpu"):
-    n = 4
-    medium = wp.array([[0.0, 0.0, 0.0, 1.5]] * n, dtype=wp.vec4)
-    volume = wp.zeros(n, dtype=wp.int32)
-    see_alpha = wp.array([0.0] * n, dtype=float)
-    transmissive = wp.array([1] * n, dtype=wp.int32)
-    doubled = wp.zeros(n, dtype=wp.int32)
-    closed = wp.ones(n, dtype=wp.int32)
-    chord = wp.zeros(n, dtype=float)
-    no_shadow = wp.zeros(n, dtype=wp.int32)
-    inst_mat = wp.array([[0, 1, 2, 3]], dtype=int)
-    inst_col = wp.array([[[1.0, 1.0, 1.0, 1.0]] * n], dtype=wp.vec4)
-    base_col = wp.array([[[1.0, 1.0, 1.0, 0.0]] * n], dtype=wp.vec4)
-    spec_ior = wp.array([[1.5, 0.0, -2.0, float("nan")]], dtype=float)
-    shadow_out = wp.zeros(n, dtype=wp.vec3)
-    optics_out = wp.zeros((n, 1), dtype=wp.vec4)
-    twosided_out = wp.zeros(n, dtype=int)
-
-    wp.launch(
-      compose_optics,
-      dim=(1, n),
-      inputs=[
-        medium,
-        volume,
-        see_alpha,
-        transmissive,
-        doubled,
-        closed,
-        chord,
-        no_shadow,
-        inst_mat,
-        inst_col,
-        base_col,
-        spec_ior,
-        0,
-        0,
-        1,
-      ],
-      outputs=[shadow_out, optics_out, twosided_out],
-    )
-    opt = optics_out.numpy()[:, 0, 3]
-    sh = shadow_out.numpy()
-    assert np.all(np.isfinite(opt)) and np.all(np.isfinite(sh))
-    np.testing.assert_allclose(opt, [1.5, 1.0, 1.0, 1.0], rtol=1e-6)
-
-
-def test_profiler_launch_counter_thread_safe_refcount() -> None:
-  """Concurrent _LaunchCounter contexts restore wp.launch cleanly without leaking wrappers."""
-  from raywarp.core.pipeline.profiler import _LaunchCounter
-
-  orig = wp.launch
-  barrier = threading.Barrier(4)
-  errors: list[BaseException] = []
-
-  def worker() -> None:
-    try:
-      barrier.wait(timeout=5.0)
-      for _ in range(5):
-        with _LaunchCounter() as c:
-          assert c.count == 0
-    except BaseException as exc:  # noqa: BLE001
-      errors.append(exc)
-
-  threads = [threading.Thread(target=worker) for _ in range(4)]
-  for t in threads:
-    t.start()
-  for t in threads:
-    t.join(timeout=5.0)
-  assert not errors
-  assert wp.launch is orig
-
-
 def test_mujoco_rgba_texels_expands_two_channel_la() -> None:
   """2-channel (L, A) MuJoCo textures expand to (L, L, L, A)."""
   pytest.importorskip("mujoco")
@@ -490,9 +396,7 @@ def test_viewer_stream_joins_reader_and_server_echoes_ws_protocol() -> None:
           "Upgrade: websocket\r\n"
           "Connection: Upgrade\r\n"
           f"Sec-WebSocket-Key: {ws_proto.new_key()}\r\n"
-          "Sec-WebSocket-Version: 13\r\n"
-          + "".join(f"{k}: {v}\r\n" for k, v in extra.items())
-          + "\r\n"
+          "Sec-WebSocket-Version: 13\r\n" + "".join(f"{k}: {v}\r\n" for k, v in extra.items()) + "\r\n"
         )
         sock.sendall(req.encode())
         rf = sock.makefile("rb", buffering=0)

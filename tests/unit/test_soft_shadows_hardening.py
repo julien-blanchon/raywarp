@@ -102,6 +102,63 @@ def test_horizon_fallback_point_above_tangent_plane(shape: int, want_y: float) -
   assert pt[1] == pytest.approx(want_y, abs=1e-5)
 
 
+def test_horizon_straddling_area_light_no_self_shadow_darkening() -> None:
+  """A vertical wall directly under an overhead rect area light straddling the wall's tangent plane
+  must not self-shadow when `shadows.samples=4` (cosine-weighted above-horizon visibility + horizon
+  fallback matches unshadowed irradiance when no occluder exists)."""
+  b = rw.SceneBuilder()
+  mat = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.9))
+  m = np.eye(4, dtype=np.float32)
+  m[:3, 3] = (0.0, 0.0, 0.5)
+  b.add_instance("box", xform=m[:3, :], size=(0.5, 0.2, 0.5), material=mat)
+  # Overhead rect centered directly above the +y front face (y = +0.2): half in front, half behind.
+  b.add_light(rw.Light.rect((0.0, 0.2, 1.5), (0.0, 0.0, -1.0), 1.0, 1.0, intensity=100.0))
+  gpu = rw.upload(b.build(), device="cpu")
+  cam = [rw.CameraSpec(fovy=45.0)]
+  # Camera at (0, 2.0, 0.5) looking -y at front face (0, 0.2, 0.5)
+  eye = np.array([0.0, 2.0, 0.5], dtype=np.float64)
+  tgt = np.array([0.0, 0.2, 0.5], dtype=np.float64)
+  diff = tgt - eye
+  fwd = diff / math.sqrt(float(np.sum(diff * diff)))
+  right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
+  right = right / math.sqrt(float(np.sum(right * right)))
+  up = np.cross(right, fwd)
+  rot = np.column_stack([right, up, -fwd])
+  q = wp.quat_from_matrix(wp.mat33(*rot.ravel().tolist()))
+  pose = np.array([eye[0], eye[1], eye[2], q[0], q[1], q[2], q[3]], dtype=np.float32).reshape(1, 1, 7)
+
+  def _render(shadow_on: bool) -> np.ndarray:
+    cfg = (
+      rw.RenderSettings()
+      .replace(rw.BALANCED)
+      .replace(
+        {
+          "aa.mode": "none",
+          "gi.enabled": False,
+          "shadows.enabled": shadow_on,
+          "shadows.samples": 4,
+          "lighting.contact_ao": 0.0,
+          "exposure.mode": "manual",
+          "exposure.ev100": 0.0,
+          "outputs": rw.Outputs.of("hdr"),
+        }
+      )
+    )
+    with rw.Renderer(gpu, nworld=1, cameras=cam, resolution=(32, 32), settings=cfg) as r:
+      r.camera_pose.assign(pose)
+      r.render()
+      assert r.outputs.hdr is not None
+      return r.outputs.hdr.numpy()[0, 0]
+
+  unshadowed = _render(False)
+  shadowed = _render(True)
+  # Center 12x12 pixels on the vertical front face must match unshadowed with zero self-shadow loss.
+  center_u = float(unshadowed[10:22, 10:22].mean())
+  center_s = float(shadowed[10:22, 10:22].mean())
+  assert center_u > 1.0
+  assert center_s / center_u >= 0.98, f"self-shadow darkening detected: ratio={center_s / center_u:.4f}"
+
+
 def test_optix_trace_flags_bits_are_disjoint() -> None:
   """All `trace_flags` bit masks occupy disjoint bits within signed int32 (`0..30`) per launch
   pipeline (`Fast`: `THIN_*` + `FAST_*`; `Rich`: `THIN_*` without Wavefront-only
@@ -141,14 +198,10 @@ def test_optix_trace_flags_bits_are_disjoint() -> None:
       seen[bit] = name
 
   _check_disjoint("Fast", {**thin, **fast})
-  # Wavefront-only bits (`THIN_DIRECT_SHADOW`, `THIN_MULTI_SPP`, `THIN_BAKE_MASK`,
+  # Wavefront-only bits (`THIN_DIRECT_SHADOW`, `THIN_BAKE_MASK`,
   # `THIN_LIGHT_LINKING`) are never passed to `RichLaunchParams` and are reused by
-  # `RICH_VISIBLE_LIGHTS` / `RICH_SVGF` / `RICH_RAY_DOF` / `RICH_COATED`.
-  rich_thin = {
-    k: v
-    for k, v in thin.items()
-    if k not in ("THIN_DIRECT_SHADOW", "THIN_MULTI_SPP", "THIN_BAKE_MASK", "THIN_LIGHT_LINKING")
-  }
+  # `RICH_VISIBLE_LIGHTS` / `RICH_RAY_DOF` / `RICH_COATED`.
+  rich_thin = {k: v for k, v in thin.items() if k not in ("THIN_DIRECT_SHADOW", "THIN_BAKE_MASK", "THIN_LIGHT_LINKING")}
   rich_fast = {k: v for k, v in fast.items() if k != "FAST_ALPHA_BLEND"}
   rich_f = {k: v for k, v in rich.items() if k.startswith("RICH_F_")}
   rich_trace = {k: v for k, v in rich.items() if not k.startswith("RICH_F_")}
@@ -160,56 +213,3 @@ def test_optix_trace_flags_bits_are_disjoint() -> None:
   assert "FAST_UNIFORM_MULTICAM" in fast
   assert "FAST_FLEX" in fast
   assert "FAST_ALPHA_BLEND" in fast
-
-
-def test_horizon_straddling_area_light_no_self_shadow_darkening() -> None:
-  """A vertical wall directly under an overhead rect area light straddling the wall's tangent plane
-  must not self-shadow when `shadows.samples=4` (cosine-weighted above-horizon visibility + horizon
-  fallback matches unshadowed irradiance when no occluder exists)."""
-  b = rw.SceneBuilder()
-  mat = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.9))
-  m = np.eye(4, dtype=np.float32)
-  m[:3, 3] = (0.0, 0.0, 0.5)
-  b.add_instance("box", xform=m[:3, :], size=(0.5, 0.2, 0.5), material=mat)
-  # Overhead rect centered directly above the +y front face (y = +0.2): half in front, half behind.
-  b.add_light(rw.Light.rect((0.0, 0.2, 1.5), (0.0, 0.0, -1.0), 1.0, 1.0, intensity=100.0))
-  gpu = rw.upload(b.build(), device="cpu")
-  cam = [rw.CameraSpec(fovy=45.0)]
-  # Camera at (0, 2.0, 0.5) looking -y at front face (0, 0.2, 0.5)
-  eye = np.array([0.0, 2.0, 0.5], dtype=np.float64)
-  tgt = np.array([0.0, 0.2, 0.5], dtype=np.float64)
-  diff = tgt - eye
-  fwd = diff / math.sqrt(float(np.sum(diff * diff)))
-  right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
-  right = right / math.sqrt(float(np.sum(right * right)))
-  up = np.cross(right, fwd)
-  rot = np.column_stack([right, up, -fwd])
-  q = wp.quat_from_matrix(wp.mat33(*rot.ravel().tolist()))
-  pose = np.array([eye[0], eye[1], eye[2], q[0], q[1], q[2], q[3]], dtype=np.float32).reshape(1, 1, 7)
-
-  def _render(shadow_on: bool) -> np.ndarray:
-    cfg = rw.RenderSettings.balanced().replace(
-      {
-        "aa.mode": "none",
-        "gi.enabled": False,
-        "shadows.enabled": shadow_on,
-        "shadows.samples": 4,
-        "lighting.contact_ao": 0.0,
-        "exposure.mode": "manual",
-        "exposure.ev100": 0.0,
-        "outputs": rw.Outputs.of("hdr"),
-      }
-    )
-    with rw.Renderer(gpu, nworld=1, cameras=cam, resolution=(32, 32), settings=cfg) as r:
-      r.camera_pose.assign(pose)
-      r.render()
-      assert r.outputs.hdr is not None
-      return r.outputs.hdr.numpy()[0, 0]
-
-  unshadowed = _render(False)
-  shadowed = _render(True)
-  # Center 12x12 pixels on the vertical front face must match unshadowed with zero self-shadow loss.
-  center_u = float(unshadowed[10:22, 10:22].mean())
-  center_s = float(shadowed[10:22, 10:22].mean())
-  assert center_u > 1.0
-  assert center_s / center_u >= 0.98, f"self-shadow darkening detected: ratio={center_s / center_u:.4f}"

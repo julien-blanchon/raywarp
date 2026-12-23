@@ -298,26 +298,32 @@ def make_fetch(anisotropy: int):
     """
     size = mats.tex_size[tex_id]
     layout = mats.tex_layout[tex_id]
-    taps = fp.taps
-    if wp.static(anisotropy > 1):
-      if taps > 1:
-        axis, longer, shorter = ellipse_axes(fp.major, fp.minor, size)
-        if longer > 0.0 and shorter > 0.0:
-          if longer <= 2.0 * shorter:
-            # Nearly round: one tap at the axes' geometric mean (the isotropic filter's size).
-            return texture.sample_layout(mats.textures[tex_id], layout, uv, wp.log2(wp.max(wp.sqrt(longer * shorter), 1.0e-8)))
-          # The ratio is capped before the int conversion (a needle footprint's can exceed the int
-          # range); the int min keeps the loop's trip count bounded by `taps` for the compiler.
-          ntap = wp.min(int(wp.ceil(wp.min(longer / shorter, float(taps)))), taps)
-          lod = wp.log2(wp.max(wp.max(longer / float(ntap), shorter), 1.0e-8))
-          texel = wp.vec4(0.0)
-          step = axis / float(ntap)
-          centre = 0.5 * float(ntap - 1)
-          for k in range(ntap):
-            texel += texture.sample_layout(mats.textures[tex_id], layout, uv + step * (float(k) - centre), lod)
-          return texel / float(ntap)
-    lod = texture.texture_lod(fp.cone, uv_per_length, size)
-    return texture.sample_layout(mats.textures[tex_id], layout, uv, lod)
+    if wp.static(anisotropy == 1):
+      return texture.sample_layout(mats.textures[tex_id], layout, uv, texture.texture_lod(fp.cone, uv_per_length, size))
+    ntap = int(1)
+    step = wp.vec2(0.0)
+    lod = float(0.0)
+    axis = wp.vec2(0.0)
+    longer = float(0.0)
+    shorter = float(0.0)
+    if fp.taps > 1:
+      axis, longer, shorter = ellipse_axes(fp.major, fp.minor, size)
+    if longer <= 0.0 or shorter <= 0.0:
+      lod = texture.texture_lod(fp.cone, uv_per_length, size)
+    elif longer <= 2.0 * shorter:
+      # Nearly round: one tap at the axes' geometric mean (the isotropic filter's size).
+      lod = wp.log2(wp.max(wp.sqrt(longer * shorter), 1.0e-8))
+    else:
+      # The ratio is capped before the int conversion (a needle footprint's can exceed the int
+      # range); the int min keeps the loop's trip count bounded by `taps` for the compiler.
+      ntap = wp.min(int(wp.ceil(wp.min(longer / shorter, float(fp.taps)))), fp.taps)
+      step = axis / float(ntap)
+      lod = wp.log2(wp.max(wp.max(longer / float(ntap), shorter), 1.0e-8))
+    texel = wp.vec4(0.0)
+    for k in range(ntap):
+      along = float(k) - 0.5 * float(ntap - 1)
+      texel += texture.sample_layout(mats.textures[tex_id], layout, uv + step * along, lod)
+    return texel / float(ntap)
 
   return fetch
 
@@ -573,6 +579,7 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
   emissive maps applied (each compiled in with its `Features` flag)."""
   base_color_map = f.base_color_map
   orm_map = f.orm_map
+  specular_aa = f.specular_aa
   opacity_map = f.opacity_map
   diffuse_map = make_diffuse_map(fetch)
   emissive_map = f.emissive_map
@@ -631,6 +638,10 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           texel = data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))
           surface.occlusion = texel[0]
           surface.perceptual_roughness = surface.perceptual_roughness * texel[1]
+          own = affine[0][3]  # takes a carried normal spread back out of the map's roughness
+          surface.own_roughness = surface.own_roughness * texel[1] * own
+          if wp.static(not specular_aa):  # bounces read the map's own roughness
+            surface.perceptual_roughness = surface.perceptual_roughness * own
           surface.metallic = surface.metallic * texel[2]
         else:
           tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_OCCLUSION)
@@ -640,9 +651,9 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
           tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_ROUGHNESS)
           if tex_id >= 0:
             affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_ROUGHNESS]
-            surface.perceptual_roughness = (
-              surface.perceptual_roughness * data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
-            )
+            rough = data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
+            surface.perceptual_roughness = surface.perceptual_roughness * rough
+            surface.own_roughness = surface.own_roughness * rough
           tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_METALLIC)
           if tex_id >= 0:
             affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_METALLIC]
@@ -677,10 +688,7 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
     # Gate `spec_color_map` on register-only table/flag checks so scenes without a specular_color
     # texture skip the per-pixel global `material_texture` load entirely (`FastCoatMaterials`
     # omits `surface_ext`, and `spec_color_map` only reads `material_texture`).
-    if (
-      mats.material_texture.shape[2] > wp.static(_ROLE_SPECULAR_COLOR)
-      and field(surface.bits2, wp.static(toggles.SURF_SPECULAR_COLOR))
-    ):
+    if mats.material_texture.shape[2] > wp.static(_ROLE_SPECULAR_COLOR) and field(surface.bits2, wp.static(toggles.SURF_EXT)):
       surface = spec_color_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface)
     return surface, emission
 

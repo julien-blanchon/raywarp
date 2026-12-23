@@ -22,49 +22,30 @@ from __future__ import annotations
 import atexit
 import collections
 import concurrent.futures
-import ctypes
 import itertools
 import os
 import queue
 import threading
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Literal, NamedTuple, cast, final, override
+from typing import TYPE_CHECKING, Final, Literal, NamedTuple, final
 
 import numpy as np
 import warp as wp
-from warp._src.texture import MemoryType
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.textures.compressed import BcDeviceBlocks
 
 from raywarp._base.types import TEX_LAYOUT_BC5_NORMAL, TEX_LAYOUT_IDENTITY, TEX_LAYOUT_ONE
 from raywarp.core.pipeline.platform import bake_cache
-from raywarp.core.pipeline.platform.device import device_caps, host_copy, stream_handle
+from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.textures import cache as texture_cache
-from raywarp.core.pipeline.textures._cuda_driver import (
-  Array3DDesc as _Array3DDesc,
-)
-from raywarp.core.pipeline.textures._cuda_driver import (
-  Memcpy2D as _Memcpy2D,
-)
-from raywarp.core.pipeline.textures._cuda_driver import (
-  ResourceDesc as _ResourceDesc,
-)
-from raywarp.core.pipeline.textures._cuda_driver import (
-  TextureDesc as _TextureDesc,
-)
-from raywarp.core.pipeline.textures._cuda_driver import (
-  check_cu as _check_cu,
-)
-from raywarp.core.pipeline.textures._cuda_driver import (
-  cuda_driver as _driver,
-)
-from raywarp.core.pipeline.textures.cache import HostLevel, StoredCompression, TexelFile, UncompressedLevel
+from raywarp.core.pipeline.textures.cache import BCFormat, HostLevel, StoredCompression, TexelFile, UncompressedLevel
 from raywarp.core.pipeline.textures.formats import (
   DEFAULT_STORAGE,
   NCOLOR,
   Coverage,
+  Filtered,
   Level,
   TextureStorage,
   capped_levels,
@@ -77,26 +58,14 @@ from raywarp.core.pipeline.textures.formats import (
   pack_channels,
   reduced,
   srgb8_mip_chain,
+  unit_normals,
+  widen_roughness,
 )
+from raywarp.core.pipeline.textures.mip_texture import Address, MipTexture2D
 from raywarp.scene.images.mips import area_half_sum
 from raywarp.scene.model.types import Json
 
-# A texture's (u, v) address modes.
-type Address = tuple[wp.TextureAddressMode, wp.TextureAddressMode]
-
 _WRAP: Final = (wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP)
-
-# cuda.h: CUresourcetype, CUfilter_mode, CUaddress_mode, CU_TRSF_*, CU_AD_FORMAT_*, CU_MEMORYTYPE_*.
-_RESOURCE_ARRAY: Final = 0
-_RESOURCE_MIPMAPPED_ARRAY: Final = 1
-_FILTER_LINEAR: Final = 1
-_ADDRESS_CLAMP: Final = 1
-_TRSF_NORMALIZED_COORDINATES: Final = 0x02
-_TRSF_SRGB: Final = 0x10
-_CU_AD_FORMAT_UINT8: Final = 0x01
-_CU_MEMORYTYPE_HOST: Final = 1
-_CU_MEMORYTYPE_ARRAY: Final = 3
-_WP_TEXTURE_DTYPE_UINT8: Final = 0
 
 
 @final
@@ -153,245 +122,11 @@ def box_chain[T: (np.uint8, np.float16)](base: Level[T]) -> list[Level[T]]:
   return levels
 
 
-@final
-class MipTexture2D(wp.Texture2D):
-  """A mipmapped texture of given host levels (bilinear, trilinear between them): the material
-  textures (`box_chain`, coverage-weighted or 8-bit sRGB chains, `host_texture`) and the
-  environment maps' radiance.
-
-  `srgb8`: 8-bit sRGB RGBA or one-channel texels decoded by the texture unit before filtering
-  (CUDA; Warp's own texture object has no sRGB read, so it is replaced by one that has, over the
-  same CUDA array).
-  On CUDA the level copies are queued on the device's stream without waiting
-  (`_upload_mipmap_chain`); the texture keeps no reference to the host levels.
-  """
-
-  def __init__(self, levels: Sequence[HostLevel], *, address: Address, device: wp.Device, srgb8: bool = False) -> None:
-    """A texture on `device` of host `levels` (every level of the full chain of level 0's size);
-    `address`: its (u, v) address modes; `srgb8`: read as sRGB.
-
-    Raises:
-      ValueError: for levels that are not the full chain, `srgb8` for texels that are not 8-bit
-        RGBA or one-channel on CUDA.
-    """
-    self._cu_owned = False
-    self._levels: list[HostLevel] = list(levels)
-    # Level 0 aliased (Warp copies a NumPy array first), with canonical strides: NumPy keeps any
-    # stride on a size-1 axis of a contiguous array; Warp rejects it.
-    base = levels[0].reshape(-1).reshape(levels[0].shape)
-    dtype = wp.uint8 if base.dtype == np.uint8 else wp.float16
-    linear = wp.TextureFilterMode.LINEAR
-    if srgb8:
-      if not device.is_cuda or dtype != wp.uint8 or base.shape[2] not in (1, 4):
-        self._levels = []
-        raise ValueError("the texture unit's sRGB decode needs 8-bit RGBA or one-channel texels on CUDA")
-      self._init_cuda_srgb8(levels, address=address, device=device)
-      self._levels = []
-      return
-    super().__init__(
-      wp.array(base, dtype=dtype, device="cpu", copy=False),
-      filter_mode=linear,
-      address_mode_u=address[0],
-      address_mode_v=address[1],
-      num_mip_levels=0,
-      mip_filter_mode=linear,
-      device=device,
-    )
-    self._levels = []
-
-  def _init_cuda_srgb8(self, levels: Sequence[HostLevel], *, address: Address, device: wp.Device) -> None:
-    """Allocates a CUDA array / mipmapped array, queues async mip copies, and creates the sRGB
-    `CUtexObject` ONCE with `CU_TRSF_SRGB` (skipping Warp's linear create + destroy churn)."""
-    base = levels[0]
-    shape = tuple(int(s) for s in base.shape)
-    height, width, channels = shape[0], shape[1], shape[2]
-    shapes = level_shapes(width, height)
-    if [lv.shape[1::-1] for lv in levels] != [s[:2] for s in shapes]:
-      raise ValueError(f"host levels {[lv.shape for lv in levels]} do not match the texture's {shapes}")
-    nlevel = len(shapes)
-    is_mipmapped = nlevel > 1
-    self._ndim = 2
-    self._width = width
-    self._height = height
-    self._depth = 1
-    self._num_channels = channels
-    self._dtype = wp.uint8
-    self._dtype_code = _WP_TEXTURE_DTYPE_UINT8
-    self._filter_mode = wp.TextureFilterMode.LINEAR
-    self._mip_filter_mode = wp.TextureFilterMode.LINEAR
-    self._address_mode_u = address[0]
-    self._address_mode_v = address[1]
-    self._address_mode_w = wp.TextureAddressMode.CLAMP
-    self._normalized_coords = True
-    self._num_mip_levels = nlevel
-    self._is_mipmapped = is_mipmapped
-    self._mip_shapes = shapes
-    self._device = device
-    self._runtime = None
-    self._tex_handle = 0
-    self._array_handle = 0
-    self._surface_handle = 0
-    self._array_owner = False
-    self._host_ptr = 0
-    self._mip_host_ptrs = []
-    self._cu_owned = True
-
-    lib = _driver()
-    stream = ctypes.c_void_p(stream_handle(wp.get_stream(device)))
-    desc = _Array3DDesc(Width=width, Height=height, Depth=0, Format=_CU_AD_FORMAT_UINT8, NumChannels=channels, Flags=0)
-    arr_handle = ctypes.c_void_p()
-    with device.context_guard:
-      if is_mipmapped:
-        rc = lib.cuMipmappedArrayCreate(ctypes.byref(arr_handle), ctypes.byref(desc), nlevel)
-        _check_cu(lib, rc, "cuMipmappedArrayCreate")
-      else:
-        _check_cu(lib, lib.cuArray3DCreate_v2(ctypes.byref(arr_handle), ctypes.byref(desc)), "cuArray3DCreate_v2")
-      self._array_handle = arr_handle.value or 0
-      try:
-        _upload_srgb8_levels(lib, arr_handle, levels, shapes, channels, is_mipmapped=is_mipmapped, stream=stream)
-        self._tex_handle = _srgb_object(
-          self._array_handle,
-          mipmapped=is_mipmapped,
-          address=(int(address[0]), int(address[1])),
-          nlevel=nlevel,
-        )
-      except BaseException:
-        if self._array_handle:
-          destroy = lib.cuMipmappedArrayDestroy if is_mipmapped else lib.cuArrayDestroy
-          destroy(ctypes.c_void_p(self._array_handle))
-          self._array_handle = 0
-        raise
-
-  def __del__(self) -> None:
-    """Frees CUDA driver handles directly when owned by `_init_cuda_srgb8`, else delegates."""
-    if not getattr(self, "_cu_owned", False):
-      super().__del__()
-      return
-    tex = getattr(self, "_tex_handle", 0)
-    arr = getattr(self, "_array_handle", 0)
-    if not tex and not arr:
-      return
-    self._tex_handle = 0
-    self._array_handle = 0
-    try:
-      lib = _driver()
-      with self._device.context_guard:
-        if tex:
-          lib.cuTexObjectDestroy(ctypes.c_uint64(tex))
-        if arr:
-          destroy = lib.cuMipmappedArrayDestroy if self._is_mipmapped else lib.cuArrayDestroy
-          destroy(ctypes.c_void_p(arr))
-    except Exception:  # noqa: BLE001  # interpreter shutdown may already have torn down CUDA
-      pass
-
-  @override
-  def _generate_mipmap_chain(self, data_np: HostLevel) -> list[HostLevel]:
-    """The given levels (Warp's level shapes checked)."""
-    if [lv.shape[1::-1] for lv in self._levels] != [s[:2] for s in self._mip_shapes]:
-      raise ValueError(f"host levels {[lv.shape for lv in self._levels]} do not match the texture's {self._mip_shapes}")
-    return self._levels
-
-  @override
-  def _upload_mipmap_chain(self, data: wp.array) -> None:
-    """Queues the host -> CUDA-array copies of the given levels on the device's stream without
-    waiting (a copy from pageable memory returns once its source is staged: the levels may be
-    dropped at once; later work on the stream sees the texels). A CPU texture takes Warp's
-    path."""
-    if not self.device.is_cuda:
-      super()._upload_mipmap_chain(data)
-      return
-    runtime = self._runtime
-    if runtime is None:
-      raise RuntimeError("a CUDA texture without Warp's runtime")
-    core, context = runtime.core, self.device.context
-    stream = stream_handle(wp.get_stream(self.device))
-    item = wp.types.type_size_in_bytes(self.dtype) * self.num_channels
-    for level, arr in enumerate(self._generate_mipmap_chain(self._levels[0])):
-      w, h, d = self._mip_shapes[level]
-      target = core.wp_texture_get_mip_level_array_device(context, self._array_handle, level)
-      if not target:
-        raise RuntimeError(f"Failed to get mip level {level} CUDA array: {runtime.get_error_string()}")
-      src = np.ascontiguousarray(arr)
-      ok = core.wp_texture_copy_device(
-        context, w * item, h, d, MemoryType.ARRAY, target, 0, 0, MemoryType.HOST, src.ctypes.data, w * item, h, stream
-      )
-      if not ok:
-        raise RuntimeError(f"Failed to copy mip level {level} to texture: {runtime.get_error_string()}")
-
-
 def placeholder_texture(device: wp.Device) -> wp.Texture2D:
   """A 1 x 1 white texture on `device` standing for an unused texture slot."""
   texels = np.full((1, 1, 4), 255, dtype=np.uint8)
   texture = wp.Texture2D(texels, filter_mode=wp.TextureFilterMode.LINEAR, device=device)
   return bake_cache.register_texture(texture, bake_cache.texture_digest(texels, "placeholder"))
-
-
-def _upload_srgb8_levels(  # noqa: PLR0913  # CUDA driver upload parameters
-  lib: ctypes.CDLL,
-  arr_handle: ctypes.c_void_p,
-  levels: Sequence[HostLevel],
-  shapes: Sequence[tuple[int, int, int]],
-  channels: int,
-  *,
-  is_mipmapped: bool,
-  stream: ctypes.c_void_p,
-) -> None:
-  """Queues async host -> CUDA-array 2D copies for every mip level of an 8-bit sRGB texture."""
-  for lv_idx, (arr, (w, h, _)) in enumerate(zip(levels, shapes, strict=True)):
-    dst_arr = ctypes.c_void_p()
-    if is_mipmapped:
-      _check_cu(lib, lib.cuMipmappedArrayGetLevel(ctypes.byref(dst_arr), arr_handle, lv_idx), "cuMipmappedArrayGetLevel")
-    else:
-      dst_arr = arr_handle
-    src = np.ascontiguousarray(arr)
-    pitch = w * channels
-    cp = _Memcpy2D(
-      srcXInBytes=0,
-      srcY=0,
-      srcMemoryType=_CU_MEMORYTYPE_HOST,
-      srcHost=ctypes.c_void_p(src.ctypes.data),
-      srcDevice=0,
-      srcArray=None,
-      srcPitch=pitch,
-      dstXInBytes=0,
-      dstY=0,
-      dstMemoryType=_CU_MEMORYTYPE_ARRAY,
-      dstHost=None,
-      dstDevice=0,
-      dstArray=dst_arr,
-      dstPitch=0,
-      WidthInBytes=pitch,
-      Height=h,
-    )
-    _check_cu(lib, lib.cuMemcpy2DAsync_v2(ctypes.byref(cp), stream), "cuMemcpy2DAsync_v2")
-
-
-def _srgb_object(array: int, *, mipmapped: bool, address: tuple[int, int], nlevel: int) -> int:
-  """A texture object of Warp's CUDA `array` (a mipmapped one when `mipmapped`) decoding its 8-bit
-  sRGB texels before filtering, with the sampler of every material texture (bilinear, trilinear,
-  normalised coordinates, border color 0, `address` (u, v) modes); the calling thread's current
-  context is the array's.
-
-  Raises:
-    RuntimeError: naming the driver's error.
-  """
-  kind = _RESOURCE_MIPMAPPED_ARRAY if mipmapped else _RESOURCE_ARRAY
-  res = _ResourceDesc(resType=kind, handle=array, flags=0)
-  tex = _TextureDesc(
-    filterMode=_FILTER_LINEAR,
-    flags=_TRSF_NORMALIZED_COORDINATES | _TRSF_SRGB,
-    maxAnisotropy=0,
-    mipmapFilterMode=_FILTER_LINEAR,
-    mipmapLevelBias=0.0,
-    minMipmapLevelClamp=0.0,
-    maxMipmapLevelClamp=float(nlevel - 1),
-  )
-  tex.addressMode[0], tex.addressMode[1], tex.addressMode[2] = address[0], address[1], _ADDRESS_CLAMP
-  handle = ctypes.c_uint64()
-  lib = _driver()
-  result = lib.cuTexObjectCreate(ctypes.byref(handle), ctypes.byref(res), ctypes.byref(tex), None)
-  _check_cu(lib, result, "cuTexObjectCreate")
-  return handle.value
 
 
 @final
@@ -426,6 +161,73 @@ _AUTO_BC_MIN_SIDE: Final = 128
 _MAX_PENDING_DEVICE_BYTES: Final = 32 << 20  # 32 MiB
 
 
+# The channel of a packed ORM texture that holds the roughness.
+ROUGHNESS: Final = 1
+
+
+def block_compressed(width: int, height: int, storage: TextureStorage, address: Address) -> bool:
+  """Whether `storage` (a device's own: `TextureStorage.on`) block-compresses 8-bit textures of
+  this size and address mode.
+
+  CUDA mipmapped arrays of blocks halve the block dimensions at each level: other sizes than
+  powers of two lose their small mips. Under "auto" textures below 128 texels keep their 2 x 2 and
+  1 x 1 mips exact (compressing them saves less than 16 KiB each). Blocks have no border texel.
+  """
+  side = _AUTO_BC_MIN_SIDE if storage.compression == "auto" else 4
+  return (
+    storage.compression != "none"
+    and wp.TextureAddressMode.BORDER not in address
+    and min(width, height) >= side
+    and width.bit_count() == 1
+    and height.bit_count() == 1
+  )
+
+
+@final
+class NormalMap(NamedTuple):
+  """The mips of a normal map stored as unit normals, shared by its texture (`unit_normal_texture`)
+  and the roughness textures that carry its spread (`host_texture`).
+
+  Attributes:
+    levels: the X and Y of its unit normals per level (`formats.unit_normals`).
+    spread: (width, height) -> the slope variance of the level of that size.
+    digest: the digest of its texels.
+  """
+
+  levels: Sequence[Level[np.uint8]]
+  spread: Mapping[tuple[int, int], Filtered]
+  digest: str
+
+
+def normal_map(rgba: Level[np.uint8], storage: TextureStorage) -> NormalMap:
+  """The unit normals and spread of an (h, w, 4) normal map, capped as `storage` says."""
+  k = capped_levels(rgba.shape[1], rgba.shape[0], storage.max_size)
+  if k:
+    rgba = reduced(rgba, None, k, srgb=False, srgb8=False)[0].astype(np.uint8, copy=False)
+  levels, spread = unit_normals(rgba)
+  return NormalMap(levels, {(s.shape[1], s.shape[0]): s for s in spread}, bake_cache.texture_digest(rgba))
+
+
+def unit_normal_texture(normals: NormalMap, *, address: Address, device: wp.Device) -> HostTexture:
+  """The BC5 texture of `normals`: X and Y, the shader rebuilds Z at unit length. Its spread must
+  be in the roughness maps of the materials that read it (`host_texture`)."""
+  height, width, _ = normals.levels[0].shape
+  mode = (int(address[0]), int(address[1]))
+  digest = bake_cache.texture_digest(np.zeros(0, np.uint8), normals.digest, *mode, "unit-normals")
+  texels = TexelFile(digest, (height, width, 2), "uint8", srgb8=False, address=mode, compression="bc5")
+  return HostTexture(_blocks(normals.levels, "bc5", device), texels, TEX_LAYOUT_IDENTITY | TEX_LAYOUT_BC5_NORMAL)
+
+
+def _blocks(levels: Sequence[UncompressedLevel], fmt: BCFormat, device: wp.Device) -> Sequence[BcDeviceBlocks]:
+  """`levels` encoded as `fmt` on `device`, without the levels too small for a block. One thread at
+  a time: the launches stay ordered on the device's stream, with no round trip to the host."""
+  from raywarp.core.pipeline.textures import compressed as bc_lib  # noqa: PLC0415
+
+  height, width, _ = levels[0].shape
+  with _BC_ENCODE_LOCK:
+    return bc_lib.encode_chain_gpu(levels[: len(texture_cache.bc_level_shapes(width, height))], fmt, device=device)
+
+
 def host_texture(  # noqa: PLR0913 (keyword-only build options)
   rgba: UncompressedLevel,
   *,
@@ -435,6 +237,7 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
   storage: TextureStorage = DEFAULT_STORAGE,
   device: wp.Device,
   normal: bool = False,
+  carries: NormalMap | None = None,
 ) -> HostTexture:
   """The host side of the mipmapped texture of an (h, w, 4) image (row 0 is sampled at v = 0),
   wrapping by default, for `device` (`TextureUploader` makes it).
@@ -444,11 +247,14 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
   float16 on a device without the sRGB decode): "srgb8" keeps the four 8-bit channels (one when
   the color is a single stored channel without alpha: a grey image), decoded by the texture unit,
   its mips filtered in linear values; "float16" linearises them. When `storage.compression` is
-  enabled on CUDA, 8-bit textures are block-compressed into BC1/BC4/BC5/BC7 (normal maps as BC5
-  XY with `TEX_LAYOUT_BC5_NORMAL` for Z reconstruction). Data images stay normalised uint8,
+  enabled on CUDA, 8-bit textures are block-compressed into BC4/BC5/BC7
+  (`compressed.select_bc_format`). Data images stay normalised uint8,
   float16 images are taken as linear. `address` is the (u, v) address mode. `coverage`: (h, w)
   weights in [0, 1] of a color image's texels (its opacity): the color mips are
   coverage-weighted (built on the host). `storage.max_size` halves larger images first.
+  `normal`: a normal map whose mips keep the mean length of its normals, which the shader's
+  Toksvig reads; blocks would lose it, so it stays uncompressed. `carries`: the normal map whose
+  spread widens this ORM image's roughness (green) at each level of the normal map's sizes.
   The content digest (`TexelFile.digest`) keys equal textures and the bake caches.
   """
   storage = storage.on(srgb8=device_caps(device).device_textures)
@@ -457,39 +263,22 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
   if k:
     rgba, srgb, coverage = reduced(rgba, coverage, k, srgb=srgb, srgb8=srgb8)
   border = wp.TextureAddressMode.BORDER in address
-  kept, layout = pack_channels(rgba, border=border, alpha_apart=srgb or coverage is not None)
+  apart = {NCOLOR} if srgb or coverage is not None else set()
+  if carries is not None:
+    apart.add(ROUGHNESS)
+  kept, layout = pack_channels(rgba, border=border, apart=frozenset(apart))
   comp: StoredCompression = "none"
   height, width = rgba.shape[:2]
-  # CUDA BC mipmapped arrays halve block dimensions `(W // 4, H // 4)` at each level; non-PoT
-  # dimensions truncate mips as soon as `(W >> k) % 4 != 0`, so require power-of-two `>= 4x4`
-  # dimensions for BC compression while keeping full uncompressed mip chains for non-PoT textures.
-  # Under `"auto"`, also require `>= 128x128` so tiny textures keep their `2x2`/`1x1` mip tail
-  # exact (compressing `< 128x128` saves < 16 KiB per texture).
-  min_bc_side = _AUTO_BC_MIN_SIDE if storage.compression == "auto" else 4
-  if (
-    storage.compression != "none"
-    and rgba.dtype == np.uint8
-    and not border
-    and width >= min_bc_side
-    and height >= min_bc_side
-    and (width & (width - 1)) == 0
-    and (height & (height - 1)) == 0
-  ):
+  if not normal and rgba.dtype == np.uint8 and block_compressed(width, height, storage, address):
     from raywarp.core.pipeline.textures import compressed as bc_lib  # noqa: PLC0415
 
-    opaque_alpha = bool(np.all(rgba[..., NCOLOR] == 255))
     comp = bc_lib.select_bc_format(
       storage.compression,
       srgb=srgb,
-      normal=normal,
       nchannels=len(kept),
-      opaque_alpha=opaque_alpha,
+      opaque_alpha=bool(np.all(rgba[..., NCOLOR] == 255)),
     )
-  bc5_normal = comp == "bc5" and normal
-  if bc5_normal:
-    kept = (0, 1, 2) if rgba.shape[2] >= NCOLOR else (0, 1)
-    layout = TEX_LAYOUT_IDENTITY | TEX_LAYOUT_BC5_NORMAL
-  elif comp in ("bc1", "bc7"):
+  if comp == "bc7":
     alpha = TEX_LAYOUT_ONE if bool(np.all(rgba[..., NCOLOR] == 255)) else NCOLOR
     kept, layout = (0, 1, 2, NCOLOR), layout_code((0, 1, 2, alpha))
   elif srgb8 and kept != (0,):  # the texture unit's sRGB read: one color channel, else RGBA
@@ -506,30 +295,39 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
     mode = (*mode, "normal-mips-v1")
   if comp != "none":
     mode = (*mode, f"bc:{comp}")
+  if carries is not None:
+    mode = (*mode, f"spread:{carries.digest}")
   digest = bake_cache.texture_digest(stored, srgb, ncolor, int(address[0]), int(address[1]), cover, *mode, *mip_key)
   levels, texels = _host_levels(
     stored,
     srgb=srgb,
-    srgb8=srgb8 or (comp in ("bc1", "bc7") and srgb),
+    srgb8=srgb8 or (comp == "bc7" and srgb),
     ncolor=ncolor,
     coverage=coverage,
     normal=normal_mips,
   )
+  if carries is not None and ROUGHNESS in kept:  # a roughness of 1 everywhere is not stored
+    levels = [_widened(level, kept.index(ROUGHNESS), carries.spread) for level in levels]
   if comp != "none":
-    from raywarp.core.pipeline.textures import compressed as bc_lib  # noqa: PLC0415
-
-    bc_shapes = bc_lib.bc_level_shapes(width, height)
-    # Serialize GPU BC encoding across `TexturePool` worker threads so concurrent launches stay
-    # ordered on `device`'s stream with zero GPU->CPU->GPU round-trip.
-    with _BC_ENCODE_LOCK:
-      bc_levels: Sequence[BcDeviceBlocks] = bc_lib.encode_chain_gpu(levels[: len(bc_shapes)], comp, device=device)
-    stored_shape = (height, width, 2) if bc5_normal else texels.shape
     return HostTexture(
-      bc_levels,
-      texels._replace(shape=stored_shape, digest=digest, address=(int(address[0]), int(address[1])), compression=comp),
+      _blocks(levels, comp, device),
+      texels._replace(digest=digest, address=(int(address[0]), int(address[1])), compression=comp),
       layout,
     )
   return HostTexture(levels, texels._replace(digest=digest, address=(int(address[0]), int(address[1]))), layout)
+
+
+def _widened(level: UncompressedLevel, channel: int, spread: Mapping[tuple[int, int], Filtered]) -> UncompressedLevel:
+  """`level` with the roughness in `channel` widened by the `spread` of its size, or as it is where
+  the normal map has no level that fine (no normal is averaged there)."""
+  variance = spread.get((level.shape[1], level.shape[0]))
+  if variance is None or not variance.any():
+    return level
+  out = level.copy()
+  unit = 255.0 if level.dtype == np.uint8 else 1.0
+  wide = widen_roughness(level[..., channel].astype(np.float32) / unit, variance) * unit
+  out[..., channel] = np.rint(wide) if level.dtype == np.uint8 else wide
+  return out
 
 
 @final
@@ -576,7 +374,7 @@ class TextureUploader:
       )
       if has_device_bc:
         with _BC_ENCODE_LOCK:
-          raw = _texture(host.levels, texels, self.device)
+          raw = _texture(host, self.device)
           done = wp.get_stream(self.device).record_event()
         texture = bake_cache.register_texture(raw, texels.digest)
         nbytes = texture_cache.level_bytes(texels)
@@ -584,7 +382,7 @@ class TextureUploader:
         self._pending_device_bytes += nbytes
         self._drain_pending_device(budget=_MAX_PENDING_DEVICE_BYTES)
       else:
-        texture = bake_cache.register_texture(_texture(host.levels, texels, self.device), texels.digest)
+        texture = bake_cache.register_texture(_texture(host, self.device), texels.digest)
       self._built[texels.digest] = texture
     return CoreTexture(texture, host.layout, host.size)
 
@@ -657,24 +455,18 @@ def _host_levels(
   return levels, TexelFile("", (h, w, c), dtype, srgb8, (0, 0), "none")
 
 
-def _texture(levels: Sequence[HostLevel | BcDeviceBlocks], texels: TexelFile, device: wp.Device) -> wp.Texture2D:
-  """The texture of host or device `levels` described by `texels` (block-compressed when
-  `texels.compression != 'none'`, else sRGB / linear `MipTexture2D`)."""
-  address = (wp.TextureAddressMode(texels.address[0]), wp.TextureAddressMode(texels.address[1]))
-  if texels.compression != "none":
-    from raywarp.core.pipeline.textures.compressed import CompressedTexture2D  # noqa: PLC0415
-
-    h, w, _ = texels.shape
-    return CompressedTexture2D(
-      levels,
-      width=w,
-      height=h,
-      fmt=texels.compression,
-      address=address,
-      device=device,
-      srgb=texels.srgb8,
-    )
-  return MipTexture2D(cast("Sequence[HostLevel]", levels), address=address, device=device, srgb8=texels.srgb8)
+def _texture(host: HostTexture, device: wp.Device) -> wp.Texture2D:
+  """The GPU texture of `host`."""
+  texels = host.texels
+  height, width, _ = texels.shape
+  return MipTexture2D(
+    host.levels,
+    address=(wp.TextureAddressMode(texels.address[0]), wp.TextureAddressMode(texels.address[1])),
+    device=device,
+    srgb8=texels.srgb8,
+    compression=texels.compression,
+    size=None if texels.compression == "none" else (width, height),
+  )
 
 
 def write_entry(path: Path, host: HostTexture, extra: Mapping[str, Json]) -> None:

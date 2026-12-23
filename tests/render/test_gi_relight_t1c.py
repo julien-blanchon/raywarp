@@ -12,6 +12,8 @@ import warp as wp
 from conftest import required, whole_table
 
 import raywarp as rw
+from raywarp._base.dims import AnyHostArray
+from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.gi import relight as relight_lib
 from raywarp.core.shade.gi.probes import RelightField, Volume
@@ -34,7 +36,15 @@ def _closed_box_room() -> rw.Scene:
   for pos, size in boxes:
     b.add_instance("box", size=size, xform=np.c_[np.eye(3), pos], material=white)
   # Point light near floor pointing everywhere; we inspect the indirect output on the room walls.
-  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=50.0, radius=0.05, color=(1.0, 1.0, 1.0), xform=np.c_[np.eye(3), [0.0, 0.0, 1.2]]))
+  b.add_light(
+    rw.Light(
+      kind=rw.scene.LightKind.SPHERE,
+      intensity=50.0,
+      radius=0.05,
+      color=(1.0, 1.0, 1.0),
+      xform=np.c_[np.eye(3), [0.0, 0.0, 1.2]],
+    )
+  )
   return b.build()
 
 
@@ -235,3 +245,138 @@ def test_relight_pc1_on_request_and_idle_zero_work(monkeypatch: pytest.MonkeyPat
       assert tex_copies[0] == 0, f"expected 0 3D-texture copies after request served, got {tex_copies[0]}"
     finally:
       r.close()
+
+
+@pytest.mark.parametrize("field", ["env.id", "env.intensity", "material.emission_luminance"])
+def test_the_first_frame_does_not_choose_the_shared_bake(field: str, monkeypatch: pytest.MonkeyPatch) -> None:
+  """A renderer drawn with the scene's values first, then changed and reset, gives the image of
+  one drawn with the new values from the start: both bake the scene's own values (each its own
+  bake: none is stored)."""
+  monkeypatch.setattr(bake_cache, "key", lambda *_, **__: None)
+  b = rw.SceneBuilder()
+  grey = b.add_material(rw.Material(base_color=(0.7, 0.6, 0.5), specular_roughness=0.5))
+  red = b.add_material(rw.Material(base_color=(0.8, 0.2, 0.1), specular_roughness=0.4))
+  b.add_instance("plane", size=(0, 0, 1), material=grey)
+  b.add_instance("box", size=(0.3, 0.05, 0.3), xform=np.c_[np.eye(3), [0.0, 0.3, 0.3]], material=red)
+  b.add_instance("box", size=(0.05, 0.3, 0.3), xform=np.c_[np.eye(3), [0.3, 0.0, 0.3]], material=grey)
+  sky = np.full((8, 16, 3), 0.2, np.float32)
+  sky[:4] = (0.3, 0.6, 1.0)
+  lighting = rw.Lighting(envmap=[sky, sky[::-1].copy()], envmap_intensity=1.0)
+  scene = rw.upload(b.build().with_lighting(lighting), device="cpu")
+  settings = rw.RenderSettings(
+    gi=rw.settings.GI(enabled=True, spacing=0.2, rays=64),
+    outputs=rw.Outputs.of("hdr", "indirect"),
+    performance=rw.settings.Performance(traversal="software"),
+  )
+  group, name = field.split(".")
+  declared = rw.PerWorld(material=[name]) if group == "material" else rw.PerWorld(env=[name])
+
+  def renderer() -> rw.Renderer:
+    """One world whose `field` is declared."""
+    cameras = [rw.CameraSpec(fovy=50.0)]
+    r = rw.Renderer(scene, nworld=1, cameras=cameras, resolution=(24, 24), per_world=declared, settings=settings)
+    r.camera_pose.assign(np.array([[[0.0, -1.5, 0.9, 0.5, 0.0, 0.0, 0.866]]], np.float32))
+    return r
+
+  def image(r: rw.Renderer) -> AnyHostArray:
+    """The indirect light after the change."""
+    whole_table(r.per_world[field]).assign(new)
+    r.reset_worlds()
+    r.render()
+    return required(r.outputs.indirect).numpy().copy()
+
+  used, fresh = renderer(), renderer()
+  values = whole_table(used.per_world[field]).numpy()
+  # The second map, or brighter than authored (a dark material then emits).
+  new = np.ones_like(values) if field == "env.id" else values * 0.6 + 0.3
+  used.render()
+  before = required(used.outputs.indirect).numpy().copy()
+  after = image(used)
+  assert np.abs(after - before).mean() > 1e-3 * before.mean()  # the change shows
+  np.testing.assert_allclose(after, image(fresh), rtol=1e-3, atol=1e-3 * float(after.mean()))
+
+
+@pytest.mark.parametrize("field", ["material.specular_ior", "material.coat_weight"])
+def test_the_first_reset_shows_the_indirect_light_of_derived_fields(field: str) -> None:
+  """Equal worlds that get their own values, and a reset, show the new indirect light in that very
+  frame, though the renderer computes what the probes read (the reflectance) from those values."""
+  b = rw.SceneBuilder()
+  grey = b.add_material(rw.Material(base_color=(0.7, 0.6, 0.5), specular_roughness=0.5, coat_weight=0.1))
+  red = b.add_material(rw.Material(base_color=(0.8, 0.2, 0.1), specular_roughness=0.4, coat_weight=0.1))
+  b.add_instance("plane", size=(0, 0, 1), material=grey)
+  b.add_instance("box", size=(0.3, 0.05, 0.3), xform=np.c_[np.eye(3), [0.0, 0.3, 0.3]], material=red)
+  b.add_instance("box", size=(0.05, 0.3, 0.3), xform=np.c_[np.eye(3), [0.3, 0.0, 0.3]], material=grey)
+  lamp = np.c_[np.eye(3), [-0.4, -0.5, 1.2]]
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=2000.0, radius=0.02, xform=lamp))
+  scene = rw.upload(b.build(), device="cpu")
+  settings = rw.RenderSettings(
+    gi=rw.settings.GI(enabled=True, spacing=0.2, rays=64),
+    outputs=rw.Outputs.of("indirect"),
+    performance=rw.settings.Performance(traversal="software"),
+  )
+  pw = rw.PerWorld(material=[field.split(".")[1]])
+  r = rw.Renderer(scene, nworld=3, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(24, 24), per_world=pw, settings=settings)
+  pose = np.array([[0.0, -1.5, 0.9, 0.5, 0.0, 0.0, 0.866]], np.float32)
+  r.camera_pose.assign(np.tile(pose, (3, 1, 1)))
+  r.render()
+  table = whole_table(r.per_world[field])
+  new = (2.0, 2.5, 3.0) if field == "material.specular_ior" else (0.4, 0.7, 1.0)
+  table.assign(np.repeat(np.array(new, np.float32)[:, None], table.shape[1], axis=1))
+  r.reset_worlds()
+  images = []
+  for _ in range(3):  # the frames after a late change show the new light
+    r.render()
+    images.append(required(r.outputs.indirect).numpy().copy())
+  r.close()
+  np.testing.assert_allclose(images[0], images[2], rtol=1e-4, atol=1e-4 * float(images[2].mean()))
+
+
+def _cutout_light(cutoffs: tuple[float, ...]) -> AnyHostArray:
+  """The indirect light of a room corner under a leaf whose cutoff is each world's own."""
+  b = rw.SceneBuilder()
+  alpha = np.full((32, 32, 4), 200, np.uint8)
+  alpha[..., 3] = np.linspace(0, 255, 32)[None]
+  leaf = rw.scene.TextureRef(b.add_texture(alpha, colorspace="linear"), channel=3)
+  cut = rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.MASK, alpha_cutoff=0.5)
+  green = b.add_material(rw.Material(base_color=(0.2, 0.7, 0.1), textures=((rw.scene.Slot.GEOMETRY_OPACITY, leaf),), ext=cut))
+  grey = b.add_material(rw.Material(base_color=(0.7, 0.6, 0.5)))
+  corners = np.array([[-0.5, -0.5, 0.5], [0.5, -0.5, 0.5], [0.5, 0.5, 0.5], [-0.5, 0.5, 0.5]], np.float32)
+  uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32)
+  quad = b.add_mesh(corners, np.array([[0, 1, 2], [0, 2, 3]], np.int32), uvs=uv)
+  b.add_instance("mesh", mesh=quad, material=green)
+  b.add_instance("plane", size=(0, 0, 1), material=grey)
+  b.add_instance("box", size=(0.6, 0.05, 0.4), xform=np.c_[np.eye(3), [0.0, 0.6, 0.4]], material=grey)
+  lamp = np.c_[np.eye(3), [0.1, -0.1, 1.2]]
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=2000.0, radius=0.02, xform=lamp))
+  scene, n = rw.upload(b.build(), device="cpu"), len(cutoffs)
+  settings = rw.RenderSettings(
+    gi=rw.settings.GI(enabled=True, spacing=0.2, rays=64),
+    outputs=rw.Outputs.of("indirect"),
+    performance=rw.settings.Performance(traversal="software"),
+  )
+  pw = rw.PerWorld(material=["alpha_cutoff"])
+  r = rw.Renderer(scene, nworld=n, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(24, 24), per_world=pw, settings=settings)
+  r.camera_pose.assign(np.tile(np.array([[0.0, -1.5, 0.9, 0.5, 0.0, 0.0, 0.866]], np.float32), (n, 1, 1)))
+  table = whole_table(r.per_world["material.alpha_cutoff"])
+  values = table.numpy().copy()
+  table.assign(np.where(values > 0.0, np.array(cutoffs, np.float32)[:, None], values).astype(np.float32))
+  r.render()
+  image = required(r.outputs.indirect).numpy().copy()
+  r.close()
+  return image
+
+
+def test_each_world_lights_its_own_cutouts() -> None:
+  """The indirect light of a world follows its own cut-outs, not world 0's: relit (every world its
+  own values) it is the light of that world alone. Baked in groups, where the probes stand still
+  follows world 0's cut-outs: up to 3 % of the mean between two orders of the worlds."""
+  cutoffs = (0.05, 0.5, 0.95)
+  batch = _cutout_light(cutoffs)
+  tolerance = 1e-3 * float(batch.mean())
+  assert np.abs(batch[0] - batch[2]).mean() > 10.0 * tolerance  # the cut-outs matter
+  for world, cutoff in enumerate(cutoffs):
+    np.testing.assert_allclose(batch[world], _cutout_light((cutoff,))[0], rtol=1e-3, atol=tolerance)
+  low, high = 0.05, 0.95
+  one, other = _cutout_light((low, low, high, high)), _cutout_light((high, high, low, low))
+  for a, b in ((one[0], other[2]), (one[2], other[0])):
+    assert np.abs(a - b).mean() < 0.03 * b.mean()

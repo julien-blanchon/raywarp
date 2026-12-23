@@ -228,7 +228,7 @@ class SensorCamera:
     | Sequence[int]
     | None = None,
   ) -> None:
-    """Resets temporal state (motion, TAA, SVGF, auto-exposure, sensor noise, GI relight)
+    """Resets temporal state (motion, TAA, auto-exposure, sensor noise, GI relight)
     for the active view renderer(s) (`None`: all views across every cached renderer; a specific
     mask/id list applies to the most recent `update` renderer, or all matching view counts)."""
     if self._scene is None:
@@ -237,9 +237,7 @@ class SensorCamera:
       for v in self._scene.renderers.values():
         v.r.reset_worlds(None)
       return
-    if (isinstance(views, wp.array) and views.dtype == wp.bool) or (
-      isinstance(views, np.ndarray) and views.dtype == np.bool_
-    ):
+    if (isinstance(views, wp.array) and views.dtype == wp.bool) or (isinstance(views, np.ndarray) and views.dtype == np.bool_):
       target_n: int | None = int(views.shape[0])
     else:
       target_n = self._renderer.nworld if self._renderer is not None else None

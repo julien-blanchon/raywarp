@@ -67,16 +67,17 @@ def test_code_modules_are_not_dependencies(tmp_path, monkeypatch):
   """raywarp's MDL library and the bundled SDK's modules are code (versioned by the cache key), at
   another path on every machine: never `.rayw` dependencies (a prepared scene went stale on every
   other machine); the stage's own modules and textures are."""
-  from types import SimpleNamespace
-
-  from raywarp.formats.usd.materials.mdl import load
+  from raywarp.formats.usd.materials.mdl import memo, modules
   from raywarp.formats.usd.materials.mdl.baker import SdkBaker
+  from raywarp.scene.model.material import Material
+  from raywarp.scene.model.report import LoadReport
 
   wheel = tmp_path / "venv" / "raywarp" / "_native" / "mdl"
-  monkeypatch.setattr(sdk, "api", lambda: SimpleNamespace(system_paths=(str(wheel),)))
+  monkeypatch.setattr(modules, "SDK_ROOT", str(wheel))
   baker = SdkBaker(None)
   own = [str(tmp_path / "stage" / "M.mdl"), str(tmp_path / "stage" / "tex.png")]
-  baker.sources |= {str(load.LIBRARY / "Base" / "OmniPBR.mdl"), str(wheel / "nvidia" / "core_definitions.mdl"), *own}
+  files = [str(modules.LIBRARY / "Base" / "OmniPBR.mdl"), str(wheel / "nvidia" / "core_definitions.mdl"), *own]
+  baker.conversions["M",] = memo.Conversion(material=Material(), report=LoadReport(), deps=[[f, 0, 0] for f in files])
   assert baker.dependencies() == sorted(own)
 
 

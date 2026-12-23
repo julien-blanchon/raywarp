@@ -1,0 +1,26 @@
+title = "Details: a mirror, thin bars, a screen with small text and glass, which temporal filters find hard"
+licence = "CC0-1.0, made for this benchmark"
+source = "raywarp"
+data = "benchmarks/scenes/details"
+original = "usd"
+ev100 = 7.0
+
+[files]
+usd = "details.usda"
+
+[camera]
+eye = [0.0, -3.1, 1.15]
+target = [0.0, 0.0, 0.5]
+fovy = 42.0
+
+[motion]  # in the temporal check: the red box passes in front of everything
+usd = ["*/Mover"]
+move = [2.0, 0.0, 0.0]
+
+[contact]  # and the blue one is lifted off the floor and put back
+usd = ["*/Lifted"]
+move = [0.0, 0.0, 0.15]
+
+[lamp]  # and one light is switched, then moved
+light = 0
+move = [-1.6, 0.0, 0.0]

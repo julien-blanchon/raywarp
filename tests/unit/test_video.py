@@ -439,6 +439,8 @@ def test_upfront_validation_and_write_checks(tmp_path: Path, monkeypatch: pytest
     recorder(tmp_path / "a.mp4", (1, 1, 16, 16), backend="svt", device="cpu")  # pyrefly: ignore[bad-argument-type]
   with pytest.raises(ValueError, match="codec"):
     recorder(tmp_path / "a.mp4", (1, 1, 16, 16), codec="av1", device="cpu")  # pyrefly: ignore[bad-argument-type]
+  with pytest.raises(ValueError, match="libx265 crashes"):
+    recorder(tmp_path / "a.mp4", (1, 1, 18, 34), codec="hevc", device="cpu")
   with pytest.raises(ValueError, match="workers"):
     recorder(tmp_path / "a.mp4", (1, 1, 16, 16), workers=0, device="cpu")
   with pytest.raises(ValueError, match="fps"):

@@ -43,24 +43,26 @@ _WIDE_GREY_SCALE: Final = {
 # Primitive mode TRIANGLES (glTF 2.0 §3.7.2.1): the only one rendered.
 TRIANGLES: Final = 4
 # glTF extensions supported by the Raywarp converter.
-SUPPORTED_EXTENSIONS: Final[frozenset[str]] = frozenset({
-  "EXT_texture_webp",
-  "KHR_lights_punctual",
-  "KHR_materials_anisotropy",
-  "KHR_materials_clearcoat",
-  "KHR_materials_emissive_strength",
-  "KHR_materials_ior",
-  "KHR_materials_iridescence",
-  "KHR_materials_pbrSpecularGlossiness",
-  "KHR_materials_sheen",
-  "KHR_materials_specular",
-  "KHR_materials_transmission",
-  "KHR_materials_unlit",
-  "KHR_materials_volume",
-  "KHR_mesh_quantization",
-  "KHR_texture_transform",
-  "MSFT_texture_dds",
-})
+SUPPORTED_EXTENSIONS: Final[frozenset[str]] = frozenset(
+  {
+    "EXT_texture_webp",
+    "KHR_lights_punctual",
+    "KHR_materials_anisotropy",
+    "KHR_materials_clearcoat",
+    "KHR_materials_emissive_strength",
+    "KHR_materials_ior",
+    "KHR_materials_iridescence",
+    "KHR_materials_pbrSpecularGlossiness",
+    "KHR_materials_sheen",
+    "KHR_materials_specular",
+    "KHR_materials_transmission",
+    "KHR_materials_unlit",
+    "KHR_materials_volume",
+    "KHR_mesh_quantization",
+    "KHR_texture_transform",
+    "MSFT_texture_dds",
+  }
+)
 # Actionable hints for common unsupported glTF extensions.
 _EXTENSION_HINTS: Final[dict[str, str]] = {
   "KHR_draco_mesh_compression": "decompress meshes to standard glTF buffers before loading (e.g. gltf-transform copy)",

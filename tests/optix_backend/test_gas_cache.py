@@ -48,12 +48,14 @@ def test_relocated_gases_render_like_built_ones(tmp_path, monkeypatch):
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
   scene = rw.upload(_scene(0.8))
   built = _gases(scene)
+  assert _gases(scene) is built  # made once, kept with the scene's meshes
   assert all(not g.keep for g in built)  # a miss: built, then stored
   assert list((tmp_path / "bakes" / "gas").glob("*.npz"))
+  scene = rw.upload(_scene(0.8))
   restored = _gases(scene)
   assert all(g.keep for g in restored)  # a hit: views of the relocated blob
   assert [g.output_bytes for g in restored] == [g.output_bytes for g in built]
-  first = _rgb(scene)  # restored again inside the Renderer
+  first = _rgb(scene)  # the Renderer traces the restored ones
   monkeypatch.setenv("RAYWARP_CACHE_DIR", "")
   np.testing.assert_array_equal(_rgb(rw.upload(_scene(0.8))), first)  # caching off: built
 

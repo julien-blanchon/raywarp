@@ -203,13 +203,11 @@ def test_per_arch_optix_register_caps() -> None:
   refl = thin_fast_rich_programs.RICH_REFL
   bounce = thin_fast_rich_programs.RICH_BOUNCE
   glass = thin_fast_rich_programs.RICH_GLASS
-  assert l4.optix_rich_max_registers(program=refl, coated=False, reflections=True, textured=False) == 80
-  assert l4.optix_rich_max_registers(program=refl, coated=False, reflections=True, textured=True) == 128
-  assert l4.optix_rich_max_registers(program=bounce, coated=False, reflections=True, textured=True) == 128
-  assert rtx6000.optix_rich_max_registers(program=refl, coated=False, reflections=True, textured=False) == 80
-  assert rtx6000.optix_rich_max_registers(program=refl, coated=False, reflections=True, textured=True) == 96
-  assert l4.optix_rich_max_registers(program=glass, coated=False, reflections=True, textured=True) == 255
-  assert rtx6000.optix_rich_max_registers(program=glass, coated=False, reflections=True, textured=True) == 255
-  assert thin_fast_rich_programs.rich_max_registers(
-    program=refl, coated=False, reflections=True, arch=89, textured=True
-  ) == 128
+  assert l4.optix_rich_max_registers(program=refl, coated=False, textured=False) == 80
+  assert l4.optix_rich_max_registers(program=refl, coated=False, textured=True) == 128
+  assert l4.optix_rich_max_registers(program=bounce, coated=False, textured=True) == 128
+  assert rtx6000.optix_rich_max_registers(program=refl, coated=False, textured=False) == 80
+  assert rtx6000.optix_rich_max_registers(program=refl, coated=False, textured=True) == 96
+  assert l4.optix_rich_max_registers(program=glass, coated=False, textured=True) == 128
+  assert rtx6000.optix_rich_max_registers(program=glass, coated=False, textured=True) == 96
+  assert thin_fast_rich_programs.rich_max_registers(program=refl, coated=False, arch=89, textured=True) == 128

@@ -1,5 +1,4 @@
-"""rw.formats.gltf: the glTF -> USD conversion read by the USD importer, and its content-hash
-cache."""
+"""rw.formats.gltf: glTF files read into scenes, and the scene cache."""
 
 from __future__ import annotations
 
@@ -7,12 +6,11 @@ import numpy as np
 import pytest
 
 pygltflib = pytest.importorskip("pygltflib", reason="needs the gltf extra")
-pytest.importorskip("pxr")
 from fixtures.gltf import quad_glb
-from pxr import Usd
 
 import raywarp as rw
-from raywarp.formats.gltf.to_usd import convert  # after the importorskip
+import raywarp.formats.gltf
+from raywarp.formats.gltf import to_scene
 
 
 def _with_colors(src, dst, colors: np.ndarray) -> None:
@@ -32,40 +30,31 @@ def test_color_0_multiplies_the_base_color(tmp_path):
   quad_glb(tmp_path / "quad.glb")
   colors = np.array([[1, 0, 0, 1], [0, 1, 0, 1], [0, 0, 1, 1], [1, 1, 1, 0.5]], np.float32)
   _with_colors(tmp_path / "quad.glb", tmp_path / "c.glb", colors)
-  convert(tmp_path / "c.glb", tmp_path / "usd" / "c.usda")
-  builder = rw.formats.usd.read(tmp_path / "usd" / "c.usda")
-  s = builder.build()
+  s = rw.formats.gltf.load(tmp_path / "c.glb", cache=None)
   mid = int(s.instances.material[0])
   assert s.materials.ext_flags[mid] & rw.scene.MaterialFlags.VERTEX_COLOR
   assert s.materials.tex[mid, rw.scene.Slot.BASE_COLOR] >= 0  # textured and vertex colored
   m = s.meshes.get(int(s.instances.mesh[0]))
   got = m.colors[m.color_idx].reshape(-1, 4)
   assert {tuple(c) for c in got.tolist()} == {tuple(c) for c in colors.tolist()}  # every vertex's own color
-  assert not [k for k in builder.report.dropped if "display" in k or "vertexColor" in k]
 
 
-def test_the_cache_converts_once_per_content(tmp_path):
-  """The conversion is reused while the asset's content is unchanged (also after a move) and
-  redone when it changes; the host scene goes through the .rayw cache next to it."""
-  import raywarp.formats.gltf
-
-  (tmp_path / "a").mkdir()
-  quad_glb(tmp_path / "a" / "quad.glb")
+def test_an_edited_asset_is_read_again(tmp_path, monkeypatch):
+  """An unchanged asset maps its cached scene without a read; an edited one is read again."""
+  quad_glb(tmp_path / "quad.glb")
   cache = tmp_path / "cache"
-  first = raywarp.formats.gltf.stage(tmp_path / "a" / "quad.glb", cache=cache)
-  host = raywarp.formats.gltf.load(tmp_path / "a" / "quad.glb", cache=cache)
-  assert host.ninstance == 1 and host.materials.tex[int(host.instances.material[0]), rw.scene.Slot.BASE_COLOR] >= 0
-  assert list(cache.glob("*.rayw"))  # the host scene cached in the cache root
-  (tmp_path / "b").mkdir()
-  (tmp_path / "a" / "quad.glb").rename(tmp_path / "b" / "quad.glb")
-  assert raywarp.formats.gltf.stage(tmp_path / "b" / "quad.glb", cache=cache) == first  # same content: no conversion
-  quad_glb(tmp_path / "b" / "quad.glb", scale=(2.0, 1.0, 1.0))
-  assert raywarp.formats.gltf.stage(tmp_path / "b" / "quad.glb", cache=cache) != first
+  first = rw.formats.gltf.load(tmp_path / "quad.glb", cache=cache)
+  assert first.ninstance == 1 and first.materials.tex[int(first.instances.material[0]), rw.scene.Slot.BASE_COLOR] >= 0
+  assert list(cache.glob("*.rayw"))
+  with monkeypatch.context() as patch:
+    patch.setattr(to_scene, "read", lambda *_, **__: pytest.fail("read an unchanged asset"))
+    rw.formats.gltf.load(tmp_path / "quad.glb", cache=cache)
+  quad_glb(tmp_path / "quad.glb", scale=(2.0, 1.0, 1.0))
+  second = rw.formats.gltf.load(tmp_path / "quad.glb", cache=cache)
+  assert not np.array_equal(first.instances.xform, second.instances.xform)
 
 
-def test_scene_without_cache_uploads_a_temporary_conversion(tmp_path):
-  import raywarp.formats.gltf
-
+def test_loading_writes_nothing_beside_the_asset(tmp_path):
   quad_glb(tmp_path / "quad.glb")
   gpu = raywarp.formats.gltf.scene(tmp_path / "quad.glb", device="cpu")
   assert gpu.ninstance == 1
@@ -110,41 +99,6 @@ def test_an_accessor_overrunning_its_buffer_view_raises(tmp_path):
     Gltf(tmp_path / "bad.glb").accessor(i)
 
 
-def test_images_mapping_to_one_file_name_keep_their_own_files(tmp_path):
-  """An embedded image (written as textures/image0.png) and an external file of that name are
-  two images: each texture reads its own."""
-  from PIL import Image
-
-  quad_glb(tmp_path / "quad.glb")
-  doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
-  doc.images[1] = pygltflib.Image(uri="image0.png")  # the normal map, now a file named like image 0's
-  doc.save_binary(str(tmp_path / "two.glb"))
-  Image.fromarray(np.full((2, 2, 3), (1, 2, 3), np.uint8)).save(tmp_path / "image0.png")
-  convert(tmp_path / "two.glb", tmp_path / "usd" / "two.usda")
-  stage = Usd.Stage.Open(str(tmp_path / "usd" / "two.usda"))
-  files = {
-    p.GetName(): p.GetAttribute("inputs:file").Get().resolvedPath
-    for p in stage.Traverse()
-    if p.GetAttribute("info:id").Get() == "UsdUVTexture"
-  }
-  assert files["baseColor"] != files["normal"]
-  assert np.asarray(Image.open(files["baseColor"]))[0, 0, :3].tolist() == [200, 10, 10]
-  assert np.asarray(Image.open(files["normal"]))[0, 0, :3].tolist() == [1, 2, 3]
-
-
-def test_a_cache_directory_under_home_is_expanded(tmp_path, monkeypatch):
-  """`cache="~/..."` is the user's directory (as `rw.formats.usd.load`'s), not a `~` folder in the
-  working directory."""
-  import raywarp.formats.gltf
-
-  monkeypatch.setenv("HOME", str(tmp_path / "home"))
-  monkeypatch.chdir(tmp_path)
-  quad_glb(tmp_path / "quad.glb")
-  converted = raywarp.formats.gltf.stage(tmp_path / "quad.glb", cache="~/cache")
-  assert converted.is_relative_to(tmp_path / "home" / "cache")
-  assert not (tmp_path / "~").exists()
-
-
 def test_punctual_lights_keep_their_candela_and_lux(tmp_path):
   """KHR_lights_punctual: a point / spot light's intensity is its candela (also under a scaled
   node), a directional light's its lux (the normalized sphere gave a quarter of the candela)."""
@@ -160,7 +114,7 @@ def test_punctual_lights_keep_their_candela_and_lux(tmp_path):
     doc.nodes.append(node)
     doc.scenes[0].nodes.append(len(doc.nodes) - 1)
   doc.save_binary(str(tmp_path / "lit.glb"))
-  from raywarp.core.pipeline.upload.lights import derive_lights
+  from raywarp.scene.lighting.derive import derive_lights
 
   derived = derive_lights(rw.formats.gltf.load(tmp_path / "lit.glb").lights)
   np.testing.assert_allclose(np.asarray(derived.intensity)[:, 0], [100.0, 100.0, 5.0], rtol=1e-5)
@@ -181,9 +135,8 @@ def test_occlusion_strength_scales_the_occlusion(tmp_path):
 
 def test_verify_is_usd_loads(tmp_path, monkeypatch):
   """`gltf.load(verify=)` is `rw.formats.usd.load`'s ("source": the cached scene is fresh by the
-  converted stage alone; "files": by every file); an unknown value raises before any conversion."""
+  source file alone; "files": by every file); an unknown value raises before any read."""
   import raywarp.formats.gltf
-  from raywarp.formats.gltf import api as gltf_api
 
   quad_glb(tmp_path / "quad.glb")
   cache = tmp_path / "cache"
@@ -192,38 +145,34 @@ def test_verify_is_usd_loads(tmp_path, monkeypatch):
     raywarp.formats.gltf.load(tmp_path / "quad.glb", cache=cache, verify="source").report.timings.get("warm_load") is not None
   )
   assert raywarp.formats.gltf.load(tmp_path / "quad.glb", cache=cache).ninstance == first.ninstance
-  monkeypatch.setattr(gltf_api, "_convert", lambda *_: pytest.fail("converted before checking verify"))
+  monkeypatch.setattr(to_scene, "read", lambda *_, **__: pytest.fail("read before checking verify"))
   with pytest.raises(ValueError, match="verify must be one of"):
     raywarp.formats.gltf.load(tmp_path / "other.glb", verify="nope")  # pyrefly: ignore[bad-argument-type]
 
 
 def test_khr_materials_unlit_sets_the_unlit_flag(tmp_path):
-  """KHR_materials_unlit converts to the material's `raywarp:unlit` attribute, read back as
-  `MaterialFlags.UNLIT` (rendered display-relative, `ShadingFlag.UNLIT`); a lit material has
-  none."""
+  """KHR_materials_unlit sets `MaterialFlags.UNLIT` (rendered display-relative); a lit material
+  has none."""
   quad_glb(tmp_path / "quad.glb")
   doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
   doc.materials[0].extensions = {"KHR_materials_unlit": {}}
   doc.extensionsUsed = [*(doc.extensionsUsed or []), "KHR_materials_unlit"]
   doc.save_binary(str(tmp_path / "unlit.glb"))
   for name, unlit in (("quad", False), ("unlit", True)):
-    convert(tmp_path / f"{name}.glb", tmp_path / "usd" / f"{name}.usda")
-    s = rw.formats.usd.read(tmp_path / "usd" / f"{name}.usda").build()
+    s = rw.formats.gltf.load(tmp_path / f"{name}.glb", cache=None)
     flags = int(s.materials.ext_flags[int(s.instances.material[0])])
     assert bool(flags & rw.scene.MaterialFlags.UNLIT) == unlit, name
 
 
 def test_emissive_factor_is_display_relative(tmp_path):
-  """BUG-681: glTF's `emissiveFactor` is display-referred: the converter marks the material
-  (`raywarp:displayEmission`), read back as `MaterialFlags.DISPLAY_EMISSION` (its emission shown
-  display-relative, the surface lit); a material without emission has none."""
+  """glTF's `emissiveFactor` is display-referred: the material has `MaterialFlags.DISPLAY_EMISSION`
+  (its emission shown display-relative, the surface lit); one without emission has none."""
   quad_glb(tmp_path / "quad.glb")
   doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
   doc.materials[0].emissiveFactor = [1.0, 0.5, 0.0]
   doc.save_binary(str(tmp_path / "emissive.glb"))
   for name, display in (("quad", False), ("emissive", True)):
-    convert(tmp_path / f"{name}.glb", tmp_path / "usd" / f"{name}.usda")
-    s = rw.formats.usd.read(tmp_path / "usd" / f"{name}.usda").build()
+    s = rw.formats.gltf.load(tmp_path / f"{name}.glb", cache=None)
     flags = int(s.materials.ext_flags[int(s.instances.material[0])])
     assert bool(flags & rw.scene.MaterialFlags.DISPLAY_EMISSION) == display, name
     assert not flags & rw.scene.MaterialFlags.UNLIT, name
@@ -287,32 +236,6 @@ def test_uri_path_blocks_traversal_and_absolute_paths(tmp_path):
       gltf.uri_path(bad)
 
 
-def test_content_digest_streams_in_chunks(tmp_path, monkeypatch):
-  """`content_digest` streams files in chunks without calling `Path.read_bytes()` on asset files."""
-  import hashlib
-  from pathlib import Path
-
-  from raywarp.formats.gltf import api as gltf_api
-
-  quad_glb(tmp_path / "quad.glb")
-  expected_bytes = (tmp_path / "quad.glb").read_bytes()
-  expected = hashlib.blake2b(gltf_api.converter_digest().encode(), digest_size=16)
-  expected.update(b"quad.glb\0")
-  expected.update(expected_bytes)
-
-  # Force multi-chunk streaming and forbid Path.read_bytes on the glTF file.
-  monkeypatch.setattr(gltf_api, "_DIGEST_CHUNK", 64)
-  orig_read_bytes = Path.read_bytes
-
-  def guarded_read_bytes(self: Path) -> bytes:
-    if self.resolve() == (tmp_path / "quad.glb").resolve():
-      pytest.fail("content_digest must stream files in chunks instead of calling read_bytes()")
-    return orig_read_bytes(self)
-
-  monkeypatch.setattr(Path, "read_bytes", guarded_read_bytes)
-  assert gltf_api.content_digest(tmp_path / "quad.glb") == expected.hexdigest()
-
-
 def test_unsupported_required_extensions_and_ktx2_raise_clear_errors(tmp_path):
   """Unsupported `extensionsRequired` and sourceless KTX2/BasisU textures raise clear ValueErrors
   naming the extension."""
@@ -334,12 +257,12 @@ def test_unsupported_required_extensions_and_ktx2_raise_clear_errors(tmp_path):
   out = tmp_path / "tex_KHR_texture_basisu.glb"
   doc.save_binary(str(out))
   with pytest.raises(ValueError, match="KHR_texture_basisu"):
-    convert(out, tmp_path / "usd_KHR_texture_basisu" / "scene.usda")
+    rw.formats.gltf.load(out, cache=None)
 
 
 def test_color_0_does_not_mutate_shared_material(tmp_path):
   """Two primitives sharing one glTF material — one with COLOR_0 and one without — get distinct
-  USD materials so VERTEX_COLOR is not leaked onto the uncolored primitive."""
+  materials so VERTEX_COLOR is not leaked onto the uncolored primitive."""
   quad_glb(tmp_path / "quad.glb")
   doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
   blob = doc.binary_blob()
@@ -364,8 +287,7 @@ def test_color_0_does_not_mutate_shared_material(tmp_path):
   doc.set_binary_blob(blob + colors)
   doc.save_binary(str(tmp_path / "shared_mat.glb"))
 
-  convert(tmp_path / "shared_mat.glb", tmp_path / "usd_shared" / "scene.usda")
-  s = rw.formats.usd.read(tmp_path / "usd_shared" / "scene.usda").build()
+  s = rw.formats.gltf.load(tmp_path / "shared_mat.glb", cache=None)
   assert s.ninstance == 2
   m0, m1 = int(s.instances.material[0]), int(s.instances.material[1])
   assert m0 != m1
@@ -445,9 +367,8 @@ def test_openpbr_extensions_transmission_volume_sheen_specular_anisotropy_clearc
   assert {"coat_weight", "coat_roughness", "geometry_coat_normal"} <= bound_extra
 
 
-def test_orthographic_camera_and_triangle_strip_fan_survive_both_paths(tmp_path):
-  """Orthographic cameras and TRIANGLE_STRIP / TRIANGLE_FAN primitives load directly into `Scene`
-  and convert cleanly through `to_usd.convert`."""
+def test_orthographic_camera_and_triangle_strip_fan(tmp_path):
+  """Orthographic cameras and TRIANGLE_STRIP / TRIANGLE_FAN primitives load."""
   quad_glb(tmp_path / "quad.glb")
   doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
   # Add an orthographic camera.
@@ -493,7 +414,6 @@ def test_orthographic_camera_and_triangle_strip_fan_survive_both_paths(tmp_path)
   out = tmp_path / "strip_fan_ortho.glb"
   doc.save_binary(str(out))
 
-  # Direct glTF load.
   s = rw.formats.gltf.load(out, cache=None)
   assert s.ninstance == 2
   assert len(s.meshes.tris) == 4  # 2 tris from strip + 2 tris from fan
@@ -504,22 +424,10 @@ def test_orthographic_camera_and_triangle_strip_fan_survive_both_paths(tmp_path)
   assert cam.vertical_aperture == pytest.approx(3.0)
   assert cam.near == pytest.approx(0.2) and cam.far == pytest.approx(50.0)
 
-  # `to_usd.convert` path (`raywarp convert`).
-  usd_path = tmp_path / "usd" / "out.usda"
-  counts = convert(out, usd_path)
-  assert counts["meshes"] == 2 and counts["triangles"] == 4 and counts["cameras"] == 1
-  s_usd = rw.formats.usd.read(usd_path).build()
-  assert s_usd.ncamera == 1
-  cam_usd = s_usd.cameras.get(0)
-  assert cam_usd.projection == int(rw.scene.Projection.ORTHOGRAPHIC)
-  assert cam_usd.horizontal_aperture == pytest.approx(5.0)
-  assert cam_usd.vertical_aperture == pytest.approx(3.0)
 
-
-def test_ext_texture_webp_embedded_and_external_survive_both_paths(tmp_path):
+def test_ext_texture_webp_embedded_and_external(tmp_path):
   """`EXT_texture_webp` decodes embedded GLB WebP and external `.webp` textures (with
-  `texture.source = None` and `extensionsRequired = ["EXT_texture_webp"]`) on both direct
-  `gltf.load` and `to_usd.convert` paths."""
+  `texture.source = None` and `extensionsRequired = ["EXT_texture_webp"]`)."""
   import io
 
   from PIL import Image
@@ -556,7 +464,6 @@ def test_ext_texture_webp_embedded_and_external_survive_both_paths(tmp_path):
   glb = tmp_path / "webp.glb"
   doc.save_binary(str(glb))
 
-  # Direct load path.
   s = rw.formats.gltf.load(glb, cache=None)
   mid = int(s.instances.material[0])
   base_tex = int(s.materials.tex[mid, rw.scene.Slot.BASE_COLOR])
@@ -566,14 +473,6 @@ def test_ext_texture_webp_embedded_and_external_survive_both_paths(tmp_path):
   norm_img = s.images.level(int(s.textures.image[norm_tex]), 0)
   assert base_img[0, 0, :3].tolist() == [42, 180, 96]
   assert norm_img[0, 0, :3].tolist() == [128, 128, 255]
-
-  # USD conversion path.
-  usd_path = tmp_path / "usd_webp" / "scene.usda"
-  convert(glb, usd_path)
-  s_usd = rw.formats.usd.read(usd_path).build()
-  mid_u = int(s_usd.instances.material[0])
-  base_tex_u = int(s_usd.materials.tex[mid_u, rw.scene.Slot.BASE_COLOR])
-  assert s_usd.images.level(int(s_usd.textures.image[base_tex_u]), 0)[0, 0, :3].tolist() == [42, 180, 96]
 
 
 def test_khr_mesh_quantization_with_webp_and_strided_integer_attributes(tmp_path):
@@ -598,14 +497,10 @@ def test_khr_mesh_quantization_with_webp_and_strided_integer_attributes(tmp_path
   pos_padded[:, :3] = pos_q
   _pad4()
   bv_pos = len(doc.bufferViews)
-  doc.bufferViews.append(
-    pygltflib.BufferView(buffer=0, byteOffset=len(blob), byteLength=pos_padded.nbytes, byteStride=8)
-  )
+  doc.bufferViews.append(pygltflib.BufferView(buffer=0, byteOffset=len(blob), byteLength=pos_padded.nbytes, byteStride=8))
   blob.extend(pos_padded.tobytes())
   acc_pos = len(doc.accessors)
-  doc.accessors.append(
-    pygltflib.Accessor(bufferView=bv_pos, componentType=5122, count=4, type="VEC3", normalized=True)
-  )
+  doc.accessors.append(pygltflib.Accessor(bufferView=bv_pos, componentType=5122, count=4, type="VEC3", normalized=True))
 
   # Quantized normalized BYTE NORMAL (3 bytes/vert packed at byteStride=4, slightly off unit len).
   nrm_q = np.array([[73, 73, 73]] * 4, np.int8)  # length ~= 0.995 before renormalization
@@ -613,14 +508,10 @@ def test_khr_mesh_quantization_with_webp_and_strided_integer_attributes(tmp_path
   nrm_padded[:, :3] = nrm_q
   _pad4()
   bv_nrm = len(doc.bufferViews)
-  doc.bufferViews.append(
-    pygltflib.BufferView(buffer=0, byteOffset=len(blob), byteLength=nrm_padded.nbytes, byteStride=4)
-  )
+  doc.bufferViews.append(pygltflib.BufferView(buffer=0, byteOffset=len(blob), byteLength=nrm_padded.nbytes, byteStride=4))
   blob.extend(nrm_padded.tobytes())
   acc_nrm = len(doc.accessors)
-  doc.accessors.append(
-    pygltflib.Accessor(bufferView=bv_nrm, componentType=5120, count=4, type="VEC3", normalized=True)
-  )
+  doc.accessors.append(pygltflib.Accessor(bufferView=bv_nrm, componentType=5120, count=4, type="VEC3", normalized=True))
 
   # Quantized unnormalized UNSIGNED_SHORT TEXCOORD_0 + KHR_texture_transform scale.
   uv_q = np.array([[0, 0], [1000, 0], [1000, 1000], [0, 1000]], np.uint16)
@@ -629,9 +520,7 @@ def test_khr_mesh_quantization_with_webp_and_strided_integer_attributes(tmp_path
   doc.bufferViews.append(pygltflib.BufferView(buffer=0, byteOffset=len(blob), byteLength=uv_q.nbytes, byteStride=4))
   blob.extend(uv_q.tobytes())
   acc_uv = len(doc.accessors)
-  doc.accessors.append(
-    pygltflib.Accessor(bufferView=bv_uv, componentType=5123, count=4, type="VEC2", normalized=False)
-  )
+  doc.accessors.append(pygltflib.Accessor(bufferView=bv_uv, componentType=5123, count=4, type="VEC2", normalized=False))
 
   # Embedded WebP baseColor texture.
   wbuf = io.BytesIO()
@@ -644,9 +533,7 @@ def test_khr_mesh_quantization_with_webp_and_strided_integer_attributes(tmp_path
   doc.images.append(pygltflib.Image(bufferView=bv_img, mimeType="image/webp"))
   doc.textures[0].source = None
   doc.textures[0].extensions = {"EXT_texture_webp": {"source": img_webp}}
-  doc.materials[0].pbrMetallicRoughness.baseColorTexture.extensions = {
-    "KHR_texture_transform": {"scale": [0.001, 0.001]}
-  }
+  doc.materials[0].pbrMetallicRoughness.baseColorTexture.extensions = {"KHR_texture_transform": {"scale": [0.001, 0.001]}}
 
   prim = doc.meshes[0].primitives[0]
   prim.attributes.POSITION = acc_pos
@@ -667,11 +554,3 @@ def test_khr_mesh_quantization_with_webp_and_strided_integer_attributes(tmp_path
   np.testing.assert_allclose(np.linalg.norm(m.normals, axis=-1), 1.0, atol=1e-5)
   gpu = rw.upload(s, device="cpu")
   assert gpu.ninstance == 1
-
-  # USD conversion path.
-  usd_path = tmp_path / "usd_quant" / "scene.usda"
-  convert(glb, usd_path)
-  s_usd = rw.formats.usd.read(usd_path).build()
-  m_u = s_usd.meshes.get(int(s_usd.instances.mesh[0]))
-  np.testing.assert_allclose(m_u.points, expected_pos, atol=1e-5)
-  np.testing.assert_allclose(np.linalg.norm(m_u.normals, axis=-1), 1.0, atol=1e-5)

@@ -29,7 +29,7 @@ CHANGES = [
   ("reflections.max_roughness", 0.3, False),
   # Run-time switches of the deferred display: on under manual exposure they add its HDR / depth
   # output (the software build's output word, so its Features change).
-  ("grading.enabled", True, True),
+  ("grading.saturation", 0.5, True),
   ("lighting.contact_ao", 1.0, True),
 ]
 

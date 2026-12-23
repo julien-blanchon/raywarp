@@ -89,11 +89,7 @@ def temporal_pixel_stream(
 ) -> wp.int32:
   """The stream of a camera sample's shading carrying the world's temporal frame index in bits
   [6, 30) alongside PIXEL_KEY and `sub` (< 64)."""
-  return (
-    wp.static(PIXEL_KEY)
-    | ((frame & wp.static(FRAME_MASK)) << wp.static(FRAME_SHIFT))
-    | (sub & wp.static(SUB_MASK))
-  )
+  return wp.static(PIXEL_KEY) | ((frame & wp.static(FRAME_MASK)) << wp.static(FRAME_SHIFT)) | (sub & wp.static(SUB_MASK))
 
 
 @wp.func

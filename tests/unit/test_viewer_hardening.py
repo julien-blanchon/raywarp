@@ -64,7 +64,9 @@ def test_grading_lut_blocks_traversal_and_hides_existence(tmp_path: Path) -> Non
   not_cube = allowed / "notes.txt"
   not_cube.write_text("SECRET_TOKEN_SHOULD_NOT_LEAK\n")
 
-  session = Session(viewer_scenes.catalogue([], []), Options(device="cpu", size=(16, 16), base="fast", allowed_roots=(allowed,)))
+  session = Session(
+    viewer_scenes.catalogue([], []), Options(device="cpu", size=(16, 16), base="fast", allowed_roots=(allowed,))
+  )
   try:
     # Allowed: None, built-in presets, and .cube strictly inside allowed_roots.
     assert session._validate_lut(rw.RenderSettings()).grading.lut is None
@@ -272,7 +274,6 @@ def test_websocket_caps_fragments_and_rejects_reserved_opcodes() -> None:
 
 
 def test_viewer_command_does_not_eagerly_import_session_and_formats_ipv6() -> None:
-  assert viewer_cmd.BASES == ("default", "fast")
   assert viewer_cmd._format_url("127.0.0.1", 8080, "") == "http://127.0.0.1:8080/"
   assert viewer_cmd._format_url("0.0.0.0", 8080, "tok") == "http://127.0.0.1:8080/#token=tok"
   assert viewer_cmd._format_url("::1", 8080, "") == "http://[::1]:8080/"

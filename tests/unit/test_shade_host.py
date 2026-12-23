@@ -12,10 +12,18 @@ from conftest import no_default_device
 
 from raywarp._base.types import ToneMapper
 from raywarp.core.kernels.abi.structs import lens_coefficients
+from raywarp.core.pipeline.upload.build import upload
+from raywarp.core.pipeline.upload.options import SceneOptions
 from raywarp.core.post.grading import color
 from raywarp.core.shade.environment import envmap
 from raywarp.core.trace.rays import bundle, camera
+from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.images import latlong
+from raywarp.scene.lighting.rig import add_environment
+from raywarp.scene.model.material import Material
+from raywarp.scene.model.report import LoadReport
+from raywarp.scene.model.types import Slot, TextureRef
+from raywarp.settings.surfaces import TextureStorage
 
 
 @pytest.fixture
@@ -63,12 +71,39 @@ def test_invalid_environment_maps_fail_at_the_boundary(shape, dtype):
     envmap.EnvironmentMap(np.ones(shape, dtype), lighting=True, device=wp.get_device("cpu"))
 
 
-def test_single_row_maps_beyond_the_width_cap_are_downsampled():
-  """`downsample` halves only the width of a single row (a 2 x 8192 map reached a 1-row image,
-  then failed to reshape it)."""
-  image = np.ones((2, 8192, 3), np.float32)
-  e = envmap.EnvironmentMap(image, lighting=False, device=wp.get_device("cpu"))
-  assert (e.radiance.width, e.radiance.height) == (envmap.MAX_RADIANCE_WIDTH, 1)
+@pytest.mark.parametrize(
+  ("shape", "max_size", "expected"),
+  [((64, 128), 32, (32, 64)), ((64, 128), 64, (64, 128)), ((64, 128), 0, (64, 128)), ((2, 128), 16, (1, 32))],
+)
+def test_sky_maps_are_halved_to_the_texture_size_cap(shape, max_size, expected):
+  """The cap holds a map's height, 0 is no cap, and a single row is only halved along its width (a
+  2 x 8192 map reached a 1-row image, then failed to reshape it)."""
+  report = LoadReport()
+  halved = envmap.downsample(np.ones((*shape, 3), np.float32), max_size, report=report, where="sky")
+  assert halved.shape == (*expected, 3)
+  assert bool(report.approximated) == (expected != shape)
+
+
+@pytest.mark.parametrize(("max_size", "width"), [(16, 32), (0, 128)])
+def test_the_scene_sky_follows_the_texture_size_cap(max_size, width):
+  """Skies were stored at most 2048 wide whatever `TextureStorage.max_size` said."""
+  builder = SceneBuilder()
+  add_environment(builder, np.ones((64, 128, 3), np.float32), intensity=1.0, rotation=0.0)
+  options = SceneOptions(textures=TextureStorage(max_size=max_size))
+  gpu = upload(builder.build(), "cpu", options=options)
+  assert gpu.environment.maps.maps[0].radiance.width == width
+  assert ("gpu.environment.size(halved to TextureStorage.max_size)" in gpu.report.approximated) == (width != 128)
+
+
+@pytest.mark.parametrize("max_size", [16, 0])
+def test_a_texture_above_the_size_cap_is_reported(max_size):
+  """An upload halves a large texture; its report said nothing."""
+  builder = SceneBuilder()
+  texture = builder.add_texture(np.random.default_rng(0).integers(0, 256, (32, 32, 3), np.uint8))
+  material = Material(textures=((Slot.BASE_COLOR, TextureRef(texture)),))
+  builder.add_instance("plane", size=(1, 1, 0), material=builder.add_material(material))
+  report = upload(builder.build(), "cpu", options=SceneOptions(textures=TextureStorage(max_size=max_size))).report
+  assert report.approximated["gpu.texture.size(halved to TextureStorage.max_size)"] == int(max_size > 0)
 
 
 def test_build_environments_checks_its_lists():
@@ -83,8 +118,8 @@ def test_build_environments_checks_its_lists():
 def test_environment_textures_live_on_the_named_device(no_scoped_device):
   """Every texture and table of the maps is on the device given (was Warp's current device)."""
   envs = envmap.build_environments([np.ones((4, 8, 3), np.float32)], [False], device=wp.get_device("cpu"))
-  assert all(a.device == wp.get_device("cpu") for a in (envs.radiance, envs.prefiltered, envs.sh, envs.scale))
-  assert envmap.empty_environments(device=wp.get_device("cpu")).sh.device == wp.get_device("cpu")
+  assert all(a.device == wp.get_device("cpu") for a in (envs.radiance, envs.prefiltered, envs.table))
+  assert envmap.empty_environments(device=wp.get_device("cpu")).table.device == wp.get_device("cpu")
 
 
 def test_sh9_of_a_narrow_map_is_its_piecewise_constant_texels():

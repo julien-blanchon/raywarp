@@ -3,7 +3,7 @@ by `lighting/checks.py`) and the light, environment and camera tables of a host 
 `table.py` for the layout).
 
 The tables hold the UsdLux inputs, not derived values: the upload derives the device's radiance,
-point intensity, angles in radians and flags (`core/pipeline/upload/lights.py::derive_lights`).
+point intensity, angles in radians and flags (`scene/lighting/derive.py::derive_lights`).
 Every input of a non-linear derivation is stored in float64 (the same rule as `specular_weight`).
 """
 
@@ -120,7 +120,7 @@ class LightExt:
 class Light:
   """A light: the UsdLux inputs, UsdLux names (snake case) and defaults, physical units.
   The device values (radiance, point intensity, ...) are derived at upload
-  (`core/pipeline/upload/lights.py::derive_lights`).
+  (`scene/lighting/derive.py::derive_lights`).
 
   Attributes:
     kind: LightKind: DISTANT, SPHERE, RECT, DISK, CYLINDER (UsdLux); CAMERA (the headlight),
@@ -145,7 +145,6 @@ class Light:
       no geometry, so a renderer shows them only when asked; a dome is the background whatever
       this, a distant light has no surface in view). Area lights only (rect, disk, sphere,
       cylinder with a size).
-    texture: RectLight texture (not rendered: dropped at upload).
     xform: (3, 4) orthonormal world frame (emits along local -Z).
     body: name of the rigid body the light moves with (None: static), resolved by the builder.
     instance: the emissive instance this light stands for (`scene.lighting.emissive`), NO_INSTANCE
@@ -175,7 +174,6 @@ class Light:
   shaping: Shaping | None = None
   shadow_enable: bool = True
   visible_in_primary_ray: bool = False
-  texture: TextureId = NO_TEXTURE
   xform: LightFrame = dataclasses.field(default_factory=lambda: _IDENTITY_FRAME)
   body: str | None = None
   instance: InstanceId = NO_INSTANCE
@@ -558,7 +556,6 @@ class Lights(Table):
     "ies_mode": (U8, ()),
     "shadow_enable": (U8, ()),
     "visible_in_primary_ray": (U8, ()),
-    "texture": (I32, ()),
     "xform": (F32, (3, 4)),
     "body": (I32, ()),
     "instance": (I32, ()),
@@ -595,7 +592,6 @@ class Lights(Table):
   ies_mode: Column[np.uint8]
   shadow_enable: Column[np.uint8]
   visible_in_primary_ray: Column[np.uint8]
-  texture: Column[np.int32]
   xform: Matrices[np.float32, 3, 4]
   body: Column[np.int32]
   instance: Column[np.int32]

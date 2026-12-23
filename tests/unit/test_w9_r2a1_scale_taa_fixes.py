@@ -4,7 +4,7 @@ Covers all 5 root-caused defects from the R2-A1 Scale & Optics Torture Report:
 1. Static slanted-wall false `FlowStatus.OCCLUDED` under TAA Halton jitter (`temporal/state.py`).
 2. `S = 1e4 m` dynamic object culling (`accel/reach.py`) + ghost Contact AO (`ao/contact.py`).
 3. `S = 1e4 m` GI probe volume collapse from hardcoded `UNBOUNDED_EXTENT_M` (`gi/volume.py`).
-4. `S = 1e-4 m` LTC area-light radius clamp (`lights/pack.py`, `area.py`, `gi/basis.py`).
+4. `S = 1e-4 m` LTC area-light radius clamp (`lights/pack.py`, `area.py`).
 5. `S <= 0.01 m` punctual light `falloff_floor` inflation (`abi/rays.py`, `lights/punctual.py`).
 """
 
@@ -22,7 +22,6 @@ from raywarp.core.kernels.abi import rays as abi_rays
 from raywarp.core.kernels.abi.output_layout import FlowStatus
 from raywarp.core.kernels.abi.structs import Lens
 from raywarp.core.post.temporal import state as temporal_state
-from raywarp.core.shade.gi import basis as gi_basis
 from raywarp.core.shade.gi import volume as gi_volume
 from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import pack as light_pack
@@ -93,17 +92,43 @@ def test_taa_slanted_plane_has_zero_false_occluded_across_all_halton_frames() ->
   # Read Halton offsets matching state.py.
   hx = np.array(
     [
-      0.0, -0.25, 0.25, -0.375, 0.125, -0.125, 0.375, -0.4375,
-      0.0625, -0.1875, 0.3125, -0.3125, 0.1875, -0.0625, 0.4375, -0.46875,
+      0.0,
+      -0.25,
+      0.25,
+      -0.375,
+      0.125,
+      -0.125,
+      0.375,
+      -0.4375,
+      0.0625,
+      -0.1875,
+      0.3125,
+      -0.3125,
+      0.1875,
+      -0.0625,
+      0.4375,
+      -0.46875,
     ],
     dtype=np.float32,
   )
   hy = np.array(
     [
-      1 / 3 - 0.5, 2 / 3 - 0.5, 1 / 9 - 0.5, 4 / 9 - 0.5,
-      7 / 9 - 0.5, 2 / 9 - 0.5, 5 / 9 - 0.5, 8 / 9 - 0.5,
-      1 / 27 - 0.5, 10 / 27 - 0.5, 19 / 27 - 0.5, 4 / 27 - 0.5,
-      13 / 27 - 0.5, 22 / 27 - 0.5, 7 / 27 - 0.5, 16 / 27 - 0.5,
+      1 / 3 - 0.5,
+      2 / 3 - 0.5,
+      1 / 9 - 0.5,
+      4 / 9 - 0.5,
+      7 / 9 - 0.5,
+      2 / 9 - 0.5,
+      5 / 9 - 0.5,
+      8 / 9 - 0.5,
+      1 / 27 - 0.5,
+      10 / 27 - 0.5,
+      19 / 27 - 0.5,
+      4 / 27 - 0.5,
+      13 / 27 - 0.5,
+      22 / 27 - 0.5,
+      7 / 27 - 0.5,
+      16 / 27 - 0.5,
     ],
     dtype=np.float32,
   )
@@ -121,6 +146,7 @@ def test_taa_slanted_plane_has_zero_false_occluded_across_all_halton_frames() ->
     tmp.gz = wp.array(gz, dtype=wp.float16, device=dev)
     tmp.frame = wp.array([f], dtype=int, device=dev)
     tmp.jitter = wp.array([wp.vec2(jcur[0], jcur[1])], dtype=wp.vec2, device=dev)
+    tmp.jitter_phases = temporal_state.jitter_phases(1.0)
     tmp.flags = temporal_state.TEMPORAL_TAA
 
     wp.launch(
@@ -139,6 +165,7 @@ def test_taa_slanted_plane_has_zero_false_occluded_across_all_halton_frames() ->
   tmp.gz = wp.array(gz_occ, dtype=wp.float16, device=dev)
   tmp.frame = wp.array([2], dtype=int, device=dev)
   tmp.jitter = wp.array([wp.vec2(float(hx[2]), float(hy[2]))], dtype=wp.vec2, device=dev)
+  tmp.jitter_phases = temporal_state.jitter_phases(1.0)
   tmp.flags = temporal_state.TEMPORAL_TAA
   z_far = np.full((h, w), 5.0, dtype=np.float32)
   wp.launch(
@@ -250,10 +277,19 @@ def test_scale_1e4_keeps_both_dynamic_objects_visible() -> None:
   cube_m = b.add_material(rw.Material(base_color=(0.2, 0.3, 0.9), specular_roughness=0.5))
   sph_m = b.add_material(rw.Material(base_color=(0.95, 0.45, 0.1), specular_roughness=0.5))
   b.add_instance("box", size=(1.2 * s, 2.5 * s, 0.05 * s), material=floor_m, xform=_xform((0.0, 0.0, -0.05 * s)), path="floor")
-  cube = b.add_instance("box", size=(0.18 * s, 0.18 * s, 0.18 * s), material=cube_m, xform=_xform((-0.38 * s, 0.2 * s, 0.18 * s)), path="dyn_cube")
-  sph = b.add_instance("sphere", size=(0.20 * s, 0.0, 0.0), material=sph_m, xform=_xform((0.40 * s, 0.2 * s, 0.20 * s)), path="dyn_sphere")
+  cube = b.add_instance(
+    "box", size=(0.18 * s, 0.18 * s, 0.18 * s), material=cube_m, xform=_xform((-0.38 * s, 0.2 * s, 0.18 * s)), path="dyn_cube"
+  )
+  sph = b.add_instance(
+    "sphere", size=(0.20 * s, 0.0, 0.0), material=sph_m, xform=_xform((0.40 * s, 0.2 * s, 0.20 * s)), path="dyn_sphere"
+  )
   b.add_light(rw.Light.sun((0.2, 0.3, -0.9), illuminance=3.0))
-  b.add_camera("cam", rw.scene.Camera(xform=_look_at((0.0, -2.0 * s, 1.0 * s), (0.0, 0.2 * s, 0.2 * s)), focal_length=16.0, near=0.05 * s, far=20.0 * s))
+  b.add_camera(
+    "cam",
+    rw.scene.Camera(
+      xform=_look_at((0.0, -2.0 * s, 1.0 * s), (0.0, 0.2 * s, 0.2 * s)), focal_length=16.0, near=0.05 * s, far=20.0 * s
+    ),
+  )
 
   gpu = rw.upload(b.build(), device="cpu")
   settings = rw.RenderSettings(
@@ -317,7 +353,9 @@ def test_contact_ao_skips_reach_culled_instance_no_ghost_shadow() -> None:
       parked_pos.assign(np.array([[[1500.0, 0.0, 0.4]]], dtype=np.float32))
       r.render()
       assert r.outputs.rgb is not None and r.outputs.seg is not None
-      half = r._proxies.proxies.half.numpy().copy() if r._proxies is not None else np.zeros((1, 1, 3), np.float32)
+      half = (
+        r._display.proxies.proxies.half.numpy().copy() if r._display.proxies is not None else np.zeros((1, 1, 3), np.float32)
+      )
       return r.outputs.rgb.numpy()[0, 0].copy(), r.outputs.seg.numpy()[0, 0].copy(), half
 
   rgb_no_ao, seg_no_ao, _ = _render(0.0)
@@ -346,14 +384,14 @@ def test_gi_bounded_preserves_1e4_room_walls_while_stripping_outliers_and_ground
       [-1.2, -2.5, 0.0],  # floor
       [-1.2, -2.5, 2.0],  # ceiling
       [-1.2, -2.5, 0.0],  # left wall
-      [1.2, -2.5, 0.0],   # right wall
-      [-1.2, 2.5, 0.0],   # back wall
+      [1.2, -2.5, 0.0],  # right wall
+      [-1.2, 2.5, 0.0],  # back wall
       [-1.2, -2.5, 0.0],  # front wall
-      [-0.7, 0.4, 0.0],   # tall block
-      [0.3, 0.6, 0.0],    # pedestal
-      [0.3, 0.6, 0.5],    # glass sphere
+      [-0.7, 0.4, 0.0],  # tall block
+      [0.3, 0.6, 0.0],  # pedestal
+      [0.3, 0.6, 0.5],  # glass sphere
       [-0.4, -0.2, 0.0],  # metal sphere
-      [0.1, -0.3, 0.0],   # small prop
+      [0.1, -0.3, 0.0],  # small prop
     ],
     dtype=np.float32,
   )
@@ -423,7 +461,7 @@ def _eval_pack_and_area(
 
 def test_micro_scale_ltc_sphere_light_radius_and_radiance_preserved() -> None:
   """A `1.4e-5 m` micro-scale sphere light preserves its exact radius and surface radiance
-  `I / (pi * r^2)` in `pack.area_radiance`, `area.area_of`, and `gi.basis._unit_area_radiance_host`,
+  `I / (pi * r^2)` in `pack.area_radiance` and `area.area_of`,
   while a degenerate `radius = 0.0` stays finite."""
   dev = wp.get_device("cpu")
   r_micro = 1.4e-5
@@ -435,10 +473,6 @@ def test_micro_scale_ltc_sphere_light_radius_and_radiance_preserved() -> None:
   expected_rad = intensity / (math.pi * r_micro * r_micro)
   assert float(out_r.numpy()[0]) == pytest.approx(r_micro, rel=1e-5)
   assert float(out_rad.numpy()[0, 0]) == pytest.approx(expected_rad, rel=1e-4)
-
-  # Host GI basis helper must stay in exact lockstep with device `pack.area_radiance`.
-  host_unit = gi_basis._unit_area_radiance_host(area_lights.SHAPE_SPHERE, r_micro, (0.0, 0.0))  # noqa: SLF001
-  assert host_unit[0] == pytest.approx(1.0 / (math.pi * r_micro * r_micro), rel=1e-5)
 
   # Degenerate zero-radius light stays finite (no div-by-zero / NaN).
   wp.launch(_eval_pack_and_area, dim=1, inputs=[0.0, 1.0], outputs=[out_rad, out_r], device=dev)

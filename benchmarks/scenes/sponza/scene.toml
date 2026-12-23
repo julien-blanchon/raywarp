@@ -1,0 +1,15 @@
+title = "Intel's New Sponza: a courtyard with columns under a low sun and a sky"
+licence = "CC-BY-4.0 (Intel Corporation, Intel Graphics Research Samples)"
+source = "https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html"
+data = "hf://buckets/blanchon/mujoco-warp-pbr/assets"
+parts = ["intel/sponza.usda", "intel/sponza/*"]
+original = "usd"
+ev100 = 8.6
+
+[files]
+usd = "intel/sponza.usda"
+
+[camera]
+eye = [-8.807, 0.858, 1.592]
+target = [-4.007, -0.042, 2.542]
+fovy = 58.5

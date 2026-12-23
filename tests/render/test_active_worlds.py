@@ -98,9 +98,11 @@ def test_random_toggling_compiles_nothing_and_matches_full_renders(scene):
 def test_invalid_ids_raise_on_the_next_render(scene):
   s = _per_world_scene(scene)
   s.r.render(s.d, active=_ids([1, 1]))
+  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
   with pytest.raises(ValueError, match="distinct world ids"):
     s.r.render(s.d, active=_ids([0]))
   s.r.render(s.d, active=_ids([NWORLD]))
+  wp.synchronize()
   with pytest.raises(ValueError, match="distinct world ids"):
     s.r.render(s.d)
   s.r.render(s.d)  # a valid frame: nothing raised

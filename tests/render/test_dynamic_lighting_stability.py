@@ -9,7 +9,6 @@ import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp.core.shade.gi import groups as gi_groups
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.gi import volume as gi_volume
 from raywarp.scene.model.lights import EnvironmentLight, Light
@@ -120,15 +119,10 @@ def test_adaptive_ddgi_blend_smooth_vs_switch() -> None:
     np.testing.assert_allclose(out_low.numpy()[1, :3], 1.0 * 0.75 + 0.01 * 0.25, atol=1e-5)
 
 
-def test_shared_settle_window_covers_adaptive_convergence() -> None:
-  """`SHARED_SETTLE_FRAMES` stays open long enough for high-hysteresis GI to polish smoothly."""
-  assert gi_groups.SHARED_SETTLE_FRAMES >= 16
-
-
-@pytest.mark.slow  # 30 frames of dynamic shared GI sun sweep + Off->On switch on CPU (~14 s)
-def test_dynamic_shared_sun_sweep_and_switch_convergence() -> None:
-  """Smooth sun sweep activates `_dynamic_shared` without extra rebakes and keeps wall GI
-  temporally smooth; a sudden Off->On switch converges rapidly without getting stuck dark."""
+@pytest.mark.slow  # 30 frames of a sun sweep + Off->On switch on CPU (~14 s)
+def test_sun_sweep_and_switch_of_one_world() -> None:
+  """A smooth sun sweep makes no extra bake; a light switched off and on lights the room again at
+  once."""
   b = rw.SceneBuilder()
   wall = b.add_material(rw.Material(base_color=(0.75, 0.75, 0.75), specular_roughness=0.9, specular_weight=0.1))
   _add_box(b, (-1.6, -1.6, -0.1), (1.6, 1.6, 0.0), wall)
@@ -170,9 +164,7 @@ def test_dynamic_shared_sun_sweep_and_switch_convergence() -> None:
       wp.synchronize()
       assert r.outputs.hdr is not None
       hdrs.append(r.outputs.hdr.numpy()[0, 0].copy())
-    assert len(r.debug.gi_rebakes().bakes) == bakes_initial, (
-      "dynamic shared sun sweep must not trigger extra full GI rebakes"
-    )
+    assert len(r.debug.gi_rebakes().bakes) == bakes_initial, "a sun sweep must not trigger extra full GI rebakes"
     arr = np.stack(hdrs, axis=0)
     assert np.isfinite(arr).all()
     # Sudden switch OFF -> ON convergence check

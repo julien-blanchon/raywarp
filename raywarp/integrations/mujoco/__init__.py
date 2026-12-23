@@ -12,10 +12,6 @@ if _TYPE_CHECKING:
   from raywarp.integrations.mujoco.binding import MjwBinding as MjwBinding
   from raywarp.integrations.mujoco.build import Options as Options
   from raywarp.integrations.mujoco.build import scene as scene
-  from raywarp.integrations.mujoco.cpu import CpuMujocoRenderer as CpuMujocoRenderer
-  from raywarp.integrations.mujoco.cpu import feed_mjdata as feed_mjdata
-  from raywarp.integrations.mujoco.cpu import patch_dm_control as patch_dm_control
-  from raywarp.integrations.mujoco.cpu import patch_robosuite as patch_robosuite
   from raywarp.integrations.mujoco.from_usd import MjwUsdBinding as MjwUsdBinding
   from raywarp.integrations.mujoco.from_usd import UsdBridge as UsdBridge
   from raywarp.integrations.mujoco.from_usd import from_usd as from_usd
@@ -36,7 +32,6 @@ if _TYPE_CHECKING:
 # Lazily exported so `import raywarp.integrations.mujoco` does not eagerly load `mujoco_warp`,
 # `Renderer`, or `from_usd`.
 _LAZY: dict[str, tuple[str, str]] = {
-  "CpuMujocoRenderer": ("raywarp.integrations.mujoco.cpu", "CpuMujocoRenderer"),
   "MjwBinding": ("raywarp.integrations.mujoco.binding", "MjwBinding"),
   "MjwUsdBinding": ("raywarp.integrations.mujoco.from_usd", "MjwUsdBinding"),
   "Options": ("raywarp.integrations.mujoco.build", "Options"),
@@ -47,14 +42,11 @@ _LAZY: dict[str, tuple[str, str]] = {
   "capture": ("raywarp.integrations.mujoco.render_context", "capture"),
   "context_renderer": ("raywarp.integrations.mujoco.render_context", "context_renderer"),
   "create_render_context": ("raywarp.integrations.mujoco.render_context", "create_render_context"),
-  "feed_mjdata": ("raywarp.integrations.mujoco.cpu", "feed_mjdata"),
   "from_usd": ("raywarp.integrations.mujoco.from_usd", "from_usd"),
   "get_depth": ("raywarp.integrations.mujoco.render_context", "get_depth"),
   "get_rgb": ("raywarp.integrations.mujoco.render_context", "get_rgb"),
   "get_segmentation": ("raywarp.integrations.mujoco.render_context", "get_segmentation"),
   "load_usd": ("raywarp.integrations.mujoco.from_usd", "load_usd"),
-  "patch_dm_control": ("raywarp.integrations.mujoco.cpu", "patch_dm_control"),
-  "patch_robosuite": ("raywarp.integrations.mujoco.cpu", "patch_robosuite"),
   "render": ("raywarp.integrations.mujoco.render_context", "render"),
   "reset_history": ("raywarp.integrations.mujoco.render_context", "reset_history"),
   "scene": ("raywarp.integrations.mujoco.build", "scene"),

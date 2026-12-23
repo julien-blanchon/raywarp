@@ -12,6 +12,7 @@ world 0, whose inputs it was baked with.
 
 from __future__ import annotations
 
+import dataclasses
 import warnings
 from collections.abc import Sequence
 
@@ -37,13 +38,26 @@ WHITE: tuple[float, float, float] = (0.8, 0.8, 0.8)
 _HALF = 1.0  # room half size [m]
 
 
+_DISC = np.pi * 0.05**2  # the lights' projected area [m^2]
+
+
+_CEILING, _LAMP = 20.0 * _DISC, 40.0 * _DISC  # `light.strength` [W/sr]
+
+
 # Material rows of the room (SceneBuilder order).
 _LEFT, _RIGHT = 1, 2
 
 
-def _room(left: tuple[float, float, float] = RED, right: tuple[float, float, float] = GREEN, *, lamp: bool = False) -> rw.Scene:
+def _room(
+  left: tuple[float, float, float] = RED,
+  right: tuple[float, float, float] = GREEN,
+  *,
+  lamp: bool = False,
+  lights: np.ndarray | None = None,
+) -> rw.Scene:
   """The room: white floor / ceiling / back wall, `left` wall on -x, `right` on +x, a box and a
-  light; `lamp`: a second light (index 1) low in the room."""
+  light; `lamp`: a second light (index 1) low in the room; `lights`: (nlight, 4) their
+  `light.color` and `light.strength`."""
   b = rw.SceneBuilder()
   white = b.add_material(rw.Material(base_color=WHITE, specular_roughness=1.0))
   lm = b.add_material(rw.Material(base_color=left, specular_roughness=1.0))
@@ -60,9 +74,17 @@ def _room(left: tuple[float, float, float] = RED, right: tuple[float, float, flo
   wall(lm, (t, h, h), (-h - t, 0.0, h), "left")
   wall(rm, (t, h, h), (h + t, 0.0, h), "right")
   wall(white, (0.15, 0.15, 0.15), (0.3, 0.2, 0.15), "box")
-  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=20.0, radius=0.05, xform=np.c_[np.eye(3), [0.0, 0.0, 1.8]]))
-  if lamp:
-    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=40.0, radius=0.05, xform=np.c_[np.eye(3), [-0.5, 0.3, 0.6]]))
+  rows = lights if lights is not None else np.array([[1.0, 1.0, 1.0, _CEILING], [1.0, 1.0, 1.0, _LAMP]])[: 1 + lamp]
+  for (red, green, blue, strength), at in zip(rows.tolist(), ([0.0, 0.0, 1.8], [-0.5, 0.3, 0.6]), strict=False):
+    b.add_light(
+      rw.Light(
+        kind=rw.scene.LightKind.SPHERE,
+        color=(red, green, blue),
+        intensity=strength / _DISC,
+        radius=0.05,
+        xform=np.c_[np.eye(3), at],
+      )
+    )
   return b.build()
 
 
@@ -462,6 +484,29 @@ def test_relit_worlds_depend_on_their_own_inputs_only() -> None:
   np.testing.assert_allclose(other[1:], fresh[1:], rtol=1e-4, atol=1e-7)
 
 
+@pytest.mark.parametrize("field", ["light.color", "light.pos"])
+def test_one_world_renders_like_the_same_world_in_a_batch(field: str) -> None:
+  """A randomised light gives the same image in a world alone, in a batch, and after a reset
+  from another state: the shared bake holds the authored light, the tint each world's own."""
+  values = {
+    "light.color": [(1.0, 0.2, 0.1), (0.1, 1.0, 0.3), (0.2, 0.3, 1.0)],
+    "light.pos": [(0.5, 0.0, 1.5), (-0.5, 0.2, 1.2), (0.0, 0.4, 1.7)],
+  }[field]
+
+  def image(worlds: Sequence[int], before: Sequence[int] = ()) -> np.ndarray:
+    """The worlds with the light rows `worlds`, rendered after the rows `before`."""
+    with _renderer(len(worlds), per_world=rw.PerWorld(light=[field.removeprefix("light.")])) as r:
+      for rows in (before, worlds) if before else (worlds,):
+        r.per_world[field].assign(np.array([[values[i]] for i in rows], np.float32))
+        _hdr(r)
+      return _hdr(r)
+
+  batch = image([0, 1, 2])
+  for w in range(3):
+    np.testing.assert_array_equal(image([w])[0], batch[w])
+  np.testing.assert_array_equal(image([0, 1, 2], before=[2, 0, 1]), batch)
+
+
 def _move_lamp_and_box(r: rw.Renderer[None], step: int) -> None:
   """World w's lamp (light 1) moved and recoloured, its box moved: a robot step."""
   pos = r.per_world["light.pos"].numpy()
@@ -542,8 +587,8 @@ def _indirect(r: rw.Renderer[None]) -> np.ndarray:
 def test_light_colour_and_intensity_relight_without_rays() -> None:
   """Linear re-light (`shade.gi.slots`): worlds that change only their lights' colours, intensities
   or switch one off are re-tinted from the baked per-light shares with no rays (no re-light in the
-  log), and their indirect light matches a full re-bake of each world alone (a one-world renderer
-  baked with its own lights) much closer than the authored lights' (no tint)."""
+  log), and their indirect light matches a bake of each world's own lights (a scene that holds
+  them) much closer than the authored lights' (no tint)."""
   per_world = rw.PerWorld(light=["color", "strength"])
   outputs = rw.Outputs.of("hdr", "indirect")
   with _renderer(3, scene=_room(lamp=True), per_world=per_world) as r:
@@ -567,9 +612,8 @@ def test_light_colour_and_intensity_relight_without_rays() -> None:
   assert log.relights.tolist() == [0, 0, 0], log
   errors = {}
   for w in (1, 2):
-    with _renderer(1, scene=_room(lamp=True), per_world=per_world) as alone:
+    with _renderer(1, scene=_room(lights=np.c_[colors[w], strengths[w]])) as alone:
       alone.update_settings(outputs=outputs)
-      _lamps(alone, colors[w : w + 1], strengths[w : w + 1])
       ref = _indirect(alone)[0]
     errors[w] = (round(_error(image[w], ref), 4), round(_error(authored, ref), 4))
   print({"indirect error vs re-bake (linear, untinted)": errors})
@@ -578,29 +622,26 @@ def test_light_colour_and_intensity_relight_without_rays() -> None:
 
 
 def test_a_light_off_at_the_bake_switched_on_relights_by_rays() -> None:
-  """A light off in the authored frame has no baked share to scale: a world that switches it on
-  is re-lit by rays (one re-light in the log), and its indirect light matches a re-bake of the
-  world alone; the world that keeps it off stays recombined."""
+  """A light the scene holds switched off has no baked share to scale: a world that switches it on
+  is re-lit by rays (one re-light in the log), and its indirect light matches a bake of that
+  world's lights; the world that keeps it off stays recombined."""
   per_world = rw.PerWorld(light=["color", "strength"])
   outputs = rw.Outputs.of("hdr", "indirect")
-  with _renderer(2, scene=_room(lamp=True), per_world=per_world) as r:
+  with _renderer(2, scene=_room(lights=np.array([[1.0, 1.0, 1.0, _CEILING], [1.0, 1.0, 1.0, 0.0]])), per_world=per_world) as r:
     r.update_settings(outputs=outputs)
-    colors, on = r.per_world["light.color"].numpy().copy(), r.per_world["light.strength"].numpy().copy()
-    off = on.copy()
-    off[:, 1] = 0.0  # the lamp off in every world at the bake
+    colors, off = np.ones((2, 2, 3), np.float32), r.per_world["light.strength"].numpy().copy()
     off[1, 0] *= 0.5  # world 1's ceiling light dimmed: distinct worlds, a relit volume
     _lamps(r, colors, off)
     _indirect(r)
     lit = off.copy()
-    lit[1, 1] = on[1, 1]  # world 1 switches the lamp on
+    lit[1, 1] = _LAMP  # world 1 switches the lamp on
     _lamps(r, colors, lit)
     image = _indirect(r)
     log = r.debug.gi_rebakes()
     assert r.debug.gi_volume is not None and r.debug.gi_volume.relight is not None
   assert log.relights.tolist() == [0, 1], log
-  with _renderer(1, scene=_room(lamp=True), per_world=per_world) as alone:
+  with _renderer(1, scene=_room(lights=np.c_[colors[1], lit[1]])) as alone:
     alone.update_settings(outputs=outputs)
-    _lamps(alone, colors[1:], lit[1:])
     ref = _indirect(alone)[0]
   relit, untinted = _error(image[1], ref), _error(image[0], ref)
   print({"indirect error vs re-bake (relit, lamp-off world)": (round(relit, 4), round(untinted, 4))})
@@ -613,6 +654,7 @@ def test_an_implicit_re_bake_makes_captured_graphs_stale() -> None:
   the graph version must change, or a replay reads the released volume (no StaleBinding)."""
   with _renderer(2, per_world=rw.PerWorld(light=["strength"])) as r:
     _hdr(r)
+    _hdr(r)  # every view has its exposure: the metering stops
     vol, version = r.debug.gi_volume, r.debug.graph_version()
     strength = r.per_world["light.strength"]
     doubled = strength.numpy().copy()
@@ -780,3 +822,61 @@ def test_on_request_a_request_waits_for_the_change() -> None:
     _walls(r, first)
     _hdr(r)
     assert r.debug.gi_rebakes().relights.tolist() == [0, 1, 0]  # served: held until requested again
+
+
+def _many_lamps(count: int) -> rw.Scene:
+  """An open white floor and back wall with `count` equal lamps in two groups above it: the
+  even ones left, the odd ones right."""
+  b = rw.SceneBuilder()
+  white = b.add_material(rw.Material(base_color=WHITE, specular_roughness=1.0))
+  b.add_instance("box", material=white, size=(1.0, 1.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]])
+  b.add_instance("box", material=white, size=(1.0, 0.05, 1.0), xform=np.c_[np.eye(3), [0.0, 1.05, 1.0]])
+  for k in range(count):
+    at = np.c_[np.eye(3), [(0.9 if k % 2 else -0.9), 0.5 - 0.8 * k / count, 1.5]]
+    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=20.0, radius=0.02, xform=at))
+  return b.build()
+
+
+def test_every_light_of_many_relights_on_its_own() -> None:
+  """The lights past the 7th shared one average: a world that dims its left lamps and brightens its
+  right ones now gets the indirect light its own rays find (a wall 0.1 % darker makes it trace
+  them)."""
+  outputs = rw.Outputs.of("hdr", "indirect")
+
+  def indirect(per_world: rw.PerWorld, wall: float) -> np.ndarray:
+    """The indirect light of both worlds; world 1's lamps differ, its materials are x `wall`."""
+    with _renderer(2, scene=_many_lamps(12), per_world=per_world) as r:
+      r.update_settings(outputs=outputs)
+      strength = r.per_world["light.strength"].numpy().copy()
+      strength[1, ::2] *= 0.1
+      strength[1, 1::2] *= 1.9
+      r.per_world["light.strength"].assign(strength)
+      if wall != 1.0:
+        color = r.per_world["material.base_color"].numpy().copy()
+        color[1, :, :3] *= wall
+        r.per_world["material.base_color"].assign(color)
+      return _indirect(r)
+
+  authored, recombined = indirect(rw.PerWorld(light=["strength"]), 1.0)
+  traced = indirect(rw.PerWorld(light=["strength"], material=["base_color"]), 0.999)[1]
+  errors = _error(recombined, traced), _error(authored, traced)
+  assert errors[0] < 0.1 * errors[1], errors
+
+
+def test_a_replaced_table_is_a_change_and_a_rewrapped_one_is_not() -> None:
+  """Another array in place of a shared table re-bakes the indirect light. The same memory wrapped
+  again (`wp.from_torch` each step) does not. The bake holds its tables, so that a new one never
+  lies at an old one's address."""
+  r = _renderer(1)
+  r.render()
+  frame, gi, skips = r._frame(), r._baked.gi, r._baked._skips
+  assert gi is not None
+  assert skips is not None
+  old = frame.material_base_color
+  assert any(a is old for a in gi.groups._shared_arrays.values())
+  rewrapped = wp.array(ptr=old.ptr, dtype=old.dtype, shape=old.shape, device=old.device, copy=False)
+  gi.groups.track(dataclasses.replace(frame, material_base_color=rewrapped), skips, shared=True)
+  assert gi.groups.overflow_code() == 0
+  gi.groups.track(dataclasses.replace(frame, material_base_color=wp.clone(old)), skips, shared=True)
+  assert gi.groups.overflow_code() == gi_groups.SHARED_CHANGED
+  r.close()

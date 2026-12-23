@@ -180,9 +180,7 @@ class Gprims:
   double_sided_explicit: bool | None = None  # caller's `Options.double_sided` (None: stage default)
   has_collection_bindings: bool = True  # narrowed by StageReader._scan when the stage has none
   cones: dict[tuple[float, float], MeshId] = dataclasses.field(default_factory=dict)
-  _bound_cache: dict[tuple[Sdf.Path, str], tuple[UsdShade.Material, Usd.Relationship]] = dataclasses.field(
-    default_factory=dict
-  )
+  _bound_cache: dict[tuple[Sdf.Path, str], tuple[UsdShade.Material, Usd.Relationship]] = dataclasses.field(default_factory=dict)
   _missing_api_warnings: set[str] = dataclasses.field(default_factory=set)
 
   def _trap_missing_api(self, trap: Tf.DiagnosticTrap) -> None:
@@ -265,9 +263,7 @@ class Gprims:
     if mat < 0:
       return False
     m = self.builder.material(mat)
-    return m.emission_luminance > 0.0 and (
-      any(c > 0.0 for c in m.emission_color) or m.texture(Slot.EMISSION_COLOR) is not None
-    )
+    return m.emission_luminance > 0.0 and (any(c > 0.0 for c in m.emission_color) or m.texture(Slot.EMISSION_COLOR) is not None)
 
   def flags(self, prim: Usd.Prim, *, double_sided: bool, emissive: bool = False) -> int:
     """InstanceFlags of a gprim (double-sided, `primvars:doNotCastShadows`).

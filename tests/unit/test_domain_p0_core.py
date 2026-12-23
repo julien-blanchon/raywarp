@@ -11,9 +11,9 @@ import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp._base.types import ColorRule, ProjectionType, ShapeType, TexRole
+from raywarp._base.types import ProjectionType, ShapeType, TexRole
 from raywarp.core.kernels import wf_common, wf_secondary
-from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR, FlowStatus, put1
+from raywarp.core.kernels.abi.output_layout import put1
 from raywarp.core.kernels.abi.rays import frame_inverse
 from raywarp.core.kernels.abi.structs import (
   WANT_DEPTH,
@@ -23,17 +23,13 @@ from raywarp.core.kernels.abi.structs import (
   OutputTable,
 )
 from raywarp.core.pipeline.derive.materials import LAYERED_INPUTS
-from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
-from raywarp.core.pipeline.worlds.optics import OpticsTables, WorldOptics
 from raywarp.core.pipeline.worlds.watch import watched
-from raywarp.core.post.aa import taa as taa_lib
 from raywarp.core.post.exposure import auto as auto_lib
 from raywarp.core.post.exposure import source as source_lib
 from raywarp.core.post.grading import color as color_lib
 from raywarp.core.post.grading import colorimetry
 from raywarp.core.post.grading import lut as lut_lib
-from raywarp.core.post.temporal.state import Temporal
-from raywarp.core.sensors import LidarConfig, LidarNoise, LidarPattern, LidarSensor, RadarConfig, UltrasonicConfig
+from raywarp.core.sensors import LidarConfig, LidarNoise, LidarPattern, LidarSensor
 from raywarp.core.shade.ao import contact as contact_lib
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.trace import omm_sources
@@ -41,7 +37,7 @@ from raywarp.core.trace.accel import primitives
 from raywarp.core.trace.optix import gas as optix_gas
 from raywarp.core.trace.optix import instances as optix_instances
 from raywarp.core.trace.rays import camera as camera_lib
-from raywarp.scene.model.lights import EnvironmentLight, LightKind
+from raywarp.scene.model.lights import LightKind
 from raywarp.scene.model.material import Material, OpenPbrExtras, RaywarpExt
 from raywarp.scene.model.scene import Camera
 from raywarp.scene.model.types import AlphaMode, Slot, TextureRef
@@ -75,7 +71,7 @@ def test_fp16_depth_clamps_finite_hits_and_preserves_inf() -> None:
   @wp.kernel(module="unique", enable_backward=False)
   def _k(out: OutputArrays, vals: wp.array1d[float]):
     i = wp.tid()
-    put1(out, True, out.table.depth, out.table.depth16, 0, i, vals[i])
+    put1(out, True, out.table.depth, 0, i, vals[i])
 
   with wp.ScopedDevice("cpu"):
     buf16 = wp.zeros((1, 4), dtype=wp.float16)
@@ -83,7 +79,7 @@ def test_fp16_depth_clamps_finite_hits_and_preserves_inf() -> None:
     out.rows = 1
     out.row = 4
     out.table = OutputTable()
-    out.table.depth16 = wp.uint64(buf16.ptr or 0)
+    out.table.depth = wp.uint64(buf16.ptr or 0)
     vals = wp.array(np.array([10.0, 70000.0, 100000.0, np.inf], dtype=np.float32), dtype=float)
     wp.launch(_k, dim=4, inputs=[out, vals])
     res = buf16.numpy()[0].astype(np.float32)
@@ -176,12 +172,6 @@ def test_sensor_configs_reject_non_finite_and_lidar_active_skip() -> None:
     LidarNoise(range_std=float("nan"))
   with pytest.raises(ValueError, match="finite"):
     LidarConfig(pattern=pat, max_range=float("inf"))
-  with pytest.raises(ValueError, match=r"FoV|finite"):
-    RadarConfig(h_fov_deg=float("nan"))
-  with pytest.raises(ValueError, match="finite"):
-    RadarConfig(snr_threshold_db=float("inf"))
-  with pytest.raises(ValueError, match="finite"):
-    UltrasonicConfig(max_range=float("inf"))
 
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(_simple_box_scene(with_light=False))
@@ -263,31 +253,6 @@ def test_wf_primary_clears_surface_aovs_on_miss_and_visible_light() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_thin_walled_ambient_translucency_at_full_sss() -> None:
-  """Thin-walled back-lit ambient translucency stays bright when `subsurface_weight=1.0`."""
-  with wp.ScopedDevice("cpu"):
-    b = rw.SceneBuilder()
-    leaf = b.add_material(
-      Material(
-        base_color=(0.2, 0.8, 0.2),
-        specular_weight=0.0,
-        specular_roughness=1.0,
-        geometry_thin_walled=True,
-        extras=OpenPbrExtras(subsurface_weight=1.0, subsurface_color=(0.9, 1.0, 0.5)),
-      )
-    )
-    b.add_instance("plane", size=(4.0, 4.0, 0.0), xform=_xform((0.0, 0.0, -3.0)), material=leaf)
-    b.add_environment(EnvironmentLight(intensity=2.0))
-    b.add_camera("cam", Camera(xform=_xform((0.0, 0.0, 0.0))))
-    gpu = rw.upload(b.build())
-    s = rw.RenderSettings(outputs=rw.Outputs.of("hdr")).replace(**{"environment.enabled": True, "lighting.camera_light": False})
-    with rw.Renderer(gpu, nworld=1, resolution=(8, 8), settings=s) as r:
-      r.render()
-      assert r.outputs.hdr is not None
-      center = r.outputs.hdr.numpy()[0, 0, 4, 4]
-      assert float(center[1]) > 0.05
-
-
 def test_specular_color_in_layered_inputs_and_uploads() -> None:
   """`"specular_color"` is in `LAYERED_INPUTS` and uploads into `TexRole.SPECULAR_COLOR`."""
   assert "specular_color" in LAYERED_INPUTS
@@ -341,9 +306,6 @@ def test_resample_cube_keeps_sky_visibility_unattenuated() -> None:
   # Inspect the exact attenuation logic on ambient cubes (RGB only, v[3] unattenuated).
   src = Path(gi_kernels.__file__).read_text()
   assert "v = wp.vec4(v[0] * c_open, v[1] * c_open, v[2] * c_open, v[3])" in src
-  from raywarp.core.shade.gi import basis as gi_basis
-
-  assert "v = wp.vec4(v[0] * c_open, v[1] * c_open, v[2] * c_open, v[3])" in Path(gi_basis.__file__).read_text()
 
 
 def test_contact_ao_inside_proxy_continues_other_proxies() -> None:
@@ -438,41 +400,6 @@ def test_lut_3d_nan_safe() -> None:
     np.testing.assert_allclose(arr[1], [0.0, 0.5, 1.0])
 
 
-def test_taa_rejects_flow_status_unknown() -> None:
-  """`taa_resolve` resets history when `FlowStatus.UNKNOWN`."""
-  with wp.ScopedDevice("cpu"):
-    taa = taa_lib.Taa(wp.get_device("cpu"), 1, [(2, 2)], [0])
-    taa.history.fill_(wp.uint32(0x000003C0))
-    taa.hist_len.fill_(wp.uint8(8))
-    hdr = wp.full((1, 4), wp.vec3(0.1, 0.8, 0.2), dtype=wp.vec3)
-    depth = wp.full((1, 4), 2.0, dtype=float)
-    status = wp.full((1, 4), wp.uint8(int(FlowStatus.UNKNOWN)), dtype=wp.uint8)
-    out = OutputArrays()
-    out.bits = OUT_DEPTH | OUT_HDR
-    out.rows = 1
-    out.row = 4
-    out.table = OutputTable()
-    out.table.world_skip = wp.zeros(1, dtype=bool)
-    out.table.hdr = wp.uint64(hdr.ptr or 0)
-    out.table.depth = wp.uint64(depth.ptr or 0)
-    out.table.flow_status = wp.uint64(status.ptr or 0)
-    tmp = Temporal()
-    tmp.frame = wp.array([1], dtype=int)
-    tmp.count = wp.array([[2]], dtype=int)
-    tmp.reset_history = wp.zeros(1, dtype=wp.uint8)
-    tmp.motion = wp.zeros((1, 4), dtype=wp.vec2)
-    lens = Lens()
-    lens.adr = 0
-    lens.wants = WANT_RGB
-    lens.exposure = 1.0
-    lens.zfar = 100.0
-    lenses = wp.array([lens], dtype=Lens)
-    exp = wp.ones(1, dtype=float)
-    taa.run(out, tmp, exp, lenses)
-    # History must have been reset to length 1 instead of blending stale red history.
-    assert taa.hist_len.numpy()[0, 1].tolist() == [1, 1, 1, 1]
-
-
 def test_auto_exposure_skips_non_rgb_camera_and_zero_exposure() -> None:
   """`AutoExposure` skips non-RGB cameras and guards `manual >= 1e-12`."""
   with wp.ScopedDevice("cpu"):
@@ -504,34 +431,6 @@ def test_auto_exposure_skips_non_rgb_camera_and_zero_exposure() -> None:
 # ---------------------------------------------------------------------------
 # Domain #8: DR P0s + PC-4 + PC-8
 # ---------------------------------------------------------------------------
-
-
-def test_per_world_alpha_wires_world_optics_and_mujoco_rule() -> None:
-  """`PerWorld(alpha=True)` wires `WorldOptics` on opaque scenes and respects `ColorRule.MUJOCO`."""
-  with wp.ScopedDevice("cpu"):
-    gpu = rw.upload(_simple_box_scene())
-    assert gpu.optics_inputs is not None
-    pw = rw.PerWorld(material=["base_color"], alpha=True)
-    with rw.Renderer(gpu, nworld=2, resolution=(8, 8), per_world=pw) as r:
-      assert r._per_world.optics is not None  # noqa: SLF001
-      # World 0 stays opaque (a=1), world 1 becomes translucent (a=0.2).
-      r.per_world["material.base_color"].assign(np.array([[[0.7, 0.3, 0.2, 1.0]], [[0.7, 0.3, 0.2, 0.2]]], dtype=np.float32))
-      r.render()
-      sh = r._per_world.optics.shadow.numpy().reshape(2, gpu.ninstance, 3)  # noqa: SLF001
-      np.testing.assert_allclose(sh[0, 0], [0.0, 0.0, 0.0], atol=1e-6)
-      assert float(sh[1, 0, 0]) > 0.5  # translucent shadow transmittance!
-
-    # Direct ColorRule.MUJOCO check: non-default geom color overrides material color.
-    inputs = gpu.optics_inputs
-    optics = WorldOptics(inputs, shadow_free(gpu), 2, gpu.ninstance, gpu.device, color_rule=int(ColorRule.MUJOCO), alpha=True)
-    mat = wp.array(np.zeros((2, 1), dtype=np.int32), dtype=int)
-    col = wp.array(np.array([[[0.5, 0.5, 0.5, 1.0]], [[1.0, 0.0, 0.0, 0.25]]], dtype=np.float32), dtype=wp.vec4)
-    base = wp.array(np.array([[[0.0, 1.0, 0.0, 0.5]], [[0.0, 1.0, 0.0, 1.0]]], dtype=np.float32), dtype=wp.vec4)
-    ior = wp.array(np.full((2, 1), 1.5, dtype=np.float32), dtype=float)
-    optics.write(OpticsTables(mat, col, base, ior), "transmittance")
-    sh_mj = optics.shadow.numpy().reshape(2, 1, 3)
-    np.testing.assert_allclose(sh_mj[0, 0], [0.0, 0.5, 0.0], atol=1e-5)
-    np.testing.assert_allclose(sh_mj[1, 0], [0.75, 0.0, 0.0], atol=1e-5)
 
 
 def test_graph_arrays_static_cache_tracks_active_and_surface_ext() -> None:
@@ -615,7 +514,7 @@ def test_per_world_sensor_noise_grading_aberration_auto_enabled() -> None:
     gpu = rw.upload(_simple_box_scene())
     # 1. sensor.noise
     with rw.Renderer(gpu, nworld=2, resolution=(16, 16), per_world=rw.PerWorld(env=["sensor.noise"])) as r:
-      assert r._sensor is not None and r._sensor.params.noise is True  # noqa: SLF001
+      assert r._display.sensor is not None and r._display.sensor.params.noise is True  # noqa: SLF001
       r.per_world["sensor.noise"].assign(np.array([[1.0e8, 0.0], [50.0, 10.0]], dtype=np.float32))
       r.render(seed=1)
       assert r.outputs.rgb is not None
@@ -624,7 +523,7 @@ def test_per_world_sensor_noise_grading_aberration_auto_enabled() -> None:
 
     # 2. grading.saturation
     with rw.Renderer(gpu, nworld=2, resolution=(16, 16), per_world=rw.PerWorld(env=["grading.saturation"])) as r:
-      assert r._imaging is not None and r._tables.grading.active  # noqa: SLF001
+      assert r._display.imaging is not None and r._tables.grading.active  # noqa: SLF001
       r.per_world["grading.saturation"].assign(np.array([1.0, 0.0], dtype=np.float32))
       r.render()
       assert r.outputs.rgb is not None
@@ -636,7 +535,7 @@ def test_per_world_sensor_noise_grading_aberration_auto_enabled() -> None:
 
     # 3. sensor.aberration
     with rw.Renderer(gpu, nworld=2, resolution=(16, 16), per_world=rw.PerWorld(env=["sensor.aberration"])) as r:
-      assert r._imaging is not None and r._tables.grading.active  # noqa: SLF001
+      assert r._display.imaging is not None and r._tables.grading.active  # noqa: SLF001
       r.per_world["sensor.aberration"].assign(np.array([0.0, 0.15], dtype=np.float32))
       r.render()
       assert r.outputs.rgb is not None
@@ -788,21 +687,7 @@ def test_renderer_close_releases_validator_host() -> None:
 
 
 def test_no_noinline_decorators_in_core() -> None:
-  """Zero `@wp.func(inline=False)` decorators exist in `raywarp/core/` outside the two
-  register-ABI SW-only LTC slow-path wrappers (`_sw_ellipse_slow`, `_sw_quad_slow`)."""
+  """No function in `raywarp/core/` is kept out of line."""
   root = Path(rw.__file__).parent / "core"
-  allowed = frozenset({
-    "trace/optix/thin_fast_software_rich.py:_sw_ellipse_slow",
-    "trace/optix/thin_fast_software_rich.py:_sw_quad_slow",
-  })
-  bad: list[str] = []
-  for p in root.rglob("*.py"):
-    lines = p.read_text().splitlines()
-    for i, line in enumerate(lines):
-      if "@wp.func(inline=False)" in line:
-        nxt = lines[i + 1] if i + 1 < len(lines) else ""
-        fn = nxt.removeprefix("def ").split("(", 1)[0].strip() if nxt.startswith("def ") else ""
-        key = f"{p.relative_to(root)}:{fn}"
-        if key not in allowed:
-          bad.append(f"{p.relative_to(root)}:{i + 1}")
+  bad = [str(p.relative_to(root)) for p in root.rglob("*.py") if "@wp.func(inline=False)" in p.read_text()]
   assert bad == []

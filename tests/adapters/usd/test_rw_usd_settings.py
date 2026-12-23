@@ -33,12 +33,12 @@ def test_layer_and_render_product_keys_map_to_settings(tmp_path):
   product.GetPrim().CreateAttribute("omni:rtx:reflections:enabled", Sdf.ValueTypeNames.Bool).Set(False)
   report = rw.scene.LoadReport()
   s = rw.formats.usd.settings(stage, report=report)
-  assert s.aa == recipe("default").aa  # RaytracedLighting -> the default
+  assert s.aa == rw.RenderSettings().aa  # RaytracedLighting -> the default
   assert not s.shadows.enabled and not s.reflections.enabled and not s.environment.background
   assert s.post.tone_mapper == "aces_rtx"
   assert s.exposure.mode == "manual" and s.exposure.ev100 == pytest.approx(math.log2(8.0 * 8.0 * 50.0))  # f/8, 1/50 s, ISO 100
   assert report.dropped["usd.settings.fog:fogColor"] == 1
-  assert s.outputs == recipe("default").outputs and s.performance == recipe("default").performance
+  assert s.outputs == recipe("balanced").outputs and s.performance == recipe("balanced").performance
 
 
 def test_numeric_keys_convert_or_are_reported(tmp_path):
@@ -97,3 +97,12 @@ def test_infinite_exposure_key_is_reported(tmp_path):
   s = rw.formats.usd.settings(stage, report=report)
   assert s.exposure == recipe("rtx_look").exposure
   assert report.dropped["usd.settings.post:tonemap:filmIso"] == 1
+
+
+def test_ignored_keys_warn_without_a_report(tmp_path):
+  """A caller that gives no report is told once which keys do nothing."""
+  stage = new_stage(tmp_path / "s.usda")
+  layer = stage.GetRootLayer()
+  layer.customLayerData = {"renderSettings": {"rtx:no:such:key": 1.0}}
+  with pytest.warns(UserWarning, match=r"usd.settings: ignored: usd\.settings\.no:such:key x1"):
+    rw.formats.usd.settings(stage)

@@ -22,7 +22,7 @@ MAX_EXPOSURE: Final = 128.0
 _ORTHONORMAL_TOL: Final = 1.0e-4
 
 
-def check_light(light: Light, *, ntexture: int, ninstance: int, where: str) -> None:
+def check_light(light: Light, *, ninstance: int, where: str) -> None:
   """Validates a light record: photometric inputs (`_check_photometric`), lobes, sizes (a rect
   with area), angles [0, 180] deg, shaping, an orthonormal finite xform, ids that exist, a positive
   `ext.range`, an absolute intensity, a known falloff.
@@ -46,7 +46,6 @@ def check_light(light: Light, *, ntexture: int, ninstance: int, where: str) -> N
   if light.shaping is not None:
     _check_shaping(light.shaping, at)
   _check_frame(light.xform, at)
-  checks.index("texture", light.texture, ntexture, where=at)
   checks.index("instance", light.instance, ninstance, where=at)
   if light.ext.range is not None:
     checks.positive("ext.range [m]", light.ext.range, at)

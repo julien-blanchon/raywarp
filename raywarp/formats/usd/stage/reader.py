@@ -17,7 +17,7 @@ import os
 from typing import Final, final
 
 import numpy as np
-from pxr import Usd, UsdGeom, UsdLux, UsdPhysics, UsdRender
+from pxr import Pcp, Usd, UsdGeom, UsdLux, UsdPhysics, UsdRender
 
 from raywarp.formats.usd import util
 from raywarp.formats.usd.materials import context
@@ -30,6 +30,7 @@ from raywarp.formats.usd.stage.physical import PhotometricLight
 from raywarp.formats.usd.util import Matrices4, Matrix4
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.build.displacement import DisplacementOptions
+from raywarp.scene.images import files
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import MaterialId
 
@@ -136,6 +137,21 @@ def builder_options(builder: SceneBuilder) -> Options:
   )
 
 
+def report_composition(stage: Usd.Stage, report: LoadReport) -> None:
+  """Reports what `stage` could not compose: the layers it names (sublayers, references, payloads)
+  that are not there as missing files, the rest as dropped."""
+  for error in stage.GetCompositionErrors():
+    where, text = error.rootSite.path, str(error)
+    if not isinstance(error, (Pcp.ErrorInvalidAssetPath, Pcp.ErrorInvalidSublayerPath)):
+      report.drop(f"usd.composition.{type(error).__name__.removeprefix('Error')}", f"{where}: {text}")
+      continue
+    path = text.split("@")[1]  # (only its text holds the path)
+    if not files.is_file(path):
+      report.missing_file(path, where)
+    elif not path.lower().endswith(".mtlx"):  # (`report_mtlx_layers`)
+      report.drop("usd.unreadable_layer", f"{where}: {path}")
+
+
 def report_mtlx_layers(stage: Usd.Stage, report: LoadReport) -> None:
   """Reports every `.mtlx` document a layer of `stage` sublayers, references or loads as a payload
   (`usd.mtlx_layer`, dropped: usd-core cannot open them, their materials are not read; MaterialX
@@ -179,6 +195,7 @@ class StageReader:
     self.up_z = UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z
     self.root = stage_root(stage)
     frame = context.StageFrame(self.mpu, np.linalg.inv(self.root[:3, :3]))
+    report_composition(stage, self.report)
     report_mtlx_layers(stage, self.report)
     self.shade = context.ShadeContext(
       builder=self.builder,

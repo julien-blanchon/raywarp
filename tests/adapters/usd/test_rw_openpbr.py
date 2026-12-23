@@ -9,7 +9,7 @@ from raywarp.scene.model import checks, openpbr
 
 
 def test_coverage_table_names_every_input():
-  assert set(openpbr.COVERAGE) == set(openpbr.INPUTS) and len(openpbr.INPUTS) == 41
+  assert set(openpbr.COVERAGE) == set(openpbr.INPUTS)
 
 
 def test_clamp_material_covers_every_input():

@@ -1,0 +1,22 @@
+title = "Loading yard: the yard of an industrial building after rain, low sun, a robot dog and a fallen drum"
+licence = "own scene; CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data"
+source = "raywarp"
+data = "hf://buckets/blanchon/raywarp-build-cache/scenes/loading_yard"
+original = "usd"
+ev100 = 12.316
+
+[files]
+usd = "hero/loading_yard.usdc"
+usd_batch = "batch/loading_yard.usdc"
+blend = "hero/loading_yard.blend"
+
+[camera]  # the scene's "hero" camera; a square image is the middle of its 16:9 frame
+eye = [12.2, -11.2, 0.86]
+target = [2.0, -9.75, 1.55]
+fovy = 43.00
+
+[motion]  # in the temporal check
+usd = ["*/o_go2_*"]
+pivot = [8.3, -9.42, 0.0]
+turn = 0.0
+move = [0.6, 0.0, 0.0]

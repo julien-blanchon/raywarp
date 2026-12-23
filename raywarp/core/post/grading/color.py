@@ -334,15 +334,7 @@ def _display_transform_host(color: AnyRank[np.float64], tone_mapper: int) -> Any
     x = np.clip((np.log2(np.clip(v, 1.0e-10, 1.0e30)) - _AGX_MIN_EV) * _AGX_INV_SPAN, 0.0, 1.0)
     x2 = x * x
     x4 = x2 * x2
-    y = (
-      15.5 * (x4 * x2)
-      - 40.14 * (x4 * x)
-      + 31.96 * x4
-      - 6.868 * (x2 * x)
-      + 0.4298 * x2
-      + 0.1191 * x
-      - 0.00232
-    )
+    y = 15.5 * (x4 * x2) - 40.14 * (x4 * x) + 31.96 * x4 - 6.868 * (x2 * x) + 0.4298 * x2 + 0.1191 * x - 0.00232
     out = np.clip(y @ _AGX_OUTSET_HOST.T, 0.0, 1.0)
     c = np.power(out, _AGX_GAMMA)
   return np.clip(c, 0.0, 1.0)

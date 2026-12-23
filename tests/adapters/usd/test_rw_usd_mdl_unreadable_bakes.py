@@ -12,7 +12,8 @@ pytest.importorskip("pxr")
 
 from raywarp.formats.usd.materials.context import ShadeContext
 from raywarp.formats.usd.materials.mdl import bake, memo, sdk
-from raywarp.scene.model.types import Json
+from raywarp.scene.model.material import Material
+from raywarp.scene.model.report import LoadReport
 
 if TYPE_CHECKING:
   from raywarp.formats.usd.materials.mdl import sdk_types as st
@@ -35,10 +36,12 @@ def _unreadable(tmp_path: Path, state: str) -> Path:
 def test_a_conversion_entry_whose_bake_file_is_unreadable_does_not_replay(tmp_path: Path, state: str) -> None:
   """`memo.replay` of an entry whose bake file is gone or unreadable is a miss (None: the read
   converts live), not an exception that fails the stage read."""
-  npy = _unreadable(tmp_path, state)
-  data: dict[str, Json] = {"ops": [["baked", str(npy), "srgb", "srgb_rec709", 1.0]], "material": {}, "uv": []}
+  (tmp_path / "mdl").mkdir()
+  npy = _unreadable(tmp_path / "mdl", state)
+  op = ("baked", npy.stem, "srgb", "srgb_rec709", 1.0)
+  conversion = memo.Conversion(material=Material(), ops=(op,), report=LoadReport(), deps=[])
   ctx = cast(ShadeContext, SimpleNamespace())
-  assert memo.replay(ctx, "/Looks/M", data, {}) is None
+  assert memo.replay(ctx, "/Looks/M", conversion, memo.Images(tmp_path)) is None
 
 
 def test_an_empty_cached_bake_is_a_miss(tmp_path: Path) -> None:

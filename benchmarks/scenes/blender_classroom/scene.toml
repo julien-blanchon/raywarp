@@ -1,0 +1,22 @@
+title = "Classroom by Christophe Seux: a dim room lit through its windows"
+licence = "CC0-1.0"
+source = "https://www.blender.org/download/demo-files/"
+data = "hf://buckets/blanchon/mujoco-warp-pbr/assets/blender/classroom"
+original = "usd"
+ev100 = 9.0
+
+[files]
+usd = "classroom.usda"
+mjcf = "export/scene.xml"
+blend = "src/classroom/classroom.blend"
+
+[camera]
+eye = [2.576, -4.466, 1.094]
+target = [1.314, 0.372, 1.145]
+fovy = 39.6
+
+[motion]  # in the temporal check: the chair with its desk in the middle of the image
+usd = ["*/Line1[23][1267]_005/*", "*/Plane_01[59]/*", "*/Box2[89][05-9]_005/*", "*/Cylinder813_01[234]/*", "*/Sphere141_009/*", "*/Sphere14[01]_010/*", "*/Cube_04[34]/*"]
+pivot = [1.53, -1.77, 0.0]
+turn = 25.0
+move = [-0.25, 0.1, 0.0]

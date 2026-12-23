@@ -10,6 +10,12 @@ different tints is one core texture. Recipes are deduplicated by every input of 
 on a thread pool; core textures of equal stored texels share one GPU texture (each core id keeps its
 own texel layout, `formats.pack_channels`).
 
+A smaller mip of a normal map averages its normals: they get shorter, and the shader widens the
+roughness by that spread (Toksvig). A normal map is stored one of two ways (`NormalStorage`): with
+the length of its normals, uncompressed, or as unit normals (BC5) when the roughness mips of the
+materials reading it carry the spread (`TexturePool.can_carry`, `get(carries=...)`). A roughness map
+is then a core texture per normal map it is used with.
+
 A core texture whose every texel of every mip level is one value (`_uniform`; not BORDER-addressed:
 its border blend depends on the size) is stored as a 1 x 1 texture of that texel, same format and
 layout, keeping the size it is sampled at (`sizes`: its mip level and anisotropic taps unchanged):
@@ -35,47 +41,47 @@ identically) are one source, so their recipes share a core texture.
 from __future__ import annotations
 
 import concurrent.futures
-import contextlib
 import dataclasses
-import functools
 import hashlib
 import os
-import sys
-import threading
 import warnings
-from collections.abc import Generator, MutableMapping
 from pathlib import Path
-from typing import Final, NamedTuple, cast, final
+from typing import Final, Literal, NamedTuple, cast, final
 
 import numpy as np
 import warp as wp
 
-from raywarp._base import types as core_types
 from raywarp._base.types import TEX_LAYOUT_IDENTITY
-from raywarp.cache.code_version import code_digest
+from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import cache_dir
+from raywarp.cache.prune import keep_under_limit
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import device_caps
+from raywarp.core.pipeline.platform.kept import Kept
 from raywarp.core.pipeline.textures import cache as texture_cache
-from raywarp.core.pipeline.textures import formats, uploader
+from raywarp.core.pipeline.textures import formats
 from raywarp.core.pipeline.textures.formats import DEFAULT_STORAGE, TextureStorage
 from raywarp.core.pipeline.textures.uploader import (
+  ROUGHNESS,
   CoreTexture,
   HostTexture,
+  NormalMap,
   Staging,
   TextureUploader,
   acquire_staging,
   as_done,
+  block_compressed,
   host_texture,
+  normal_map,
   placeholder_texture,
   read_staged,
   release_staging,
+  unit_normal_texture,
   write_entry,
 )
-from raywarp.core.post.grading import color as shade_color
 from raywarp.core.post.grading.color import srgb_to_linear
-from raywarp.scene.images import colorspace, mips
-from raywarp.scene.images.blob import is_constant_texels as _is_constant_texels
+from raywarp.scene.images import colorspace
+from raywarp.scene.images.blob import is_constant_texels
 from raywarp.scene.images.colorspace import ColorSpace, stored_as_is
 from raywarp.scene.images.mips import linear_to_srgb_u8
 from raywarp.scene.model.report import LoadReport
@@ -119,59 +125,38 @@ type Recipe = tuple[Channel, Channel, Channel, Channel]
 # A core texture's (u, v) address modes.
 type Address = tuple[wp.TextureAddressMode, wp.TextureAddressMode]
 
+# How a normal map is stored: "length", its mips keep the mean length of their normals; "unit", as
+# unit normals, its spread in the roughness mips (the module docstring).
+type NormalStorage = Literal["length", "unit"]
+
 # The constant-one channel.
 ONE: Final = Channel(NO_TEXTURE, 0)
 # Color spaces whose sources are stored alike (linear): one source for the recipes.
 _LINEAR_STORAGE: Final = frozenset({ColorSpace.LIN_REC709, ColorSpace.DATA})
 
 
-def constant_image_texel(scene: Scene, image: int, cache: dict[int, Texels | None]) -> Texels | None:
-  """(1, 1, 4) RGBA texel of host `image` (in its stored dtype) when every level-0 texel is
-  bitwise identical, else None; cached per `image` index.
-
-  When `scene.meta["constant_images_folded"]` is True (`.rayw` built with 1 x 1 constant folding),
-  non-1 x 1 images outside `constant_images_unfoldable` are guaranteed non-constant and return None
-  in O(1) without faulting in `scene.images.data` mmap pages.
-  """
-  if image in cache:
-    return cache[image]
-  w, h = int(scene.images.width[image]), int(scene.images.height[image])
-  if (w > 1 or h > 1) and scene.meta.get("constant_images_folded"):
-    count = scene.meta.get("constant_images_count")
-    unfoldable = scene.meta.get("constant_images_unfoldable")
-    in_range = not isinstance(count, int) or image < count
-    if in_range and (not isinstance(unfoldable, list) or image not in unfoldable):
-      cache[image] = None
-      return None
-  img = scene.images.level(image, 0)
-  if not _is_constant_texels(img):
-    cache[image] = None
+def constant_image_texel(scene: Scene, image: int) -> Texels | None:
+  """(1, 1, 4) RGBA texel (in its stored dtype) of a constant host `image`, which a scene build
+  stores as one texel; None for a larger one."""
+  if scene.images.width[image] > 1 or scene.images.height[image] > 1:
     return None
+  return _as_rgba(scene.images.level(image, 0))
+
+
+def _as_rgba(img: Texels) -> Texels:
+  """(h, w, 4) `img`, stored with 1 (grey), 2 (grey, alpha) or 4 channels."""
   c = img.shape[2]
-  px = img[:1, :1]
   if c == _RGBA:
-    rgba = np.ascontiguousarray(px)
-  else:
-    one = np.array(255 if img.dtype == np.uint8 else 1.0, img.dtype)
-    alpha = px[..., 1:2] if c == _GREY_ALPHA else np.broadcast_to(one, (1, 1, 1))
-    rgba = np.ascontiguousarray(np.concatenate([np.repeat(px[..., :1], 3, axis=2), alpha], axis=2))
-  cache[image] = rgba
-  return rgba
+    return img
+  one = np.array(255 if img.dtype == np.uint8 else 1.0, img.dtype)
+  alpha = img[..., 1:2] if c == _GREY_ALPHA else np.broadcast_to(one, (*img.shape[:2], 1))
+  return np.concatenate([np.repeat(img[..., :1], 3, axis=2), alpha], axis=2)
 
 
 def _rgba_view(scene: Scene, texture: TextureId) -> tuple[Texels, ColorSpace]:
-  """(level-0 image of a host texture as (h, w, 4) in its stored dtype, color space); images are
-  stored with 1 (grey), 2 (grey, alpha) or 4 channels."""
-  image = int(scene.textures.image[texture])
-  img = scene.images.level(image, 0)
-  c = img.shape[2]
-  if c == _RGBA:
-    rgba = img
-  else:
-    one = np.array(255 if img.dtype == np.uint8 else 1.0, img.dtype)
-    alpha = img[..., 1:2] if c == _GREY_ALPHA else np.broadcast_to(one, (*img.shape[:2], 1))
-    rgba = np.concatenate([np.repeat(img[..., :1], 3, axis=2), alpha], axis=2)
-  return rgba, colorspace.from_code(int(scene.textures.colorspace[texture]))
+  """(level-0 image of a host texture as (h, w, 4) in its stored dtype, color space)."""
+  img = scene.images.level(int(scene.textures.image[texture]), 0)
+  return _as_rgba(img), colorspace.from_code(int(scene.textures.colorspace[texture]))
 
 
 class Converted(NamedTuple):
@@ -229,6 +214,8 @@ class _Request:
     red_range: record the smallest and largest red texels.
     coverage: the opacity weighting the color mips, or None.
     hdr: converted 8-bit sources keep values above 1 (linear float; emission).
+    normal: how a normal map is stored, or None for any other texture.
+    carries: the recipe of the normal map whose spread the roughness (green) mips carry, or None.
   """
 
   recipe: Recipe
@@ -236,7 +223,13 @@ class _Request:
   red_range: bool
   coverage: Coverage | None = None
   hdr: bool = False
-  normal: bool = False
+  normal: NormalStorage | None = None
+  carries: Recipe | None = None
+
+  @property
+  def unit_normals(self) -> Recipe | None:
+    """The normal map whose unit normals and spread the texture is built from, or None."""
+    return self.recipe if self.normal == "unit" else self.carries
 
 
 # Pinned staging slots of a warm upload (`TexturePool.finish`): reads run at ~2 GB/s per thread
@@ -245,58 +238,8 @@ class _Request:
 _STAGING_SLOTS: Final = 8
 # Threads reading or building the host side of the pool's textures (at most the CPU count).
 _MAX_THREADS: Final = 32
-# Bumped when a pool entry's content changes.
-_ENTRY_FORMAT: Final = 1
 # Values of an entry's flag pair (negative, clipped) and of its red range (smallest, largest).
 _PAIR: Final = 2
-
-# Optional scoped in-memory GPU texture cache (per device string), active only during a session
-# upload (`use_texture_memory_cache`): unchanged textures stay resident on GPU with zero disk I/O
-# or re-upload, and nothing is retained globally after the context exits.
-type TextureMemoryCache = MutableMapping[str, tuple[CoreTexture, object]]
-_MEM_CACHE_LOCK: Final = threading.RLock()
-_MEM_CACHES: dict[str, list[tuple[TextureMemoryCache, dict[str, int] | None]]] = {}
-
-
-@contextlib.contextmanager
-def use_texture_memory_cache(
-  device: wp.DeviceLike,
-  cache: TextureMemoryCache,
-  stats: dict[str, int] | None = None,
-) -> Generator[None]:
-  """Activates an in-memory GPU texture cache for `TexturePool.finish` on `device`."""
-  key = str(wp.get_device(device))
-  entry = (cache, stats)
-  with _MEM_CACHE_LOCK:
-    _MEM_CACHES.setdefault(key, []).append(entry)
-  try:
-    yield
-  finally:
-    with _MEM_CACHE_LOCK:
-      stack = _MEM_CACHES.get(key)
-      if stack:
-        stack.remove(entry)
-        if not stack:
-          _MEM_CACHES.pop(key, None)
-
-
-def _active_memory_cache(device: wp.Device) -> tuple[TextureMemoryCache, dict[str, int] | None] | None:
-  """The innermost active in-memory GPU texture cache for `device`, or None."""
-  with _MEM_CACHE_LOCK:
-    stack = _MEM_CACHES.get(str(device))
-    return stack[-1] if stack else None
-
-
-@functools.cache
-def _entry_code() -> str:
-  """`code_digest` of the modules deciding what a request becomes (texels, color conversions, mip
-  filter, formats, the texel layout codes; `compressed.py` read without importing Warp kernels)."""
-  modules = (sys.modules[__name__], uploader, formats, shade_color, colorspace, mips, core_types)
-  sources = [(f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None]
-  sources.insert(
-    2, ("raywarp.core.pipeline.textures.compressed.py", Path(__file__).with_name("compressed.py").read_bytes())
-  )
-  return code_digest(sources)
 
 
 @final
@@ -307,11 +250,13 @@ class _Entry(NamedTuple):
     red: (smallest, largest) red texel, when the request records it.
     converted: per converted source (`_conversions` order): (negative, clipped) of `Converted`.
     size: the (width, height) a uniform texture stored 1 x 1 is sampled at (`_uniform`), else None.
+    own_roughness: `TexturePool.own_roughness` of a roughness map carrying a spread, else None.
   """
 
   red: tuple[float, float] | None
   converted: tuple[tuple[bool, bool], ...]
   size: tuple[float, float] | None = None
+  own_roughness: float | None = None
 
   def fields(self) -> dict[str, Json]:
     """The entry's extra fields."""
@@ -319,6 +264,7 @@ class _Entry(NamedTuple):
       "red": None if self.red is None else list(self.red),
       "converted": [list(c) for c in self.converted],
       "size": None if self.size is None else list(self.size),
+      "own_roughness": self.own_roughness,
     }
 
   @staticmethod
@@ -335,7 +281,10 @@ class _Entry(NamedTuple):
     if len(flags) != len(converted) or not all(isinstance(f, bool) for pair in flags for f in pair):
       raise ValueError(f"pool entry fields {fields!r}")
     red, size = (_pair(fields.get(name), fields) for name in ("red", "size"))
-    return _Entry(red, tuple((bool(a), bool(b)) for a, b in flags), size)
+    own = fields.get("own_roughness")
+    if own is not None and not isinstance(own, float):
+      raise ValueError(f"pool entry fields {fields!r}")
+    return _Entry(red, tuple((bool(a), bool(b)) for a, b in flags), size, own)
 
 
 def _pair(value: Json, fields: dict[str, Json]) -> tuple[float, float] | None:
@@ -353,6 +302,14 @@ def _pair(value: Json, fields: dict[str, Json]) -> tuple[float, float] | None:
 
 
 @final
+class PoolTexture(NamedTuple):
+  """A texture of the pool and what is remembered of it."""
+
+  core: CoreTexture
+  entry: _Entry
+
+
+@final
 class TexturePool:
   """Core textures derived from host textures by channel recipes (deduplicated, parallel build).
 
@@ -362,26 +319,39 @@ class TexturePool:
       1 x 1 storage).
     layouts: their texel layouts (`types.TEX_LAYOUT_*`).
     red_range: core id -> (smallest, largest) red texel (opacity textures).
+    own_roughness: core id -> the mean roughness of a map carrying a normal map's spread over its
+      widened one: the factor that takes the spread out of the smallest mips.
   """
 
-  def __init__(self, scene: Scene, report: LoadReport, storage: TextureStorage = DEFAULT_STORAGE, *, device: wp.Device) -> None:
+  def __init__(
+    self,
+    scene: Scene,
+    report: LoadReport,
+    storage: TextureStorage = DEFAULT_STORAGE,
+    *,
+    kept: Kept[PoolTexture],
+    device: wp.Device,
+  ) -> None:
     """An empty pool over `scene`'s host textures (`report`: wrap conflicts; `storage`: how the
-    textures are stored), building on `device`."""
+    textures are stored; `kept`: textures made before, found by content), building on `device`."""
     self.scene = scene
     self.report = report
     self.storage = storage.on(srgb8=device_caps(device).device_textures)
     self.device = device
+    self._kept = kept
     self.textures: list[wp.Texture2D] = [placeholder_texture(device)]
     self.sizes: list[tuple[float, float]] = [(1.0, 1.0)]
     self.layouts: list[int] = [TEX_LAYOUT_IDENTITY]
     self.red_range: dict[int, tuple[float, float]] = {}
+    self.own_roughness: dict[int, float] = {}
     self._source = self._sources(scene)
     # (image, space, hdr) -> the converted texels of color sources not stored as is (built in
     # `finish`, kept for the pool's lifetime: equal images and spaces convert once).
     self._converted: dict[tuple[int, ColorSpace, bool], Converted] = {}
-    # (recipe, color, coverage, hdr, normal): the texture's every input -> core id.
-    self._keys: dict[tuple[Recipe, bool, Coverage | None, bool, bool], int] = {}
+    # (recipe, color, coverage, hdr, normal, carries): the texture's every input -> core id.
+    self._keys: dict[tuple[Recipe, bool, Coverage | None, bool, NormalStorage | None, Recipe | None], int] = {}
     self._pending: list[_Request] = []
+    self._halved: set[int] = set()  # images reported as larger than the size cap
 
   @staticmethod
   def _sources(scene: Scene) -> list[TextureId]:
@@ -407,6 +377,34 @@ class TexturePool:
       return channel
     return channel._replace(texture=self._source[channel.texture])
 
+  def _recipe(self, recipe: Recipe) -> Recipe:
+    """`recipe` reading its host textures' sources."""
+    a, b, c, d = recipe
+    return self._channel(a), self._channel(b), self._channel(c), self._channel(d)
+
+  def _stored_size(self, recipe: Recipe) -> tuple[int, int]:
+    """The (width, height) a recipe's texture is stored at: its largest source's, capped."""
+    images = self.scene.images
+    sources = [int(self.scene.textures.image[t]) for t in _textures_of(recipe)]
+    w = max((int(images.width[i]) for i in sources), default=1)
+    h = max((int(images.height[i]) for i in sources), default=1)
+    k = formats.capped_levels(w, h, self.storage.max_size)
+    return max(w >> k, 1), max(h >> k, 1)
+
+  def can_carry(self, orm: Recipe, normal: Recipe) -> bool:
+    """Whether the roughness mips of `orm` can carry the spread of the `normal` map, which is then
+    stored as unit normals: BC5 takes the normal map (8-bit texels, its size, its address), and
+    `orm` has a mip of the normal map's size, so each level pairs with one, addressed alike."""
+    images, textures = self.scene.images, self.scene.textures
+    sources = _textures_of(normal)
+    size, address = self._stored_size(normal), self._address(sources)
+    return (
+      block_compressed(*size, self.storage, address)
+      and all(int(images.pixel[int(textures.image[t])]) == PixelType.U8 for t in sources)
+      and (*size, 1) in formats.level_shapes(*self._stored_size(orm))
+      and self._address(_textures_of(orm)) == address
+    )
+
   def get(
     self,
     recipe: Recipe,
@@ -415,7 +413,8 @@ class TexturePool:
     red_range: bool = False,
     coverage: Coverage | None = None,
     hdr: bool = False,
-    normal: bool = False,
+    normal: NormalStorage | None = None,
+    carries: Recipe | None = None,
   ) -> int:
     """Core texture id of a 4-channel recipe; color recipes are linearised (sRGB sources) and
     converted to Rec.709 (other spaces).
@@ -423,22 +422,24 @@ class TexturePool:
     `red_range`: also record the smallest and largest red texels (`red_range`), whichever request
     of a shared recipe asks for it. `coverage`: the opacity weighting the color mips. `hdr`: an
     emission recipe (converted 8-bit sources keep values above 1; only part of the key when a
-    source is converted, so other recipes still share the texture). `normal`: tangent-space normal
-    map (eligible for BC5 XY compression with Z reconstruction).
+    source is converted, so other recipes still share the texture). `normal`: how
+    a tangent-space normal map is stored ("unit": only for materials whose ORM recipe `carries` it,
+    `can_carry`). `carries`: the normal map whose spread this ORM recipe's roughness mips carry.
 
     Raises:
       ValueError: for `red_range` on a recipe whose texture `finish` already built without it.
     """
-    a, b, c, d = (self._channel(ch) for ch in recipe)
-    recipe = (a, b, c, d)
+    recipe = self._recipe(recipe)
+    carries = None if carries is None else self._recipe(carries)
     if coverage is not None:
       coverage = coverage._replace(channel=self._channel(coverage.channel))
     hdr = hdr and color and any(not self._as_is(ch.texture) for ch in recipe if ch.texture >= 0)
-    key = (recipe, color, coverage, hdr, normal)
+    key = (recipe, color, coverage, hdr, normal, carries)
     if key not in self._keys:
       self._keys[key] = len(self.textures) + len(self._pending)
-      self._pending.append(_Request(recipe, color, red_range, coverage, hdr, normal))
+      self._pending.append(_Request(recipe, color, red_range, coverage, hdr, normal, carries))
       self._check_wrap(recipe)
+      self._check_size(recipe)
     elif (slot := self._keys[key] - len(self.textures)) >= 0:
       self._pending[slot].red_range |= red_range
     elif red_range and self._keys[key] not in self.red_range:
@@ -452,77 +453,59 @@ class TexturePool:
     if len(wraps) > 1:
       self.report.approx("gpu.texture.wrap(sources disagree: the first one's)", f"texture {sources[0]}")
 
-  def _finish_lookup_memory(
-    self,
-    pending: list[_Request],
-    keys: list[str],
-    done: list[tuple[CoreTexture, _Entry] | None],
-  ) -> tuple[TextureMemoryCache | None, dict[str, int] | None]:
-    """Populates `done` from the scoped in-memory GPU texture cache when active."""
-    active = _active_memory_cache(self.device)
-    if active is None:
-      return None, None
-    mem, stats = active
-    hits = 0
-    for i, key in enumerate(keys):
-      cached = mem.get(key)
-      if cached is None:
-        continue
-      core, entry = cached
-      if not isinstance(entry, _Entry):
-        continue
-      if (pending[i].red_range and entry.red is None) or len(entry.converted) != len(self._conversions(pending[i])):
-        continue
-      done[i] = (core, entry)
-      hits += 1
-    if stats is not None:
-      stats["texture_hits"] = stats.get("texture_hits", 0) + hits
-      stats["texture_misses"] = stats.get("texture_misses", 0) + (len(pending) - hits)
-    return mem, stats
+  def _check_size(self, recipe: Recipe) -> None:
+    """Reports a recipe's images that are stored smaller than they are, once each."""
+    images = self.scene.images
+    for t in _textures_of(recipe):
+      i = int(self.scene.textures.image[t])
+      width, height = int(images.width[i]), int(images.height[i])
+      if i not in self._halved and formats.capped_levels(width, height, self.storage.max_size):
+        self._halved.add(i)
+        self.report.approx("gpu.texture.size(halved to TextureStorage.max_size)", f"{images.paths[i]} ({width} x {height})")
 
   def finish(self) -> None:
-    """Builds the textures registered by `get`: from the active in-memory cache or disk entries
+    """Builds the textures registered by `get` that are not in `kept`: from their disk entries
     (`_cached`), else from the texels (`_build`: preparation and mips; each then gets an entry).
     The host side is read or built on a thread pool while this thread uploads each texture as it
-    completes (`TextureUploader`); the textures keep the requests' order."""
+    completes (`TextureUploader`); the textures keep the requests' order. The textures built from
+    one normal map (its own and the roughness maps carrying it) are one task: its mips are
+    filtered once."""
     pending = self._pending
     if not pending:
       return
     keys = [self._entry_key(item) for item in pending]  # with caching off too: the digests are checked
-    done: list[tuple[CoreTexture, _Entry] | None] = [None] * len(pending)
-    mem, _stats = self._finish_lookup_memory(pending, keys, done)
-    todo = [i for i, d in enumerate(done) if d is None]
-    if todo:
-      root = cache_dir()
-      files = [None if root is None else root / "textures" / f"pool-{key}.json" for key in keys]
-      upload = TextureUploader(self.device)
-      threads = min(_MAX_THREADS, os.cpu_count() or 1)
-      staging = acquire_staging(_STAGING_SLOTS, self.device) if self.device.is_cuda else None
-      abort = staging.close if staging is not None else None
-      try:
-        for k, hit in as_done(lambda idx: self._read(pending[idx], files[idx], staging), todo, threads, abort=abort):
-          if hit is not None:
-            done[todo[k]] = (upload.add(hit[0]), hit[2])
-            if staging is not None:
-              staging.release(hit[1])
-        with concurrent.futures.ThreadPoolExecutor(threads) as pool:
-          misses = [i for i, d in enumerate(done) if d is None]
-          self._convert(pool, [pending[i] for i in misses], {i: d[1] for i, d in enumerate(done) if d is not None})
-        for k, (host, entry) in as_done(lambda i: self._build(pending[i], files[i]), misses, threads):
-          done[misses[k]] = (upload.add(host), entry)
-      finally:
-        upload.finish()  # the queued copies read the staging slots: done before they are returned
-        if staging is not None:
-          release_staging(staging)
-      if mem is not None:
-        for i in todo:
-          built = done[i]
-          if built is not None:
-            mem[keys[i]] = built
-    for d in done:
-      if d is None:
+    kept = [f"{self.device.alias}:{key}" for key in keys]
+    done = [self._kept.find(key) for key in kept]
+    missing = [i for i, texture in enumerate(done) if texture is None]
+    root = cache_dir()
+    files = [None if root is None else root / "textures" / f"pool-{key}.json" for key in keys]
+    upload = TextureUploader(self.device)
+    threads = min(_MAX_THREADS, os.cpu_count() or 1)
+    staging = acquire_staging(_STAGING_SLOTS, self.device) if self.device.is_cuda else None
+    abort = staging.close if staging is not None else None
+    try:
+      for k, hit in as_done(lambda i: self._read(pending[i], files[i], staging), missing, threads, abort=abort):
+        if hit is not None:
+          done[missing[k]] = PoolTexture(upload.add(hit[0]), hit[2])
+          if staging is not None:
+            staging.release(hit[1])
+      with concurrent.futures.ThreadPoolExecutor(threads) as pool:
+        misses = [i for i, d in enumerate(done) if d is None]
+        self._convert(pool, [pending[i] for i in misses], {i: d.entry for i, d in enumerate(done) if d is not None})
+      tasks = _grouped(pending, misses)
+      for k, built in as_done(lambda task: self._build_all([(pending[i], files[i]) for i in task]), tasks, threads):
+        for i, (host, entry) in zip(tasks[k], built, strict=True):
+          done[i] = PoolTexture(upload.add(host), entry)
+    finally:
+      upload.finish()  # the queued copies read the staging slots: done before they are returned
+      if staging is not None:
+        release_staging(staging)
+    if root is not None and misses:
+      keep_under_limit(root / "textures")
+    for key, texture in zip(kept, done, strict=True):
+      if texture is None:
         raise RuntimeError("a pool texture was neither read nor built")
-      self._append(*d)
+      self._append(self._kept.add(key, texture))
     self._pending = []
 
   def _read(self, item: _Request, path: Path | None, staging: Staging | None) -> tuple[HostTexture, int, _Entry] | None:
@@ -537,10 +520,13 @@ class TexturePool:
     staged = read_staged(path, found[0], staging)
     return None if staged is None else (*staged, found[1])
 
-  def _append(self, texture: CoreTexture, entry: _Entry) -> None:
-    """Adds a built core texture and its red range under the next core id."""
+  def _append(self, built: PoolTexture) -> None:
+    """Adds a built core texture and what its entry remembers under the next core id."""
+    texture, entry = built
     if entry.red is not None:
       self.red_range[len(self.textures)] = entry.red
+    if entry.own_roughness is not None:
+      self.own_roughness[len(self.textures)] = entry.own_roughness
     self.textures.append(texture.texture)
     self.sizes.append(texture.size if entry.size is None else entry.size)
     self.layouts.append(texture.layout)
@@ -548,8 +534,7 @@ class TexturePool:
   def _entry_key(self, item: _Request) -> str:
     """The digest of a request's every input (the module docstring): its disk entry's name."""
     parts: list[object] = [
-      _ENTRY_FORMAT,
-      _entry_code(),
+      code_version(*texture_cache.CODE),
       repr(self.storage),
       item.color,
       item.red_range,
@@ -557,6 +542,8 @@ class TexturePool:
       item.normal,
     ]
     parts += [self._source_key(c) for c in item.recipe]
+    if item.carries is not None:
+      parts += ["carries", *(self._source_key(c) for c in item.carries)]
     if item.coverage is not None:
       parts += [self._source_key(item.coverage.channel), item.coverage.scale, item.coverage.bias]
     return hashlib.blake2b(repr(parts).encode(), digest_size=20).hexdigest()
@@ -591,12 +578,29 @@ class TexturePool:
       return None
     return found, entry
 
-  def _build(self, item: _Request, path: Path | None) -> tuple[HostTexture, _Entry]:
-    """One host texture built from its texels, and what its entry remembers (written at `path`)."""
+  def _build_all(self, task: list[tuple[_Request, Path | None]]) -> list[tuple[HostTexture, _Entry]]:
+    """The host textures of a `_grouped` task's (request, disk entry), and what their entries
+    remember: its normal map, if any, is filtered once for all of them."""
+    recipe = task[0][0].unit_normals
+    if recipe is None:
+      return [self._build(item, path, None) for item, path in task]
+    texels, _, _ = self._texels(_Request(recipe, color=False, red_range=False))
+    normals = normal_map(texels.astype(np.uint8, copy=False), self.storage)
+    return [self._build(item, path, normals) for item, path in task]
+
+  def _build(self, item: _Request, path: Path | None, normals: NormalMap | None) -> tuple[HostTexture, _Entry]:
+    """One host texture built from its texels, and what its entry remembers (written at `path`).
+    `normals`: the normal map of `item.unit_normals`."""
+    if normals is not None and item.normal == "unit":
+      address = self._address(_textures_of(item.recipe))
+      host, entry = unit_normal_texture(normals, address=address, device=self.device), _Entry(None, ())
+      if path is not None:
+        write_entry(path, host, entry.fields())
+      return host, entry
     texels, srgb, address = self._texels(item)
     border = int(wp.TextureAddressMode.BORDER) in (int(address[0]), int(address[1]))
     h, w = texels.shape[:2]
-    is_const = not border and _is_constant_texels(texels)
+    is_const = not border and normals is None and is_constant_texels(texels)
     if is_const:
       # Fold constant level-0 images to 1x1 before coverage, mip generation, and BC encoding.
       k = formats.capped_levels(w, h, self.storage.max_size)
@@ -608,7 +612,7 @@ class TexturePool:
         coverage=None,
         storage=self.storage,
         device=self.device,
-        normal=item.normal,
+        normal=item.normal is not None,
       )
       red = None
       if item.red_range:
@@ -618,7 +622,14 @@ class TexturePool:
     else:
       coverage = None if item.coverage is None else self._coverage(item.coverage, h, w)
       host = host_texture(
-        texels, srgb=srgb, address=address, coverage=coverage, storage=self.storage, device=self.device, normal=item.normal
+        texels,
+        srgb=srgb,
+        address=address,
+        coverage=coverage,
+        storage=self.storage,
+        device=self.device,
+        normal=item.normal is not None,
+        carries=normals,
       )
       folded = _uniform(host)
       size = None if folded is None else host.size
@@ -628,7 +639,12 @@ class TexturePool:
         unit = 255.0 if texels.dtype == np.uint8 else 1.0
         red = (float(texels[..., 0].min()) / unit, float(texels[..., 0].max()) / unit)
     converted = tuple((self._converted[k].negative, self._converted[k].clipped) for k in self._conversions(item))
-    entry = _Entry(red, converted, size)
+    own = None
+    if normals is not None:
+      mean = float(texels[..., ROUGHNESS].astype(np.float32).mean()) / (255.0 if texels.dtype == np.uint8 else 1.0)
+      wide = min(mean**4 + float(normals.spread[1, 1][0, 0]), 1.0) ** 0.25
+      own = mean / wide if wide > 0.0 else 1.0
+    entry = _Entry(red, converted, size, own)
     if path is not None:
       write_entry(path, host, entry.fields())
     return host, entry
@@ -762,6 +778,22 @@ def _uniform(host: HostTexture) -> HostTexture | None:
   texels = host.texels
   digest = bake_cache.texture_digest(one, texels.srgb8, *texels.address, "uniform")
   return HostTexture([cast("texture_cache.HostLevel", one)], texels._replace(digest=digest, shape=one.shape), host.layout)
+
+
+def _grouped(requests: list[_Request], indices: list[int]) -> list[list[int]]:
+  """`indices` of `requests` as tasks: those built from one normal map together, else alone."""
+  tasks: list[list[int]] = []
+  shared: dict[Recipe, list[int]] = {}
+  for i in indices:
+    recipe = requests[i].unit_normals
+    if recipe is None:
+      tasks.append([i])
+    elif recipe in shared:
+      shared[recipe].append(i)
+    else:
+      shared[recipe] = [i]
+      tasks.append(shared[recipe])
+  return tasks
 
 
 def _textures_of(recipe: Recipe) -> list[TextureId]:

@@ -50,13 +50,6 @@ def test_full_transmission_takes_the_transmission_color_exactly(base, tint):
   assert d.base[0, 3] == np.asarray(2.0**-10, np.float32) and report.approximated["gpu.material.transmission(alpha)"] == 1
 
 
-@given(base=st.tuples(units, units, units), color=st.tuples(units, units, units))
-def test_full_subsurface_takes_the_subsurface_color_exactly(base, color):
-  """s == 1: the derived base color is `subsurface_color` exactly (not a lerp)."""
-  d, _ = _derive(Material(base_color=base, extras=OpenPbrExtras(subsurface_weight=1.0, subsurface_color=color)))
-  assert tuple(d.base[0, :3]) == tuple(np.asarray(color, np.float32))
-
-
 @given(weight=units, roughness=units, coat_roughness=units)
 def test_gltf_coat_is_unchanged_at_ior_1_5(weight, roughness, coat_roughness):
   """A COAT_GLTF coat at coat_ior 1.5 (q = 1): the device coat weight is `coat_weight` and the
@@ -99,17 +92,10 @@ def test_textured_roughness_is_not_roughened():
   assert report.approximated["gpu.material.coat_roughening(textured roughness)"] == 1
 
 
-def test_subsurface_lod_and_gated_extras():
-  """The subsurface color replaces the base color at weight 1 (the spec's LOD rule, reported);
-  extras of a lobe that is off (fuzz color at fuzz weight 0) are not reported."""
-  extras = OpenPbrExtras(
-    subsurface_weight=1.0, subsurface_color=(0.1, 0.2, 0.3), subsurface_scatter_anisotropy=0.5, fuzz_color=(0.5, 0.5, 0.5)
-  )
-  d, report = _derive(Material(base_color=(0.9, 0.9, 0.9), extras=extras), Material())
-  np.testing.assert_allclose(d.base[0, :3], [0.1, 0.2, 0.3], rtol=1e-7)
-  assert tuple(d.base[1, :3]) == tuple(np.asarray((0.8, 0.8, 0.8), np.float32))
-  assert report.approximated == {"gpu.material.subsurface_weight(subsurface_color as the diffuse color)": 1}
-  assert report.dropped == {"gpu.material.subsurface_scatter_anisotropy": 1}
+def test_extras_of_an_off_lobe_are_not_reported():
+  """Extras of a lobe that is off (fuzz color at fuzz weight 0) are not reported."""
+  _, report = _derive(Material(extras=OpenPbrExtras(fuzz_color=(0.5, 0.5, 0.5))))
+  assert not report.approximated and not report.dropped
 
 
 def test_emission_peak_and_tint():

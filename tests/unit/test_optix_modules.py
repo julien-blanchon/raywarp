@@ -1,6 +1,6 @@
 """The OptiX module service (`core/trace/optix/modules.py`) on the CPU, OptiX faked: one creation
 per module across threads, cross-process lock files in the local cache, curve intersection modules,
-compile failure propagation, and task cancellation."""
+compile failure propagation, and OptiX's compile tasks."""
 
 from __future__ import annotations
 
@@ -12,17 +12,15 @@ from pathlib import Path
 
 import pytest
 
-from raywarp.core.build.kernel_cache import local_cache
 from raywarp.core.trace.optix import api, context, modules
+from raywarp.core.trace.optix.pipeline import ModuleRecord
 
 _PTX = b"// ptx\n.entry e()\n{\n}\n"
 
 
-def _record(registers: int, bits: int = 0, *, curves: bool = False) -> local_cache.ModuleRecord:
+def _record(registers: int, bits: int = 0, *, curves: bool = False) -> ModuleRecord:
   """A module record of register cap `registers` binding class bits `bits` (at offset 8)."""
-  return local_cache.ModuleRecord(
-    has_curves=curves, has_custom=False, opacity_micromaps=False, max_registers=registers, bound=((8, f"{bits:08x}"),)
-  )
+  return ModuleRecord(has_curves=curves, has_custom=False, max_registers=registers, bound=((8, f"{bits:08x}"),))
 
 
 @dataclasses.dataclass
@@ -36,10 +34,8 @@ class FakeContext:
   running: int = 0
   most: int = 0
   lock: threading.Lock = dataclasses.field(default_factory=threading.Lock)
-  arch: int = 120
-  cache_db: Path | None = None
 
-  def module(self, mco: object, _pco: object, ptx: bytes, stop: threading.Event | None = None) -> types.SimpleNamespace:
+  def module(self, mco: object, _pco: object, ptx: bytes) -> types.SimpleNamespace:
     with self.lock:
       self.running += 1
       self.most = max(self.most, self.running)
@@ -47,8 +43,6 @@ class FakeContext:
     with self.lock:
       self.running -= 1
       self.made.append((ptx, mco.maxRegisterCount))  # pyrefly: ignore[missing-attribute]
-    if stop is not None and stop.is_set():
-      raise RuntimeError("stopped")
     return types.SimpleNamespace(destroy=lambda: None)
 
   def builtin_is_module(self, mco: object, _pco: object, options: object) -> int:
@@ -62,7 +56,6 @@ class FakeContext:
 def user(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
   """Isolated local raywarp cache directory."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path / "user"))
-  monkeypatch.setattr(local_cache, "driver_version", lambda: "575.1")
   return tmp_path / "user"
 
 
@@ -101,9 +94,6 @@ def test_a_failed_creation_says_so() -> None:
   """OptiX rejecting a module raises with its cause."""
 
   class Rejecting:
-    cache_db: Path | None = None
-    arch: int = 120
-
     def module(self, *_args: object) -> object:
       raise ValueError("bad PTX")
 
@@ -111,22 +101,14 @@ def test_a_failed_creation_says_so() -> None:
     modules.create(Rejecting(), _PTX, _record(96))  # pyrefly: ignore[bad-argument-type]
 
 
-def test_stopping_an_optix_compile_runs_no_new_task(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`context._run_tasks`: OptiX's compile tasks run until none is left; once `stop` is set the
-  running ones end and the tasks they spawned are not run (the module stays incomplete)."""
+def test_an_optix_compile_runs_the_tasks_its_tasks_add(monkeypatch: pytest.MonkeyPatch) -> None:
+  """`context._run_tasks` runs OptiX's compile tasks until none is left."""
   ran: list[int] = []
-  stop, armed = threading.Event(), threading.Event()
 
   def execute(task: int, _room: int) -> list[int]:
     ran.append(task)
-    if task == 3 and armed.is_set():
-      stop.set()
     return [task * 2, task * 2 + 1] if task < 8 else []
 
   monkeypatch.setattr(context, "_execute", execute)
-  assert context._run_tasks(1, None) == 15  # the tasks executed (a disk-cache hit: 1)
+  assert context._run_tasks(1) == 15
   assert sorted(ran) == list(range(1, 16))
-  ran.clear()
-  armed.set()
-  context._run_tasks(1, stop)
-  assert 3 in ran and len(ran) < 15 and not {6, 7} & set(ran)

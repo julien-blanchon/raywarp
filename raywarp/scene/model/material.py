@@ -41,8 +41,8 @@ class RaywarpExt:
   """raywarp extensions of the OpenPBR surface (not OpenPBR inputs).
 
   Attributes:
-    alpha_mode: AlphaMode: OPAQUE / BLEND / MASK (glTF). `geometry_opacity` < 1 (or a
-      GEOMETRY_OPACITY texture) requires BLEND or MASK.
+    alpha_mode: AlphaMode: OPAQUE / BLEND / MASK (glTF) / AUTO (by the opacity texels).
+      `geometry_opacity` < 1 (or a GEOMETRY_OPACITY texture) requires one other than OPAQUE.
     alpha_cutoff: MASK threshold on the opacity, in (0, 1].
     occlusion_strength: blend of the OCCLUSION map (glTF AO), in [0, 1].
     flags: MaterialFlags: TWO_SIDED, UNLIT, UV_WORLD, VERTEX_COLOR, COAT_GLTF
@@ -55,8 +55,8 @@ class RaywarpExt:
       `specular_rotation` x 2 pi, glTF `anisotropyRotation`); OpenPBR itself has no rotation
       (its `geometry_tangent` is the stretch direction).
     wrap: wrapped-diffuse width w of a cloth material (Filament's cloth model, `Fd_Wrap`), in
-      [0, 1]: the diffuse lobe reaches acos(-w) past the terminator, tinted by the subsurface
-      color; 0 (default): Lambert. Read with a fuzz lobe (`fuzz_weight` > 0) only.
+      [0, 1]: the diffuse lobe reaches acos(-w) past the terminator; 0 (default): Lambert. Read with
+      a fuzz lobe (`fuzz_weight` > 0) only.
   """
 
   alpha_mode: AlphaMode = AlphaMode.OPAQUE
@@ -72,8 +72,7 @@ class OpenPbrExtras:
   """Additional OpenPBR inputs at the spec's defaults, stored only when authored.
 
   Rendering coverage is recorded in `openpbr.COVERAGE`; unsupported authored inputs are reported
-  under `gpu.material.<input>`. Diffuse roughness supports scalar values and prepared textures;
-  subsurface currently uses the documented diffuse-color fallback.
+  under `gpu.material.<input>`. Diffuse roughness supports scalar values and prepared textures.
 
   Attributes:
     base_diffuse_roughness: EON diffuse roughness, [0, 1]; multiplies its bound texture.
@@ -84,11 +83,6 @@ class OpenPbrExtras:
     transmission_scatter_anisotropy: [-1, 1].
     transmission_dispersion_scale: >= 0.
     transmission_dispersion_abbe_number: > 0.
-    subsurface_weight: [0, 1].
-    subsurface_color: [0, 1].
-    subsurface_radius: mean free path scale [m], >= 0.
-    subsurface_radius_scale: per-channel radius multiplier, >= 0.
-    subsurface_scatter_anisotropy: [-1, 1].
     fuzz_weight: [0, 1].
     fuzz_color: [0, 1].
     fuzz_roughness: [0, 1].
@@ -111,11 +105,6 @@ class OpenPbrExtras:
   transmission_scatter_anisotropy: float = 0.0
   transmission_dispersion_scale: float = 0.0
   transmission_dispersion_abbe_number: float = 20.0
-  subsurface_weight: float = 0.0
-  subsurface_color: Color = (0.8, 0.8, 0.8)
-  subsurface_radius: float = 1.0
-  subsurface_radius_scale: Color = (1.0, 0.5, 0.25)
-  subsurface_scatter_anisotropy: float = 0.0
   fuzz_weight: float = 0.0
   fuzz_color: Color = (1.0, 1.0, 1.0)
   fuzz_roughness: float = 0.5

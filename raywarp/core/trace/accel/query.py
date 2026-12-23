@@ -18,6 +18,7 @@ from raywarp._base.types import TWO_SIDED
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_NONE
 from raywarp.core.kernels.abi.rays import (
+  EVERY_GROUP,
   AlphaTest,
   BodyAny,
   BodyClosest,
@@ -25,22 +26,19 @@ from raywarp.core.kernels.abi.rays import (
   GeometryFields,
   Hit,
   ProbeFeatures,
-  RayQuery,
   SoftwareFields,
   TraceFeatures,
   Tracer,
   Trees,
-  casts_shadow,
+  blocks_light,
   instance_pose,
   new_ray,
   no_hit,
   widen,
-  world_transmit,
-  world_twosided,
 )
 from raywarp.core.kernels.abi.tables import batched, instance_rgba, instance_visible
 from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
-from raywarp.core.trace.accel import cutout, nodes
+from raywarp.core.trace.accel import cutout, instances, nodes
 from raywarp.core.trace.accel.cast import make_cast_ray, make_shadow_cast
 from raywarp.core.trace.accel.instances import BvhTrees, CutAway, closer, culled
 from raywarp.core.trace.accel.ordered import make_ordered_cast
@@ -63,11 +61,9 @@ def make_plane_hit(
   first_hit: bool = False,
   bound: int = 0,
   switches: int = 0,
-  world_optics: bool = False,
 ):
   """The `PlaneHit` query: plane gi intersected analytically; transparent or hidden planes are not
-  hit; `two_sided`: planes flagged `TWO_SIDED` in `geo.instance_twosided` are not culled (the
-  world's flags with `world_optics`, Features.world_optics: `trace.world_entry`);
+  hit; `two_sided`: planes flagged `TWO_SIDED` in `geo.instance_twosided` are not culled;
   `cut_away`: the alpha test (a plane is crossed once: a discarded hit is no hit; None: none);
   `first_hit`: the occlusion and shadow queries' test, which tests a cut-out plane unculled (as the
   traversals test a cut-out instance's crossings, `instances.make_cut_analytic`);
@@ -107,10 +103,7 @@ def make_plane_hit(
         cull = setting(geo.rt.flags, geo.bits2, wp.static(toggles.BACKFACE_CULLING))
         if wp.static(two_sided):
           if gate(geo.bits, wp.static(toggles.SCENE_TWO_SIDED)):
-            if wp.static(world_optics):
-              cull = cull and (world_twosided(geo, worldid, gi) & wp.static(TWO_SIDED)) == 0
-            else:
-              cull = cull and (geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
+            cull = cull and (geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
         if wp.static(cut_first):
           # A back face read only: a cut-out plane is tested unculled.
           if cull and d >= 0.0 and wp.dot(direction, n) > 0.0:
@@ -136,15 +129,16 @@ class PlaneQueries(NamedTuple):
   Attributes:
     closest: closest(geo, worldid, origin, direction, hit) -> `hit` or a closer plane hit
       (`instances.closer`'s tie-break: the higher instance wins).
-    any: any(geo, worldid, origin, direction, max_dist) -> the instance of a plane hit before
+    any: any(geo, worldid, origin, direction, max_dist, links) -> the instance of a plane hit before
       max_dist, -1: none.
-    shadow: shadow(geo, worldid, origin, direction, max_dist) -> the planes' RGB transmittance
-      (a translucent plane multiplies its `instance_shadow_transmit`, an opaque one gives 0).
+    shadow: shadow(geo, worldid, origin, direction, max_dist, links, see_through) -> the planes'
+      RGB transmittance (with `see_through` a translucent plane multiplies its
+      `instance_shadow_transmit`, an opaque one gives 0).
   """
 
   closest: Callable[[GeometryFields, int, wp.vec3, wp.vec3, Hit], Hit]
-  any: RayQuery[GeometryFields, int]
-  shadow: RayQuery[GeometryFields, wp.vec3]
+  any: Callable[[SoftwareFields, int, wp.vec3, wp.vec3, float, wp.uint64], int]
+  shadow: Callable[[SoftwareFields, int, wp.vec3, wp.vec3, float, wp.uint64, bool], wp.vec3]
 
 
 @specialize
@@ -152,20 +146,18 @@ def make_plane_queries(
   plane_hit: PlaneHit,
   occluder_hit: PlaneHit,
   *,
-  world_optics: bool = False,
   switch_translucent: bool = False,
 ):
   """The `PlaneQueries` over the instances of `GeometryFields.plane_ids` (run-time data): a loop
   over the table, one plane test in the code per query (unrolled chunks of 4 cost a one-plane
   robot scene's fast raygen 7 757 PTX instructions against 4 996; the plane ids compiled
   in, 4 589); `occluder_hit`: the occlusion and shadow queries' test (`make_plane_hit(first_hit=)`;
-  `plane_hit` itself without an alpha test); `world_optics`: the shadow query reads the world's
-  transmittance (Features.world_optics). Builds with PLANES_NONE compile none of it: the queries'
-  callers skip them (`wp.static`)."""
+  `plane_hit` itself without an alpha test). Builds with PLANES_NONE compile none of it:
+  the queries' callers skip them (`wp.static`)."""
   return PlaneQueries(
     _closest_planes(plane_hit),
     _any_plane(occluder_hit),
-    _planes_shadow(occluder_hit, world_optics=world_optics, switch_translucent=switch_translucent),
+    _planes_shadow(occluder_hit, switch_translucent=switch_translucent),
   )
 
 
@@ -218,7 +210,7 @@ def _any_plane(plane_hit: PlaneHit):
 
   @wp.func
   @device_generic
-  def any_step[G: GeometryFields](
+  def any_step[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
@@ -226,27 +218,29 @@ def _any_plane(plane_hit: PlaneHit):
     origin: wp.vec3,
     direction: wp.vec3,
     max_dist: float,
+    links: wp.uint64,
   ) -> int:
     """Plane k's instance if it is hit before max_dist, -1: not (or one casting no shadow)."""
     gi = geo.plane_ids[k]
     d, _n = plane_hit(geo, worldid, gi, origin, direction)
-    if d >= 0.0 and d < max_dist and casts_shadow(geo, gi):
+    if d >= 0.0 and d < max_dist and blocks_light(geo, gi, links):
       return gi
     return -1
 
   @wp.func
   @device_generic
-  def any_plane[G: GeometryFields](
+  def any_plane[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
     origin: wp.vec3,
     direction: wp.vec3,
     max_dist: float,
+    links: wp.uint64,
   ) -> int:
     """A plane hit before max_dist (its instance id), -1: none."""
     for k in range(geo.plane_ids.shape[0]):
-      gi = any_step(geo, worldid, k, origin, direction, max_dist)
+      gi = any_step(geo, worldid, k, origin, direction, max_dist, links)
       if gi != -1:
         return gi
     return -1
@@ -255,12 +249,12 @@ def _any_plane(plane_hit: PlaneHit):
 
 
 @specialize
-def _planes_shadow(plane_hit: PlaneHit, *, world_optics: bool, switch_translucent: bool = False):
-  """`PlaneQueries.shadow` (`world_optics`: the world's transmittance, `trace.world_entry`)."""
+def _planes_shadow(plane_hit: PlaneHit, *, switch_translucent: bool = False):
+  """`PlaneQueries.shadow`."""
 
   @wp.func
   @device_generic
-  def shadow_step[G: GeometryFields](
+  def shadow_step[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
@@ -268,38 +262,39 @@ def _planes_shadow(plane_hit: PlaneHit, *, world_optics: bool, switch_translucen
     origin: wp.vec3,
     direction: wp.vec3,
     max_dist: float,
+    links: wp.uint64,
+    see_through: bool,
     t: wp.vec3,
   ) -> wp.vec3:
     """`t` times plane k's transmittance if it is crossed before max_dist (0: blocked)."""
     gi = geo.plane_ids[k]
     d, _n = plane_hit(geo, worldid, gi, origin, direction)
-    if d >= 0.0 and d < max_dist and casts_shadow(geo, gi):
+    if d >= 0.0 and d < max_dist and blocks_light(geo, gi, links):
       if wp.static(switch_translucent):
         if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
           return wp.vec3(0.0)
-      if wp.static(world_optics):
-        pt = world_transmit(geo, worldid, gi)
-      else:
-        pt = geo.instance_shadow_transmit[gi]
-      if wp.max(pt[0], wp.max(pt[1], pt[2])) <= 0.0:
+      pt = geo.instance_shadow_transmit[gi]
+      if not see_through or wp.max(pt[0], wp.max(pt[1], pt[2])) <= 0.0:
         return wp.vec3(0.0)
       return wp.cw_mul(t, pt)
     return t
 
   @wp.func
   @device_generic
-  def shadow[G: GeometryFields](
+  def shadow[G: SoftwareFields](
     # In:
     geo: G,
     worldid: int,
     origin: wp.vec3,
     direction: wp.vec3,
     max_dist: float,
+    links: wp.uint64,
+    see_through: bool,
   ) -> wp.vec3:
     """The planes' transmittance before max_dist (0: an opaque plane blocks)."""
     t = wp.vec3(1.0)
     for k in range(geo.plane_ids.shape[0]):
-      t = shadow_step(geo, worldid, k, origin, direction, max_dist, t)
+      t = shadow_step(geo, worldid, k, origin, direction, max_dist, links, see_through, t)
       if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
         return t
     return t
@@ -376,7 +371,7 @@ def make_any(cast_any: CastRay, planes: PlaneQueries | None, *, culls: Callable[
     """Whether anything is hit before `max_dist` (the first hit found, not the closest)."""
     ray = new_ray(origin, direction, max_dist, culls(geo.rt.flags))
     if wp.static(has_planes):
-      if any_plane(geo, worldid, origin, direction, max_dist) != -1:
+      if any_plane(geo, worldid, origin, direction, max_dist, EVERY_GROUP) != -1:
         return True
     return cast_any(geo, worldid, ray).instance_id != -1
 
@@ -394,7 +389,6 @@ def make_trace(
   alpha: AlphaTest | None = None,
   switches: int = 0,
   bound: int = 0,
-  world_optics: bool = False,
 ):
   """(trace_closest, trace_any) specialised on the instance types present.
 
@@ -404,7 +398,7 @@ def make_trace(
   hit, so sorting children buys no pruning and costs a second box test per inner node. `trees`:
   `Features.trees` (`trace.Trees`: the BVHs, and the planes' loop form).
   `two_sided`: culling skips the instances flagged in `GeometryFields.instance_twosided`
-  (Features.two_sided; `world_optics`: the world's flags, Features.world_optics). `alpha`:
+  (Features.two_sided). `alpha`:
   every candidate surface is alpha-tested where the traversal finds it (Features.alpha_cutout:
   `instances.make_intersect`), so the queries pass cut-out texels in one walk; None: no test.
   `switches` (Features.switches): culling a run-time switch (`make_culls`). `bound`
@@ -421,7 +415,6 @@ def make_trace(
     "two_sided": two_sided,
     "cut_away": cut_away,
     "bound": bound,
-    "world_optics": world_optics,
   }
   if ordered:
     cast_closest = make_ordered_cast(**traced)
@@ -435,7 +428,6 @@ def make_trace(
     cut_away=cut_away,
     switches=switches,
     bound=bound,
-    world_optics=world_optics,
   )
   has_planes = planes is not None
   nearest_plane = planes.closest if planes is not None else compiled_out
@@ -453,9 +445,11 @@ def make_trace(
     """Closest hit before `max_dist` (instance_id -1: none)."""
     ray = new_ray(origin, direction, max_dist, culls(geo.rt.flags))
     if wp.static(has_planes):
-      # Analytic planes first: their closest hit bounds the BVH queries.
+      # Analytic planes first: their closest hit bounds the BVH queries, which also find what ties
+      # with it (`closer`).
       plane = nearest_plane(geo, worldid, origin, direction, no_hit(max_dist))
-      ray.max_dist = plane.dist
+      if plane.instance_id >= 0:
+        ray.max_dist = wp.min(max_dist, instances.widen(plane.dist))
       return plane_or_hit(plane, cast_closest(geo, worldid, ray))
     return cast_closest(geo, worldid, ray)
 
@@ -483,11 +477,9 @@ def _planes(
   cut_away: CutAway | None,
   switches: int,
   bound: int,
-  world_optics: bool,
   switch_translucent: bool = False,
 ) -> PlaneQueries | None:
-  """The planes' queries of `trees`' loop form (`Features.planes`), None: PLANES_NONE
-  (`world_optics`: Features.world_optics)."""
+  """The planes' queries of `trees`' loop form (`Features.planes`), None: PLANES_NONE."""
   if trees[4] == PLANES_NONE:
     return None
   hits = [
@@ -500,11 +492,10 @@ def _planes(
       first_hit=first,
       bound=bound,
       switches=switches,
-      world_optics=world_optics,
     )
     for first in (False, cut_away is not None)
   ]
-  return make_plane_queries(hits[0], hits[1], world_optics=world_optics, switch_translucent=switch_translucent)
+  return make_plane_queries(hits[0], hits[1], switch_translucent=switch_translucent)
 
 
 @specialize
@@ -517,40 +508,20 @@ def make_shadow(
   alpha: AlphaTest | None = None,
   switches: int = 0,
   bound: int = 0,
-  world_optics: bool = False,
   switch_translucent: bool = False,
 ):
   """trace_shadow(geo, worldid, origin, direction, max_dist) -> a shadow ray's RGB transmittance
-  through translucent casters (0: blocked; culling as the occlusion query: `cull_backfaces`,
-  `two_sided` instances never): the planes (a translucent one multiplies, an opaque one blocks),
-  then one any-hit walk whose translucent candidates multiply theirs in (`cast.make_shadow_cast`),
-  as the OptiX shadow trace does (`trace/optix/device/trace.make_shadow`); `bound`, `world_optics`:
-  as `make_trace`'s."""
-  cut_away = _cut_away(types, trees, alpha, bound)
-  two_sided = two_sided and cull_backfaces
-  bvh = _bvh_trees(trees)
-  cast_shadow = make_shadow_cast(
+  through translucent casters (0: blocked): `make_light_ray`'s for a light every instance blocks."""
+  light_ray = make_light_ray(
     types=types,
-    trees=bvh,
-    two_sided=two_sided,
-    cut_away=cut_away,
-    bound=bound,
-    world_optics=world_optics,
-    switch_translucent=switch_translucent,
-  )
-  planes = _planes(
-    trees,
+    trees=trees,
     cull_backfaces=cull_backfaces,
     two_sided=two_sided,
-    cut_away=cut_away,
+    alpha=alpha,
     switches=switches,
     bound=bound,
-    world_optics=world_optics,
     switch_translucent=switch_translucent,
   )
-  has_planes = planes is not None
-  planes_shadow = planes.shadow if planes is not None else compiled_out
-  culls = make_culls(cull_backfaces, switches)
 
   @wp.func
   @device_generic
@@ -563,14 +534,79 @@ def make_shadow(
     max_dist: float,
   ) -> wp.vec3:
     """The transmittance along a shadow ray before `max_dist` (see `make_shadow`)."""
-    t = wp.vec3(1.0)
-    if wp.static(has_planes):
-      t = planes_shadow(geo, worldid, origin, direction, max_dist)
-      if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
-        return t
-    return wp.cw_mul(t, cast_shadow(geo, worldid, new_ray(origin, direction, max_dist, culls(geo.rt.flags))))
+    t, _blocker = light_ray(geo, worldid, origin, direction, max_dist, EVERY_GROUP, True)
+    return t
 
   return trace_shadow
+
+
+@specialize
+def make_light_ray(
+  *,
+  types: tuple[int, ...],
+  trees: Trees,
+  cull_backfaces: bool,
+  two_sided: bool,
+  alpha: AlphaTest | None = None,
+  switches: int = 0,
+  bound: int = 0,
+  switch_translucent: bool = False,
+):
+  """light_ray(geo, worldid, origin, direction, max_dist, links, see_through) -> (RGB
+  transmittance, distance of the opaque blocker (-1: none; 0: a plane)) of a shadow ray to a light
+  of link groups `links` (`rays.blocks_light`).
+
+  Culling as the occlusion query: `cull_backfaces`, `two_sided` instances never. The planes come
+  first, then one any-hit walk. With `see_through`, translucent casters multiply their
+  transmittance in and are passed (`cast.make_shadow_cast`), as the OptiX shadow trace does
+  (`trace/optix/device/trace.make_shadow`); `bound`: as `make_trace`'s."""
+  cut_away = _cut_away(types, trees, alpha, bound)
+  two_sided = two_sided and cull_backfaces
+  cast_shadow = make_shadow_cast(
+    types=types,
+    trees=_bvh_trees(trees),
+    two_sided=two_sided,
+    cut_away=cut_away,
+    bound=bound,
+    switch_translucent=switch_translucent,
+  )
+  planes = _planes(
+    trees,
+    cull_backfaces=cull_backfaces,
+    two_sided=two_sided,
+    cut_away=cut_away,
+    switches=switches,
+    bound=bound,
+    switch_translucent=switch_translucent,
+  )
+  has_planes = planes is not None
+  planes_shadow = planes.shadow if planes is not None else compiled_out
+  culls = make_culls(cull_backfaces, switches)
+
+  @wp.func
+  @device_generic
+  def light_ray[G: SoftwareFields](
+    # In:
+    geo: G,
+    worldid: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    max_dist: float,
+    links: wp.uint64,
+    see_through: bool,
+  ) -> tuple[wp.vec3, float]:
+    """What passes along the ray, and where it is blocked (see `make_light_ray`)."""
+    t = wp.vec3(1.0)
+    if wp.static(has_planes):
+      t = planes_shadow(geo, worldid, origin, direction, max_dist, links, see_through)
+      if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
+        return t, 0.0
+    ray = new_ray(origin, direction, max_dist, culls(geo.rt.flags))
+    ray.links = links
+    passed, blocker = cast_shadow(geo, worldid, ray, see_through)
+    return wp.cw_mul(t, passed), blocker
+
+  return light_ray
 
 
 def software_tracer(f: TraceFeatures, *, cull: bool) -> Tracer:
@@ -589,7 +625,6 @@ def software_tracer(f: TraceFeatures, *, cull: bool) -> Tracer:
     "trees": f.trees,
     "alpha": alpha,
     "bound": f.bound & toggles.GEO_ALL,
-    "world_optics": f.world_optics,
   }
   closest, any_hit = make_trace(**traced, cull_backfaces=cull, two_sided=f.two_sided and cull, switches=f.switches)
   shadow = None
@@ -602,7 +637,6 @@ def software_tracer(f: TraceFeatures, *, cull: bool) -> Tracer:
       alpha=alpha,
       switches=f.switches,
       bound=f.bound & toggles.GEO_ALL,
-      world_optics=f.world_optics,
     )
   return Tracer(closest, any_hit, shadow=shadow)
 

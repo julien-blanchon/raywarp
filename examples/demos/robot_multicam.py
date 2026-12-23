@@ -1,5 +1,5 @@
 """MuJoCo Warp robot, four cameras per world: the Franka Panda scene of MuJoCo Menagerie
-(Apache-2.0, the `franka` benchmark scene), each world's arm picking and placing its own cube
+(Apache-2.0, the `franka` demo scene), each world's arm picking and placing its own cube
 (`_pick_place.py`), seen from the front, the side, above and the wrist (a free camera following
 the last link).
 

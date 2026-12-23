@@ -23,6 +23,8 @@ type BoundWords = tuple[tuple[int, bytes], ...]
 # within CUDA's 32764-byte kernel parameter limit.
 STORE_WORDS: Final = 2 * PARAMS_LIMIT // 4
 _Words = wp.types.vector(length=STORE_WORDS, dtype=wp.uint32)
+# (words, word count, word index of `offset`): `store_words`'s first inputs.
+type StoreInputs = tuple[_Words, int, int]
 
 
 class _OffsetParams(Protocol):
@@ -60,7 +62,7 @@ def store_words(
     out[i, j] = v
 
 
-def store_inputs(params: _OffsetParams) -> tuple[_Words, int, int]:
+def store_inputs(params: _OffsetParams) -> StoreInputs:
   """(words, word count, word index of `offset`) of `params` for `store_words`.
 
   Raises:

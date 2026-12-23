@@ -42,7 +42,6 @@ the frame a world's inputs change).
 
 from __future__ import annotations
 
-from raywarp.core.shade.gi.basis import BasisVolume as BasisVolume
 from raywarp.core.shade.gi.dynamic import StaticLights
 from raywarp.core.shade.gi.groups import Groups, digest, gi_slot, per_world_inputs
 from raywarp.core.shade.gi.kernels import RayHit, back_face, ray_hit

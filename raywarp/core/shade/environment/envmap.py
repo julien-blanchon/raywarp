@@ -14,14 +14,13 @@ For each map we keep
 
 The textures are float16 (largest finite value 65504) while a physical sky's sun disc reaches
 ~1e8: each map is stored divided by its `scale` (peak at most MAX_STORED_RADIANCE), and the
-lookups multiply it back (`EnvironmentTextures.scale`, applied with the per-world intensity).
+lookups multiply it back (`EnvMap.scale`, applied with the per-world intensity).
 All three representations hold the same scaled radiance, so they stay consistent.
 """
 
 from __future__ import annotations
 
 import dataclasses
-import math
 import warnings
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, final
@@ -29,9 +28,12 @@ from typing import TYPE_CHECKING, Final, final
 import numpy as np
 import warp as wp
 
+from raywarp.core.kernels.abi import structs as kernel_structs
+from raywarp.core.kernels.abi.structs import EnvMap
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy, launch_bands
-from raywarp.core.pipeline.textures.uploader import MipTexture2D, box_chain
+from raywarp.core.pipeline.textures.mip_texture import MipTexture2D
+from raywarp.core.pipeline.textures.uploader import box_chain
 from raywarp.core.shade.environment import ibl, latlong
 from raywarp.core.shade.materials import brdf
 from raywarp.core.shade.materials.texture import tex2d_lod_f4, tex3d_f4
@@ -42,6 +44,7 @@ if TYPE_CHECKING:
   from warp.shape_checks import expect_shape
 
   from raywarp._base.dims import AnyRank, Floats
+  from raywarp.scene.model.report import LoadReport
 
 # A linear radiance image, (height, width, 3) float32 (what `scene.images.hdr.read_hdr` returns).
 type HdrImage[H: IntVar, W: IntVar] = np.ndarray[[H, W, 3], np.dtype[np.float32]]
@@ -55,11 +58,11 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 PREFILTER_WIDTH: Final = 256
 PREFILTER_LEVELS: Final = 8
 PREFILTER_SAMPLES: Final = 512
-# Radiance textures larger than this are downsampled (box filter) before upload.
-MAX_RADIANCE_WIDTH: Final = 2048
 # Rank and fewest channels of an input map (height, width, RGB[A...]).
 _MAP_RANK: Final = 3
 _MIN_CHANNELS: Final = 3
+# Width over height of a latlong map.
+_LATLONG_ASPECT: Final = 2
 # Side of the box filter of `downsample`.
 _BOX: Final = 2
 # Narrowest map: the prefiltered stack is (width // 2) rows high.
@@ -77,14 +80,19 @@ _POLE_COS: Final = 0.999
 
 
 def downsample[C: IntVar](
-  image: np.ndarray[[int, int, C], np.dtype[np.float32]], max_width: int
+  image: np.ndarray[[int, int, C], np.dtype[np.float32]], max_size: int, *, report: LoadReport, where: str
 ) -> np.ndarray[[int, int, C], np.dtype[np.float32]]:
-  """Box-filtered halvings of `image` until it is at most `max_width` wide (a single row is only
-  halved along its width)."""
-  while image.shape[1] > max_width:
+  """Box-filtered halvings of the map `image` until it is at most `2 * max_size` wide (0: no cap).
+
+  `max_size` is `TextureStorage.max_size`. A latlong map is twice as wide as high: the cap holds its
+  height. A single row is only halved along its width. A halved map is reported as `where`."""
+  height, width = image.shape[:2]
+  while max_size > 0 and image.shape[1] > _LATLONG_ASPECT * max_size:
     fy = _BOX if image.shape[0] >= _BOX else 1
     h, w = image.shape[0] // fy * fy, image.shape[1] // _BOX * _BOX
     image = image[:h, :w].reshape(h // fy, fy, w // _BOX, _BOX, -1).mean(axis=(1, 3))
+  if image.shape[1] != width:
+    report.approx("gpu.environment.size(halved to TextureStorage.max_size)", f"{where} ({width} x {height})")
   return image
 
 
@@ -281,26 +289,27 @@ def fold_sh9(coeffs: np.ndarray[[9, 3], np.dtype[np.float32]]) -> np.ndarray[[9,
 @wp.func
 def eval_sh9(
   # Model:
-  sh: wp.array2d[wp.vec3],
+  maps: wp.array1d[EnvMap],
   # In:
   env: wp.int32,
   n: wp.vec3,
 ) -> wp.vec3:
-  """Lambertian radiance of folded SH9 coefficients `sh[env]` (`fold_sh9`: the basis constants
+  """Lambertian radiance of folded SH9 coefficients of map `env` (`fold_sh9`: the basis constants
   pre-multiplied) around unit normal `n` (clamped at 0)."""
   x = n[0]
   y = n[1]
   z = n[2]
+  sh = maps[env].sh
   c = (
-    sh[env, 0]
-    + sh[env, 1] * y
-    + sh[env, 2] * z
-    + sh[env, 3] * x
-    + sh[env, 4] * (x * y)
-    + sh[env, 5] * (y * z)
-    + sh[env, 6] * (z * z)
-    + sh[env, 7] * (x * z)
-    + sh[env, 8] * (x * x - y * y)
+    sh[0]
+    + sh[1] * y
+    + sh[2] * z
+    + sh[3] * x
+    + sh[4] * (x * y)
+    + sh[5] * (y * z)
+    + sh[6] * (z * z)
+    + sh[7] * (x * z)
+    + sh[8] * (x * x - y * y)
   )
   return wp.max(c, wp.vec3(0.0))
 
@@ -415,9 +424,9 @@ def _launch_prefilter(radiance: wp.Texture2D, *, height: int, stack: wp.array[wp
 
 
 def _radiance(image: Image) -> HdrImage[int, int]:
-  """The linear radiance (h, w, 3) float32 of an input map, downsampled to MAX_RADIANCE_WIDTH;
-  negative radiance (out-of-gamut colors) clamped to 0 with a RuntimeWarning, as the texture
-  upload clamps its converted texels (the prefilter and SH sums would subtract light).
+  """The linear radiance (h, w, 3) float32 of an input map; negative radiance (out-of-gamut colors)
+  clamped to 0 with a RuntimeWarning, as the texture upload clamps its converted texels (the
+  prefilter and SH sums would subtract light).
 
   Raises:
     ValueError: for a map that is not (h, w, >= 3) floats with h >= 1 and w >= MIN_WIDTH, or that
@@ -434,7 +443,7 @@ def _radiance(image: Image) -> HdrImage[int, int]:
       f"environment map: expected float linear radiance, got {dtype} (8-bit images are display-encoded: decode them, "
       "e.g. color.srgb_to_linear(image / 255))"
     )
-  radiance = downsample(array.astype(np.float32, copy=False)[..., :3], MAX_RADIANCE_WIDTH)
+  radiance = array.astype(np.float32, copy=False)[..., :3]
   if not np.all(np.isfinite(radiance)):
     raise ValueError("environment map: NaN or infinite radiance (pass float32 radiance, not an overflowed float16 cast)")
   negative = int((radiance < 0.0).sum())
@@ -464,9 +473,7 @@ class EnvironmentMap:
   scale: float
   width: int
 
-  def __init__(
-    self, image: Image, *, lighting: bool, device: wp.Device, prefilter_levels: int = PREFILTER_LEVELS
-  ) -> None:
+  def __init__(self, image: Image, *, lighting: bool, device: wp.Device, prefilter_levels: int = PREFILTER_LEVELS) -> None:
     """Uploads `image` ((h, w, >= 3) linear radiance) to `device` and, for a `lighting` map, its
     prefilter stack and SH (from the bake cache when it holds them, `bake_cache`). A
     background-only map (`lighting` False) is only looked up by rays leaving the scene: no
@@ -550,19 +557,24 @@ class EnvironmentTextures[NEnv: IntVar]:
     maps: the maps owning the textures (kept alive with the scene; empty without a map).
     radiance: radiance texture per map                                  (nenv,)
     prefiltered: GGX-prefiltered stack per map                          (nenv,)
-    sh: SH9 Lambertian radiance coefficients                            (nenv, 9)
-    scale: radiance per stored unit of each map (`EnvironmentMap.scale`) (nenv,)
-    width: width of the largest radiance texture
+    table: SH9 Lambertian radiance coefficients and scale per map       (nenv,)
     placeholders: the textures of `empty_environments` (kept alive likewise; empty with maps).
   """
 
   maps: tuple[EnvironmentMap, ...]
   radiance: wp.array[wp.Texture2D, [NEnv]]
   prefiltered: wp.array[wp.Texture3D, [NEnv]]
-  sh: wp.array[wp.vec3, [NEnv, 9]]
-  scale: wp.array[float, [NEnv]]
-  width: float
+  table: wp.array[EnvMap, [NEnv]]
   placeholders: tuple[wp.Texture, ...] = ()
+
+
+def _table(rows: Sequence[tuple[np.ndarray, float]], device: wp.Device) -> wp.array[EnvMap, [int]]:
+  """The maps' (SH9 coefficients, scale) as the shaders read them."""
+  table = [EnvMap() for _ in rows]
+  for entry, (sh, scale) in zip(table, rows, strict=True):
+    entry.sh, entry.scale = kernel_structs.sh9(*sh.ravel().tolist()), scale
+  digest = bake_cache.array_digest(np.stack([np.append(sh, scale) for sh, scale in rows]))
+  return bake_cache.register_array(wp.array(table, dtype=EnvMap, device=device), digest)
 
 
 def build_environments(
@@ -588,17 +600,13 @@ def build_environments(
     EnvironmentMap(im, lighting=on, device=device, prefilter_levels=prefilter_levels)
     for im, on in zip(images, lit, strict=True)
   )
-  sh_host = np.ascontiguousarray(np.stack([e.sh for e in maps]))
-  scale_host = np.asarray([e.scale for e in maps], dtype=np.float32)
   rad_list = [e.radiance for e in maps]
   pref_list = [e.prefiltered for e in maps]
   return EnvironmentTextures(
     maps=maps,
     radiance=bake_cache.register_texture_array(wp.array(rad_list, dtype=wp.Texture2D, device=device), rad_list),
     prefiltered=bake_cache.register_texture_array(wp.array(pref_list, dtype=wp.Texture3D, device=device), pref_list),
-    sh=bake_cache.register_array(wp.array(sh_host, dtype=wp.vec3, device=device), bake_cache.array_digest(sh_host)),
-    scale=bake_cache.register_array(wp.array(scale_host, dtype=float, device=device), bake_cache.array_digest(scale_host)),
-    width=float(max(e.width for e in maps)),
+    table=_table([(e.sh, e.scale) for e in maps], device),
   )
 
 
@@ -606,21 +614,10 @@ def empty_environments(*, device: wp.Device) -> EnvironmentTextures[1]:
   """Placeholder resources on `device` of a context without environment map (constant ambient)."""
   radiance = bake_cache.register_texture(wp.Texture2D(np.zeros((1, 1, 4), np.float16), device=device), "placeholder-radiance")
   prefiltered = _placeholder_stack(device)
-  sh_host = np.zeros((1, 9, 3), dtype=np.float32)
-  scale_host = np.ones(1, dtype=np.float32)
   return EnvironmentTextures(
     maps=(),
     radiance=bake_cache.register_texture_array(wp.array([radiance], dtype=wp.Texture2D, device=device), (radiance,)),
-    prefiltered=bake_cache.register_texture_array(
-      wp.array([prefiltered], dtype=wp.Texture3D, device=device), (prefiltered,)
-    ),
-    sh=bake_cache.register_array(wp.array(sh_host, dtype=wp.vec3, device=device), bake_cache.array_digest(sh_host)),
-    scale=bake_cache.register_array(wp.array(scale_host, dtype=float, device=device), bake_cache.array_digest(scale_host)),
-    width=1.0,
+    prefiltered=bake_cache.register_texture_array(wp.array([prefiltered], dtype=wp.Texture3D, device=device), (prefiltered,)),
+    table=_table([(np.zeros((9, 3), np.float32), 1.0)], device),
     placeholders=(radiance, prefiltered),
   )
-
-
-def texel_angle(width: float) -> float:
-  """Angular size [rad] of one radiance texel at mip 0 of a map `width` texels wide."""
-  return 2.0 * math.pi / width

@@ -141,9 +141,7 @@ def test_sensor_per_world_exposure_and_no_global_handoffs(scene) -> None:
   whole_table(s.r.per_world["exposure"]).assign(np.array([0.25 * base_exp, 2.0 * base_exp], dtype=np.float32))
   s.render()
   rgb = s.rgb().astype(np.float32)
-  assert rgb[1].mean() > rgb[0].mean() + 0.15, (
-    f"per-world exposure ignored in HDR sensor: {rgb[0].mean()} vs {rgb[1].mean()}"
-  )
+  assert rgb[1].mean() > rgb[0].mean() + 0.15, f"per-world exposure ignored in HDR sensor: {rgb[0].mean()} vs {rgb[1].mean()}"
 
   # 2. Deferred display with ONLY PerWorld(env=["sensor.vignette"]) (base sensor.color() is False).
   s2 = scene(
@@ -154,8 +152,8 @@ def test_sensor_per_world_exposure_and_no_global_handoffs(scene) -> None:
     outputs=rw.Outputs.of("rgb", "hdr"),
     **{"exposure.mode": "auto", "gi.enabled": False},
   )
-  assert s2.r._imaging is not None
-  assert s2.r._imaging.exposed.shape == (2, 16 * 16)
+  assert s2.r._display.imaging is not None
+  assert s2.r._display.imaging.exposed.shape == (2, 16 * 16)
 
 
 def test_coat_transmittance_zero_ior_is_finite() -> None:
@@ -286,10 +284,10 @@ def test_extreme_and_inf_hdr_tonemaps_and_sensor_noise_stay_bright_finite() -> N
 
 
 def test_flex_surface_decouples_clearcoat_and_unlit_from_specular_weight() -> None:
-  """`Materials` carries `material_shading` on all carriers so flex materials evaluate clearcoat,
+  """`Materials` carries `material_model` on all carriers so flex materials evaluate clearcoat,
   specular curve, and unlit emission even when `Features.specular_weight` is False."""
   for cls in (
     material.Materials,
     material.LayeredMaterials,
   ):
-    assert hasattr(cls(), "material_shading")
+    assert hasattr(cls(), "material_model")

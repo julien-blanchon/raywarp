@@ -14,11 +14,7 @@ An instance is *per world* when
 
 Every other instance is *shared*: one pose for all worlds, stored once in its own BVH / OptiX IAS
 traced by every world. Appearance (material, color, lights, cameras, environment) never affects
-sharing, with one exception: a per-world material choice that can change the instances' optics
-(`worlds/optics.py`: glass or see-through materials in the scene) makes every instance but the
-planes per world, since an OptiX instance record culls back faces (or not) for every world it
-serves (planes test their two-sided bit per world in their hit test). Otherwise those tables are
-indexed per world as they always are. Neither does a declared per-world
+sharing: those tables are indexed per world as they always are. Neither does a declared per-world
 visibility (`PerWorld.visible`): the declared instances get a column of the (nworld, nvisible)
 "instance.visible" table (`Layout.visible_slot`), tested per world where rays meet them (the
 software traversal skips a hidden primitive; OptiX gives a hidden per-world instance mask 0 and
@@ -47,7 +43,7 @@ from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
 
-from raywarp._base.types import ColorRule, ShapeType
+from raywarp._base.types import ROW_MEDIUM, ColorRule, ShapeType
 from raywarp.core.pipeline.platform.device import host_copy
 
 if TYPE_CHECKING:
@@ -114,7 +110,7 @@ class PerWorld:
     alpha: the declared color tables' alpha varies per world: compiles translucency in (the
       layer loop of `transparency.enabled="auto"`; a declared color table is needed). Without
       it no translucency is compiled in for the declaration (alpha < 1 written per world renders
-      opaque; hide instances with `visible`).
+      opaque; hide instances with `visible`). An instance's shadow stays the scene's.
     light: per-world light fields ("strength": peak cd / lux, "color": normalized, "pos", "dir",
       ...).
     dynamic_lights: optional light indices whose geometric footprint may change. These lights
@@ -344,25 +340,25 @@ class Layout:
     return int((self.visible_slot >= 0).sum())
 
 
-def decide[S](
-  scene: GpuScene[S], binding: Binding[S], *, spec: PerWorld | None, slots: Slots, optics: Mask[int] | None = None
-) -> Layout:
+def decide[S](scene: GpuScene[S], binding: Binding[S], *, spec: PerWorld | None, slots: Slots) -> Layout:
   """The Renderer's `Layout` (see the module docstring).
 
   `slots`: the scene's tables as resolved without a simulator state (scene tables, then the
-  binding's model tables). `optics`: (ninstance,) the instances whose optics flags can differ
-  per world (`optics.switched_instances`; their non-plane ones per world).
+  binding's model tables).
+
+  Raises:
+    ValueError: for a per-world refraction index in a scene with solid glass.
   """
   n = scene.ninstance
   names = instance_names(scene)
   spec = spec if spec is not None else PerWorld()
+  if "material.specular_ior" in spec.fields() and np.any(scene.instance_optics[scene.rendered, ROW_MEDIUM] != 0.0):
+    raise ValueError("PerWorld(material=['specular_ior']) needs a scene without solid glass: every world has the same glass")
   dynamic = np.asarray(binding.dynamic(n), bool).reshape(n)
   groups = {g: match(names, p) for g, p in spec.geometry().items()}
   rendered = np.zeros(n, bool)
   rendered[np.asarray(scene.rendered, np.int64)] = True
   per_world, plane = _per_world_mask(scene, dynamic=dynamic, groups=groups, slots=slots, rendered=rendered)
-  if optics is not None:
-    per_world |= optics & ~plane
   # Nothing is shared unless a rendered instance is; then bindings writing poses into Renderer
   # buffers get compact ones.
   shared_ids = np.flatnonzero(rendered & ~per_world).astype(np.int32)

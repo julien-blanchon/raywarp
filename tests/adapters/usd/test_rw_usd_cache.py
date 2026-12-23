@@ -3,10 +3,7 @@ included."""
 
 from __future__ import annotations
 
-import concurrent.futures
-import errno
 import os
-from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -90,23 +87,24 @@ def test_missing_texture_is_a_dependency(tmp_path):
   shader.GetInput("diffuseColor").ConnectToSource(tex.ConnectableAPI().CreateOutput("rgb", Sdf.ValueTypeNames.Float3))
   bind(stage.GetPrimAtPath("/Q0"), mat)
   stage.Save()
-  cold = rw.formats.usd.load(src, cache=cache)
+  options = rw.SceneOptions(missing_files="report")
+  cold = rw.formats.usd.load(src, cache=cache, options=options)
   assert cold.nimage == 0
-  assert _warm(rw.formats.usd.load(src, cache=cache))
+  assert _warm(rw.formats.usd.load(src, cache=cache, options=options))
   (src.parent / "tex").mkdir()
   write_png(src.parent / "tex" / "base.png", np.full((2, 2, 3), 200, np.uint8))
-  again = rw.formats.usd.load(src, cache=cache)
+  again = rw.formats.usd.load(src, cache=cache, options=options)
   assert not _warm(again) and again.nimage == 1
 
 
 def test_converter_change_rebuilds(tmp_path, monkeypatch):
-  """The converter version is part of the key (B24's grey caches would otherwise stay)."""
-  from raywarp.formats.usd import version
-
+  """The digest of the converter's code is part of the key."""
   _, src, cache = _scene(tmp_path)
   rw.formats.usd.load(src, cache=cache)
   assert _warm(rw.formats.usd.load(src, cache=cache))
-  monkeypatch.setattr(version, "CONVERTER", version.CONVERTER + 1)
+  from raywarp.formats.usd import api
+
+  monkeypatch.setattr(api, "CODE", (*api.CODE, "raywarp.cache"))
   assert not _warm(rw.formats.usd.load(src, cache=cache))
 
 
@@ -179,90 +177,6 @@ def test_replaced_file_rebuilds(tmp_path):
   assert not _warm(again) and again.ninstance == 2
 
 
-def test_rebuild_prefetches_the_stale_layers(tmp_path, monkeypatch):
-  """A rebuild reads the stale file's layers ahead (not its images), records the same file states
-  as a stat, and builds the same scene."""
-  from raywarp.formats.usd import api, version
-  from raywarp.scene.images import prefetch
-
-  stage, src, cache = _scene(tmp_path)
-  from pxr import Sdf, UsdShade
-
-  write_png(src.parent / "base.png", np.full((4, 4, 3), 90, np.uint8))
-  mat, shader = preview_material(stage, "/Looks/M")
-  tex = UsdShade.Shader.Define(stage, "/Looks/M/Tex")
-  tex.CreateIdAttr("UsdUVTexture")
-  tex.CreateInput("file", Sdf.ValueTypeNames.Asset).Set("./base.png")
-  shader.GetInput("diffuseColor").ConnectToSource(tex.ConnectableAPI().CreateOutput("rgb", Sdf.ValueTypeNames.Float3))
-  bind(stage.GetPrimAtPath("/Q0"), mat)
-  stage.Save()
-  first = rw.formats.usd.load(src, cache=cache)
-  fetched: list[str] = []
-
-  def spy(files):
-    """Records the prefetched paths."""
-    files = list(files)
-    fetched.extend(d.path for d in files)
-    return prefetch.Prefetch(files)
-
-  monkeypatch.setattr(api, "Prefetch", spy)
-  monkeypatch.setattr(version, "CONVERTER", version.CONVERTER + 1)
-  again = rw.formats.usd.load(src, cache=cache)
-  assert not _warm(again)
-  assert fetched == [str(src)]
-  recorded = rayw.recorded_dependencies(again.meta, src.parent)
-  assert recorded == rayw.stat_files(d.path for d in recorded)
-  assert {k: v.tobytes() for k, v in again.arrays().items()} == {k: v.tobytes() for k, v in first.arrays().items()}
-
-
-def test_record_reuses_known_states(tmp_path):
-  """`record` takes the states read during the build and stats only the others."""
-  (tmp_path / "a").write_bytes(b"x")
-  (tmp_path / "b").write_bytes(b"yy")
-  known = {str(tmp_path / "a"): rayw.Dependency(path=str(tmp_path / "a"), mtime_ns=7, size=1)}
-  meta: dict = {}
-  rayw.record(
-    meta,
-    rayw.CacheKey(adapter="usd", source=str(tmp_path / "s"), options={}, code="c"),
-    [str(tmp_path / "b"), str(tmp_path / "a")],
-    known=known,
-  )
-  b = rayw.stat_files([str(tmp_path / "b")])[0]
-  assert meta["cache"]["dependencies"] == [["a", 7, 1], ["b", b.mtime_ns, b.size]]
-
-
-def test_prefetch_leaves_failed_reads_out(tmp_path, monkeypatch):
-  """An I/O failure is not recorded; a missing file is recorded missing. Programming errors
-  propagate (test_rw_prefetch.py)."""
-  from raywarp.scene.images import prefetch
-
-  (tmp_path / "ok").write_bytes(b"x")
-  (tmp_path / "bad").write_bytes(b"y" * 10)
-
-  def flaky(fd: int, size: int) -> bytes:
-    """Raise an actual I/O error after reading the bad fixture's bytes."""
-    data = os.read(fd, size)
-    if data == b"y" * 10:
-      raise OSError(errno.EIO, "simulated failed file read")
-    return data
-
-  # Replace only this module's os reference: other threads may also read files in the process.
-  local_os = SimpleNamespace(**vars(os))
-  local_os.read = flaky
-  monkeypatch.setattr(prefetch, "os", local_os)
-  deps = [rayw.Dependency(path=str(tmp_path / n), mtime_ns=0, size=0) for n in ("ok", "bad", "missing")]
-  p = prefetch.Prefetch(deps)
-  # Wait for every read first: close() cancels reads not started yet, which would drop "ok".
-  try:
-    _, pending = concurrent.futures.wait(p._futures.values(), timeout=2.0)
-    assert not pending, "prefetch did not finish its tiny file reads"
-    done = p.done()
-  finally:
-    p.close()
-  assert sorted(done) == [str(tmp_path / "missing"), str(tmp_path / "ok")]
-  assert done[str(tmp_path / "missing")].size == -1 and done[str(tmp_path / "ok")].size == 1
-
-
 def test_verify_source_checks_only_the_stage_file(tmp_path):
   """`verify="source"` (prepared caches checked otherwise) compares the stage file alone: an edited
   texture keeps the cache, an edited stage does not; the default compares every file."""
@@ -284,3 +198,36 @@ def test_verify_source_checks_only_the_stage_file(tmp_path):
   with open(src, "a") as f:
     f.write("\n# edited\n")
   assert not _warm(rw.formats.usd.load(src, cache=cache, verify="source"))
+
+
+def test_an_edit_decodes_only_the_changed_images(tmp_path):
+  """A scene read again takes the images whose files did not change from its old file, and is the
+  scene a first read builds; an image that failed to decode is tried again."""
+  from pxr import Sdf, UsdShade
+
+  stage, src, cache = _scene(tmp_path, nquad=3)
+  rng = np.random.default_rng(0)
+
+  def paint(name: str) -> None:
+    """Writes other pixels to a texture file."""
+    write_png(src.parent / name, rng.integers(0, 256, (8, 8, 3), dtype=np.uint8))
+
+  names = ("a.png", "b.png", "broken.png")
+  for i, name in enumerate(names):
+    paint(name)
+    material, shader = preview_material(stage, f"/Looks/M{i}")
+    texture = UsdShade.Shader.Define(stage, f"/Looks/M{i}/Tex")
+    texture.CreateIdAttr("UsdUVTexture")
+    texture.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(f"./{name}")
+    rgb = texture.ConnectableAPI().CreateOutput("rgb", Sdf.ValueTypeNames.Float3)
+    shader.GetInput("diffuseColor").ConnectToSource(rgb)
+    bind(stage.GetPrimAtPath(f"/Q{i}"), material)
+  (src.parent / "broken.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+  stage.Save()
+  first = rw.formats.usd.load(src, cache=cache, mips=True)
+  assert first.report.counts["images.decoded"] == 3
+  paint("b.png")
+  again = rw.formats.usd.load(src, cache=cache, mips=True)
+  assert again.report.counts["images.decoded"] == 2 and again.report.dropped == first.report.dropped
+  fresh = rw.formats.usd.load(src, cache=tmp_path / "other", mips=True)
+  assert {k: v.tobytes() for k, v in again.arrays().items()} == {k: v.tobytes() for k, v in fresh.arrays().items()}

@@ -1,4 +1,4 @@
-"""Sprint-6A regression tests for Post, AA/TAA, Exposure, Grading, Sensor, Decals, SVGF,
+"""Sprint-6A regression tests for Post, AA/TAA, Exposure, Grading, Sensor, Decals,
 Settings, and Renderer pipeline fixes (P0-1..P0-12, P1-1..P1-9, P2)."""
 
 from __future__ import annotations
@@ -12,13 +12,8 @@ from raywarp._base.types import ProjectionType
 from raywarp.core.build.variants import resolve
 from raywarp.core.kernels.abi.output_layout import (
   OUT_DEPTH,
-  OUT_FLOW_STATUS,
   OUT_HDR,
-  OUT_NORMAL,
-  OUT_POSITION,
   OUT_RGBA,
-  OUT_ROUGHNESS,
-  OUT_SEG,
   FlowStatus,
 )
 from raywarp.core.kernels.abi.structs import (
@@ -28,14 +23,9 @@ from raywarp.core.kernels.abi.structs import (
   Lens,
   OutputArrays,
   OutputTable,
-  lens_coefficients,
 )
 from raywarp.core.post.aa import taa as taa_lib
 from raywarp.core.post.decals import Decal, DecalPass, make_decal
-from raywarp.core.post.denoise import svgf as svgf_lib
-from raywarp.core.post.display import dof as dof_lib
-from raywarp.core.post.display import helpers as display_helpers
-from raywarp.core.post.display import sss as sss_lib
 from raywarp.core.post.grading import colorimetry
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.sensor import effects as sensor_effects
@@ -164,13 +154,13 @@ def test_p0_2_p0_4_log_hdr_lut_with_sensor_and_set_lut_sync(monkeypatch: pytest.
   # 1. Manual exposure + explicit hdr + sensor: deferred starts off; set_lut(log_hdr) turns it on.
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=base_cfg) as r:
     r.camera_pose.assign(_cam_pose_z2())
-    assert r._imaging is None  # noqa: SLF001
-    assert r._sensor is not None and not r._sensor.deferred_on  # noqa: SLF001
+    assert r._display.imaging is None  # noqa: SLF001
+    assert r._display.sensor is not None and not r._display.sensor.deferred_on  # noqa: SLF001
     assert r._params.skip_display == 0  # noqa: SLF001
 
     r.set_lut("identity", input_space="log_hdr")
-    assert r._imaging is not None  # noqa: SLF001
-    assert r._sensor.deferred_on  # noqa: SLF001
+    assert r._display.imaging is not None  # noqa: SLF001
+    assert r._display.sensor.deferred_on  # noqa: SLF001
     assert r._params.skip_display == 1  # noqa: SLF001
 
     # Verify `_apply_lut_3d_outputs` is NEVER launched; LUT fuses inside `color_pass_hdr`.
@@ -184,7 +174,7 @@ def test_p0_2_p0_4_log_hdr_lut_with_sensor_and_set_lut_sync(monkeypatch: pytest.
     monkeypatch.setattr(wp, "launch", _rec)
     r.render()
     monkeypatch.setattr(wp, "launch", orig_launch)
-    assert r._lut_fused is True  # noqa: SLF001
+    assert r._display._lut_done  # noqa: SLF001
     assert not any("_apply_lut_3d_outputs" in k for k in launched), launched
     assert r.outputs.rgb is not None
     ev0_center = int(r.outputs.rgb.numpy()[0, 0, 8, 8, 0])
@@ -197,15 +187,15 @@ def test_p0_2_p0_4_log_hdr_lut_with_sensor_and_set_lut_sync(monkeypatch: pytest.
     assert ev1_center > ev0_center + 20, f"log_hdr + sensor failed to separate +3 EV: {ev0_center} vs {ev1_center}"
 
     # Direct `Lut3DPass.run` on a `log_hdr` LUT raises loudly.
-    assert r._lut is not None  # noqa: SLF001
+    assert r._display.lut is not None  # noqa: SLF001
     ctx = r.context()
     with pytest.raises(RuntimeError, match="log_hdr"):
-      r._lut.run(r._buffers.struct(ctx.output_tables()), r._rig.lens, r._tables.launch_worlds)  # noqa: SLF001
+      r._display.lut.run(r._buffers.struct(ctx.output_tables()), r._rig.lens, r._tables.launch_worlds)  # noqa: SLF001
 
     # Clearing LUT tears down `_imaging` and resets `_sensor.deferred_on` & `skip_display`.
     r.set_lut(None)
-    assert r._imaging is None  # noqa: SLF001
-    assert r._sensor.deferred_on is False  # noqa: SLF001
+    assert r._display.imaging is None  # noqa: SLF001
+    assert r._display.sensor.deferred_on is False  # noqa: SLF001
     assert r._params.skip_display == 0  # noqa: SLF001
 
 
@@ -220,7 +210,7 @@ def test_p0_3_taa_sqrt_fp16_dynamic_range_and_no_ringing_halo() -> None:
   dev = wp.get_device("cpu")
   w, h = 12, 12
   npix = w * h
-  taa = taa_lib.Taa(dev, 1, [(w, h)], [0])
+  taa = taa_lib.Taa(dev, 1, [(w, h)], [(w, h)])
 
   hdr_grid = np.full((1, h, w, 3), 0.5, dtype=np.float32)
   hdr_grid[0, 0:4, 0:4] = 200000.0  # > 65504 FP16 max
@@ -250,6 +240,8 @@ def test_p0_3_taa_sqrt_fp16_dynamic_range_and_no_ringing_halo() -> None:
   tmp.count = wp.zeros((1, 1), dtype=int, device=dev)
   tmp.motion = wp.zeros((1, npix), dtype=wp.vec2, device=dev)
   tmp.reset_history = wp.zeros(1, dtype=wp.uint8, device=dev)
+  tmp.new_light = wp.zeros(1, dtype=bool, device=dev)
+  tmp.jitter = wp.zeros(1, dtype=wp.vec2, device=dev)
   tmp.flags = temporal_state.TEMPORAL_TAA
   lenses = wp.array([_make_lens(0, WANT_RGB)], dtype=Lens, device=dev)
   exp = wp.ones(1, dtype=float, device=dev)
@@ -258,7 +250,7 @@ def test_p0_3_taa_sqrt_fp16_dynamic_range_and_no_ringing_halo() -> None:
     hdr.assign(hdr_init)
     tmp.frame.fill_(f)
     tmp.count.fill_(f)
-    taa.run(out, tmp, exp, lenses)
+    taa.run(out, out, tmp, exp, lenses, lenses)
 
   res = hdr.numpy().reshape(h, w, 3)
   assert res[1, 1, 0] == pytest.approx(200000.0, rel=5e-3)
@@ -312,29 +304,29 @@ def test_p0_7_p1_1_locked_auto_exposure_empty_world_and_runtime_tweaks() -> None
   with rw.Renderer(empty_gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg) as r:
     r.camera_pose.assign(_cam_pose_z2())
     r.render()
-    assert r._imaging is not None and r._imaging.auto is not None  # noqa: SLF001
+    assert r._display.imaging is not None and r._display.imaging.auto is not None  # noqa: SLF001
     # Empty/black frame records fallback state `2` and stays unlocked so later lit frames meter.
-    assert int(r._imaging.auto.valid.numpy()[0, 0]) == 2  # noqa: SLF001
-    assert r._exposure_locked is False  # noqa: SLF001
+    assert int(r._display.imaging.auto.valid.numpy()[0, 0]) == 2  # noqa: SLF001
+    assert r._hold.left_out != "display"  # noqa: SLF001
 
   # Lit card: runtime compensation tweak applies immediately in locked mode without re-metering.
   lit_gpu = rw.upload(_simple_card_scene(light_intensity=50.0, with_geo=True), device="cpu")
   with rw.Renderer(lit_gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg) as r:
     r.camera_pose.assign(_cam_pose_z2())
     r.render()
-    assert r._exposure_locked is True  # noqa: SLF001
-    assert r._imaging is not None and r._imaging.auto is not None and r.outputs.rgb is not None  # noqa: SLF001
-    ev0 = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
+    assert r._hold.left_out == "display"  # noqa: SLF001
+    assert r._display.imaging is not None and r._display.imaging.auto is not None and r.outputs.rgb is not None  # noqa: SLF001
+    ev0 = float(r._display.imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
     rgb0 = float(r.outputs.rgb.numpy()[0, 0, 8, 8, 0])
 
     r.update_settings(**{"exposure.compensation": 1.0})
     r.render()
-    assert r._imaging is not None and r._imaging.auto is not None and r.outputs.rgb is not None  # noqa: SLF001
-    ev1 = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
+    assert r._display.imaging is not None and r._display.imaging.auto is not None and r.outputs.rgb is not None  # noqa: SLF001
+    ev1 = float(r._display.imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
     rgb1 = float(r.outputs.rgb.numpy()[0, 0, 8, 8, 0])
     assert ev1 == pytest.approx(ev0 - 1.0, abs=1e-4)
     assert rgb1 > rgb0 + 15.0
-    assert r._exposure_locked  # noqa: SLF001
+    assert r._hold.left_out == "display"  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------
@@ -376,85 +368,6 @@ def test_p0_8_p1_3_decals_broadcast_skip_and_active_worlds() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0-9 & P1-2: SVGF active worlds, WANT_RGB, ortho/bundle projection
-# ---------------------------------------------------------------------------
-
-
-def test_p0_9_p1_2_svgf_active_worlds_want_rgb_and_ortho() -> None:
-  """SVGF respects `cams.worlds` and `WANT_RGB`, and handles orthographic virtual specular
-  reprojection cleanly."""
-  dev = wp.get_device("cpu")
-  nworld, w, h = 2, 8, 8
-  npix = w * h
-  den = svgf_lib.SvgfDenoiser(dev, nworld, [(w, h), (w, h)], [0, npix])
-
-  total = 2 * npix
-  hdr = wp.full((nworld, total), wp.vec3(0.9, 0.9, 0.9), dtype=wp.vec3, device=dev)
-  depth = wp.full((nworld, total), 2.0, dtype=wp.float32, device=dev)
-  normal = wp.full((nworld, total), wp.vec3(0.0, 0.0, 1.0), dtype=wp.vec3, device=dev)
-  pos = wp.zeros((nworld, total), dtype=wp.vec3, device=dev)
-  rough = wp.full((nworld, total), 0.1, dtype=wp.float32, device=dev)
-  seg = wp.ones((nworld, total), dtype=wp.int32, device=dev)
-  status = wp.full((nworld, total), int(FlowStatus.VALID), dtype=wp.uint8, device=dev)
-  skip = wp.zeros(nworld, dtype=bool, device=dev)
-
-  tbl = OutputTable()
-  tbl.wants = WANT_RGB | WANT_DEPTH
-  tbl.world_skip = skip
-  tbl.hdr, tbl.depth, tbl.normal, tbl.position = (wp.uint64(a.ptr or 0) for a in (hdr, depth, normal, pos))
-  tbl.roughness, tbl.seg, tbl.flow_status = (wp.uint64(a.ptr or 0) for a in (rough, seg, status))
-  out = OutputArrays()
-  out.table, out.rows, out.row = tbl, nworld, total
-  out.bits = OUT_HDR | OUT_DEPTH | OUT_NORMAL | OUT_POSITION | OUT_ROUGHNESS | OUT_SEG | OUT_FLOW_STATUS
-
-  tmp = temporal_state.Temporal()
-  tmp.frame = wp.zeros(nworld, dtype=int, device=dev)
-  tmp.count = wp.ones((nworld, 2), dtype=int, device=dev)
-  tmp.gz = wp.zeros((nworld, 2, total), dtype=wp.float16, device=dev)
-  tmp.motion = wp.zeros((nworld, total), dtype=wp.vec2, device=dev)
-  pc = temporal_state.PrevCamera()
-  pc.pos = wp.vec3(0.0, 0.0, 2.0)
-  pc.rot = wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-  pc.fovy = 2.0
-  tmp.prev_camera = wp.full((nworld, 2), pc, dtype=temporal_state.PrevCamera, device=dev)
-  tmp.prev_instance_pos = wp.zeros((nworld, 1), dtype=wp.vec3, device=dev)
-  tmp.prev_instance_rot = wp.zeros((nworld, 1), dtype=wp.mat33, device=dev)
-  tmp.reset_history = wp.zeros(nworld, dtype=wp.uint8, device=dev)
-  tmp.jitter = wp.zeros(nworld, dtype=wp.vec2, device=dev)
-  tmp.diffuse_irrad = wp.full((nworld, total), wp.vec3(0.2, 0.2, 0.2), dtype=wp.vec3, device=dev)
-  tmp.specular_rad = wp.full((nworld, total), wp.vec3(0.1, 0.1, 0.1), dtype=wp.vec3, device=dev)
-  tmp.diffuse_albedo = wp.full((nworld, total), wp.vec3h(0.5, 0.5, 0.5), dtype=wp.vec3h, device=dev)
-  tmp.refl_dist = wp.full((nworld, total), wp.float16(1.5), dtype=wp.float16, device=dev)
-  tmp.flags = temporal_state.TEMPORAL_SVGF
-
-  # Cam 0: ortho + WANT_RGB; Cam 1: depth-only (WANT_RGB == 0). Active worlds: only [1].
-  cams = Cameras()
-  cams.lens = wp.array(
-    [_make_lens(0, WANT_RGB | WANT_DEPTH, int(ProjectionType.ORTHOGRAPHIC)), _make_lens(npix, WANT_DEPTH)],
-    dtype=Lens,
-    device=dev,
-  )
-  cams.camera_pos = wp.full((nworld, 2), wp.vec3(0.0, 0.0, 2.0), dtype=wp.vec3, device=dev)
-  cams.camera_rot = wp.full((nworld, 2), wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), dtype=wp.mat33, device=dev)
-  cams.camera_fovy = wp.full((nworld, 2), 2.0, dtype=float, device=dev)
-  cams.camera_intrinsics = wp.zeros((nworld, 2), dtype=wp.vec4, device=dev)
-  cams.camera_distortion = wp.zeros((nworld, 2), dtype=lens_coefficients, device=dev)
-  cams.camera_res = wp.array([wp.vec2i(w, h), wp.vec2i(w, h)], dtype=wp.vec2i, device=dev)
-  cams.worlds = wp.array([1], dtype=int, device=dev)
-  cams.nworld = 1
-  cams.nrender = 2
-  cams.nray = total
-
-  den.run(out, tmp, cams, passes=2, alpha=0.2)
-  # World 0 was not in `cams.worlds`, so its history/hdr remained untouched.
-  assert int(den.prev_hist_len.numpy()[0, 0]) == 0
-  # World 1 cam 0 ran cleanly on orthographic projection; cam 1 (no WANT_RGB) was skipped.
-  assert int(den.prev_hist_len.numpy()[1, 0]) > 0
-  assert int(den.prev_hist_len.numpy()[1, npix]) == 0
-  assert np.isfinite(hdr.numpy()).all()
-
-
-# ---------------------------------------------------------------------------
 # P0-10, P0-11, P0-12, P1-4..P1-9, P2
 # ---------------------------------------------------------------------------
 
@@ -485,7 +398,7 @@ def test_p0_11_p1_4_sensor_keeps_hdr_and_isp_only_skips_color_pass(monkeypatch: 
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg_sensor) as r:
     r.camera_pose.assign(_cam_pose_z2())
     r.render()
-    assert r._lut_fused is True  # noqa: SLF001
+    assert r._display._lut_done  # noqa: SLF001
 
   # 2. ISP-only (`bayer="rggb"`) skips `color_pass` and `color_pass_hdr` completely.
   cfg_isp = rw.RenderSettings(
@@ -498,7 +411,7 @@ def test_p0_11_p1_4_sensor_keeps_hdr_and_isp_only_skips_color_pass(monkeypatch: 
   )
   with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg_isp) as r:
     r.camera_pose.assign(_cam_pose_z2())
-    assert r._sensor is not None and not r._sensor.pixel_color_on and r._sensor.isp_on  # noqa: SLF001
+    assert r._display.sensor is not None and not r._display.sensor.pixel_color_on and r._display.sensor.isp_on  # noqa: SLF001
     r.render()
     launched: list[str] = []
     orig_launch = wp.launch
@@ -519,8 +432,8 @@ def test_p0_12_renderer_close_releases_all_tables() -> None:
   cfg = rw.RenderSettings(gi=NO_GI, performance=rw.settings.Performance(traversal="software"))
   r = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(8, 8), settings=cfg)
   r.close()
-  for attr in ("_per_world", "_tables", "_rig", "_software", "_absent", "_active", "_seed", "_buffers"):
-    assert getattr(r, attr) is None, attr
+  for attr in ("_per_world", "_tables", "_rig", "_software", "_active", "_seed", "_buffers"):
+    assert not hasattr(r, attr), attr  # gone, so that a later use raises
   r.close()  # idempotent
 
 
@@ -532,35 +445,8 @@ def test_p1_6_p1_7_p1_8_p1_9_p2_checks() -> None:
   )
   assert not s_no_lut.deferred_display()
 
-  # P1-7: focal_length_y_px honors custom Lens.intrinsics over fovy_deg.
-  @wp.kernel
-  def _check_fy(lenses: wp.array1d[Lens], intr: wp.array1d[wp.vec4], out_fy: wp.array1d[float]):
-    out_fy[0] = display_helpers.focal_length_y_px(lenses[0], intr[0], 60.0, 100, 100)
-
-  lens = _make_lens()
-  lens.sensorsize = wp.vec2(0.02, 0.02)
-  # fx = fy = 0.04 m on 0.02 m sensor -> fy_px = 100 * 0.04 / 0.02 = 200 px (not 60 deg = 86.6 px)
-  fy_out = wp.zeros(1, dtype=float, device="cpu")
-  wp.launch(
-    _check_fy,
-    dim=1,
-    inputs=[wp.array([lens], dtype=Lens, device="cpu"), wp.array([wp.vec4(0.04, 0.04, 0.0, 0.0)], dtype=wp.vec4, device="cpu")],
-    outputs=[fy_out],
-    device="cpu",
-  )
-  assert float(fy_out.numpy()[0]) == pytest.approx(200.0, rel=1e-4)
-
-  # P1-7 & P1-8: TiledDoF and SeparableSSS accept lens+intrinsics and float mask (via host_copy).
-  dev = wp.get_device("cpu")
-  hdr = wp.ones((1, 8, 8), dtype=wp.vec3, device=dev)
-  depth = wp.full((1, 8, 8), 2.0, dtype=float, device=dev)
-  mask = wp.full((1, 8, 8), 0.5, dtype=float, device=dev)
-  sss_lib.SeparableSSS(dev, 1, 8, 8).apply(hdr, depth, mask=mask, strength=0.5)
-  dof_lib.TiledDoF(dev, 1, 8, 8).apply(hdr, depth, aperture=0.1, focus_dist=1.0)
-  assert np.isfinite(hdr.numpy()).all()
-
   # P1-9: Lut3DPass.set(None) resets world_indices to 1-element [-1].
-  lp = lut_lib.Lut3DPass(dev, 4, [(8, 8)])
+  lp = lut_lib.Lut3DPass(wp.get_device("cpu"), 4, [(8, 8)])
   lp.set("warm", world_indices=[0, 0, 0, 0])
   assert lp.world_indices.shape == (4,)
   lp.set(None)

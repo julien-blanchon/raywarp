@@ -91,13 +91,15 @@ def test_auto_is_software_without_rt_cores(arch: int) -> None:
 
 
 def test_auto_takes_software_for_geometry_optix_cannot_trace() -> None:
-  """Dim-1 deformables (segments) are traced by the software backend only."""
-  assert backend.select("auto", _scene(ShapeType.MESH, flex=(2, 1)), _caps(120, optix=True)).name == "software"
+  """Dim-1 deformables (segments) are traced by the software backend only, and a warning says so."""
+  with pytest.warns(UserWarning, match=r"dim-1 flex geometry, which optix cannot trace"):
+    assert backend.select("auto", _scene(ShapeType.MESH, flex=(2, 1)), _caps(120, optix=True)).name == "software"
 
 
 def test_auto_without_optix_still_renders_what_optix_would_not_trace() -> None:
   """The device prerequisite only matters for scenes the pick would trace."""
-  assert backend.select("auto", _scene(flex=(1,)), _caps(89, optix=False)).name == "software"
+  with pytest.warns(UserWarning, match="dim-1 flex geometry"):
+    assert backend.select("auto", _scene(flex=(1,)), _caps(89, optix=False)).name == "software"
 
 
 def test_auto_on_an_rt_core_gpu_without_optix_raises() -> None:

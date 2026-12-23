@@ -30,7 +30,6 @@ from raywarp.core.trace.accel.deformable_bvh import DeformableBvhs
 from raywarp.core.trace.context import RendererTables
 from raywarp.core.trace.optix import wavefront as wf_mod
 from raywarp.core.trace.optix.device import (
-  intrinsics,
   thin_fast_programs,
   thin_fast_rich_programs,
   thin_programs,
@@ -80,7 +79,7 @@ def _render_pair_cpu(
   res: tuple[int, int] = (48, 36),
   nworld: int = 1,
 ) -> tuple[np.ndarray, np.ndarray]:
-  """Renders `scene` with both `SoftwareInlineFastRenderer` and `WavefrontRenderer` on CPU."""
+  """Renders `scene` with both the pixel programs and `WavefrontRenderer` on CPU."""
   cfg = settings.replace(**{"performance.traversal": "software"})
   gpu_inline = rw.upload(scene, device="cpu")
   r_inline = rw.Renderer(gpu_inline, nworld=nworld, resolution=res, settings=cfg)
@@ -91,7 +90,7 @@ def _render_pair_cpu(
   finally:
     r_inline.close()
 
-  monkeypatch.setattr(wf_mod, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
+  monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
   gpu_wf = rw.upload(scene, device="cpu")
   r_wf = rw.Renderer(gpu_wf, nworld=nworld, resolution=res, settings=cfg)
   try:
@@ -205,27 +204,9 @@ def test_w7_2_p1_2_optix_ltc_bounce_and_launch_params_budget() -> None:
   # Rough/spread area-light shortcut constants were deleted; reflection bounce always runs LTC.
   assert not hasattr(thin_fast_rich_programs, "REFL_LTC_SPREAD_MAX")
   assert not hasattr(thin_fast_rich_programs, "REFL_LTC_HIT_ROUGH_MAX")
-  src = inspect.getsource(thin_fast_rich_programs.build_thin_fast_rich_kind)
-  assert "_rich_eval_area_light_compact(" in src
+  src = inspect.getsource(thin_fast_rich_programs.build_rich)
+  assert "_rich_eval_area_light = _make_rich_eval_area_light(compact=is_any_bounce)" in src
   assert "BUDGET_REMAINDER_FLOOR" not in src
-
-  if intrinsics.INCLUDE_DIR.exists():
-    from warp._src.context import ModuleBuilder
-
-    for name, mod in [
-      ("thin", thin_programs.build_thin()),
-      ("fast_core", thin_fast_programs.build_thin_fast()),
-      ("fast_alpha", thin_fast_programs.build_thin_fast_alpha()),
-      ("rich_refl", thin_fast_rich_programs.build_thin_fast_rich("refl")),
-      ("rich_bounce", thin_fast_rich_programs.build_thin_fast_rich("bounce")),
-      ("rich_glass", thin_fast_rich_programs.build_thin_fast_rich("glass")),
-      ("rich_glass_opaque", thin_fast_rich_programs.build_thin_fast_rich("glass_opaque")),
-      ("rich_glass_bounce", thin_fast_rich_programs.build_thin_fast_rich("glass_bounce")),
-      ("rich_spp", thin_fast_rich_programs.build_thin_fast_rich("spp")),
-    ]:
-      opts = mod.resolve_options(wp.config, block_dim=256) | {"output_arch": None, "block_dim": 256}
-      cu = ModuleBuilder(mod, opts).codegen("cuda")
-      assert len(cu) > 10_000, f"empty CUDA codegen for {name}"
 
 
 def test_w7_1_p0_1_emissive_translucent_diffuser_transmittance() -> None:
@@ -340,10 +321,14 @@ def test_w7_4_p1_4_and_p2_1_spp2_sw_inline_vs_wavefront_parity(monkeypatch: pyte
   b.add_camera("cam", Camera(xform=_look_xform((0.0, -2.2, 1.3), (0.0, 0.0, 0.1)), focal_length=24.0))
   scene = b.build()
 
-  cfg = rw.RenderSettings.fast(
-    aa=rw.settings.AntiAliasing(mode="none", spp=2),
-    gi=rw.settings.GI(enabled=False),
-    exposure=rw.settings.Exposure(mode="manual", ev100=1.0),
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.FAST)
+    .replace(
+      aa=rw.settings.AntiAliasing(mode="none", spp=2),
+      gi=rw.settings.GI(enabled=False),
+      exposure=rw.settings.Exposure(mode="manual", ev100=1.0),
+    )
   )
   rgb_inline, rgb_wf = _render_pair_cpu(scene, cfg, monkeypatch, res=(48, 36))
   max_diff = int(np.abs(rgb_inline.astype(np.int32) - rgb_wf.astype(np.int32)).max())
@@ -366,7 +351,7 @@ def test_scene_bvh_nworld1_refit_with_multiworld_empty_flex_vert() -> None:
       gpu,
       nworld=4,
       resolution=(16, 16),
-      settings=rw.RenderSettings.fast(gi=rw.settings.GI(enabled=False)),
+      settings=rw.RenderSettings().replace(rw.FAST).replace(gi=rw.settings.GI(enabled=False)),
     ) as r:
       ctx = r.context()
       frame = r.debug.frame(None)

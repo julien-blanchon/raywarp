@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Literal
 import warp as wp
 
 from raywarp._base import arguments
+from raywarp._base.identity import Same
 from raywarp._base.types import CameraSlot
 from raywarp.core.build.variants import explain as explain_lib
 from raywarp.core.build.variants.explain import Explanation
@@ -40,8 +41,9 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.baked import Baked
   from raywarp.core.pipeline.cameras import CameraRig
   from raywarp.core.pipeline.frame import Frame
-  from raywarp.core.pipeline.gpu_scene.binding import PoseBuffers
+  from raywarp.core.pipeline.gpu_scene.binding import PoseBuffers, Slots
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
+  from raywarp.core.pipeline.stages.display import Display
   from raywarp.core.pipeline.worlds.active import ActiveWorlds
   from raywarp.core.pipeline.worlds.sharing import Layout
   from raywarp.core.pipeline.worlds.tables import PerWorldTables
@@ -69,6 +71,7 @@ class RendererControls[S]:
   _tables: RendererTables
   _active: ActiveWorlds
   _baked: Baked
+  _display: Display
   _per_world: PerWorldTables
   _history: History | None
   _watch: Watch[S]
@@ -78,6 +81,7 @@ class RendererControls[S]:
   _generation: int = 0
 
   _closed: bool
+  _closed_semantic_labels: tuple[str, ...]  # set by `close`, which releases the tables
   # Frames rendered so far (`camera_info`'s frame index): eager renders and the replays of graphs
   # captured by `capture` (a frame recorded in another renderer's captured step is not counted).
   _renders: int = 0
@@ -87,17 +91,20 @@ class RendererControls[S]:
   # post-render queries (`bounding_boxes()`, `nocs()`) work without requiring `sim` to be re-passed.
   _last_sim: S | None = None
 
+  def _scene_slots(self, sim: S | None) -> Slots:
+    """The arrays of the scene and its binding in a call, without the per-world tables
+    (`PerWorldTables.scene_slots`)."""
+    return self._per_world.scene_slots(self.scene, sim, emissive_lights=self.settings.lighting.emissive_lights)
+
   def _frame(self, sim: S | None = None) -> Frame:
-    """The kernel-field arrays of a call for `sim` (`Renderer._frame`)."""
-    raise NotImplementedError
+    """The arrays `render(sim)` reads, without rendering (`RendererDebug.frame`)."""
+    return self._per_world.frame(self._scene_slots(sim), env_lit=self.features.env_lit)
 
   def _check_sim(self, sim: S | None) -> None:
     """Raises ValueError when `sim` has another world count than the renderer."""
-    raise NotImplementedError
-
-  def reset_history(self, worlds: wp.array[bool, [int]] | None = None) -> None:
-    """Restarts the temporal history of the masked worlds (`Renderer.reset_history`)."""
-    raise NotImplementedError
+    nworld = self.scene.binding.nworld(sim)
+    if nworld is not None and nworld != self.nworld:
+      raise ValueError(f"the simulator state has {nworld} worlds, the renderer {self.nworld}")
 
   def _check_open(self, call: str) -> None:
     """Raises RuntimeError after `close` (the backend's structures are released)."""
@@ -374,14 +381,14 @@ class RendererControls[S]:
     """
     self._check_open("point_cloud")
     req = pointcloud.Request(npoints=npoints, cameras=cameras, labels=labels, keep=keep, colors=colors, seed=seed)
-    depth = self.settings.written_outputs().depth
+    depth = self.settings.outputs.depth
     skip = self._tables.world_skip
     return pointcloud.compute(req, rig=self._rig, buffers=self._buffers, depth=depth, view=self._view(), skip=skip, out=out)
 
   def _view(self) -> tuple[AnyDeviceArray, AnyDeviceArray, AnyDeviceArray]:
     """The frame's per-world (fovy, intrinsics, lens coefficients) tables, as the render reads
-    them (`PerWorldTables.camera_field`)."""
-    field = self._per_world.camera_field
+    them (`PerWorldTables.renderer_field`)."""
+    field = self._per_world.renderer_field
     return field("camera.fovy"), field("camera.intrinsics"), field("camera.distortion")
 
   def camera_info(self, *, out: CameraInfo | None = None) -> CameraInfo:
@@ -462,9 +469,11 @@ class RendererControls[S]:
       sim = self._last_sim
     self._check_sim(sim)
     depth, seg = self._buffers.flat_of("depth"), self._buffers.flat_of("seg")
-    spec = self.settings.written_outputs().depth
+    spec = self.settings.outputs.depth
     if depth is None or seg is None or spec is None:
-      raise ValueError("nocs needs the depth and seg outputs (outputs.depth, outputs.seg)")
+      raise ValueError(
+        'nocs needs the depth and seg outputs: add them to the settings (outputs=rw.Outputs.of("rgb", "depth", "seg"))'
+      )
     if self._rig.rays is not None:
       raise ValueError("nocs: ray-bundle cameras have no pinhole ray to unproject")
     result = ground_truth.image_array(depth[1], out, "nocs")
@@ -517,8 +526,8 @@ class RendererControls[S]:
     seg_table = host_copy(self._tables.segment_id) if out is None else None
     sem_table = host_copy(self._tables.semantics.ids) if out is None else None
     table_version = (
-      id(self._tables.segment_id),
-      id(self._tables.semantics.ids),
+      Same(self._tables.segment_id),
+      Same(self._tables.semantics.ids),
       getattr(self, "_label_table_version", 0),
     )
     return bboxes_lib.compute(
@@ -557,9 +566,7 @@ class RendererControls[S]:
   def _gt_instances(self, frame: Frame) -> ground_truth.Instances:
     """The instances of `frame` as the NOCS and bounding-box kernels read them."""
     if frame.instance_pos is None or frame.instance_rot is None:
-      raise ValueError(
-        "ground-truth pose query requires instance poses: pass sim=... or call render(sim) first"
-      )
+      raise ValueError("ground-truth pose query requires instance poses: pass sim=... or call render(sim) first")
     inst = ground_truth.Instances()
     inst.shape = self.scene.instance_type
     inst.mesh, inst.size = frame.instance_mesh, frame.instance_size
@@ -580,7 +587,7 @@ class RendererControls[S]:
   @property
   def semantic_labels(self) -> tuple[str, ...]:
     """Semantic label names by class id ("background", "unlabelled", then `set_semantics`'s)."""
-    if self._tables is None:
+    if self._closed:
       return self._closed_semantic_labels
     return self._tables.semantics.labels
 
@@ -635,9 +642,15 @@ class RendererControls[S]:
 
   def explain(self) -> Explanation:
     """What the settings resolve to on this scene: every feature with the setting that asked for
-    it and why it is on or off, the frame's cost class and the kernel tier serving it
+    it and why it is on or off, and the frame's cost class
     (`core/build/variants/explain.py`; `print` it)."""
-    return explain_lib.explain(self.settings, self.features)
+    return explain_lib.explain(
+      self.settings,
+      self.features,
+      declared=self.per_world_fields,
+      lut=self._display.lut.enabled,
+      ambient=any(self.scene.environment.ambient),
+    )
 
   def _gi_volume(self) -> gi_lib.ProbeVolume | None:
     """The GI probe volume (None before the first render or without GI;

@@ -18,14 +18,16 @@ class Shadows:
 
   Attributes:
     enabled: trace shadow rays for shadow-casting lights (C; off collapses the rest).
-    samples: shadow rays per light; > 1 gives soft shadows from the light radius (C). Area lights
-      and directional lights with an angular size (UsdLux DistantLight `angle`, an
+    samples: shadow rays per light, 1 to 256; > 1 gives soft shadows from the light radius (C). Area
+      lights and directional lights with an angular size (UsdLux DistantLight `angle`, an
       environment sun's disc: `SceneOptions.env_sun`) and bulbs get soft shadows from points on
       the light: each pixel its own run of one low-discrepancy sequence, neighbouring pixels
       complementary ones (screen-space blue noise; one sample: the hard shadow of its center;
       deterministic per pixel and seed).
     max_casters: shadow rays only for the K strongest shadow casters per shading point (None:
-      every light; at most 16) (C). The casters beyond K: scaled by the mean of 1 and the traced
+      every light; 1 to 8) (C). It applies from 5 lights and below `lighting.max_exact`: with 4
+      or fewer every light is traced, and only the lights shaded in full are. The casters
+      beyond K: scaled by the mean of 1 and the traced
       ones' contribution-weighted visibility, the strongest of them traced too and blended in by
       its margin to the weakest traced caster (one more shadow ray; deterministic and continuous
       across changes of the traced set: where the strongest lights are blocked, e.g. under a desk
@@ -37,25 +39,15 @@ class Shadows:
       (as RTX RealTimePathTracing does for window glass), "off": every instance is opaque to
       shadow rays (C). One terminating walk per shadow ray (OptiX: the casters' any-hit programs
       multiply the transmittance in): a ray that meets no translucent caster costs a plain one.
-    area_rays: soft shadows of the large, near area lights by a pass after the render (0: off,
-      the default; `shade/shadows/area.py`): per pixel and area light subtending 0.05 rad or
-      more (at most `max_casters` of them, by their share of the light), this many shadow rays to
-      points of the light, filtered over the pixel's surface, replace the centre ray's hard shadow
-      in that light's shading (every lobe: the pass shades the pixel's surface as the render
-      does). Needs LTC area lights (`lighting.area_lights="ltc"`) and one sample per pixel
-      (`aa.spp=1`). Off it costs nothing (the render's kernels are those of the setting off); on,
-      the render writes the position (float32) and normal outputs it reads (those not requested)
-      and the deferred display shows the image. Run time (R): turning it on creates (OptiX) the
-      modules of the new output word, or compiles (software) its render kernel, once.
+    filter: "penumbra" smooths the soft shadows of every traced light in the image, as wide as each
+      penumbra; it takes 1 or 2 `samples` and `aa.spp=1` (more raise a ValueError) (R).
   """
 
   enabled: bool = True
-  samples: int = setting(1, ge=1)
-  max_casters: int | None = setting(8, ge=1, le=16)
+  samples: int = setting(1, ge=1, le=256)
+  max_casters: int | None = setting(8, ge=1, le=8, none="every light")
   translucent: Literal["off", "transmittance", "clear"] = "transmittance"
-  area_rays: int = runtime_field(0, ge=0, le=64)
   filter: Literal["off", "penumbra"] = runtime_field("off")
-  temporal_compaction: bool = runtime_field(False)
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""
@@ -97,15 +89,16 @@ class Lights:
       at most 0.1, since a fill near middle grey (0.18) is what the automatic exposure would
       expose for (R).
     fill_color: linear RGB tint of `fill` (R).
-    emissive_lights: emissive surfaces are also lights: the rect lights that `upload` made of
-      flat rectangular emissive panels (`GpuScene.light_instance`,
+    emissive_lights: emissive surfaces are also lights: the lights that `upload` made of
+      glowing panels, tubes, balls and round primitives (`GpuScene.light_instance`,
       `raywarp.scene.lighting.emissive`) are active; off, the panels only glow where they are
       seen (C).
-    max_exact: shade at most this many lights exactly per point (BRDF or LTC, shadow rays and
-      the shadow budget `shadows.max_casters` among them): the strongest by a cheap estimate of
+    max_exact: shade at most this many lights (1 to 8) exactly per point (BRDF or LTC, shadow rays,
+      and the shadow budget `shadows.max_casters` among them): the strongest by a cheap estimate of
       their irradiance (the point-light form, no shadow ray); the others' estimated irradiance
       unshadowed, through the diffuse lobe and the specular lobe's albedo spread evenly (no
       highlight); None: every light of the point's cell exactly (`shade/lights/sources.py`) (C).
+      With 4 lights or fewer every light is exact, whatever the value.
     visible_lights: camera rays see the emitting surface of the area lights flagged
       `Light.visible_in_primary_ray` (rect, disk, sphere and cylinder lights without geometry of
       their own; USD: Omniverse's `visibleInPrimaryRay`, false by default;
@@ -115,8 +108,8 @@ class Lights:
       never the lights' direct light) by box and sphere proxies of the moving instances (a
       robot's links, grasped or randomised objects), which the GI probes and the environment's
       visibility do not see; applied by the deferred display, which it turns on
-      (`shade/ao/contact.py`), from a planar depth output (a radial one raises). 0 (off) by
-      default and then free (its code is in a display kernel variant of its own); on, its cost
+      (`shade/ao/contact.py`), from a planar depth output (a radial one raises). 0 is off
+      and free (its code is in a display kernel variant of its own); on, its cost
       grows with the moving instances near what the pixels see (none: only the depth output). It
       reconstructs view-space points as a pinhole camera's (an orthographic, fisheye or distorted
       camera gets an approximate occlusion). Run time (R), but turning it on without a requested
@@ -126,9 +119,6 @@ class Lights:
       indirect bounce energy in occluded crevices (R).
     directional_specular_ao: bent-cone directional specular ambient occlusion on environment and
       reflection lobes (R).
-    light_bvh: hierarchical Light BVH traversal for scenes with many lights
-      (`core/shade/lights/bvh.py`): "auto" (on above `LIGHT_BVH_MIN_LIGHTS`), True (always on),
-      or False (off) (C).
   """
 
   area_lights: Literal["point", "ltc"] = "ltc"
@@ -138,12 +128,11 @@ class Lights:
   fill: float = runtime_field(0.0, ge=0, le=0.1)
   fill_color: tuple[float, float, float] = runtime_field((1.0, 1.0, 1.0))
   emissive_lights: bool = True
-  max_exact: int | None = setting(8, ge=1, le=16)
+  max_exact: int | None = setting(8, ge=1, le=8, none="every light")
   visible_lights: bool = runtime_field(True)
-  contact_ao: float = runtime_field(0.0, ge=0, le=1)
+  contact_ao: float = runtime_field(0.35, ge=0, le=1)
   multi_bounce_ao: bool = runtime_field(True)
   directional_specular_ao: bool = runtime_field(True)
-  light_bvh: Tri = "auto"
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""

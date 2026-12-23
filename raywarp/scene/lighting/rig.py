@@ -37,8 +37,8 @@ from raywarp.settings.fields import DEFAULT_EV100, exposure_from_ev100
 type Rgb = tuple[float, float, float]
 type Vec3 = tuple[float, float, float]
 # An equirectangular environment: an image path (.hdr / .exr linear, 8-bit images sRGB) or a
-# (height, width, 3) linear radiance array. Row 0 is the zenith (+z); the centre column looks
-# along +x.
+# (height, 2 x height, 3) array of linear radiance in floats. Row 0 is the zenith (+z); the centre
+# column looks along +x.
 type Envmap = str | os.PathLike[str] | np.ndarray[[int, int, int], np.dtype[np.float32]]
 type Point = np.ndarray[[3], np.dtype[np.float64]]
 
@@ -76,6 +76,8 @@ class Lighting:
     lights: extra lights (`Light.sun`, `Light.point`, ...; display-relative ones resolved at
       `ev100`).
     ambient: constant ambient radiance, display-relative (a white surface shows this color).
+      An environment map that lights the scene replaces it: it acts beside an `envmap` only with
+      `environment.enabled=False` (the map is the background then).
     envmap: equirectangular environment (see `Envmap`), or several (one environment each:
       `Renderer.per_world["env.id"]` picks one per world; the first is the default).
     envmap_intensity: their radiance scale (None: display-relative, a texel of 1 shows white).
@@ -168,7 +170,7 @@ class Lighting:
     """Validates the values (at construction: not deep in an upload)."""
     for i, envmap in enumerate(self.envmaps):
       if not isinstance(envmap, (str, os.PathLike)):
-        _check_envmap_shape(np.shape(envmap), f"Lighting.envmap[{i}]")
+        _envmap_array(envmap, f"Lighting.envmap[{i}]")
     where = "Lighting"
     if not isinstance(self.lights, Sequence) or isinstance(self.lights, str):
       raise TypeError(f"{where}.lights takes a sequence of rw.Light (e.g. [Light.sun(...)]), got {type(self.lights).__name__}")
@@ -176,7 +178,7 @@ class Lighting:
       if not isinstance(light, Light):
         raise TypeError(f"{where}.lights[{i}] must be a rw.Light (Light.sun, Light.point, ...), got {type(light).__name__}")
       unresolved = dataclasses.replace(light, ext=dataclasses.replace(light.ext, relative=False))
-      check_light(unresolved, ntexture=0, ninstance=0, where=f"{where}.lights[{i}]")
+      check_light(unresolved, ninstance=0, where=f"{where}.lights[{i}]")
     if self.ambient is not None:
       checks.color("ambient", self.ambient, where)
     if self.headlight is not None:
@@ -185,6 +187,9 @@ class Lighting:
     if self.envmap_intensity is not None:
       checks.in_range("envmap_intensity (None: display-relative)", self.envmap_intensity, where, low=0.0)
     checks.finite("envmap_rotation [deg]", self.envmap_rotation, where)
+    # A rotation without an envmap turns a MuJoCo model's sky: checked where the maps are known.
+    if not self.envmaps and self.envmap_intensity is not None:
+      raise ValueError(f"{where}: envmap_intensity does nothing without an envmap")
     checks.finite("ev100", self.ev100, where)
     relative = [i for i, light in enumerate(self.lights) if light.ext.relative]
     if relative and self.envmaps and self.envmap_intensity is not None:
@@ -250,14 +255,27 @@ def mixed_units_message(relative: Sequence[int], intensity: float, exposure: flo
   )
 
 
-def _check_envmap_shape(shape: tuple[int, ...], where: str) -> None:
-  """Checks the shape of an envmap array: (height, width, 3 or 4), at least 1 x 1.
+def _envmap_array(envmap: np.ndarray, where: str) -> np.ndarray[[int, int, int], np.dtype[np.float32]]:
+  """A checked envmap array: linear float radiance of shape (height, 2 x height, 3 or 4).
 
   Raises:
-    ValueError: for another shape.
+    ValueError: for another shape, or integers (display values, not radiance).
   """
-  if len(shape) != IMAGE_NDIM or shape[2] not in ENVMAP_CHANNELS or min(shape[:2]) < 1:
-    raise ValueError(f"{where} must be a path or a (height, width, 3) radiance array, got shape {shape}")
+  image = np.asarray(envmap)
+  if image.ndim != IMAGE_NDIM or image.shape[2] not in ENVMAP_CHANNELS:
+    raise ValueError(f"{where} must be a path or a (height, width, 3) radiance array, got shape {image.shape}")
+  if image.dtype.kind != "f":
+    raise ValueError(
+      f"{where} must be linear radiance in floats, got {image.dtype}: decode 8-bit sRGB values first, or give the image's path"
+    )
+  _check_equirect(image.shape[1], image.shape[0], where)
+  return image.astype(np.float32, copy=False)
+
+
+def _check_equirect(width: int, height: int, where: str) -> None:
+  """Raises ValueError unless the image covers 360 x 180 degrees with square texels."""
+  if height < 1 or width != 2 * height:
+    raise ValueError(f"{where} must be an equirectangular map, twice as wide as high, got {width} x {height}")
 
 
 def _up_axis(up: str) -> int:
@@ -321,15 +339,16 @@ def envmap_radiance(envmap: Envmap) -> np.ndarray[[int, int, int], np.dtype[np.f
   if isinstance(envmap, (str, os.PathLike)):
     path = os.fspath(envmap)
     if path.lower().endswith(".hdr"):
-      return read_hdr(path)
+      image = read_hdr(path)
+      _check_equirect(image.shape[1], image.shape[0], f"envmap {path}")
+      return image
     source = ImageSource(path=path, transfer="linear" if is_float(path) else "srgb")
     info = probe(source)
     if info.error:
       raise ValueError(f"envmap {path}: {info.error}")
+    _check_equirect(info.width, info.height, f"envmap {path}")
     return decode_linear(source, info.width, info.height)[..., :3]
-  image = np.asarray(envmap, np.float32)
-  _check_envmap_shape(image.shape, "envmap")
-  return image
+  return _envmap_array(envmap, "envmap")
 
 
 def add_environment(builder: SceneBuilder, envmap: Envmap, *, intensity: float, rotation: float) -> None:
@@ -338,7 +357,7 @@ def add_environment(builder: SceneBuilder, envmap: Envmap, *, intensity: float, 
 
   Raises:
     ValueError: for a path to a missing or unsupported image (a lighting the caller asked for:
-      never a constant environment instead).
+      never a constant environment instead), or an image that is not twice as wide as high.
   """
   wrap = (Wrap.REPEAT, Wrap.CLAMP)
   if isinstance(envmap, (str, os.PathLike)):
@@ -346,9 +365,10 @@ def add_environment(builder: SceneBuilder, envmap: Envmap, *, intensity: float, 
     texture = builder.add_texture(envmap, colorspace=space, wrap=wrap)
     if texture < 0:
       raise ValueError(f"envmap {os.fspath(envmap)!r}: a missing or unsupported image file")
+    info = probe(ImageSource(path=os.fspath(envmap)))
+    _check_equirect(info.width, info.height, f"envmap {os.fspath(envmap)}")
   else:
-    image = np.asarray(envmap, np.float32)
-    _check_envmap_shape(image.shape, "envmap")
+    image = _envmap_array(envmap, "envmap")
     rgb = np.ascontiguousarray(image[..., :3])
     rgba = np.concatenate([rgb, np.ones((*rgb.shape[:2], 1), np.float32)], axis=2)
     texture = builder.add_texture(rgba, colorspace=ColorSpace.LIN_REC709, wrap=wrap)
@@ -374,6 +394,8 @@ def add_lighting(builder: SceneBuilder, lighting: Lighting, around: tuple[Point,
   (a CAMERA light) and the ambient (one AMBIENT light)."""
   center, extent = around if around is not None else bounds(builder.instance_xforms())
   add_lights(builder, lighting.lights, center=center, extent=extent, exposure=lighting.exposure)
+  if lighting.envmap_rotation and not lighting.envmaps:
+    raise ValueError("Lighting: envmap_rotation does nothing without an envmap")
   for envmap in lighting.envmaps:
     add_environment(builder, envmap, intensity=lighting.env_intensity, rotation=lighting.envmap_rotation)
   if lighting.headlight is not None:
@@ -401,9 +423,7 @@ def with_lighting(scene: Scene, lighting: Lighting) -> Scene:
   envs = extra.environments.arrays()
   envs["texture"] = _shifted(envs["texture"], scene.ntexture)
   environments = type(scene.environments).from_arrays(envs)
-  light_columns = extra.lights.arrays()
-  light_columns["texture"] = _shifted(light_columns["texture"], scene.ntexture)
-  lights = type(scene.lights).from_arrays(light_columns)
+  lights = extra.lights
   materials = scene.materials
   if lighting.envmaps and lighting.envmap_intensity is not None:
     materials = physical_display_emission(materials, lighting.envmap_intensity)

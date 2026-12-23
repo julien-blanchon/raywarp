@@ -1,210 +1,90 @@
-"""`raywarp warmup`: compile and cache fixed inline fast kernels ahead of time.
+"""`raywarp warmup`: compile every program of raywarp for this machine, once.
 
-  raywarp warmup [--device cuda:0] [--backend auto|optix|software] [--rich]
+  raywarp warmup [--device cuda:0]
 
-Compiles the fixed inline fast kernels into the local Warp and raywarp disk caches
-(`~/.cache/warp`, `~/.cache/raywarp`) with timing output, useful for Docker images (`RUN raywarp
-warmup`) or CI runners. Without `--rich`, warms the core 1-SPP opaque PBR kernels (`thin_fast` or
-`sw_fast_pbr_*`); with `--rich`, also warms the reflection/glass/AOV companion kernels
-(`thin_fast_rich` or `sw_fast_pbr_refl` + `sw_fast_pbr_glass` + `sw_fast_pbr_aov`).
+Compiles what any scene and setting can ask for (`core/build/programs.py`) into Warp's and raywarp's
+disk caches, for example in a Docker image (`RUN raywarp warmup`). It then writes a record of the
+files it made, named by the digest of raywarp's sources, so that running it again ends at once.
+An edited source has another digest: every program is looked up again, and those whose own code
+changed are compiled.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.metadata
+import json
 import time
-from typing import TYPE_CHECKING, Final
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from typing import TYPE_CHECKING
 
+from raywarp.cache.code_version import code_version
+from raywarp.cache.paths import cache_dir, write_atomic
 from raywarp.cli.common import Sub
 
 if TYPE_CHECKING:
   import warp as wp
-
-BACKENDS: Final = ("auto", "optix", "software")
 
 
 def register(sub: Sub) -> None:
   """Adds `warmup`."""
   p = sub.add_parser(
     "warmup",
-    help="compile and cache fixed inline fast kernels locally",
+    help="compile every program for this machine, once",
     description=__doc__,
     formatter_class=argparse.RawDescriptionHelpFormatter,
   )
   p.add_argument("--device", default="cuda:0", help="Warp device: cuda:0, cuda:N, or cpu (default: cuda:0)")
-  p.add_argument(
-    "--backend",
-    default="auto",
-    choices=list(BACKENDS),
-    help="kernel backend to warm: auto, optix, or software (default: auto)",
-  )
-  p.add_argument(
-    "--rich",
-    action="store_true",
-    help="also compile rich reflection/glass/AOV inline companion kernels",
-  )
   p.set_defaults(run=run)
 
 
-def _resolve_backend(backend: str, dev: wp.Device) -> str:
-  """Resolves `backend` (`auto`, `optix`, `software`) for Warp device `dev`."""
-  from raywarp.core.pipeline.platform.device import device_caps  # noqa: PLC0415
-
-  caps = device_caps(dev)
-  if backend == "auto":
-    return "optix" if dev.is_cuda and caps.rt_cores and caps.optix.available else "software"
-  if backend == "optix":
-    if not dev.is_cuda:
-      raise SystemExit(f"--backend optix requires a CUDA device, got {dev.alias!r}")
-    if not caps.optix.available:
-      reason = caps.optix.reason or "OptiX unavailable"
-      raise SystemExit(f"--backend optix unavailable on {dev.alias}: {reason}")
-  return backend
-
-
-def _canonical_fast_bound() -> tuple[tuple[int, str], ...]:
-  """Canonical bound-value words for a typical 1-SPP opaque pinhole `FAST` frame so `raywarp warmup`
-  populates the exact OptiX module cache entry frame 1 uses (never `bound=()`)."""
-  from raywarp.core.kernels.abi import toggles  # noqa: PLC0415
-  from raywarp.core.kernels.wf_common import THIN_MESH, THIN_SINGLE_CAM, THIN_WORLD  # noqa: PLC0415
-  from raywarp.core.trace.optix.device import thin_fast_programs  # noqa: PLC0415
-
-  p = thin_fast_programs.FastLaunchParams()
-  p.trace_flags = THIN_MESH | THIN_WORLD | THIN_SINGLE_CAM
-  p.geo.bits = toggles.SHADOWS
-  p.geo.bits2 = toggles.SHADOWS
-  p.geo.rt.flags = toggles.SHADOWS
-  p.geo.rt.shadow_samples = 1
-  return thin_fast_programs.fast_bound_entries(p)
-
-
-def _canonical_rich_bound(kind: str) -> tuple[tuple[int, str], ...]:
-  """Canonical bound-value words for split lazy rich OptiX companion `kind`."""
-  from raywarp.core.kernels.abi import toggles  # noqa: PLC0415
-  from raywarp.core.kernels.wf_common import THIN_MESH, THIN_REFLECT, THIN_SINGLE_CAM, THIN_WORLD  # noqa: PLC0415
-  from raywarp.core.trace.optix.device import thin_fast_rich_programs as tfrp  # noqa: PLC0415
-
-  p = tfrp.RichLaunchParams()
-  flags = THIN_MESH | THIN_WORLD | THIN_SINGLE_CAM | tfrp.RICH_TAA_MOTION
-  if kind != tfrp.RICH_KIND_SPP:
-    flags |= THIN_REFLECT
-  p.trace_flags = flags
-  p.spp = 2 if kind == tfrp.RICH_KIND_SPP else 1
-  p.geo.bits = toggles.SHADOWS
-  p.geo.bits2 = toggles.SHADOWS
-  p.geo.rt.flags = toggles.SHADOWS
-  p.geo.rt.shadow_samples = 1
-  return tfrp.rich_bound_entries(p)
-
-
-def _warm_optix(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
-  """Compiles & caches the fixed OptiX PTX + modules (`thin_wavefront`, `thin_fast`, and
-  optionally `--rich` companions) using real arch register caps and canonical bound words."""
-  from raywarp.core.pipeline.platform.device import device_caps  # noqa: PLC0415
-  from raywarp.core.trace.optix import context, thin_optix  # noqa: PLC0415
-  from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs  # noqa: PLC0415
-
-  ctx = context.device_context(dev)
-  arch = device_caps(dev).arch
-  timings: list[tuple[str, float]] = []
-
-  # Overlap NVRTC PTX compilations across modules before creating OptiX driver modules.
-  thin_optix.precompile_ptx(dev, "thin")
-  thin_optix.precompile_ptx(dev, "fast")
-  if rich:
-    for kind in thin_fast_rich_programs.RICH_KINDS:
-      thin_optix.precompile_ptx(dev, "rich", kind=kind)
-
-  t0 = time.perf_counter()
-  thin_optix._get_thin_ptx_and_module(ctx, dev)  # noqa: SLF001
-  elapsed = time.perf_counter() - t0
-  print(f"  thin_wavefront   {elapsed:6.2f}s", flush=True)
-  timings.append(("thin_wavefront", elapsed))
-
-  t0 = time.perf_counter()
-  ptx = thin_optix._get_thin_fast_ptx(dev)  # noqa: SLF001
-  fast_regs = thin_fast_programs.fast_max_registers(coated=False, arch=arch)
-  thin_optix._get_thin_fast_module(  # noqa: SLF001
-    ctx, dev, ptx, max_registers=fast_regs, bound=_canonical_fast_bound()
-  )
-  elapsed = time.perf_counter() - t0
-  print(f"  thin_fast        {elapsed:6.2f}s", flush=True)
-  timings.append(("thin_fast", elapsed))
-
-  if rich:
-    for kind in thin_fast_rich_programs.RICH_KINDS:
-      t0 = time.perf_counter()
-      rich_ptx = thin_optix._get_thin_fast_rich_ptx(dev, kind)  # noqa: SLF001
-      prog = thin_fast_rich_programs.RICH_RAYGEN_BY_KIND[kind]
-      rich_regs = thin_fast_rich_programs.rich_max_registers(
-        program=prog,
-        coated=False,
-        reflections=kind != thin_fast_rich_programs.RICH_KIND_SPP,
-        arch=arch,
-      )
-      thin_optix._get_thin_fast_rich_module(  # noqa: SLF001
-        ctx, dev, rich_ptx, kind=kind, max_registers=rich_regs, bound=_canonical_rich_bound(kind)
-      )
-      elapsed = time.perf_counter() - t0
-      label = f"thin_fast_{kind}"
-      print(f"  {label:<16s} {elapsed:6.2f}s", flush=True)
-      timings.append((label, elapsed))
-
-  return timings
-
-
-def _warm_software(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
-  """Compiles & caches the fixed inline fast software Warp kernels for `dev` in parallel."""
-  from concurrent.futures import ThreadPoolExecutor  # noqa: PLC0415
-
-  import warp as wp  # noqa: PLC0415
-
-  from raywarp.core.pipeline.platform.device import process_cores  # noqa: PLC0415
-  from raywarp.core.trace.optix import thin_fast_software as tfs  # noqa: PLC0415
-  from raywarp.core.trace.optix import thin_fast_software_rich as tfs_rich  # noqa: PLC0415
-  from raywarp.core.trace.optix.thin_software import SW_FAST_BLOCK_DIM  # noqa: PLC0415
-
-  targets: list[tuple[str, wp.Kernel]] = [
-    ("sw_fast_pbr_prims", tfs.make_sw_fast_pbr(textures=False, has_meshes=False)),
-    ("sw_fast_pbr_mesh", tfs.make_sw_fast_pbr(textures=False, has_meshes=True)),
-    ("sw_fast_pbr_tex", tfs.make_sw_fast_pbr(textures=True, has_meshes=True)),
-  ]
-  if rich:
-    targets.extend([
-      ("sw_fast_pbr_refl", tfs_rich.make_sw_fast_pbr_refl()),
-      ("sw_fast_pbr_glass", tfs_rich.make_sw_fast_pbr_glass()),
-      ("sw_fast_pbr_aov", tfs_rich.make_sw_fast_pbr_aov()),
-    ])
-
-  def _compile_one(item: tuple[str, wp.Kernel]) -> tuple[str, float]:
-    label, kernel = item
-    t0 = time.perf_counter()
-    wp.force_load(device=dev, modules=[kernel.module], block_dim=SW_FAST_BLOCK_DIM, max_workers=0)
-    elapsed = time.perf_counter() - t0
-    print(f"  {label:<18s} {elapsed:6.2f}s", flush=True)
-    return (label, elapsed)
-
-  workers = max(1, min(len(targets), process_cores()))
-  with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="rw_warmup_sw") as pool:
-    return list(pool.map(_compile_one, targets))
-
-
 def run(args: argparse.Namespace) -> int:
-  """Runs the kernel warmup and prints per-kernel and total timing."""
+  """Compiles every program, printing each one's time."""
   import warp as wp  # noqa: PLC0415
 
-  from raywarp.cache.paths import cache_dir  # noqa: PLC0415
+  from raywarp.core.build import programs  # noqa: PLC0415
+  from raywarp.core.pipeline.platform.device import device_caps, process_cores  # noqa: PLC0415
+  from raywarp.core.trace.optix import ptx  # noqa: PLC0415
 
-  if str(args.device).startswith("cuda") and not wp.get_cuda_device_count():
+  if args.device.startswith("cuda") and not wp.get_cuda_device_count():
     raise SystemExit(f"device {args.device!r} requested, but no CUDA GPU is available (use --device cpu)")
-  dev = wp.get_device(args.device)
-  backend = _resolve_backend(args.backend, dev)
-  t_total = time.perf_counter()
-  print(f"raywarp warmup: device={dev.alias} backend={backend} rich={args.rich}", flush=True)
-  if backend == "optix":
-    _warm_optix(dev, rich=args.rich)
-  else:
-    _warm_software(dev, rich=args.rich)
-  total = time.perf_counter() - t_total
-  print(f"done in {total:.2f}s (warp cache: {wp.config.kernel_cache_dir or 'off'}, raywarp cache: {cache_dir() or 'off'})")
+  root = cache_dir()
+  if root is None:
+    raise SystemExit("raywarp's cache is off ($RAYWARP_CACHE_DIR is empty): nothing to keep the programs in")
+  start = time.perf_counter()
+  device = wp.get_device(args.device)
+  optix = device_caps(device).optix.available
+  record = root / "warmup" / f"{_setup_digest(device, optix=optix)}.json"
+  if record.exists() and all(Path(file).exists() for file in json.loads(record.read_text())):
+    print(f"every program is ready (checked in {time.perf_counter() - start:.1f} s)")
+    return 0
+
+  def warp_files(module: wp.Module) -> Path:
+    wp.force_load(device=device, modules=[module], max_workers=0)
+    return Path(wp.config.kernel_cache_dir or "") / module.get_module_identifier()
+
+  # The OptiX programs take the longest, so they start first.
+  jobs: dict[str, Callable[[], Path | None]] = {}
+  if optix:
+    jobs |= {str(source): lambda source=source: ptx.file(source) for source in programs.optix_programs()}
+  jobs |= {module.name: lambda module=module: warp_files(module) for module in programs.warp_modules()}
+  files: list[str] = []
+  with ThreadPoolExecutor(process_cores(), thread_name_prefix="rw_warmup") as pool:
+    running = {pool.submit(job): name for name, job in jobs.items()}
+    for done in as_completed(running):
+      files.append(str(done.result()))
+      print(f"{time.perf_counter() - start:6.1f} s  {running[done]}", flush=True)
+  write_atomic(record, lambda out: out.write(json.dumps(sorted(files)).encode()), "the record of a warmup")
+  print(f"{len(jobs)} programs ready in {time.perf_counter() - start:.1f} s")
   return 0
+
+
+def _setup_digest(device: wp.Device, *, optix: bool) -> str:
+  """Digest of what decides the programs and their files: raywarp's sources, the installed packages
+  (Warp, and those that enable parts of raywarp) and the device."""
+  packages = sorted(f"{package.name} {package.version}" for package in importlib.metadata.distributions())
+  parts = (code_version("raywarp"), packages, device.is_cuda, device.arch, optix)
+  return hashlib.blake2b(repr(parts).encode(), digest_size=12).hexdigest()

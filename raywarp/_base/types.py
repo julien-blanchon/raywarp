@@ -28,6 +28,8 @@ CameraSlot = NewType("CameraSlot", int)
 # The inner cone of a spot light as a fraction of its outer cone where no table gives one (MuJoCo's
 # spots; `light.cone_inner`): a host constant (the scene's photometry reads it without the kernels).
 SPOT_INNER_FRACTION: Final = 0.75
+# Narrowest smooth edge of a spot cone [rad] (UsdLux softness 0: a hard cut-off).
+CONE_MIN_WIDTH: Final = 1.0e-4
 
 # Largest distance / bound used by ray queries, and the smallest denominator (as MuJoCo).
 MAXVAL: Final = 1.0e10
@@ -213,17 +215,13 @@ class LayerFlag(enum.IntFlag):
       albedo-scaled lerp(1, T (1 - E_coat), C) (without it: glTF's 1 - C F(LoH), F0 0.04).
     COAT_BASE_NORMAL: the coat reflects about the base's mapped normal (MaterialFlags).
     COAT_NORMAL_MAP: the material binds `geometry_coat_normal` (TexRole.COAT_NORMAL).
-    THIN_WALLED: thin-walled foliage / leaf translucency (back-lit diffuse + back-side shadow).
     SPECULAR_COLOR: OpenPBR F82-tint edge color on metals / tinted dielectric F0.
-    SUBSURFACE: separable Burley subsurface scattering active on the material.
   """
 
   COAT_OPENPBR = 1
   COAT_BASE_NORMAL = 2
   COAT_NORMAL_MAP = 4
-  THIN_WALLED = 16
-  SPECULAR_COLOR = 32
-  SUBSURFACE = 64
+  SPECULAR_COLOR = 16
 
 
 # instance.shading: the clearcoat layer's weight and roughness bytes (ShadingFlag).

@@ -32,7 +32,8 @@ from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.trace.accel import reach
 
-# Threads per world for tiled block reductions (`world_bounds`, `world_references`).
+# Threads per block of every launch of this module: one world's in the tiled reductions
+# (`world_bounds`, `world_references`). Another size would compile the module a second time.
 REDUCE_BLOCK: Final = 128
 
 wp.set_module_options({"enable_backward": False, "block_dim": REDUCE_BLOCK})
@@ -835,7 +836,7 @@ class Rebuild:
     """Allocates the scratch (once: `rebuild` allocates nothing)."""
     device = bvh.device
     ok = wp.zeros(1, dtype=int, device=device)
-    wp.launch(check, dim=1, inputs=[bvh.id], outputs=[ok], device=device)
+    wp.launch(check, dim=1, inputs=[bvh.id], outputs=[ok], block_dim=REDUCE_BLOCK, device=device)
     if not int(host_copy(ok)[0]):
       raise RuntimeError(
         "the world BVH cannot be rebuilt in place: its build packed several primitives into a leaf (leaf_size > 1, "
@@ -935,6 +936,7 @@ class Rebuild:
       dim=batch_n,
       inputs=[frames, rebuild_every, batch, self.nworld, g, lower, upper, self._low, self._inv],
       outputs=[self._keys, self._vals],
+      block_dim=REDUCE_BLOCK,
       device=device,
     )
     wp.utils.radix_sort_pairs(self._keys, self._vals, batch_n, begin_bit=0, end_bit=batch_end_bit)
@@ -943,6 +945,7 @@ class Rebuild:
       dim=batch_n,
       inputs=[frames, rebuild_every, batch, self.nworld, g, bvh_id, self._keys, self._vals, roots],
       outputs=[self._sorted, self._left, self._right, self._children, self._upper_parent, self._upper_is_left],
+      block_dim=REDUCE_BLOCK,
       device=device,
     )
     wp.launch(
@@ -950,12 +953,14 @@ class Rebuild:
       dim=batch_n,
       inputs=[frames, rebuild_every, batch, self.nworld, g, bvh_id, self._sorted, self._upper_parent, self._upper_is_left],
       outputs=[self._left, self._right, self._children, roots],
+      block_dim=REDUCE_BLOCK,
       device=device,
     )
     wp.launch(
       stagger_pack_leaves,
       dim=batch * (2 * g - 1),
       inputs=[frames, rebuild_every, batch, self.nworld, g, self._n, bvh_id, self._left, self._right],
+      block_dim=REDUCE_BLOCK,
       device=device,
     )
 
@@ -1002,14 +1007,26 @@ class Rebuild:
       dim=n,
       inputs=[due, g, lower, upper, self._low, self._inv],
       outputs=[self._keys, self._vals],
+      block_dim=REDUCE_BLOCK,
       device=device,
     )
     if g > 1:
       wp.utils.radix_sort_pairs(self._keys, self._vals, n, begin_bit=0, end_bit=self._end_bit)
     scratch = [self._left, self._right, self._children]
     wp.launch(
-      write_leaves, dim=n, inputs=[due, bvh_id, self._keys, self._vals], outputs=[self._sorted, *scratch], device=device
+      write_leaves,
+      dim=n,
+      inputs=[due, bvh_id, self._keys, self._vals],
+      outputs=[self._sorted, *scratch],
+      block_dim=REDUCE_BLOCK,
+      device=device,
     )
-    wp.launch(hierarchy, dim=n, inputs=[due, bvh_id, g, self._sorted], outputs=scratch, device=device)
-    wp.launch(pack_leaves, dim=2 * n - 1, inputs=[due, bvh_id, g, self._left, self._right], device=device)
-    wp.launch(group_roots, dim=self.nworld, inputs=[due, bvh_id], outputs=[roots], device=device)
+    wp.launch(hierarchy, dim=n, inputs=[due, bvh_id, g, self._sorted], outputs=scratch, block_dim=REDUCE_BLOCK, device=device)
+    wp.launch(
+      pack_leaves,
+      dim=2 * n - 1,
+      inputs=[due, bvh_id, g, self._left, self._right],
+      block_dim=REDUCE_BLOCK,
+      device=device,
+    )
+    wp.launch(group_roots, dim=self.nworld, inputs=[due, bvh_id], outputs=[roots], block_dim=REDUCE_BLOCK, device=device)

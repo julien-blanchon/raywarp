@@ -18,6 +18,7 @@ another stream makes that stream current meanwhile (`Segments.launch`, core/trac
 
 from __future__ import annotations
 
+import gc
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, Protocol, cast, final
 
@@ -48,9 +49,18 @@ def capture(device: wp.DeviceLike, work: Callable[[], None], *, before_record: C
 
 
 def record(device: wp.Device, work: Callable[[], None]) -> Segments:
-  """Records `work()` on `device`'s current stream (nothing runs: `Segments.launch()` does)."""
-  with Segments(wp.get_stream(device)) as segments:
-    work()
+  """Records `work()` on `device`'s current stream (nothing runs: `Segments.launch()` does).
+
+  Python's cyclic collector waits meanwhile: it could free the textures and OptiX objects of a
+  scene dropped earlier, which CUDA refuses on a recording stream (error 900)."""
+  collects = gc.isenabled()
+  gc.disable()
+  try:
+    with Segments(wp.get_stream(device)) as segments:
+      work()
+  finally:
+    if collects:
+      gc.enable()
   return segments
 
 
@@ -160,8 +170,10 @@ class Bindings:
           return False
       else:
         hs = held.get("render.seed")
-        if hs is not None and hs[0] is seed and all(
-          (h := held.get(name)) is not None and h[0] is a for name, a in arrays.items()
+        if (
+          hs is not None
+          and hs[0] is seed
+          and all((h := held.get(name)) is not None and h[0] is a for name, a in arrays.items())
         ):
           return False
     new_held: dict[str, tuple[object, Fingerprint]] = {

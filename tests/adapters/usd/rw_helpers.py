@@ -107,6 +107,18 @@ def material_named(builder, name: str):
   return next(m for m in builder.materials if m.name == name)
 
 
+def texel(builder, name: str, uv: tuple[float, float]) -> np.ndarray:
+  """The stored base color texel of the material `name` at mesh coordinates `uv`."""
+  from raywarp.scene.model.types import Slot
+
+  scene = builder.build()
+  ref = material_named(builder, name).texture(Slot.BASE_COLOR)
+  image = scene.images.level(int(scene.textures.image[ref.texture]))
+  h, w = image.shape[:2]
+  u, v = np.array(ref.uv_xform) @ np.array([*uv, 1.0])
+  return image[int((1.0 - v % 1.0) * h), int(u % 1.0 * w), :3]
+
+
 def quadrant_png(path: Path) -> Path:
   """An 8 x 8 PNG of four colored quadrants: top-left red, top-right green, bottom-left blue,
   bottom-right white (image rows top down)."""

@@ -486,6 +486,9 @@ def choose(
   reason = nvenc_status(device, codec, frame_size) if backend != "x264" else "x264 requested"
   if backend == "nvenc" and reason is not None:
     raise RuntimeError(f"backend='nvenc' but {reason}")
+  if reason is not None and codec == "hevc" and frame_size is not None and 32 < frame_size[1] <= 48:
+    # libx265 (4.1) writes past its buffers at these widths: ffmpeg dies on a memory error.
+    raise ValueError(f"libx265 crashes on frames 34 to 48 pixels wide, got {frame_size[1]}: use codec='h264'")
   return ("nvenc", "") if reason is None else ("x264", reason)
 
 

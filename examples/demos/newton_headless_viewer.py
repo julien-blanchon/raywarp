@@ -31,7 +31,7 @@ def main(
   width, height = _common.parse_size(size)
   with wp.ScopedDevice(device):
     sky = rw.Lighting(envmap=rw.scene.sun_sky(35.0, 200.0, height=256), envmap_intensity=1.0)
-    viewer = ViewerRaywarpHeadless(num_frames=frames, width=width, height=height, lighting=sky, **{"aa.spp": 2})
+    viewer = ViewerRaywarpHeadless(num_frames=frames, width=width, height=height, lighting=sky)
     module = importlib.import_module(f"newton.examples.{example}")
     demo = module.Example(viewer, argparse.Namespace(world_count=worlds, solver=None))  # Newton's example class
     canvas = _common.Canvas(width, height)

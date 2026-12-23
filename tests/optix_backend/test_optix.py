@@ -360,7 +360,8 @@ def test_gi_bake_leaves_deformables_out_on_both_backends():
 def test_graph_capture_matches_eager(spp):
   s = _setup(_XML, 3, cam_res=(32, 24), outputs=rw.Outputs.of(*_ALL), aa=rw.settings.AntiAliasing(spp=spp))
   graph = s.r.capture(sim=s.d)  # one eager render (compile, build), then the capture
-  assert len(graph.segments.graphs) == 2  # cut at the OptiX calls
+  # Cut at the OptiX calls, two for each sample: the pixels, then their reflections.
+  assert len(graph.segments.graphs) == 2 * spp * spp + 1
   for seed in range(3):
     _move(s.m, s.d, s.mjd, seed)
     s.render()
@@ -570,7 +571,7 @@ def _glass_roof() -> rw.Scene:
   return b.build()
 
 
-@pytest.mark.parametrize(("recipe_name", "npane"), [("fast", 1), ("default", 3)])
+@pytest.mark.parametrize(("recipe_name", "npane"), [("fast", 1), ("balanced", 3)])
 def test_a_closed_pane_costs_one_layer_as_on_software(recipe_name, npane):
   """OptiX composites stacked two-sided closed panes within the layer budget as with an unlimited
   one and as the software traversal does (`tests/render/test_effects.py::
@@ -709,7 +710,7 @@ def _solid_glass() -> rw.Scene:
   return b.build()
 
 
-@pytest.mark.parametrize("recipe_name", ["fast", "default"])
+@pytest.mark.parametrize("recipe_name", ["fast", "balanced"])
 def test_solid_glass_matches_software(recipe_name):
   """Camera rays through solid glass on OptiX leave it as on the software path (BUG-735): a ray
   inside the sphere meets its exit face (OptiX's curve intersector reports none from inside: the
@@ -756,7 +757,8 @@ _COPLANAR_XML = """
 @pytest.mark.parametrize("move", [False, True])
 def test_coplanar_and_hidden_hits_match_software(move):
   """The closest query's order (planes, then shared scenery, then the world's cell, each bounding
-  the next) keeps the software traversal's ties: a static box flush with the plane, a moving block
+  the next) keeps the software traversal's ties, and in both the later instance wins (`closer`): a
+  static box flush with the plane is seen, not the plane; a moving block
   whose top is coplanar with a static shelf, and a block buried under the plane (its cell trace
   skipped). Seen from above and at a grazing angle."""
   out = _render_both(_COPLANAR_XML, nworld=3, move=move, cam_res=(48, 40), outputs=rw.Outputs.of(*_ALL))
@@ -764,6 +766,8 @@ def test_coplanar_and_hidden_hits_match_software(move):
   assert np.mean(ss == so) > 0.998
   same = ss == so
   np.testing.assert_allclose(do[same], ds[same], rtol=2e-4, atol=1e-5)
+  for seg in (ss, so):
+    assert np.any(seg[:, 0] == 1)  # the flush box, from above
 
 
 # ---------------------------------------------------------------------------------------------
@@ -816,24 +820,47 @@ def _capture(s: MjScene) -> Segments:
   return s.r.capture(sim=s.d).segments  # launched without the binding check
 
 
-def test_rebuild_on_setting_change_and_close():
-  s = _lifetime_setup(cam_res=(16, 16)).render()
+_CUT_OUT_XML = """
+  <mujoco>
+    <custom><numeric name="raywarp:alpha_cutoff:leaf" data="0.5"/></custom>
+    <asset>
+      <texture name="holes" type="2d" builtin="checker" rgb1="1 1 1" rgb2="0 0 0" width="8" height="8"/>
+      <material name="leaf"><layer texture="holes" role="rgb"/><layer texture="holes" role="opacity"/></material>
+      <mesh name="tet" vertex="0 0 0 1 0 0 0 1 0 0 0 1" texcoord="0 0 1 0 0 1 1 1" face="0 1 2 0 1 3 1 2 3 2 0 3"/>
+    </asset>
+    <worldbody>
+      <light pos="0 -2 3" dir="0 0.5 -1"/>
+      <geom type="mesh" mesh="tet" material="leaf"/>
+      <camera name="cam" pos="0.4 -2 0.4" xyaxes="1 0 0 0 0 1"/>
+    </worldbody>
+  </mujoco>
+"""
+
+
+def test_rebuild_and_close():
+  """The setting that decides whether cut-out meshes get opacity micromaps rebuilds the structures
+  once; set back, the image is the first one again."""
+  s = make_scene(_CUT_OUT_XML, cam_res=(16, 16), **{"performance.traversal": "optix"}).render()
   first = optix_build(s.r)
+  assert first.key.micromaps
   ref = required(s.out.rgb).numpy().copy()
-  # A compiled-in build change (`surfaces.backface_culling` on closed geoms) triggers a rebuild.
-  s.r.update_settings(**{"surfaces.backface_culling": False})
+  s.r.update_settings(**{"surfaces.foliage_mip_coverage": 1.0})
   with pytest.warns(UserWarning, match="rebuilding"):
     s.render()
-  assert optix_build(s.r) is not first and first.closed and first.wavefront is None
-  assert optix_build(s.r).wavefront is not None
-  np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
   second = optix_build(s.r)
-  s.render()
+  assert second is not first and first.closed and first.wavefront is None
+  assert second.wavefront is not None and not second.key.micromaps
+  for _ in range(3):
+    s.render()
   assert optix_build(s.r) is second  # no further rebuild
+  s.r.update_settings(**{"surfaces.foliage_mip_coverage": 0.0})
+  with pytest.warns(UserWarning, match="rebuilding"):
+    s.render()
+  np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
   wp.synchronize()
 
 
-def test_rebuild_on_compiled_in_setting_change():
+def test_settings_do_not_rebuild():
   s = _lifetime_setup(cam_res=(16, 16)).render()
   first = optix_build(s.r)
   ref = required(s.out.rgb).numpy().copy()
@@ -848,23 +875,44 @@ def test_rebuild_on_compiled_in_setting_change():
     s.render()
   assert optix_build(s.r) is first and not first.closed
   np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
-  # A compile-time setting read inside the traversal rebuilds (the tone mapper is a runtime
-  # setting since 1e1be6e: back-face culling is compiled into the ray flags and hit tests).
+  # Back-face culling, in the ray flags: the same closed shapes, the same image.
   s.r.update_settings(**{"surfaces.backface_culling": False})
-  with pytest.warns(UserWarning, match="rebuilding"):
-    s.render()
-  assert optix_build(s.r) is not first and first.closed
+  s.render()
+  assert optix_build(s.r) is first and not first.closed
   np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
   wp.synchronize()
 
 
+def test_backface_culling_changes_with_the_next_frame():
+  """Inside a box its culled walls are not seen; `surfaces.backface_culling` off shows them without
+  a rebuild, as in a renderer made with it off."""
+  xml = """
+    <mujoco>
+      <worldbody>
+        <geom type="box" size="1 1 1"/>
+        <camera name="cam" pos="0 0 0"/>
+      </worldbody>
+    </mujoco>
+  """
+  outputs = rw.Outputs.of("depth", "seg")
+  s = _setup(xml, 1, cam_res=(8, 8), outputs=outputs).render()
+  assert np.all(required(s.out.seg).numpy() == -1)
+  first = optix_build(s.r)
+  s.r.update_settings(**{"surfaces.backface_culling": False})
+  s.render()
+  assert optix_build(s.r) is first
+  assert np.all(required(s.out.seg).numpy() == 0)
+  fresh = _setup(xml, 1, cam_res=(8, 8), outputs=outputs, **{"surfaces.backface_culling": False}).render()
+  np.testing.assert_array_equal(required(s.out.depth).numpy(), required(fresh.out.depth).numpy())
+
+
 def test_graph_after_rebuild_raises():
-  s = _lifetime_setup(cam_res=(16, 16))
+  s = make_scene(_CUT_OUT_XML, cam_res=(16, 16), **{"performance.traversal": "optix"})
   graph = s.r.capture(sim=s.d)
   graph.launch(s.d)
   segments = graph.segments
   old = optix_build(s.r)
-  s.r.update_settings(**{"surfaces.backface_culling": False})  # compiled-in change: rebuilds
+  s.r.update_settings(**{"surfaces.foliage_mip_coverage": 1.0})
   with pytest.warns(UserWarning, match="rebuilding"):
     s.render()  # closes the renderer the graph was captured with
   assert old.closed
@@ -885,11 +933,11 @@ def test_optix_errors_raise_from_launch(monkeypatch: pytest.MonkeyPatch):
   assert isinstance(tracer, OptixThinTracer)
   pipeline = next(p for p in (tracer._fast_pipeline, tracer._rich_pipeline, tracer._pipeline) if p is not None)
 
-  def fail(stream: wp.Stream, program: str, count: int) -> None:
+  def fail(stream: wp.Stream, program: str, count: int, params: wp.array) -> None:
     """An OptiX launch that fails."""
     raise ValueError("injected")
 
-  monkeypatch.setattr(pipeline, "trace", fail)
+  monkeypatch.setattr(pipeline, "dispatch", fail)
   with pytest.raises(ValueError, match="injected"):
     segments.launch()
   wp.synchronize()
@@ -1050,7 +1098,7 @@ def test_moving_bodies_grid_traced_by_the_programs_as_the_software_kernel(monkey
       count = wp.empty(1, dtype=int, device=s.r.device)
       wp.launch(probe, dim=1, inputs=[lights_struct(ctx, g), point, count], device=s.r.device)
       counts[name, traversal] = int(count.numpy()[0])
-  assert traced == [False, True, False, True]
+  assert traced == [True] * 4  # both tracers trace it through the frame's rays
   for name in ("moving", "static"):
     for a, b in zip(grids[name, "optix"], grids[name, "software"], strict=True):
       np.testing.assert_array_equal(a, b)
@@ -1068,7 +1116,7 @@ def test_cold_build_traces_the_light_grid_with_its_programs(monkeypatch):
   (whose grid differs from the programs' in a few (cell, light) pairs: the image depended on the
   kernel cache; Office: 6.2 s on L4 instead of 0.1 s). It waits for the programs instead."""
   from raywarp.core.shade.lights import grid
-  from raywarp.core.trace.optix import pipeline
+  from raywarp.core.trace.optix import ptx
 
   # A cold build: empty cache directory leaves no cached PTX or stored grid, so both compile/build.
   monkeypatch.setenv("RAYWARP_CACHE_DIR", "")
@@ -1081,13 +1129,14 @@ def test_cold_build_traces_the_light_grid_with_its_programs(monkeypatch):
 
   monkeypatch.setattr(grid, "build", spy)
   compiled = []
-  compile_ptx = pipeline.PtxCompile._compile
+  compile_ptx = ptx.compile_ptx
 
-  def counted(*args: object) -> bytes:
+  def counted(module: wp.Module) -> bytes:
     compiled.append(True)
-    return compile_ptx(*args)  # pyrefly: ignore[bad-argument-type]
+    return compile_ptx(module)
 
-  monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(counted))
+  monkeypatch.setattr(ptx, "_PTX", {})
+  monkeypatch.setattr(ptx, "compile_ptx", counted)
   s = make_scene(
     _LIFETIME_XML,
     cam_res=(8, 8),
@@ -1155,5 +1204,44 @@ def test_light_grid_and_render_bind_the_same_words(monkeypatch: pytest.MonkeyPat
     mjw.forward(s.m, s.d)
   s.render()
   assert tracer._pipeline is first
-  assert thin_programs.THIN_SHADOW_BATCH in first._raygens  # the programs traced the grid
+  assert thin_programs.THIN_SHADOW_BATCH in first.pipelines  # the programs traced the grid
   wp.synchronize()
+
+
+def test_a_world_alone_turns_the_hue_of_a_plain_texture() -> None:
+  """A texture of one colour is folded into the material: `material.tex_variation` turns its hue
+  with one world as in a batch."""
+  b = rw.SceneBuilder()
+  corners = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]])
+  quad = b.add_mesh(corners, [[0, 1, 2], [0, 2, 3]], uvs=corners[:, :2] * 0.5 + 0.5)
+  plain = np.tile(np.array([0.8, 0.1, 0.1, 1.0], np.float32), (4, 4, 1))
+  noise = np.random.default_rng(0).random((4, 4, 4)).astype(np.float32)
+  for image, x in ((plain, -1.1), (noise, 1.1)):  # the second keeps the scene textured
+    texture = rw.scene.TextureRef(b.add_texture(image, colorspace="linear"))
+    material = b.add_material(rw.Material(specular_weight=0.0).with_texture(rw.scene.Slot.BASE_COLOR, texture))
+    b.add_instance("mesh", mesh=quad, material=material, xform=np.c_[np.eye(3), [x, 0.0, 0.0]])
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=5.0, angle=0.0, xform=np.c_[np.eye(3), np.zeros(3)]))
+  scene = rw.upload(b.build(), device="cuda:0")
+  settings = rw.RenderSettings().replace(
+    **{"outputs": rw.Outputs.of("hdr"), "gi.enabled": False, "aa.mode": "none", "performance.traversal": "optix"}
+  )
+
+  def render(hues: list[float]) -> np.ndarray:
+    """(nworld, 3) the plain quad's colour, each world with its hue turn."""
+    n = len(hues)
+    declared = rw.PerWorld(material=["tex_variation"])
+    r = rw.Renderer(
+      scene, nworld=n, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(32, 32), per_world=declared, settings=settings
+    )
+    r.camera_pose.assign(np.tile(np.array([-1.1, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], np.float32), (n, 1, 1)))
+    rows = np.zeros((n, 2, 4), np.float32)
+    rows[..., 3] = np.array(hues)[:, None]
+    r.per_world["material.tex_variation"].assign(rows)
+    r.render()
+    image = required(r.outputs.hdr).numpy()[:, 0, 12:20, 12:20, :3].mean((1, 2))
+    r.close()
+    return image
+
+  batch, alone = render([0.0, 2.0]), render([2.0])
+  assert batch[0, 0] > 2.0 * batch[0, 1] and batch[1, 1] > batch[1, 0]  # red, turned to green
+  np.testing.assert_allclose(alone[0], batch[1], rtol=1e-4)

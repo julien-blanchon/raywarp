@@ -1,0 +1,21 @@
+title = "Franka Atelier: a robotics workshop in the evening sun, two arms, a robot dog, glassware"
+licence = "own scene; CC0 assets (Poly Haven) and MuJoCo Menagerie robots, see ATTRIBUTION.md in the data"
+source = "raywarp"
+data = "hf://buckets/blanchon/raywarp-build-cache/scenes/atelier"
+original = "usd"
+ev100 = 9.4
+
+[files]
+usd = "atelier.usdc"
+mjcf = "export/scene.xml"
+blend = "atelier.blend"
+
+[camera]  # the scene's "hero" camera; a square image is the middle of its 16:9 frame
+eye = [7.85, 0.55, 1.62]
+target = [4.05, 4.65, 1.22]
+fovy = 41.55
+
+[motion]  # in the temporal check
+usd = ["*/o_panda_*"]
+pivot = [3.23, 3.6, 0.92]
+turn = 40.0

@@ -15,10 +15,10 @@ later, it invalidates its row like a moved light (`check_reach`), unless the lig
 declared per world or written by a simulator (the dark lights are then flooded too). Shading then
 loops over the lights of the point's cell only: lights behind walls neither cost a loop iteration
 nor leak light through the walls. Lights have no range cutoff (the inverse square law at any
-distance, `pipeline.upload.lights`): a cell moves its weakest distant positional lights, together at
-most FAR_FRACTION of its estimated illuminance, into its far field (their unshadowed irradiance at
-the cell's centre on the six axis normals, an ambient cube, shaded through the lobes' albedo like
-the capped loops' remainder, `sources.far_field`), so a long light list costs no loop
+distance, `scene.lighting.derive`): a cell moves its weakest distant positional lights, together at
+most FAR_FRACTION of its positional lights' illuminance, into its far field (their unshadowed
+irradiance at the cell's centre on the six axis normals, an ambient cube, shaded through the lobes'
+albedo like the capped loops' remainder, `sources.far_field`), so a long light list costs no loop
 iterations and no light is dropped by a distance cutoff. Built once from world 0 (lights
 and the scene static geometry at that time), on the first render. Every frame checks packed-light
 reach on the device: changed rows evaluate all lights until they return to their baked configuration
@@ -85,9 +85,9 @@ LIGHT_MARGIN_CELLS: Final = 2.0
 _REACH_LUX: Final = 1.0e-2
 # Far field: a positional light at least FAR_CELLS cells from a cell's centre (its direction and
 # distance vary little over the cell) may leave the cell's list, the weakest first, while those
-# that left hold at most FAR_FRACTION of the cell's estimated illuminance (every light it sees,
-# directional ones included). 2^-6: light-list length against image difference measured on two
-# many-light interiors and a many-light street (2^-2 and 2^-6 compared).
+# that left hold at most FAR_FRACTION of the illuminance of the positional lights it sees. 2^-6:
+# light-list length against image difference measured on two many-light interiors and a many-light
+# street (2^-2 and 2^-6 compared).
 FAR_CELLS: Final = 2.0
 # ... and its emitter (half extents + radius) at most this fraction of its distance (a large panel
 # close to the cell is not a point).
@@ -335,9 +335,10 @@ def _pairs(
 
 def _far_drop(p: _Pairs, ncell: int) -> np.ndarray[[int], np.dtype[np.bool_]]:
   """(n,) pairs that move to their cell's far field: farable, the weakest first, while their sum
-  stays at most FAR_FRACTION of the cell's estimated illuminance (directional lights: their lux)."""
-  lum = np.where(np.isinf(p.key), p.rgb.astype(np.float64) @ _LUMA, p.key.astype(np.float64))
-  total = np.bincount(p.cells, weights=lum.astype(np.float64), minlength=ncell)
+  stays at most FAR_FRACTION of the illuminance of the cell's positional lights. Directional lights
+  do not count: every cell lists the sun, also those it never reaches."""
+  lum = np.where(np.isinf(p.key), 0.0, p.key.astype(np.float64))
+  total = np.bincount(p.cells, weights=lum, minlength=ncell)
   order = np.lexsort((lum, p.cells))  # by cell, the weakest first
   weight = np.where(p.farable[order], lum[order], 0.0)
   cum = np.cumsum(weight)

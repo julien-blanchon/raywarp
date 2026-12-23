@@ -239,9 +239,10 @@ def test_graph_replays_when_isaac_swaps_the_poses():
     assert len(graphs) == 1  # captured once, replayed after
 
 
-def test_material_writes_tint_each_environment():
+@pytest.mark.parametrize("cameras_first", [True, False], ids=["cameras_first", "writer_first"])
+def test_material_writes_tint_each_environment(cameras_first):
   """Isaac's visual-material writes (per-env color rows) change only their env's instances, in
-  every camera, without recompiling."""
+  every camera, without recompiling. Isaac Lab 3.1 creates its cameras before the writer."""
   model, state = fk.boxes(2)
   materials = [
     f"/World/envs/env_{w}/Looks/red" if label.endswith("Box/geom") else ""
@@ -250,10 +251,12 @@ def test_material_writes_tint_each_environment():
   sim = fk.Simulation(model, state, materials=materials)
   cams = Cameras(fk.Config(settings=UNLIT_FAST_CHANGES))
   cams.initialize(sim)
+  spec = fk.RenderSpec(fk.CameraCfg(W, H, ["albedo"]), 2)
+  session = cams.create_render_data(spec) if cameras_first else None
   colors = wp.array([wp.vec3(0.8, 0.2, 0.1), wp.vec3(0.0, 0.0, 0.0)], dtype=wp.vec3, device="cpu")
   writer = cams.material_writer(["/World/envs/env_0/Looks/red", "/World/envs/env_1/Looks/red"], colors)
   writer()  # Isaac's full sync after creation: the composed (linear) rows as they are
-  session = cams.create_render_data(fk.RenderSpec(fk.CameraCfg(W, H, ["albedo"]), 2))
+  session = session or cams.create_render_data(spec)
   data = fk.CameraData.allocate(["albedo"], 2, W, H)
   cams.set_outputs(session, data.output)
   pos, rot = fk.poses([EYE] * 2)
@@ -461,7 +464,6 @@ def test_canonical_color_map_retains_weights_and_distinct_addresses() -> None:
       base_weight=0.5,
       transmission_weight=0.25,
       transmission_color=(0.2, 0.4, 0.8),
-      extras=rw.scene.OpenPbrExtras(subsurface_weight=0.4, subsurface_color=(0.8, 0.2, 0.1)),
     )
   )
   for _ in range(2):
@@ -489,9 +491,7 @@ def test_canonical_color_map_retains_weights_and_distinct_addresses() -> None:
   after = prepared.table.numpy()
   np.testing.assert_array_equal(after[0], before[0])
   np.testing.assert_array_equal(after[1, 0], before[1, 0])
-  expected = 0.5 * (
-    ((1 - 0.4) * np.array([0, 1, 0]) + 0.4 * np.array([0.8, 0.2, 0.1])) * 0.75 + 0.25 * np.array([0.2, 0.4, 0.8])
-  )
+  expected = 0.5 * (0.75 * np.array([0, 1, 0]) + 0.25 * np.array([0.2, 0.4, 0.8]))
   np.testing.assert_allclose(after[1, 1, :3], expected, atol=1e-7)
   assert after[1, 1, 3] == before[1, 1, 3]
   np.testing.assert_array_equal(changed.numpy(), [False, True])

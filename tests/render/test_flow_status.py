@@ -86,7 +86,7 @@ def test_uncovered_floor_is_occluded(scene: MakeScene, shaded: bool) -> None:
   box = _rect(-0.2, 0.2, -0.2, 0.2)
   np.testing.assert_allclose(mv[box][:, 0], -6.0, atol=1e-3)
   np.testing.assert_allclose(mv[box][:, 1], 0.0, atol=1e-3)
-  s.r.reset_history()
+  s.r.reset_worlds()
   s.render()
   assert (status.numpy() == F.UNKNOWN).all()
 

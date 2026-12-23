@@ -235,8 +235,8 @@ def test_concurrent_saves_of_one_bake_never_collide(monkeypatch, tmp_path):
   stored = bake_cache.load(key)
   assert stored is not None
   np.testing.assert_array_equal(stored["a"], arrays["a"])
-  # One bake file and no temporary left (the cache directory also holds the code-version memo).
-  bakes = [p.name for p in tmp_path.rglob("*") if p.is_file() and not p.name.startswith("code-digests")]
+  # One bake file and no temporary left.
+  bakes = [p.name for p in tmp_path.rglob("*") if p.is_file()]
   assert bakes == [f"{required(key).hexdigest()}.npz"]
 
 
@@ -390,3 +390,45 @@ def test_probe_geometry_builds_the_mesh_blases_only_for_software_traversal(scene
   assert "meshes" not in calls
   r._baked._probe_geometry(ctx, frame, Spy(), traverse=True)
   assert calls[-2:] == ["bvh", "meshes"]
+
+
+@pytest.mark.parametrize(("setting", "kind"), [("gi.enabled", "gi"), ("lighting.light_grid", "light_grid")])
+def test_undrawn_geom_groups_leave_no_bake_behind(monkeypatch, tmp_path, setting, kind):
+  """The kitchen case: a model drawn with its collision geoms, then without them, reads no bake of
+  the first (red boxes around grey ones would light it red, or block its lamp)."""
+  import mujoco
+  import mujoco_warp as mjw
+
+  import raywarp.integrations.mujoco
+
+  walls = "".join(
+    f'<geom type="box" size="{half} 2 1" pos="{x} 0 1" rgba="{rgba}" group="{group}"/>'
+    for x in (-1, 1)
+    for half, rgba, group in ((0.05, ".7 .7 .7 1", 1), (0.06, ".5 0 0 1", 0))
+  )
+  mjm = mujoco.MjModel.from_xml_string(
+    '<mujoco><visual><headlight active="0"/></visual><worldbody><light pos="0 0 2.5" dir="0 0 -1" cutoff="80"/>'
+    f'<geom type="plane" size="3 3 .1" rgba=".7 .7 .7 1" group="1"/>{walls}</worldbody></mujoco>'
+  )
+  mjd = mujoco.MjData(mjm)
+  mujoco.mj_forward(mjm, mjd)
+  settings = rw.RenderSettings().replace(
+    **{"outputs": rw.Outputs.of("hdr"), "performance.traversal": "software", "gi.enabled": False, setting: True}
+  )
+
+  def image(groups: tuple[int, ...]) -> np.ndarray:
+    """The model with these geom groups drawn."""
+    with wp.ScopedDevice("cpu"):
+      options = raywarp.integrations.mujoco.Options(geom_groups=groups)
+      scene = raywarp.integrations.mujoco.scene(mjm, mjw.put_model(mjm), adapter=options)
+      r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 12), settings=settings)
+      r.camera_pose.assign(np.array([[[0.0, 0.0, 2.4, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+      r.render(mjw.put_data(mjm, mjd, nworld=1))
+      return required(r.outputs.hdr).numpy()
+
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path / "fresh"))
+  fresh = image((1,))
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path / "used"))
+  image((0, 1))
+  np.testing.assert_array_equal(image((1,)), fresh)
+  assert len(list((tmp_path / "used" / "bakes" / kind).glob("*.npz"))) == 2

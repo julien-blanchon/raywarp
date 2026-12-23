@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 import dataclasses
-from typing import Literal, final
+from typing import final
 
-from raywarp.settings.fields import AAMode, TsrMode, runtime_field, validate
+from raywarp.settings.fields import AAMode, runtime_field, validate
 
 
 @final
@@ -15,23 +15,21 @@ class AntiAliasing:
 
   Attributes:
     spp: stratified sub-pixel samples per axis, spp x spp per pixel (R).
-    mode: temporal anti-aliasing mode: "none" (default) or "taa"
-      (1-spp temporal anti-aliasing with 16-tap Halton(2, 3) sub-pixel jitter and Catmull-Rom +
-      YCoCg variance clipping on linear HDR) (R).
-    scale: internal render-scale factor in `(0, 1]` for opt-in Temporal Super-Resolution (`1.0`
-      default native 1:1) (R).
-    tsr: opt-in Temporal Super-Resolution reconstruction variant: `"off"` (default, uses native
-      1:1 TAA untouched), `"analytic"` (`0 B` V0 gold-standard analytic TSR), or `"neural"`
-      (`2,384 B` FP16 Arm-NSS-Lite half-LR recurrent TSR) (R).
+    mode: "taa" (temporal: each frame takes one jittered sample per pixel, blended with the
+      reprojected previous frames; needs `spp=1`; off without a color output) or "none" (each
+      frame on its own) (R).
+    scale: size of the traced image over the output's, from 2/3 to 1: below 1 TAA also builds the
+      full-size image, from the samples of several frames (2/3 traces under half of the pixels);
+      needs `mode="taa"` (R).
 
   Specular anti-aliasing (roughness widened by the normal variance across the pixel footprint)
   is always on.
   """
 
   spp: int = runtime_field(1, ge=1)
-  mode: AAMode = runtime_field("none")  # noqa: RUF009  # a dataclasses.field
-  scale: float = runtime_field(1.0, gt=0.0, le=1.0)
-  tsr: TsrMode = runtime_field("off")  # noqa: RUF009  # a dataclasses.field
+  mode: AAMode = runtime_field("taa")  # noqa: RUF009  # a dataclasses.field
+  # 0.66: 2/3, rounded down. Below it a moving image has too few samples to be sharp and calm.
+  scale: float = runtime_field(1.0, ge=0.66, le=1.0)
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""
@@ -40,13 +38,3 @@ class AntiAliasing:
   def taa_enabled(self) -> bool:
     """Whether 1-spp temporal anti-aliasing (TAA) runs."""
     return self.mode == "taa"
-
-  def tsr_enabled(self) -> bool:
-    """Whether opt-in Temporal Super-Resolution (`aa.tsr != 'off'` or `aa.scale < 1.0`) is on."""
-    return self.tsr != "off" or self.scale < 1.0
-
-  def tsr_variant(self) -> Literal["v0", "v2"] | None:
-    """Resolved TSR kernel variant (`'v0'` analytic, `'v2'` neural), or `None` when disabled."""
-    if not self.tsr_enabled():
-      return None
-    return "v2" if self.tsr == "neural" else "v0"

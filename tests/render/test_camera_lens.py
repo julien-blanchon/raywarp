@@ -6,7 +6,7 @@ import dataclasses
 import numpy as np
 import pytest
 import warp as wp
-from conftest import required
+from conftest import required, traversal_device
 from fixtures.conformance import module_loads
 
 import raywarp as rw
@@ -108,8 +108,49 @@ def test_per_camera_resolution(scene):
   np.testing.assert_array_equal(required(cam1.depth).numpy()[:, 0], small.out.depth.numpy()[:, 0])
   big = scene(XML, cam_res=RES, outputs=kinds).render()
   np.testing.assert_array_equal(required(r.outputs.cameras[0].seg).numpy()[:, 0], big.out.seg.numpy()[:, 0])
-  with pytest.raises(ValueError, match="same resolution"):
-    r.update_settings(outputs=rw.Outputs.of("rgb", "motion"))
+
+
+@pytest.mark.parametrize("scale", [1.0, 2 / 3])
+@pytest.mark.parametrize("traversal", ["software", "optix"])
+def test_cameras_of_two_sizes_keep_their_own_past(traversal, scale):
+  """TAA and motion of a large and a small camera in one Renderer are those of each alone."""
+  kinds = ("rgb", "motion") if scale == 1.0 else ("rgb",)  # a smaller traced image has no motion output
+  b = rw.SceneBuilder()
+  gray, metal = (
+    b.add_material(rw.Material(base_color=(c, c, c), base_metalness=m, specular_roughness=0.1))
+    for c, m in ((0.4, 0.0), (0.9, 1.0))
+  )
+  b.add_instance("box", size=(9.0, 0.1, 9.0), xform=np.c_[np.eye(3), [0.0, 2.0, 0.0]], material=metal, path="wall")
+  b.add_instance("sphere", size=(0.3, 0.0, 0.0), xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]], material=gray, path="ball")
+  sizes = (96, 64), (33, 21)
+  settings = rw.RenderSettings().replace(
+    **{"outputs": rw.Outputs.of(*kinds), "aa.mode": "taa", "aa.scale": scale, "performance.traversal": traversal}
+  )
+
+  def frames(cameras: tuple[int, ...]) -> list[list[np.ndarray]]:
+    """Per camera, the outputs after the ball and the cameras moved for some frames."""
+    specs = [rw.CameraSpec(fovy=45.0 + 10.0 * c, resolution=sizes[c]) for c in cameras]
+    with rw.Renderer(
+      gpu, nworld=2, cameras=specs, resolution=sizes[0], settings=settings, per_world=rw.PerWorld(pose=["ball"])
+    ) as r:
+      for k in range(6):
+        half = np.sqrt(0.5)
+        eyes = [[[0.02 * k * (1 + c), -2.5, 0.1 * w, half, 0.0, 0.0, half] for c in cameras] for w in range(2)]
+        r.camera_pose.assign(np.array(eyes, np.float32))
+        r.per_world.columns("instance.pos", "ball").assign(
+          np.array([[[0.05 * k, 0.0, 0.0]], [[0.0, 0.0, 0.04 * k]]], np.float32)
+        )
+        r.render()
+      return [[required(getattr(o, n)).numpy().copy() for n in kinds] for o in r.outputs.cameras]
+
+  with wp.ScopedDevice(traversal_device(traversal)):
+    sky = np.random.default_rng(0).uniform(0.1, 1.0, (8, 16, 3)).astype(np.float32)
+    gpu = rw.upload(b.build().with_lighting(rw.Lighting(envmap=sky)))
+    together, alone = frames((0, 1)), [frames((c,))[0] for c in range(2)]
+  for both, one in zip(together, alone, strict=True):
+    for a, e in zip(both, one, strict=True):
+      assert np.ptp(a.astype(np.float32)) > 0.1
+      np.testing.assert_array_equal(a, e)
 
 
 def _undistort(xd: np.ndarray, yd: np.ndarray, k: tuple) -> tuple[np.ndarray, np.ndarray]:

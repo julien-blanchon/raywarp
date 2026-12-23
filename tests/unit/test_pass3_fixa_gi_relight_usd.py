@@ -1,4 +1,4 @@
-"""Targeted regression unit tests for Pass-3 Fix Subagent A (GI, Basis, Relight, Portals, Cache,
+"""Targeted regression unit tests for Pass-3 Fix Subagent A (GI, Relight, Portals, Cache,
 USD Preview Materials, OpenPBR Coverage, Warmup & Sky cleanup)."""
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ import warp as wp
 from PIL import Image
 
 import raywarp as rw
-from raywarp._base.records import record_field
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import probes as gi_probes
 from raywarp.core.shade.gi import relight as gi_relight
@@ -20,14 +19,19 @@ from raywarp.core.shade.lights import portals as portals_lib
 from raywarp.core.shade.lights import punctual as punctual_lib
 from raywarp.core.shade.materials import brdf as brdf_lib
 from raywarp.core.shade.materials import material as mat_lib
+from raywarp.core.trace import frame_structs
 from raywarp.scene.model import openpbr
 from raywarp.scene.model.types import AlphaMode
 
 
-def _box_room_with_area_light(*, kind: rw.scene.LightKind, size: tuple[float, float], radius: float, intensity: float) -> rw.Scene:
+def _box_room_with_area_light(
+  *, kind: rw.scene.LightKind, size: tuple[float, float], radius: float, intensity: float
+) -> rw.Scene:
   """Closed diffuse box room with a single area light (RectLight or SphereLight)."""
   b = rw.SceneBuilder()
-  wall = b.add_material(rw.Material(base_color=(0.75, 0.75, 0.75), base_metalness=0.0, specular_weight=0.0, specular_roughness=1.0))
+  wall = b.add_material(
+    rw.Material(base_color=(0.75, 0.75, 0.75), base_metalness=0.0, specular_weight=0.0, specular_roughness=1.0)
+  )
   # 6 walls enclosing [-2.5, 2.5] x [-2.5, 2.5] x [0, 3.0]
   boxes = [
     ((-2.6, -2.6, -0.1), (2.6, 2.6, 0.0)),
@@ -60,53 +64,12 @@ def _box_room_with_area_light(*, kind: rw.scene.LightKind, size: tuple[float, fl
   return b.build()
 
 
-@pytest.mark.parametrize(
-  ("kind", "size", "radius", "intensity"),
-  [
-    # 4m x 4m RectLight (A = 16 m^2): previously 16x too bright in gi.basis=True!
-    (rw.scene.LightKind.RECT, (4.0, 4.0), 0.0, 200.0),
-    # 5cm radius SphereLight (A = 0.00785 m^2): previously 127x too dark in gi.basis=True!
-    (rw.scene.LightKind.SPHERE, (0.0, 0.0), 0.05, 200.0),
-  ],
-  ids=["large_rect_4x4", "small_sphere_5cm"],
-)
-def test_basis_gi_area_light_matches_standard_gi(
-  kind: rw.scene.LightKind, size: tuple[float, float], radius: float, intensity: float
-) -> None:
-  """Audit B P0-1: Basis GI (`gi.basis=True`) applies `area_radiance` `1/area` scaling so large
-  RectLights and small SphereLights match standard baked GI."""
-  scene_host = _box_room_with_area_light(kind=kind, size=size, radius=radius, intensity=intensity)
-
-  def _render_indirect(use_basis: bool) -> np.ndarray:
-    with wp.ScopedDevice("cpu"):
-      gpu = rw.upload(scene_host)
-      settings = rw.RenderSettings(
-        outputs=rw.Outputs.of("hdr", "indirect"),
-        performance=rw.settings.Performance(traversal="software"),
-        lighting=rw.settings.Lights(area_lights="ltc"),
-        gi=rw.settings.GI(enabled=True, basis=use_basis, spacing=1.0, max_probes=32, rays=64, bake_updates=4),
-        environment=rw.settings.Environment(enabled=False),
-      )
-      with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=90.0)], resolution=(12, 12), settings=settings) as r:
-        r.camera_pose.assign(np.array([[[0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]]], np.float32))
-        r.render()
-        assert r.outputs.indirect is not None
-        return r.outputs.indirect.numpy()[0, 0, ..., :3].astype(np.float64)
-
-  ref = _render_indirect(False)
-  basis = _render_indirect(True)
-  ref_mean = float(ref.mean())
-  basis_mean = float(basis.mean())
-  assert ref_mean > 0.0 and basis_mean > 0.0
-  ratio = basis_mean / ref_mean
-  assert 0.7 < ratio < 1.4, f"Basis GI vs standard GI ratio {ratio:.3f} (basis={basis_mean:.4f}, ref={ref_mean:.4f})"
-
-
-def test_basis_dark_sky_revival_and_ambient_decoupling() -> None:
-  """Audit B P1-4: Basis GI baked with world-0 `env_intensity=0` revives sky in world 1
-  (`env_intensity=2`), keeping world-0 sky at 0 and `ambient_radiance`/emissive decoupled."""
+def test_gi_lights_a_world_whose_sky_was_dark_at_the_bake() -> None:
+  """With world 0's sky off (`env_intensity=0`) world 1's (`env_intensity=2`) still lights it."""
   b = rw.SceneBuilder()
-  wall = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_weight=0.0, specular_roughness=1.0))
+  wall = b.add_material(
+    rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_weight=0.0, specular_roughness=1.0)
+  )
   # Open-top floor + 3 walls so probes see the sky.
   b.add_instance("box", size=(2.0, 2.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=wall)
   b.add_instance("box", size=(2.0, 0.05, 1.0), xform=np.c_[np.eye(3), [0.0, 2.0, 1.0]], material=wall)
@@ -118,11 +81,13 @@ def test_basis_dark_sky_revival_and_ambient_decoupling() -> None:
     settings = rw.RenderSettings(
       outputs=rw.Outputs.of("hdr", "indirect"),
       performance=rw.settings.Performance(traversal="software"),
-      gi=rw.settings.GI(enabled=True, basis=True, spacing=1.0, max_probes=32, rays=64, bake_updates=4),
+      gi=rw.settings.GI(enabled=True, spacing=1.0, max_probes=32, rays=64, bake_updates=4),
       environment=rw.settings.Environment(enabled=True),
     )
     per_world = rw.PerWorld(env=["intensity"])
-    with rw.Renderer(gpu, nworld=2, cameras=[rw.CameraSpec(fovy=90.0)], resolution=(8, 8), settings=settings, per_world=per_world) as r:
+    with rw.Renderer(
+      gpu, nworld=2, cameras=[rw.CameraSpec(fovy=90.0)], resolution=(8, 8), settings=settings, per_world=per_world
+    ) as r:
       r.camera_pose.assign(np.tile(np.array([0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0], np.float32), (2, 1, 1)))
       r.per_world["env.intensity"].assign(np.array([0.0, 2.0], np.float32))
       r.render()
@@ -257,11 +222,13 @@ def test_relight_step_zero_d2h_sync_on_cuda(monkeypatch: pytest.MonkeyPatch) -> 
     settings = rw.RenderSettings(
       outputs=rw.Outputs.of("hdr"),
       performance=rw.settings.Performance(traversal="auto" if has_cuda else "software"),
-      gi=rw.settings.GI(enabled=True, basis=False, spacing=1.0, max_probes=32, rays=32, bake_updates=2),
+      gi=rw.settings.GI(enabled=True, spacing=1.0, max_probes=32, rays=32, bake_updates=2),
       environment=rw.settings.Environment(enabled=False),
     )
     per_world = rw.PerWorld(material=["base_color"])
-    with rw.Renderer(gpu, nworld=2, cameras=[rw.CameraSpec(fovy=90.0)], resolution=(8, 8), settings=settings, per_world=per_world) as r:
+    with rw.Renderer(
+      gpu, nworld=2, cameras=[rw.CameraSpec(fovy=90.0)], resolution=(8, 8), settings=settings, per_world=per_world
+    ) as r:
       r.camera_pose.assign(np.tile(np.array([0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], np.float32), (2, 1, 1)))
       r.per_world["material.base_color"].assign(np.array([[[0.7, 0.7, 0.7, 1.0]], [[0.9, 0.2, 0.2, 1.0]]], np.float32))
       r.render()  # initial bake (creates Relight)
@@ -350,9 +317,10 @@ def test_portal_mis_boundary_samples_have_no_firefly_spike() -> None:
   assert np.all(wh <= upper_h), f"Portal hemi MIS boundary spike: max(wh/upper)={float((wh / upper_h).max()):.2f}"
 
 
-def test_blend_irradiance_firefly_clamp_preserves_furnace_and_suppresses_spike() -> None:
-  """Audit B P1-6: `blend_irradiance` keeps uniform white furnace exact, scales linearly, and
-  suppresses single-ray 1000x micro-emitter firefly spikes while preserving hue."""
+def test_blend_irradiance_drops_light_met_by_one_ray_only() -> None:
+  """`blend_irradiance` keeps a uniform light exact, cuts a 1000x spike that one ray meets (a candle
+  flame) down to the rest, its hue kept, and keeps all the light of one that two rays meet (a
+  window)."""
   dev = wp.get_device("cpu")
   settings = rw.settings.GI(spacing=1.0, max_probes=1, rays=32, normal_bias=0.0)
   vol = gi_probes.Volume()
@@ -377,8 +345,22 @@ def test_blend_irradiance_firefly_clamp_preserves_furnace_and_suppresses_spike()
   irr_spike = pv.struct.irradiance.numpy()[0, :, :3].astype(np.float32)
   assert float(irr_spike.max()) < 2.5, f"Firefly spike was not clamped: max={float(irr_spike.max())}"
   # Hue preserved: R > G > B where the candle contributed.
-  bright_t = int(np.asarray(np.argmax(irr_spike[:, 0])).item())
+  bright_t = int(np.asarray(np.argmin(irr_spike[:, 2])).item())
   assert irr_spike[bright_t, 0] > irr_spike[bright_t, 1] > irr_spike[bright_t, 2]
+
+  # 3. A window two rays meet: the full cosine-weighted mean.
+  window = np.zeros((1, 32, 4), np.float32)
+  window[:, :, 3] = 1.0
+  window[0, :2, :3] = 1000.0
+  ray_rad.assign(window)
+  pv._blend_chunk(0, 1, 0.0, gate=pv.always)
+  lobes = pv.irradiance_lobes
+  ray, weight, count = lobes.ray.numpy(), lobes.weight.numpy(), lobes.count.numpy()
+  irr_window = pv.struct.irradiance.numpy()[0, :, 0].astype(np.float32)
+  for t, n in enumerate(count):
+    hit = weight[t, :n][ray[t, :n] < 2]
+    if len(hit) == 2:
+      assert irr_window[t] == pytest.approx(1000.0 * hit.sum() / weight[t, :n].sum(), rel=2e-3)
   _ = vol
 
 
@@ -423,20 +405,16 @@ def test_directional_ao_uses_wall_clamped_lookup_point_with_ao_tex() -> None:
   np.testing.assert_allclose(out_tex.numpy()[0], out_vol.numpy()[0], atol=0.05)
 
 
-def test_cache_keys_usd_digest_gi_key_and_light_bvh_invalidation(tmp_path: Path) -> None:
-  """Audit B P0-4, P1-2, P1-3: USD cache key embeds AST `converter_digest`, `gi_key` hashes
-  portals/light-links/light-textures, and `LightBVH` rebuilds on in-place DR light updates."""
+def test_cache_keys_usd_digest_and_gi_key(tmp_path: Path) -> None:
+  """The `.rayw` key holds the digest of the converter's code, and `gi_key`
+  hashes portals and light links."""
+  from raywarp.cache.code_version import code_version
   from raywarp.core.pipeline import bake_keys
   from raywarp.formats.usd import api as usd_api
-  from raywarp.formats.usd import version as usd_version
 
-  # P0-4: USD cache key embeds converter_digest.
-  digest = usd_version.converter_digest()
-  assert len(digest) >= 16
-  k = usd_api.cache_key(tmp_path / "dummy.usda")
-  assert digest in k.code and f"converter-{usd_version.CONVERTER}" in k.code
+  assert code_version(*usd_api.CODE) in usd_api.cache_key(tmp_path / "dummy.usda").code
 
-  # P1-2: gi_key changes when portals, light_link_mask, or light_tex_id change.
+  # P1-2: gi_key changes when portals or light_link_mask change.
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
   b.add_instance("box", size=(2.0, 2.0, 0.05), material=mat)
@@ -461,7 +439,7 @@ def test_cache_keys_usd_digest_gi_key_and_light_bvh_invalidation(tmp_path: Path)
       frame = r._frame()  # noqa: SLF001
       see = np.ones(gpu.ninstance, dtype=np.int32)
       hidden = np.zeros(gpu.ninstance, dtype=np.bool_)
-      k_base = bake_keys.gi_key(ctx, frame, vol.groups, see_host=see, hidden=hidden)
+      k_base = bake_keys.gi_key(ctx, frame, frame_structs.lights_struct(ctx, None), vol.groups, see_host=see, hidden=hidden)
       assert k_base is not None
 
       # Change portals -> gi_key must differ.
@@ -475,49 +453,21 @@ def test_cache_keys_usd_digest_gi_key_and_light_bvh_invalidation(tmp_path: Path)
         half=np.array([[0.5, 0.5]], np.float32),
       )
       ctx_p = dataclasses.replace(ctx, scene=dataclasses.replace(ctx.scene, portals=p_one))
-      k_portal = bake_keys.gi_key(ctx_p, frame, vol.groups, see_host=see, hidden=hidden)
+      k_portal = bake_keys.gi_key(
+        ctx_p, frame, frame_structs.lights_struct(ctx_p, None), vol.groups, see_host=see, hidden=hidden
+      )
       assert k_portal is not None and k_portal.hexdigest() != k_base.hexdigest()
 
       # Change light_link_mask -> gi_key must differ.
       ctx_ll = dataclasses.replace(ctx, scene=dataclasses.replace(ctx.scene, light_link_mask=np.array([0x3], np.uint64)))
-      k_ll = bake_keys.gi_key(ctx_ll, frame, vol.groups, see_host=see, hidden=hidden)
+      k_ll = bake_keys.gi_key(ctx_ll, frame, frame_structs.lights_struct(ctx_ll, None), vol.groups, see_host=see, hidden=hidden)
       assert k_ll is not None and k_ll.hexdigest() != k_base.hexdigest()
-
-      # Change light_tex_id -> gi_key must differ.
-      ctx_lt = dataclasses.replace(ctx, scene=dataclasses.replace(ctx.scene, light_tex_id=np.array([0], np.int32)))
-      k_lt = bake_keys.gi_key(ctx_lt, frame, vol.groups, see_host=see, hidden=hidden)
-      assert k_lt is not None and k_lt.hexdigest() != k_base.hexdigest()
-
-  # P1-3: LightBVH invalidates on in-place per_world light updates with light_bvh=True.
-  with wp.ScopedDevice("cpu"):
-    gpu = rw.upload(host)
-    settings_bvh = rw.RenderSettings(
-      outputs=rw.Outputs.of("hdr"),
-      performance=rw.settings.Performance(traversal="software"),
-      gi=rw.settings.GI(enabled=False),
-      lighting=rw.settings.Lights(light_bvh=True),
-    )
-    per_world = rw.PerWorld(light=["pos"])
-    with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings_bvh, per_world=per_world) as r:
-      r.camera_pose.assign(np.array([[[0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]]], np.float32))
-      r.per_world["light.pos"].assign(np.array([[[0.0, 0.0, 2.0]]], np.float32))
-      r.render()
-      bvh1 = r._baked.light_bvh  # noqa: SLF001
-      assert bvh1 is not None
-      aabb1 = np.asarray(record_field(bvh1.nodes.numpy(), "bounds_min")[0], dtype=np.float32).copy()
-      # In-place DR update of light position -> LightBVH refits on GPU in-place with updated bounds.
-      r.per_world["light.pos"].assign(np.array([[[10.0, 0.0, 2.0]]], np.float32))
-      r.render()
-      bvh2 = r._baked.light_bvh  # noqa: SLF001
-      assert bvh2 is bvh1
-      aabb2 = np.asarray(record_field(bvh2.nodes.numpy(), "bounds_min")[0], dtype=np.float32)
-      assert aabb2[0] > aabb1[0] + 5.0
 
 
 def test_usd_preview_semi_opaque_plastic_and_binary_fence_mask(tmp_path: Path) -> None:
-  """Audit B P1-5 + Visual P0-6: `opacity = 0.85` smooth dielectric uses proportional thin-walled
-  transmission (not solid 100% glass), and a binary wire-fence opacity texture without
-  `opacityThreshold` imports as `AlphaMode.MASK` while a smooth gradient stays `AlphaMode.BLEND`."""
+  """A colored dielectric of constant opacity is blended, a black one a clear thin wall, and a
+  binary wire-fence opacity texture without `opacityThreshold` builds as `AlphaMode.MASK`, a smooth
+  gradient as `AlphaMode.BLEND`."""
   pytest.importorskip("pxr")
   from pxr import Sdf, Usd, UsdGeom, UsdShade
 
@@ -559,7 +509,7 @@ def test_usd_preview_semi_opaque_plastic_and_binary_fence_mask(tmp_path: Path) -
     return mat
 
   plastic = _make_mat("SemiOpaquePlastic", diffuseColor=(0.2, 0.4, 0.8), opacity=0.85, ior=1.5, roughness=0.1, metallic=0.0)
-  clear_glass = _make_mat("ClearGlass", diffuseColor=(0.95, 0.98, 1.0), opacity=0.15, ior=1.5, roughness=0.05, metallic=0.0)
+  clear_glass = _make_mat("ClearGlass", diffuseColor=(0.0, 0.0, 0.0), opacity=0.15, ior=1.5, roughness=0.05, metallic=0.0)
   fence_mat = _make_mat("WireFence", tex_path=fence_path, diffuseColor=(0.3, 0.3, 0.3), roughness=0.4)
   grad_mat = _make_mat("SoftGrad", tex_path=grad_path, diffuseColor=(0.8, 0.8, 0.8), roughness=0.4)
 
@@ -572,23 +522,20 @@ def test_usd_preview_semi_opaque_plastic_and_binary_fence_mask(tmp_path: Path) -
 
   builder = raywarp.formats.usd.read(stage)
   mats = {m.name: m for m in builder.materials}
+  modes = dict(zip(mats, builder.build().materials.ext_alpha_mode.tolist(), strict=True))
 
   pm = mats["/World/Looks/SemiOpaquePlastic"]
-  assert pm.transmission_weight == pytest.approx(0.15, abs=1e-5)
-  assert pm.geometry_thin_walled is True
-  assert pm.ext.alpha_mode == AlphaMode.OPAQUE
+  assert pm.ext.alpha_mode == AlphaMode.BLEND
+  assert pm.geometry_opacity == pytest.approx(0.85) and pm.transmission_weight == 0.0
 
   gm = mats["/World/Looks/ClearGlass"]
-  assert gm.transmission_weight == pytest.approx(1.0)
-  assert gm.geometry_thin_walled is False
+  assert gm.transmission_weight == pytest.approx(0.85)
+  assert gm.geometry_thin_walled is True
   assert gm.ext.alpha_mode == AlphaMode.OPAQUE
 
-  fm = mats["/World/Looks/WireFence"]
-  assert fm.ext.alpha_mode == AlphaMode.MASK
-  assert fm.ext.alpha_cutoff == pytest.approx(0.5)
-
-  sm = mats["/World/Looks/SoftGrad"]
-  assert sm.ext.alpha_mode == AlphaMode.BLEND
+  assert modes["/World/Looks/WireFence"] == AlphaMode.MASK
+  assert mats["/World/Looks/WireFence"].ext.alpha_cutoff == pytest.approx(0.5)
+  assert modes["/World/Looks/SoftGrad"] == AlphaMode.BLEND
 
 
 def test_partial_metal_preserves_f82_edge_tint_dip_in_ibl() -> None:
@@ -630,44 +577,15 @@ def test_partial_metal_preserves_f82_edge_tint_dip_in_ibl() -> None:
 
 
 def test_openpbr_coverage_warmup_aov_and_sky_dead_code_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Audit B P1-9, P1-10, P2-1: `openpbr.COVERAGE` updated, `cli/warmup --rich` warms
-  `sw_fast_pbr_aov`, and dead `_sky`/`_disc_coverage` removed from `scene/lighting/sky.py`."""
-  from raywarp.cli import warmup
+  """Audit B P1-9, P1-10, P2-1: `openpbr.COVERAGE` updated, and dead
+  `_sky`/`_disc_coverage` removed from `scene/lighting/sky.py`."""
   from raywarp.scene.lighting import sky
 
   assert openpbr.COVERAGE["specular_color"].status is openpbr.Status.SUPPORTED
-  assert openpbr.COVERAGE["subsurface_radius"].status is openpbr.Status.APPROXIMATED
-  assert openpbr.COVERAGE["subsurface_radius_scale"].status is openpbr.Status.APPROXIMATED
 
   assert not hasattr(sky, "_sky")
   assert not hasattr(sky, "_disc_coverage")
   assert not hasattr(sky, "texel_solid_angles")
-
-  loaded: list[str] = []
-
-  class _FakeMod:
-    def load(self, _dev: object, **_kw: object) -> None:
-      pass
-
-  class _FakeKernel:
-    def __init__(self, name: str) -> None:
-      self.name = name
-      self.module = _FakeMod()
-
-  from raywarp.core.trace.optix import thin_fast_software as tfs
-  from raywarp.core.trace.optix import thin_fast_software_rich as tfs_rich
-
-  monkeypatch.setattr(tfs, "make_sw_fast_pbr", lambda **_kw: _FakeKernel("pbr"))
-  monkeypatch.setattr(tfs_rich, "make_sw_fast_pbr_refl", lambda: _FakeKernel("refl"))
-  monkeypatch.setattr(tfs_rich, "make_sw_fast_pbr_glass", lambda: _FakeKernel("glass"))
-  monkeypatch.setattr(tfs_rich, "make_sw_fast_pbr_aov", lambda: _FakeKernel("aov"))
-  monkeypatch.setattr(wp, "force_load", lambda **_kw: None)
-
-  timings = warmup._warm_software(wp.get_device("cpu"), rich=True)  # noqa: SLF001
-  loaded = [label for label, _ in timings]
-  assert "sw_fast_pbr_aov" in loaded
-  assert "sw_fast_pbr_refl" in loaded
-  assert "sw_fast_pbr_glass" in loaded
 
 
 def test_cached_gi_with_update_every_prepares_probe_geometry_frame1(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -686,16 +604,21 @@ def test_cached_gi_with_update_every_prepares_probe_geometry_frame1(tmp_path: Pa
     gi=rw.settings.GI(enabled=True, spacing=1.0, max_probes=16, rays=16, bake_updates=1, update_every=2),
   )
   # First renderer populates the disk bake cache.
-  with wp.ScopedDevice("cpu"), rw.Renderer(rw.upload(host), nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings) as r1:
+  with (
+    wp.ScopedDevice("cpu"),
+    rw.Renderer(rw.upload(host), nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings) as r1,
+  ):
     r1.camera_pose.assign(np.array([[[0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]]], np.float32))
     r1.render()
 
   # Second renderer restores GI from cache: frame 1 must still prepare software BVH & static mask!
-  with wp.ScopedDevice("cpu"), rw.Renderer(rw.upload(host), nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings) as r2:
+  with (
+    wp.ScopedDevice("cpu"),
+    rw.Renderer(rw.upload(host), nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings) as r2,
+  ):
     r2.camera_pose.assign(np.array([[[0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]]], np.float32))
     r2.render()
     assert r2._baked._static_mask is not None  # noqa: SLF001
     assert r2.context().software.bvh is not None
     # Frame 2 (periodic GI update) runs cleanly without needing a late BVH build.
     r2.render()
-

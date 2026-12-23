@@ -6,10 +6,8 @@ from __future__ import annotations
 import argparse
 import secrets
 from pathlib import Path
-from typing import Final
 
-# Base settings names (`raywarp.viewer.session.BASES`), kept local so `raywarp --help` stays fast.
-BASES: Final = ("default", "fast")
+from raywarp.settings import PRESETS
 
 
 def _format_url(host: str, port: int, token: str) -> str:
@@ -40,7 +38,7 @@ def add_arguments(p: argparse.ArgumentParser) -> None:
   p.add_argument("--host", default="127.0.0.1", help="address to bind (default: loopback, for an SSH port forward)")
   p.add_argument("--port", type=int, default=8080, help="port (default: 8080; 0: any free port)")
   p.add_argument("--size", type=_size, default=(1024, 576), help="first image WIDTHxHEIGHT (default: 1024x576)")
-  p.add_argument("--base", default="default", choices=list(BASES), help="first settings: default or fast (rw.FAST)")
+  p.add_argument("--base", default="balanced", choices=list(PRESETS), help="first settings: a preset (default: balanced)")
   p.add_argument("--no-token", action="store_true", help="serve the API without the session token")
 
 

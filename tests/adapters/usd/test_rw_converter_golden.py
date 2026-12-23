@@ -1,9 +1,6 @@
-"""The converter version guard: fixture stages convert to the checked-in golden digests.
-
-`raywarp.formats.usd.version.CONVERTER` is the `.rayw` cache key's converter version (no
-source-code hash: a refactor keeps every cache). Any change of what a stage converts to (the USD
-adapter, the scene builder, the core modules the build imports, a library) changes a digest here:
-bump CONVERTER and regenerate the golden with
+"""Fixture stages convert to the checked-in golden digests: any change of what a stage converts to
+(the USD adapter, the scene builder, a library) shows here. When the change is meant, regenerate
+the golden with
 
   PYTHONPATH=. python tests/adapters/usd/test_rw_converter_golden.py
 
@@ -24,7 +21,6 @@ import pytest
 pytest.importorskip("pxr")
 
 import raywarp.formats.usd
-from raywarp.formats.usd.version import CONVERTER
 from raywarp.scene.model.scene import Scene
 
 # Its own path, not conftest: the file also runs as a script (to rewrite the golden).
@@ -36,7 +32,7 @@ FIXTURES = ("materials", "lights_area", "cutouts", "instancing", "environment", 
 # The MDL SDK paths: MDL (library materials, a baked module, a glass, MDL over a preview
 # approximation) and MaterialX (networks and a referenced document, through the MaterialX MDL
 # generator; and the layered-coat and fuzz feature stages). Their output depends on the MDL SDK, the
-# MaterialX library and raywarp's MDL library, all in the cache key.
+# MaterialX library and raywarp's MDL library.
 CONVERTER_DATA = ROOT / "tests" / "data" / "converter"
 SDK_FIXTURES = ("mdl", "mtlx", "layered_coat", "layered_fuzz")
 
@@ -65,17 +61,15 @@ def convert(name: str) -> str:
 
 def test_fixture_conversions_match_the_golden() -> None:
   golden = json.loads(GOLDEN.read_text())
-  assert golden["converter"] == CONVERTER, "CONVERTER was bumped: regenerate the golden (module docstring)"
-  changed = [name for name in FIXTURES if convert(name) != golden["scenes"].get(name)]
-  assert not changed, f"converter output changed for {changed}: bump raywarp.formats.usd.version.CONVERTER (module docstring)"
+  changed = [name for name in FIXTURES if convert(name) != golden.get(name)]
+  assert not changed, f"converter output changed for {changed} (module docstring)"
 
 
 def test_sdk_fixture_conversions_match_the_golden() -> None:
   pytest.importorskip("MaterialX")
   golden = json.loads(GOLDEN.read_text())
-  assert golden["converter"] == CONVERTER, "CONVERTER was bumped: regenerate the golden (module docstring)"
-  changed = [name for name in SDK_FIXTURES if convert(name) != golden["scenes"].get(name)]
-  assert not changed, f"MDL / MaterialX converter output changed for {changed}: bump raywarp.formats.usd.version.CONVERTER"
+  changed = [name for name in SDK_FIXTURES if convert(name) != golden.get(name)]
+  assert not changed, f"MDL / MaterialX converter output changed for {changed} (module docstring)"
 
 
 if __name__ == "__main__":
@@ -84,5 +78,5 @@ if __name__ == "__main__":
   if sdk.api() is None:
     sys.exit("the MDL / MaterialX fixtures need the bundled MDL SDK: golden not written")
   scenes = {n: convert(n) for n in (*FIXTURES, *SDK_FIXTURES)}
-  GOLDEN.write_text(json.dumps({"converter": CONVERTER, "scenes": scenes}, indent=1) + "\n")
+  GOLDEN.write_text(json.dumps(scenes, indent=1) + "\n")
   sys.stdout.write(f"wrote {GOLDEN}\n")

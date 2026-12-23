@@ -1,0 +1,104 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 560" width="1000" height="560" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img">
+  <title>Architecture: sources become a host scene, then a GPU scene; one renderer runs over two tracers and writes arrays on the device</title>
+  <style>
+    .bg { fill: #ffffff; }
+    .given { fill: #eef1f5; stroke: #8a94a6; }
+    .main { fill: #e6f0ff; stroke: #3b6fd8; }
+    .store { fill: #fff4e5; stroke: #d98a1c; }
+    .out { fill: #e8f6ee; stroke: #2f9e5b; }
+    .given, .main, .store, .out { stroke-width: 1.4; }
+    .off { fill: none; stroke: #8a94a6; stroke-width: 1.2; stroke-dasharray: 4 3; }
+    .t { fill: #1c2230; font-size: 14px; font-weight: 600; }
+    .s { fill: #4a5468; font-size: 12px; }
+    .h { fill: #1c2230; font-size: 13px; font-weight: 700; }
+    .e { stroke: #6b7486; stroke-width: 1.4; fill: none; marker-end: url(#a); }
+    .ed { stroke: #6b7486; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#a); }
+    .ah { fill: #6b7486; }
+    .lane { stroke: #c8ceda; stroke-width: 1; stroke-dasharray: 2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; }
+      .given { fill: #1b2230; stroke: #7d8799; }
+      .main { fill: #142544; stroke: #6f9bf0; }
+      .store { fill: #33260f; stroke: #e0a24a; }
+      .out { fill: #12301f; stroke: #4cc282; }
+      .off { stroke: #7d8799; }
+      .t, .h { fill: #e6edf3; }
+      .s { fill: #a8b3c4; }
+      .e, .ed { stroke: #8b95a7; }
+      .ah { fill: #8b95a7; }
+      .lane { stroke: #39414f; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="ah" d="M0 0 L8 4 L0 8 z"/></marker>
+  </defs>
+  <rect class="bg" width="1000" height="560"/>
+  <text class="h" x="30" y="34" text-anchor="start">Load, once per scene</text>
+  <rect class="given" x="734.4" y="22" width="14" height="14" rx="3"/>
+  <text class="s" x="754.4" y="33" text-anchor="start">input</text>
+  <rect class="main" x="810.4" y="22" width="14" height="14" rx="3"/>
+  <text class="s" x="830.4" y="33" text-anchor="start">raywarp</text>
+  <rect class="out" x="900.8" y="22" width="14" height="14" rx="3"/>
+  <text class="s" x="920.8" y="33" text-anchor="start">output</text>
+  <rect class="given" x="30" y="56" width="205" height="88" rx="8"/>
+  <text class="t" x="132.5" y="88" text-anchor="middle">Sources</text>
+  <text class="s" x="132.5" y="106" text-anchor="middle">MuJoCo Warp, Newton,</text>
+  <text class="s" x="132.5" y="123" text-anchor="middle">Isaac Lab, USD, glTF, MJCF</text>
+  <rect class="main" x="275" y="56" width="205" height="88" rx="8"/>
+  <text class="t" x="377.5" y="88" text-anchor="middle">Adapter</text>
+  <text class="s" x="377.5" y="106" text-anchor="middle">one per source:</text>
+  <text class="s" x="377.5" y="123" text-anchor="middle">units, axes, materials</text>
+  <rect class="main" x="520" y="56" width="205" height="88" rx="8"/>
+  <text class="t" x="622.5" y="88" text-anchor="middle">Scene</text>
+  <text class="s" x="622.5" y="106" text-anchor="middle">NumPy arrays on the host,</text>
+  <text class="s" x="622.5" y="123" text-anchor="middle">cached as a .rayw file</text>
+  <rect class="main" x="765" y="56" width="205" height="88" rx="8"/>
+  <text class="t" x="867.5" y="88" text-anchor="middle">GpuScene</text>
+  <text class="s" x="867.5" y="106" text-anchor="middle">meshes, textures, lights</text>
+  <text class="s" x="867.5" y="123" text-anchor="middle">on the device</text>
+  <path class="e" d="M235 100 H273"/>
+  <path class="e" d="M480 100 H518"/>
+  <path class="e" d="M725 100 H763"/>
+  <line class="lane" x1="30" y1="172" x2="970" y2="172"/>
+  <text class="h" x="30" y="202" text-anchor="start">Render, every frame</text>
+  <rect class="given" x="30" y="222" width="205" height="72" rx="8"/>
+  <text class="t" x="132.5" y="254.5" text-anchor="middle">Simulator state</text>
+  <text class="s" x="132.5" y="272.5" text-anchor="middle">poses, read in place</text>
+  <rect class="given" x="30" y="314" width="205" height="72" rx="8"/>
+  <text class="t" x="132.5" y="346.5" text-anchor="middle">Settings</text>
+  <text class="s" x="132.5" y="364.5" text-anchor="middle">presets and options</text>
+  <rect class="given" x="30" y="406" width="205" height="72" rx="8"/>
+  <text class="t" x="132.5" y="438.5" text-anchor="middle">Per-world tables</text>
+  <text class="s" x="132.5" y="456.5" text-anchor="middle">colours, lights, cameras</text>
+  <rect class="main" x="275" y="222" width="205" height="256" rx="8"/>
+  <text class="t" x="377.5" y="312.5" text-anchor="middle">Renderer</text>
+  <text class="s" x="377.5" y="330.5" text-anchor="middle">all worlds and cameras</text>
+  <text class="s" x="377.5" y="347.5" text-anchor="middle">in one call</text>
+  <text class="s" x="377.5" y="364.5" text-anchor="middle"></text>
+  <text class="s" x="377.5" y="381.5" text-anchor="middle">the same pixel programs</text>
+  <text class="s" x="377.5" y="398.5" text-anchor="middle">for both tracers</text>
+  <path class="e" d="M235 258 H273"/>
+  <path class="e" d="M235 350 H273"/>
+  <path class="e" d="M235 442 H273"/>
+  <rect class="main" x="520" y="222" width="205" height="116" rx="8"/>
+  <text class="t" x="622.5" y="276.5" text-anchor="middle">OptiX tracer</text>
+  <text class="s" x="622.5" y="294.5" text-anchor="middle">GPUs with RT cores</text>
+  <rect class="main" x="520" y="362" width="205" height="116" rx="8"/>
+  <text class="t" x="622.5" y="408" text-anchor="middle">Software tracer</text>
+  <text class="s" x="622.5" y="426" text-anchor="middle">GPUs without RT cores,</text>
+  <text class="s" x="622.5" y="443" text-anchor="middle">and the CPU</text>
+  <path class="e" d="M480 280 H518"/>
+  <path class="e" d="M480 420 H518"/>
+  <rect class="out" x="765" y="222" width="205" height="256" rx="8"/>
+  <text class="t" x="867.5" y="312.5" text-anchor="middle">Outputs</text>
+  <text class="s" x="867.5" y="330.5" text-anchor="middle">images, depth, labels</text>
+  <text class="s" x="867.5" y="347.5" text-anchor="middle">(world, camera, height, width)</text>
+  <text class="s" x="867.5" y="364.5" text-anchor="middle"></text>
+  <text class="s" x="867.5" y="381.5" text-anchor="middle">read by torch, JAX,</text>
+  <text class="s" x="867.5" y="398.5" text-anchor="middle">the video recorder</text>
+  <path class="e" d="M725 280 H763"/>
+  <path class="e" d="M725 420 H763"/>
+  <path class="e" d="M867 144 V186 H377 V220"/>
+  <line class="lane" x1="30" y1="504" x2="970" y2="504"/>
+  <text class="s" x="500" y="532" text-anchor="middle">The frame stays on the device. A captured graph can also contain the simulation step and the policy.</text>
+</svg>

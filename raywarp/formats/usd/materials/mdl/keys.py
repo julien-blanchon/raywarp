@@ -7,7 +7,6 @@ import dataclasses
 from collections.abc import Iterator
 from typing import TYPE_CHECKING, Final, final
 
-from raywarp.formats.usd.materials.mdl import ops
 from raywarp.formats.usd.materials.mdl.bake_eval import leaves
 from raywarp.formats.usd.materials.mdl.dag import COMPOUNDS, LOOKUPS, MAX_NODES, RESOURCES, Dag
 from raywarp.formats.usd.materials.mdl.values import (
@@ -184,7 +183,7 @@ def _walked(dag: Dag, path: str) -> Lookups:
       try:
         coord = dag.value(f"{p}.{args.get_name(1)}")
         position = position or _reads_position(coord)
-        maps = None if maps is None else {*maps, ops.coord_map(coord)}
+        maps = None if maps is None else {*maps, dag.lookup_map(tex, coord)}
       except UnsupportedError:
         maps = None
   except UnsupportedError:

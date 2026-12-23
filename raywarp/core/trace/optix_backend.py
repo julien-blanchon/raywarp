@@ -28,7 +28,6 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.platform.device import DeviceCaps
   from raywarp.core.pipeline.worlds.sharing import Layout
   from raywarp.core.shade.gi.volume import GiRays
-  from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.backend import GridTracer
   from raywarp.core.trace.context import FrameContext
   from raywarp.core.trace.frame_structs import Inputs
@@ -85,13 +84,13 @@ class OptixBackend:
     """The Warp kernels beside the fixed thin OptiX module: instance/curve/primitive writers,
     dynamic bodies, micromaps, and launch-parameter store (active Wavefront kernels are added by
     `warmup.first_frame`)."""
-    from raywarp.core.trace.optix import accel, dynamic, instances, mesh_inputs  # noqa: PLC0415
+    from raywarp.core.trace.optix import dynamic, instances, mesh_inputs  # noqa: PLC0415
     from raywarp.core.trace.optix.device import params  # noqa: PLC0415
     from raywarp.core.trace.optix.omm import kernels as omm_kernels  # noqa: PLC0415
 
-    default = [instances.write_instances(shared=shared, world_optics=f.world_optics) for shared in (False, True)]
-    default.append(instances.write_world_fused(world_optics=f.world_optics))
-    default.append(instances.write_world_fused_mixed(world_optics=f.world_optics))
+    default = [instances.write_instances(shared=shared) for shared in (False, True)]
+    default.append(instances.write_world_fused())
+    default.append(instances.write_world_fused_mixed())
     shape_set = set(f.shape_types)
     default += [instances.write_curves(shared=shared) for shared in (False, True)]
     if shape_set & {
@@ -102,8 +101,6 @@ class OptixBackend:
       int(ShapeType.BOX),
     }:
       default += [instances.write_primitive_bounds(shared=shared) for shared in (False, True)]
-    if f.world_optics:
-      default.append(warmup.kernel(accel.write_world_flags))  # the per-world instance flags
     mods: list[types.ModuleType] = [instances, mesh_inputs]
     if int(ShapeType.FLEX) in shape_set:
       mods.append(dynamic)
@@ -115,7 +112,7 @@ class OptixBackend:
 
   @staticmethod
   def hardware_probes(f: Features) -> bool:
-    """`OptixThinTracer` serves all GI placement, probe, Basis, and Relight rays without per-scene
+    """`OptixThinTracer` serves all GI placement, probe, and Relight rays without per-scene
     kernel compiles."""
     return f.gi
 
@@ -186,11 +183,11 @@ class OptixBackend:
     self.optix.render(ctx, frame, seed)
     return None
 
-  def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
-    """The soft area-shadow pass through `OptixRenderer.area_shadows`."""
+  def launch_geometry(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
+    """Traces the pixel-centre geometry through `OptixRenderer.render_geometry`."""
     if self.optix is None:
-      raise RuntimeError("OptixBackend.area_shadows needs a build (`prepare`)")
-    self.optix.area_shadows(ctx, launch, frame=frame)
+      raise RuntimeError("OptixBackend.launch_geometry needs a build (`prepare`)")
+    self.optix.render_geometry(ctx, frame, seed)
 
   def wavefront_renderer(self, ctx: FrameContext, frame: Frame) -> WavefrontRenderer:
     """Refreshes OptiX acceleration structures for `frame` and returns `OptixRenderer.wavefront`."""

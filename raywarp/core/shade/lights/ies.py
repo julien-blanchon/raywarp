@@ -5,7 +5,7 @@ The host grids (`scene/lighting/ies_profile.py`) are concatenated into one float
 has a header per instance (a grid with a light's UsdLux angle scale, its coarse profile and TILT
 table: `IesProfile`). A light points at its instance with `Light.ies` (1 + its index; 0, a
 zeroed `Light`: none); the light's intensity already holds the
-profile's peak and its normalisation (`pipeline/upload/lights.py`), so `factor` returns the profile
+profile's peak and its normalisation (`scene/lighting/derive.py`), so `factor` returns the profile
 relative to its peak, in [0, 1]. Each instance's profile is baked at upload (`ies_profile.sample`,
 the angle scale applied) into an OCTA x OCTA octahedral map of the emission direction in the light
 frame (nadir `Light.dir` at the map's centre, reference axis `Light.axis_x`; a tube's are swapped):
@@ -187,49 +187,24 @@ class IesLights:
     return IesLights(grids=(), instances=(), light_profile=np.full(nlight, -1, np.int32))
 
 
-def ies_bounds_host(ies: IesLights) -> np.ndarray[[int, 4], np.dtype[np.float32]]:
-  """`(max(len(instances), 1), 4)` host `(cos_outer, cone_mean, max_bound, sph_mean)` table."""
-  bounds = np.zeros((max(len(ies.instances), 1), 4), dtype=np.float32)
-  if not ies.instances:
-    bounds[0] = (-1.0, 1.0, 1.0, 1.0)
-    return bounds
-  for i, (gi, scale) in enumerate(ies.instances):
-    bounds[i] = ies_profile.cone_bounds(ies.grids[gi], scale)
-  return bounds
-
-
 def ies_table(ies: IesLights, device: wp.Device) -> IesTable:
   """The device table of `ies`: per instance its octahedral map (`octa_profile`, one strip of the
-  `maps` atlas), coarse profile, angular bounds, and TILT table (one empty entry without any:
+  `maps` atlas), coarse profile and TILT table (one empty entry without any:
   arrays and the atlas are never empty)."""
-  table, _bounds = ies_table_with_bounds(ies, device)
-  return table
-
-
-def ies_table_with_bounds(
-  ies: IesLights,
-  device: wp.Device,
-) -> tuple[IesTable, np.ndarray[[int, 4], np.dtype[np.float32]]]:
-  """`(device IesTable, host (ninst, 4) (cos_outer, cone_mean, max_bound, sph_mean))` computed
-  in one sampling pass per IES instance."""
   n_inst = max(len(ies.instances), 1)
   headers = np.zeros(n_inst, dtype=warp_struct(IesProfile).numpy_dtype())
-  bounds = np.zeros((n_inst, 4), dtype=np.float32)
   chunks: list[np.ndarray[[int], np.dtype[np.float32]]] = [np.zeros(1, np.float32)]
   maps = [np.ones((OCTA, OCTA), np.float32)] if not ies.instances else []
   if not ies.instances:
-    headers[0] = (0, 0, 0, 0, -1.0, 1.0, 1.0, 1.0)
-    bounds[0] = (-1.0, 1.0, 1.0, 1.0)
+    headers[0] = (0, 0, 0, 0)
   offset = 1
   for i, (gi, scale) in enumerate(ies.instances):
     g = ies.grids[gi]
     maps.append(octa_profile(g, scale).reshape(OCTA, OCTA))
-    rough_2d, (cos_o, cone_m, max_b, sph_m) = ies_profile.coarse_and_bounds(g, scale)
-    rough = rough_2d.ravel()
+    rough = ies_profile.coarse(g, scale).ravel()
     tilt_at, ntilt = offset + rough.size, len(g.tilt_angles)
     tilt = np.concatenate([g.tilt_angles, g.tilt_factors]).astype(np.float32)
-    headers[i] = (g.kind, offset, tilt_at, ntilt, cos_o, cone_m, max_b, sph_m)
-    bounds[i] = (cos_o, cone_m, max_b, sph_m)
+    headers[i] = (g.kind, offset, tilt_at, ntilt)
     chunks += [rough, tilt]
     offset = tilt_at + tilt.size
   table = IesTable()
@@ -240,4 +215,4 @@ def ies_table_with_bounds(
   # Its content digest: the bakes that read the lights (GI, the light grid) key on it.
   table.maps = bake_cache.register_texture(atlas, bake_cache.texture_digest(texels, "ies-atlas", "linear", "clamp"))
   table.inv_rows = 1.0 / float(len(maps))
-  return table, bounds
+  return table

@@ -10,16 +10,13 @@ import warp as wp
 
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import GeometryFields
-from raywarp.core.kernels.generic import compiled_out, concrete, device_generic, specialize
+from raywarp.core.kernels.generic import concrete, device_generic, specialize
 from raywarp.core.shade.lights import area as area_lights
-from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import ies as ies_lib
-from raywarp.core.shade.lights import ltc
+from raywarp.core.shade.lights import linking, ltc
 from raywarp.core.shade.lights import punctual as lights
 from raywarp.core.shade.lights.punctual import Light, Lights, Visibility
-from raywarp.core.shade.materials import brdf
 from raywarp.core.shade.materials.material import Lobes
-from raywarp.core.shade.materials.texture import tex2d_f4
 
 if TYPE_CHECKING:
   from raywarp.core.kernels.lighting import BsdfEval, BsdfEvalSplit
@@ -59,6 +56,7 @@ class Evaluators[C](NamedTuple):
   context_type: type[C]
   prepared: Prepared[C] | None = None
 
+
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 
@@ -89,7 +87,7 @@ def source_widening(
   source keeps its peak, as the LTC integral of a small rect shows):
   a mirror shows a lamp, a sun or an emissive panel shaded in point form as a soft spot of its
   size, not a dot, at the same reflected energy. `light.radius`: the emitter's radius [m] (a rect
-  or disk: the disc of the same area, `upload/lights`), a directional light's angular radius
+  or disk: the disc of the same area, `scene/lighting/derive`), a directional light's angular radius
   [rad]. A punctual light
   (`shape` NONE: a point or spot, a `treatAsPoint` sphere, a MuJoCo bulb) adds none: its radius
   softens its shadows only."""
@@ -102,36 +100,6 @@ def source_widening(
   return 0.5 * light.radius / wp.max(dist, 1.0e-6)
 
 
-@wp.func(inline=True)
-def _gobo_factor(
-  # Model:
-  lit: Lights,
-  # In:
-  light: Light,
-  l: wp.vec3,
-) -> wp.vec3:
-  """SpotLight gobo projection texture sample (`light.tex_id >= 0`, `light.type == LIGHT_SPOT`):
-  projects outgoing ray `-l` onto `(axis_x, axis_y)` scaled by `tan(outer_angle)`."""
-  if light.tex_id < 0 or light.type != wp.static(lights.LIGHT_SPOT) or lit.extras.shape[0] <= 0:
-    return wp.vec3(1.0)
-  textures = lit.extras[0].textures
-  if light.tex_id >= textures.shape[0]:
-    return wp.vec3(1.0)
-  d_out = -l
-  cos_a = wp.dot(d_out, light.dir)
-  if cos_a <= 1.0e-5:
-    return wp.vec3(0.0)
-  cos_o = wp.clamp(light.cos_outer, 1.0e-4, 0.99999)
-  tan_o = wp.sqrt(wp.max(1.0 - cos_o * cos_o, 1.0e-6)) / cos_o
-  denom = wp.max(cos_a * tan_o, 1.0e-6)
-  u = 0.5 + 0.5 * (wp.dot(d_out, light.axis_x) / denom)
-  v = 0.5 + 0.5 * (wp.dot(d_out, light.axis_y) / denom)
-  if u < 0.0 or u > 1.0 or v < 0.0 or v > 1.0:
-    return wp.vec3(0.0)
-  c = tex2d_f4(textures[light.tex_id], u, v)
-  return wp.vec3(c[0], c[1], c[2])
-
-
 @specialize
 def _make_punctual_split(
   *,
@@ -141,7 +109,6 @@ def _make_punctual_split(
   visibility: Callable,
   wrapped: bool,
   ies: bool,
-  textured_lights: bool,
   light_linking: bool,
   bound: int,
 ) -> Evaluators[int]:
@@ -166,7 +133,7 @@ def _make_punctual_split(
     if not light.active:
       return wp.vec3(0.0), wp.vec3(0.0), False, wp.vec3(0.0), 0.0
     if wp.static(light_linking):
-      if lit.extras.shape[0] > 0 and not bvh_lib.light_linked(lit.extras[0], light.index, lobes.instance_id):
+      if lit.links.shape[0] > 0 and not linking.light_linked(lit.links[0], light.index, lobes.instance_id):
         return wp.vec3(0.0), wp.vec3(0.0), False, wp.vec3(0.0), 0.0
     spotted = False
     if wp.static(has_spot):
@@ -175,17 +142,9 @@ def _make_punctual_split(
     if wp.static(ies):
       if gate(lit.bits, wp.static(toggles.CLASS_IES)):
         scale = scale * ies_lib.factor(lit.ies, light, l)
-    if wp.static(textured_lights):
-      if light.tex_id >= 0 and light.type == wp.static(lights.LIGHT_SPOT):
-        scale = wp.cw_mul(scale, _gobo_factor(lit, light, l))
     nol = wp.dot(normal, l)
     if wp.length_sq(scale) == 0.0:
       return wp.vec3(0.0), wp.vec3(0.0), False, wp.vec3(0.0), 0.0
-    # Thin-walled foliage / leaf translucency: back-lit diffuse `(-nol)/pi * sss_color * base`.
-    if lobes.thin_walled and lobes.subsurface_weight > 0.0 and nol < 0.0:
-      base_diff = wp.where(wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, lobes.diffuse_color)
-      trans = brdf.thin_walled_translucency(base_diff, lobes.subsurface_color, lobes.subsurface_weight, nol)
-      return wp.cw_mul(trans, scale), wp.vec3(0.0), light.cast_shadow, l, dist
     lit_from = float(0.0)
     if wp.static(wrapped):
       lit_from = -lobes.wrap
@@ -222,14 +181,13 @@ def _make_punctual_split(
 
 
 @specialize
-def make_punctual(  # noqa: C901  # compile-time branches for IES, gobos, and light/shadow linking
+def make_punctual(  # noqa: C901  # compile-time branches for IES and light/shadow linking
   *,
   has_spot: bool,
   bsdf_eval: BsdfEval,
   light_visibility: LightVisibility[Visibility],
   wrapped: bool = False,
   ies: bool = False,
-  textured_lights: bool = False,
   light_linking: bool = False,
   bound: int = 0,
   split: bool = False,
@@ -279,9 +237,9 @@ def make_punctual(  # noqa: C901  # compile-time branches for IES, gobos, and li
       shadow_origin = 2.0 * point - origin
       shadow_normal = -normal
     if light.type != wp.static(lights.LIGHT_DIRECTIONAL):
-      # Target `light.pos` from the lifted `shadow_origin` so shadow rays cannot overshoot past
-      # the light into its fixture housing.
-      to_light = light.pos - shadow_origin
+      # End at the light from the lifted `shadow_origin`: a shadow ray cannot overshoot past it
+      # into its fixture housing.
+      to_light = area_lights.punctual_ray(light, shadow_origin, wp.vec3(0.0))
       d_sh = wp.length(to_light)
       if d_sh > 1.0e-6:
         l = to_light / d_sh
@@ -298,7 +256,6 @@ def make_punctual(  # noqa: C901  # compile-time branches for IES, gobos, and li
       visibility=visibility,
       wrapped=wrapped,
       ies=ies,
-      textured_lights=textured_lights,
       light_linking=light_linking,
       bound=bound,
     )
@@ -321,7 +278,7 @@ def make_punctual(  # noqa: C901  # compile-time branches for IES, gobos, and li
     if not light.active:
       return wp.vec3(0.0), False, wp.vec3(0.0), 0.0
     if wp.static(light_linking):
-      if lit.extras.shape[0] > 0 and not bvh_lib.light_linked(lit.extras[0], light.index, lobes.instance_id):
+      if lit.links.shape[0] > 0 and not linking.light_linked(lit.links[0], light.index, lobes.instance_id):
         return wp.vec3(0.0), False, wp.vec3(0.0), 0.0
     spotted = False
     if wp.static(has_spot):
@@ -330,17 +287,9 @@ def make_punctual(  # noqa: C901  # compile-time branches for IES, gobos, and li
     if wp.static(ies):
       if gate(lit.bits, wp.static(toggles.CLASS_IES)):
         scale = scale * ies_lib.factor(lit.ies, light, l)
-    if wp.static(textured_lights):
-      if light.tex_id >= 0 and light.type == wp.static(lights.LIGHT_SPOT):
-        scale = wp.cw_mul(scale, _gobo_factor(lit, light, l))
     nol = wp.dot(normal, l)
     if wp.length_sq(scale) == 0.0:
       return wp.vec3(0.0), False, wp.vec3(0.0), 0.0
-    # Thin-walled foliage / leaf translucency: back-lit diffuse `(-nol)/pi * sss_color * base`.
-    if lobes.thin_walled and lobes.subsurface_weight > 0.0 and nol < 0.0:
-      base_diff = wp.where(wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, lobes.diffuse_color)
-      trans = brdf.thin_walled_translucency(base_diff, lobes.subsurface_color, lobes.subsurface_weight, nol)
-      return wp.cw_mul(trans, scale), light.cast_shadow, l, dist
     lit_from = float(0.0)
     if wp.static(wrapped):
       lit_from = -lobes.wrap
@@ -413,9 +362,7 @@ def _make_area_unshadowed_split(
   ies_weight: Callable,
   punctual_unshadowed: Callable,
   eval_area_plain_split: Callable,
-  eval_area_tex_split: Callable,
   *,
-  textured_lights: bool,
   light_linking: bool,
 ):
   """Diffuse/specular split unshadowed evaluator for `make_area_evaluators`."""
@@ -440,16 +387,13 @@ def _make_area_unshadowed_split(
     if not light.active:
       return wp.vec3(0.0), wp.vec3(0.0), False
     if wp.static(light_linking):
-      if lit.extras.shape[0] > 0 and not bvh_lib.light_linked(lit.extras[0], light.index, lobes.instance_id):
+      if lit.links.shape[0] > 0 and not linking.light_linked(lit.links[0], light.index, lobes.instance_id):
         return wp.vec3(0.0), wp.vec3(0.0), False
     ies_w = ies_weight(lit, light, point)
     if ies_w <= 0.0:
       return wp.vec3(0.0), wp.vec3(0.0), False
     a = area_lights.area_of(light)
-    if wp.static(textured_lights):
-      cd, cs = eval_area_tex_split(lit.extras, a, fr, lobes, point)
-    else:
-      cd, cs = eval_area_plain_split(a, fr, lobes, point)
+    cd, cs = eval_area_plain_split(a, fr, lobes, point)
     cd = cd * ies_w
     cs = cs * ies_w
     return cd, cs, a.cast_shadow and wp.length_sq(cd + cs) > 0.0
@@ -458,7 +402,7 @@ def _make_area_unshadowed_split(
 
 
 @specialize
-def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, textures, and linking
+def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, and linking
   *,
   punctual: Evaluators[int],
   ies: bool,
@@ -468,7 +412,6 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
   clearcoat: bool,
   specular_weight: bool = False,
   layers: tuple[bool, bool, bool, bool] = (False, False, False, False),
-  textured_lights: bool = False,
   light_linking: bool = False,
   bound: int = 0,
   switches: int = 0,
@@ -510,28 +453,8 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
     bound=bound,
     split=split,
   )
-  eval_area_tex = (
-    area_lights.make_eval_area_light_textured(
-      clearcoat=clearcoat,
-      anisotropy=anisotropy,
-      fuzz=fuzz,
-      coat_normal=coat_normal,
-      coat_layer=coat_layer,
-      bound=bound,
-      split=split,
-    )
-    if textured_lights
-    else compiled_out
-  )
   eval_area_split = cast("area_lights.EvalAreaLightSplit", eval_area)
   eval_area_plain = cast("area_lights.EvalAreaLight", eval_area)
-  eval_area_tex_split = cast(
-    "Callable[[wp.array1d[lights.LightExtras], area_lights.AreaLight, ltc.Frame, Lobes, wp.vec3], tuple[wp.vec3, wp.vec3]]",
-    eval_area_tex,
-  )
-  eval_area_tex_plain = cast(
-    "Callable[[wp.array1d[lights.LightExtras], area_lights.AreaLight, ltc.Frame, Lobes, wp.vec3], wp.vec3]", eval_area_tex
-  )
   area_visibility = make_area_visibility(shadow_pass, shadow_samples=shadow_samples, tinted=tinted, soft=(switches, bound))
   VisT, _vis_of = lights.visibility_ops(tinted)
   punctual_unshadowed, punctual_visibility = punctual.unshadowed, punctual.visibility
@@ -604,8 +527,6 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
       ies_weight,
       punctual_unshadowed,
       eval_area_split,
-      eval_area_tex_split,
-      textured_lights=textured_lights,
       light_linking=light_linking,
     )
     if punctual_prepared is not None:
@@ -658,16 +579,13 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
     if not light.active:
       return wp.vec3(0.0), False
     if wp.static(light_linking):
-      if lit.extras.shape[0] > 0 and not bvh_lib.light_linked(lit.extras[0], light.index, lobes.instance_id):
+      if lit.links.shape[0] > 0 and not linking.light_linked(lit.links[0], light.index, lobes.instance_id):
         return wp.vec3(0.0), False
     ies_w = ies_weight(lit, light, point)
     if ies_w <= 0.0:
       return wp.vec3(0.0), False
     a = area_lights.area_of(light)
-    if wp.static(textured_lights):
-      c = eval_area_tex_plain(lit.extras, a, fr, lobes, point) * ies_w
-    else:
-      c = eval_area_plain(a, fr, lobes, point) * ies_w
+    c = eval_area_plain(a, fr, lobes, point) * ies_w
     # A light that does not reach the point is no caster: the shadow budget would trace it.
     return c, a.cast_shadow and wp.length_sq(c) > 0.0
 
@@ -699,6 +617,22 @@ def make_area_evaluators(  # noqa: C901  # compile-time branches for LTC, IES, t
   return Evaluators(frame_of, unshadowed, visibility, ltc.Frame)
 
 
+@wp.func(inline=True)
+def disk_ray(
+  # Model:
+  light: area_lights.AreaLight,
+  # In:
+  normal: wp.vec3,
+  direction: wp.vec3,
+  d: float,
+  d2_ref: float,
+) -> float:
+  """Weight of a shadow ray toward an area-uniform point of a disk (`area_lights.curved_weight`:
+  the receiver cosine at `normal` times the point's solid-angle density); rays below the
+  receiver's horizon weigh 0."""
+  return area_lights.curved_weight(light, wp.max(wp.dot(direction, normal), 0.0), direction, d * d, d2_ref)
+
+
 def make_area_visibility(
   shadow_pass: ShadowPass,
   *,
@@ -711,7 +645,8 @@ def make_area_visibility(
 
   `shadow_samples` rays from `origin` (the shading point's `Surface.origin`) to points of the light
   (`area_lights.sample_rect` / `sample_curved`): the fixed pattern (`area_lights.pattern_of`,
-  per pixel; one sample: the centre); `shadow_pass`: one shadow ray's transmitted visibility
+  per pixel; one sample: the centre), averaged (a disk's weighted by `disk_ray`, the plain mean
+  where every weight is 0); `shadow_pass`: one shadow ray's transmitted visibility
   (`shadows.visibility.make_shadow_pass`: through translucent casters with translucent shadows).
   `soft`: the build's (switches, bound bits): a tier build reading the soft shadows at run time
   (`toggles.SOFT_SHADOWS`) takes the run-time sampling where they are on
@@ -763,6 +698,12 @@ def _make_area_visibility(shadow_pass: ShadowPass, *, shadow_samples: int, tinte
   ) -> Visibility:
     """Visible fraction / RGB transmittance of area light `li` from a shading point."""
     visible = vis_of(0.0)
+    # A disk's rays weighted by their points' solid-angle density (`disk_ray`).
+    weighted = vis_of(0.0)
+    wsum = float(0.0)
+    is_disk = light.shape == wp.static(area_lights.SHAPE_DISK)
+    to_c = light.center - origin
+    d2_ref = wp.max(wp.dot(to_c, to_c), 1.0e-8)
     pattern = wp.vec3i(0)
     # A rect's solid-angle setup is shared by its samples (one shading point).
     is_rect = light.shape == wp.static(area_lights.SHAPE_RECT)
@@ -779,10 +720,10 @@ def _make_area_visibility(shadow_pass: ShadowPass, *, shadow_samples: int, tinte
       pattern = area_lights.pattern_of(seed, stream, nlight, li, count)
     for k in range(count):
       if wp.static(shadow_samples == 1):
-        to_target = light.center - origin
+        to_target = area_lights.centre_ray(light, origin)
         d = wp.length(to_target)
         if d > 0.0 and wp.dot(to_target, normal) <= 0.0:
-          to_target = area_lights.horizon_fallback_point(light, normal) - origin
+          to_target = area_lights.horizon_ray(light, origin, normal)
           d = wp.length(to_target)
       else:
         to_target = sample(light, is_rect, rect, origin, area_lights.pattern_point(pattern, k)) - origin
@@ -791,7 +732,15 @@ def _make_area_visibility(shadow_pass: ShadowPass, *, shadow_samples: int, tinte
       if d <= 0.0 or (wp.static(shadow_samples == 1) and wp.dot(to_target, normal) <= 0.0):
         visible += vis_of(1.0)  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
       else:
-        visible += shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+        seen = shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))
+        visible += seen  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+        if wp.static(shadow_samples > 1):
+          if is_disk:
+            w = disk_ray(light, normal, to_target / d, d, d2_ref)
+            weighted += seen * w  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+            wsum += w
+    if wsum > 0.0:
+      return weighted * (1.0 / wsum)
     return visible * (1.0 / float(count))
 
   return area_visibility
@@ -856,6 +805,12 @@ def _make_runtime_area_visibility(shadow_pass: ShadowPass, *, tinted: bool):
     count = geo.rt.shadow_samples
     centre = count == 1
     visible = vis_of(0.0)
+    # A disk's rays weighted by their points' solid-angle density (`disk_ray`).
+    weighted = vis_of(0.0)
+    wsum = float(0.0)
+    is_disk = light.shape == wp.static(area_lights.SHAPE_DISK)
+    to_c = light.center - origin
+    d2_ref = wp.max(wp.dot(to_c, to_c), 1.0e-8)
     pattern = wp.vec3i(0)
     is_rect = light.shape == wp.static(area_lights.SHAPE_RECT)
     rect = area_lights.SphericalRect()
@@ -864,7 +819,7 @@ def _make_runtime_area_visibility(shadow_pass: ShadowPass, *, tinted: bool):
     if not centre:
       pattern = area_lights.pattern_of(seed, stream, nlight, li, count)
     for k in range(count):
-      to_target = light.center - origin
+      to_target = area_lights.centre_ray(light, origin)
       if not centre:
         u = area_lights.pattern_point(pattern, k)
         if is_rect:
@@ -873,12 +828,19 @@ def _make_runtime_area_visibility(shadow_pass: ShadowPass, *, tinted: bool):
           to_target = area_lights.sample_curved(light, origin, u) - origin
       d = wp.length(to_target)
       if centre and d > 0.0 and wp.dot(to_target, normal) <= 0.0:
-        to_target = area_lights.horizon_fallback_point(light, normal) - origin
+        to_target = area_lights.horizon_ray(light, origin, normal)
         d = wp.length(to_target)
       if d <= 0.0 or (centre and wp.dot(to_target, normal) <= 0.0):
         visible += vis_of(1.0)  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
       else:
-        visible += shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+        seen = shadow_pass(geo, worldid, origin, to_target / d, d * wp.static(area_lights.SHADOW_END))
+        visible += seen  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+        if is_disk and not centre:
+          w = disk_ray(light, normal, to_target / d, d, d2_ref)
+          weighted += seen * w  # pyrefly: ignore[unsupported-operation]  # both use `tinted`
+          wsum += w
+    if wsum > 0.0:
+      return weighted * (1.0 / wsum)
     return visible * (1.0 / float(count))
 
   return area_visibility

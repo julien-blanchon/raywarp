@@ -67,36 +67,22 @@ def env_radiance[E: EnvFields, P: ParamsFields](
   return envmap.sample_radiance(rad, direction, yaw, env_lod(rad, spread)) * scale
 
 
-@wp.func(inline=True)
-def _wrapped_diffuse_albedo(lobes: Lobes, nov: float) -> wp.vec3:
-  """Effective diffuse albedo modulated by cloth wrap tint when `lobes.wrap > 0`."""
-  if lobes.wrap <= 0.0:
-    return lobes.diffuse_color
-  tint = lobes.wrap_tint + wp.vec3(nov)
-  tint = wp.vec3(wp.clamp(tint[0], 0.0, 1.0), wp.clamp(tint[1], 0.0, 1.0), wp.clamp(tint[2], 0.0, 1.0))
-  return wp.cw_mul(lobes.diffuse_color, tint)
-
-
 @specialize
 def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915 (deferred indirect + reflection setup)
   """Trace-free indirect shading plus deferred reflection ray setup (for trace-last and wavefront).
 
-  Returns deferred_indirect(env, p, worldid, lobes, surface, point, normal, view, nov, spread,
-  seed, stream) ->
+  Returns deferred_indirect(env, p, worldid, lobes, surface, point, normal, view, nov, spread) ->
   (indirect_env, base_w, base_dir, base_spread, base_unoccluded, base_weight,
-   coat_w, coat_dir, coat_normal, coat_spread, coat_unoccluded, coat_weight,
-   diff_irrad, diff_albedo).
+   coat_w, coat_dir, coat_normal, coat_spread, coat_unoccluded, coat_weight).
   """
   diffuse_ambient = ambient.make_diffuse_ambient(f)
   lobe_ambient = ambient.make_lobe_ambient(f)
-  base_ambient = ambient.make_base_ambient(f)
   deferred_layered = ambient.make_deferred_layered_ambient(f)
   prepare_dominant = reflections.make_prepare_dominant_ray(anisotropy=f.specular_anisotropy, bound=f.bound)
   layered = f.clearcoat or f.fuzz
   layered_coat = f.coat_layer or f.coat_normal
   clearcoat = f.clearcoat
   anisotropy = f.specular_anisotropy
-  wrapped = f.fuzz
   horizon = f.horizon_fade
   gate = toggles.bound_on(f.bound)
   field = toggles.bound_on(f.bound, high=True)
@@ -115,8 +101,6 @@ def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915
     view: wp.vec3,
     nov: float,
     spread: float,
-    seed: int,
-    stream: int,
   ) -> tuple[
     wp.vec3,
     float,
@@ -130,16 +114,12 @@ def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915
     float,
     wp.vec3,
     wp.vec3,
-    wp.vec3,
-    wp.vec3,
   ]:
-    """Non-traced ambient radiance, deferred base/coat reflection rays, and SVGF diffuse terms."""
+    """Non-traced ambient radiance and deferred base/coat reflection rays."""
     ao_micro = surface.occlusion
     mbao = (p.lighting_flags & wp.static(kernel_structs.FLAG_MULTI_BOUNCE_AO)) != 0 and ao_micro < 0.9999
     ao_in = wp.where(mbao, 1.0, ao_micro)
-    fill, irradiance, probes, _sky_seen = diffuse_ambient(
-      env, worldid, point, surface.ambient_normal, surface.outward, ao_in
-    )
+    fill, irradiance, probes, _sky_seen = diffuse_ambient(env, worldid, point, surface.ambient_normal, surface.outward, ao_in)
     if mbao:
       irradiance = wp.cw_mul(irradiance, ambient.multi_bounce_ao(ao_micro, lobes.diffuse_color))
     spec_normal = normal
@@ -166,7 +146,7 @@ def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915
     base_spread = spread
     base_shown = float(0.0)
     if wp.static(traced):
-      base_w, base_dir, base_spread = prepare_dominant(p, lobes, surface.outward, normal, view, spread, seed, stream)
+      base_w, base_dir, base_spread = prepare_dominant(p, lobes, surface.outward, normal, view, spread)
       if base_w > 0.0:
         base_w = refl_fade.smooth_reflection_weight(
           base_w,
@@ -189,17 +169,7 @@ def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915
       if gate(lobes.bits, wp.static(toggles.SCENE_HORIZON_FADE)):
         h_base = horizon_fade(view, normal, surface.outward)
         specular = specular * h_base
-    diff_albedo = _wrapped_diffuse_albedo(lobes, nov) if wp.static(wrapped) else lobes.diffuse_color
-    base = base_ambient(lobes, nov, irradiance, specular)
-    if lobes.thin_walled and lobes.subsurface_weight > 0.0:
-      _bfill, back_irr, _bprobes, _bsky = diffuse_ambient(
-        env, worldid, point, -surface.ambient_normal, -surface.outward, ao_micro
-      )
-      trans_coupling = wp.where(
-        wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, wp.vec3(1.0 - lobes.metallic)
-      )
-      trans_tint = wp.cw_mul(trans_coupling, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
-      base = base + wp.cw_mul(back_irr, trans_tint)
+    base = ambient.base_ambient(lobes, irradiance, specular)
     base_spec_gain = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) * (base_shown * h_base)
 
     coat_w = float(0.0)
@@ -244,8 +214,6 @@ def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915
       coat_spread,
       coat_unoccluded,
       coat_weight,
-      irradiance,
-      diff_albedo,
     )
 
   return deferred_indirect
@@ -296,4 +264,3 @@ def shade_unlit[G: GeometryFields, M: MaterialTables](
   if p.relative_emission != 0:
     return (surface.base_color + surface.emissive) / exposure
   return surface.base_color / exposure + surface.emissive
-

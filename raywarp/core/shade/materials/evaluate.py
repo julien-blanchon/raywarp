@@ -30,7 +30,6 @@ from raywarp._base.types import (
   COAT_WEIGHT_SHIFT,
   DEFAULT_MATERIAL_PARAMS,
   TWO_SIDED,
-  LayerFlag,
   ShadingFlag,
   ShapeType,
   TexRole,
@@ -45,13 +44,12 @@ from raywarp.core.kernels.abi.rays import (
   instance_pose,
   offset_floor,
   ray_offset,
-  world_entry,
 )
 from raywarp.core.kernels.abi.tables import batched, instance_rgba, material_value, table_row
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials import maps, texture
 from raywarp.core.shade.materials.flex import make_flex_surface
-from raywarp.core.shade.materials.layers import make_coat_frame, make_layer_frame, make_layer_inputs
+from raywarp.core.shade.materials.layers import make_coat_frame, make_layer_frame, make_layer_inputs, make_shape_tangent
 from raywarp.core.shade.materials.material import (
   OPAQUE,
   MaterialTables,
@@ -61,6 +59,8 @@ from raywarp.core.shade.materials.material import (
   diffuse_parameters,
   scalar_emission,
   specular_weight_parameter,
+  tint_specular,
+  unlit_surface,
 )
 from raywarp.core.shade.materials.shape_normal import face_viewer, make_shape_normal
 from raywarp.core.shade.materials.uv_frame import make_apply_maps
@@ -70,17 +70,14 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _TRANSMISSIVE: Final = int(ShadingFlag.TRANSMISSIVE)
 _UNLIT: Final = int(ShadingFlag.UNLIT)
 _DISPLAY_EMISSION: Final = int(ShadingFlag.DISPLAY_EMISSION)
-_EXT_THIN_WALLED: Final = int(LayerFlag.THIN_WALLED)
-_EXT_SPECULAR_COLOR: Final = int(LayerFlag.SPECULAR_COLOR)
 _MESH: Final = int(ShapeType.MESH)
 _SDF: Final = int(ShapeType.SDF)
 _FLEX: Final = int(ShapeType.FLEX)
 
-# Filament / Kaplanyan-Hill geometric specular anti-aliasing constants (screen-space variance,
-# threshold, and minimum |n.d| floor for grazing projected footprint extent).
+# Filament / Kaplanyan-Hill geometric specular anti-aliasing constants (screen-space variance and
+# threshold).
 _SPECULAR_AA_VARIANCE: Final = 0.15
 _SPECULAR_AA_THRESHOLD: Final = 0.2
-_SPECULAR_AA_MIN_NOD: Final = 0.08
 
 
 # Instances without a material: MuJoCo's default material (shininess 0.5 ->
@@ -143,6 +140,7 @@ def instance_surface[G: GeometryFields, M: MaterialTables](
   surface.alpha = rgba[3]
   surface.metallic = material_value(mats.material_base_metalness, worldid, mat_id, wp.static(_NO_METALLIC))
   surface.perceptual_roughness = material_value(mats.material_specular_roughness, worldid, mat_id, wp.static(_NO_ROUGHNESS))
+  surface.own_roughness = surface.perceptual_roughness
   surface.reflectance = material_value(mats.material_reflectance, worldid, mat_id, wp.static(_NO_REFLECTANCE))
   emission = wp.float32(0.0)
   if mat_id >= 0:
@@ -175,27 +173,6 @@ def _specular_aa(
   return surface
 
 
-@wp.func
-def unlit_surface(
-  # In:
-  surface: Surface,
-) -> Surface:
-  """`surface` of an unlit material (`ShadingFlag.UNLIT`): its base color moved into its emission
-  (shown display-relative at the emission sites: `Surface.unlit`), no lobe left for light to
-  reflect (black base, no specular, no coat)."""
-  surface.emissive = surface.base_color + surface.emissive
-  surface.base_color = wp.vec3(0.0)
-  surface.metallic = 0.0
-  surface.reflectance = 0.0
-  surface.clearcoat = 0.0
-  surface.fuzz_weight = 0.0
-  surface.subsurface_weight = 0.0
-  surface.wrap = 0.0
-  surface.unlit = True
-  surface.display_emission = True
-  return surface
-
-
 @specialize
 def _make_unlit(f: Features):
   """unlit(mats, worldid, instance_id, surface) -> `surface`, as `unlit_surface` where its
@@ -221,10 +198,7 @@ def _make_unlit(f: Features):
     material's is."""
     if wp.static(compiled):
       if gate(surface.bits, wp.static(toggles.CLASS_MATERIALS)) and field(surface.bits2, wp.static(toggles.MAT_UNLIT)):
-        shading = batched(mats.instance_shading, worldid, instance_id)
-        if (shading & wp.static(_UNLIT)) != 0:
-          return unlit_surface(surface)
-        surface.display_emission = (shading & wp.static(_DISPLAY_EMISSION)) != 0
+        return unlit_surface(surface, batched(mats.instance_shading, worldid, instance_id))
     return surface
 
   return unlit
@@ -331,8 +305,9 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, 
   coat_frame = f.coat_normal or f.coat_layer
   layer_inputs = make_layer_inputs(f)
   coat_frame_of = make_coat_frame(f)
-  world_optics = f.world_optics  # the emitter's two-sided bit: its world's (`trace.world_entry`)
-  layer_frame = make_layer_frame(f, has_mesh=has_mesh, has_primitive=has_primitive)
+  shape_tangent = make_shape_tangent(f, has_mesh=has_mesh, has_primitive=has_primitive)
+  layer_frame = make_layer_frame(f)
+  anisotropy = f.specular_anisotropy
   gate = toggles.bound_on(f.bound)  # the material, layers, map class and deformables bits
   field = toggles.bound_on(f.bound, high=True)  # the materials class's fields (`toggles.MAT_*`)
   # Any map class: `apply_maps` gates each slot on its own class.
@@ -444,41 +419,18 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, 
     # Interpolated and mapped normals can face away from the viewer near silhouettes.
     shading = face_viewer(shading, -local_dir)
     normal = wp.normalize(gmat @ shading)
-    # Per-world / per-material `SurfaceExt` descriptor (specular_color / SSS / thin-walled).
     if wp.static(surface_ext):
-      if mats.surface_ext.shape[0] > 0 and mat_id >= 0 and mat_id < mats.surface_ext.shape[1]:
-        ext = mats.surface_ext[table_row(worldid, mats.surface_ext.shape[0]), mat_id]
-        if (ext.flags & wp.static(_EXT_SPECULAR_COLOR)) != 0 or (
-          ext.specular_color[0] != 1.0 or ext.specular_color[1] != 1.0 or ext.specular_color[2] != 1.0
-        ):
-          if surface.has_specular_color:
-            surface.specular_color = wp.cw_mul(surface.specular_color, ext.specular_color)
-          else:
-            surface.specular_color = ext.specular_color
-            surface.has_specular_color = True
-        if ext.subsurface_weight > 0.0:
-          surface.subsurface_weight = ext.subsurface_weight
-          surface.subsurface_color = ext.subsurface_color
-          surface.subsurface_radius = ext.subsurface_radius
-          surface.thin_walled = (ext.flags & wp.static(_EXT_THIN_WALLED)) != 0
-    # Grazing-aware projected footprint extent `footprint / max(|n.d|, 0.08)` for geometric
-    # curvature AA (0 on flat surfaces where `curvature == 0`; equal to `cone` at normal incidence).
-    aa_cone = footprint / wp.max(wp.abs(wp.dot(local_normal, local_dir)), wp.static(_SPECULAR_AA_MIN_NOD))
-    surface = finish_surface(geo, mats, worldid, instance_id, mat_id, emission, aa_cone, curvature, surface)
+      surface = tint_specular(mats, worldid, mat_id, surface)
+    surface = finish_surface(geo, mats, worldid, instance_id, mat_id, emission, cone, curvature, surface)
     # A single-sided emitter emits from its front face only (USD / Mitsuba): its back is dark for
     # camera, reflection and probe rays alike, as its panel light (`scene/lighting/emissive.py`)
     # lights only the front side. Gated on the finished emissive color (an emissive map or tint sets
     # it).
-    if wp.static(world_optics):
-      entry = world_entry(geo.instance_type.shape[0], worldid, instance_id)
-      surface.emissive = front_emission(geo, entry, side, surface.emissive)
-    else:
-      surface.emissive = front_emission(geo, instance_id, side, surface.emissive)
+    surface.emissive = front_emission(geo, instance_id, side, surface.emissive)
     # Secondary-ray origin: along the geometric normal, from the lifted point.
     surface.outward = wp.normalize(gmat @ local_normal)
     ray_eps = ray_offset(point, offset_floor(geo, instance_id))
     surface.origin = point + gmat @ lift + surface.outward * ray_eps
-    surface.back_origin = point - surface.outward * ray_eps
     surface.ambient_normal = ambient_normal(wp.normalize(gmat @ face_viewer(unmapped, -local_dir)), normal)
     if wp.static(coat_frame):
       if layered_on:
@@ -486,7 +438,11 @@ def make_eval_surface(f: Features, *, surface_ext: bool = True):  # noqa: C901, 
     if wp.static(layered):
       if layered_on:
         nov = wp.max(wp.dot(normal, -direction), 1.0e-4)
-        surface = layer_frame(geo, mats, worldid, hit, gtype, is_mesh, local, local_normal, gmat, normal, nov, surface)
+        tangent = wp.vec3(0.0)
+        if wp.static(anisotropy):
+          if field(surface.bits2, wp.static(toggles.LAYER_ANISOTROPY)) and surface.anisotropy != 0.0:
+            tangent = shape_tangent(geo, mats, worldid, hit, gtype, is_mesh, local, local_normal)
+        surface = layer_frame(mats, tangent, local_normal, gmat, normal, nov, surface)
     return surface, normal
 
   return eval_surface

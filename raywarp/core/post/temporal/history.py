@@ -11,22 +11,23 @@ rendered again.
 
 from __future__ import annotations
 
+import copy
 from typing import TYPE_CHECKING, Final, cast, final
 
 import warp as wp
 
+from raywarp._warp_compat import struct_vars
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.structs import lens_coefficients
 from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.frame import Frame
 from raywarp.core.post.temporal.state import (
   TEMPORAL_MOTION16,
-  TEMPORAL_SVGF,
   TEMPORAL_TAA,
-  TEMPORAL_TSR,
   PrevCamera,
   Temporal,
   halton_jitter,
+  jitter_phases,
 )
 
 if TYPE_CHECKING:
@@ -162,16 +163,50 @@ def scatter_world_ids(
 def _update_jitter(
   # In:
   frame: wp.array1d[int],
-  enabled: int,
+  phases: int,
   # Out:
   jitter: wp.array1d[wp.vec2],
 ):
-  """Updates each world's per-frame Halton(2, 3) sub-pixel jitter (0 when TAA is off)."""
+  """Each world's sub-pixel offset of this frame."""
   w = wp.tid()
-  if enabled != 0:
-    jitter[w] = halton_jitter(frame[w])
-  else:
-    jitter[w] = wp.vec2(0.0, 0.0)
+  jitter[w] = halton_jitter(frame[w], phases)
+
+
+# Change of a light's power in one frame, as a share of it, from which on it was switched: a smooth
+# fade stays below.
+_SWITCHED: Final = 0.25
+
+
+@wp.kernel
+def _detect_new_light(
+  # In:
+  active: wp.array2d[bool],
+  color: wp.array2d[wp.vec3],
+  strength: wp.array2d[float],
+  env_intensity: wp.array1d[float],
+  skip: wp.array1d[bool],
+  # In / Out:
+  prev: wp.array2d[float],
+  # Out:
+  new_light: wp.array1d[bool],
+):
+  """Finds the worlds where a light, or the sky (last column of `prev`), became brighter or darker
+  by more than `_SWITCHED` of itself since the last frame."""
+  w = wp.tid()
+  if skip[w % skip.shape[0]]:
+    return
+  switched = bool(False)
+  nlight = prev.shape[1] - 1
+  for i in range(nlight + 1):
+    power = env_intensity[w % env_intensity.shape[0]]
+    if i < nlight:
+      # Each has a row per world only where it is written per world.
+      bright = strength[w % strength.shape[0], i] * wp.max(color[w % color.shape[0], i])
+      power = wp.where(active[w % active.shape[0], i], bright, 0.0)
+    if wp.abs(power - prev[w, i]) > wp.static(_SWITCHED) * wp.max(power, prev[w, i]):
+      switched = True
+    prev[w, i] = power
+  new_light[w] = switched
 
 
 @wp.kernel
@@ -248,14 +283,12 @@ def _temporal[NWorld: IntVar, NPixel: IntVar](
   motion: wp.array[wp.vec2, [NWorld, NPixel]] | wp.array[wp.vec2h, [NWorld, NPixel]] | None,
   *,
   status: bool,
-  svgf: bool = False,
-  tsr: bool = False,
   shape: tuple[Int[NWorld], int, int],
   device: wp.Device,
 ) -> Temporal:
   """The `Temporal` struct for `shape` (worlds, cameras, camera pixels per world), the buffers not
   used (1, ..., 1) placeholders (`motion`: the "motion" output, None without it; `status`: its
-  `flow_status` is written; `svgf`: allocate SVGF demodulation buffers)."""
+  `flow_status` is written)."""
   nworld, ncam, total = shape
 
   def buffer(shape: tuple[int, ...], dtype: type, *, on: bool) -> AnyDeviceArray:
@@ -283,12 +316,9 @@ def _temporal[NWorld: IntVar, NPixel: IntVar](
   t.prev_instance_pos = _dummy(wp.vec3, 2, device)
   t.prev_instance_rot = _dummy(wp.mat33, 2, device)
   t.reset_history = wp.zeros(nworld, dtype=wp.uint8, device=device)
+  t.new_light = wp.zeros(nworld, dtype=bool, device=device)
   t.jitter = wp.zeros(nworld, dtype=wp.vec2, device=device)
-  t.diffuse_irrad = buffer((nworld, total), wp.vec3, on=svgf)
-  t.specular_rad = buffer((nworld, total), wp.vec3, on=svgf)
-  t.diffuse_albedo = buffer((nworld, total), wp.vec3h, on=svgf)
-  t.refl_dist = buffer((nworld, total), wp.float16, on=svgf)
-  t.dynamic_mask = buffer((nworld, total), wp.uint8, on=tsr)
+  t.jitter_phases = jitter_phases(1.0)
   t.flags = 0
   return t
 
@@ -304,38 +334,51 @@ class History[NWorld: IntVar]:
     *,
     nworld: Int[NWorld],
     ncam: int,
-    resolution: tuple[int, int],
+    npixel: int,
     motion: wp.array[wp.vec2, [NWorld, NPixel]] | wp.array[wp.vec2h, [NWorld, NPixel]] | None,
     status: bool,
     device: wp.Device,
-    svgf: bool = False,
-    tsr: bool = False,
   ) -> None:
-    """Allocates on `device` the state of Features `f` for these worlds and cameras of
-    `resolution` (width, height) each (`motion`: the "motion" output, None without it; `status`:
-    its `flow_status` output, which reads the previous depths; `svgf`: allocate SVGF demodulation
-    buffers; `tsr`: allocate dynamic-instance mask for TSR)."""
+    """Allocates on `device` the state of Features `f` for these worlds and cameras, `npixel`
+    pixels a world over all cameras (`motion`: the "motion" output, None without it; `status`:
+    its `flow_status` output, which reads the previous depths)."""
     self.features = f
     self.motion: wp.array[wp.vec2, [int, int]] | wp.array[wp.vec2h, [int, int]] | None = motion
     self.motion_half = bool(motion is not None and wp.types.types_equal(motion.dtype, wp.vec2h))
     self.status = status
-    self.svgf = svgf
-    self.tsr = tsr
     self.nworld, self.ncam = nworld, ncam
-    self.width, self.height = resolution
     self.device = device
-    self.total = ncam * self.width * self.height
-    self.struct = _temporal(
-      motion, status=status, svgf=svgf, tsr=tsr, shape=(nworld, ncam, self.total), device=device
-    )
+    self.npixel = npixel
+    self.struct = _temporal(motion, status=status, shape=(nworld, ncam, npixel), device=device)
     # Before a first frame the previous cameras are its own (filled by `begin`).
     self._cameras_known = False
+    self._light_power: wp.array[float, [NWorld, int]] | None = None  # each light's and the sky's, last frame
     self._jitter_nonzero = False
     self._prev: dict[str, AnyDeviceArray] = {}
+    self._centres: History[NWorld] | None = None
+    self._no_jitter = wp.zeros_like(self.struct.jitter)
+    self._centre_depths: wp.array[wp.float16, [NWorld, int, int]] | None = None
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
     self._no_skip = wp.zeros(1, dtype=bool, device=device)
     self._no_auto_valid = wp.zeros((0, 0), dtype=wp.int32, device=device)
     self._no_auto_view = wp.zeros(0, dtype=float, device=device)
+
+  def pixel_centres(self, *, status: bool) -> History[NWorld]:
+    """This state for the frame's unshifted rays (`core/pipeline/stages/geometry.py`): the same
+    poses, frame counts and motion buffer, no shift. With `status`, the previous depths of the
+    occlusion test are its own: the image compares those of its shifted rays."""
+    if self._centres is None:
+      self._centres = copy.copy(self)
+      self._centres.struct = Temporal()
+    if status and self._centre_depths is None:
+      self._centre_depths = wp.zeros_like(self.struct.gz)
+    t = self._centres.struct
+    for name in struct_vars(t):
+      setattr(t, name, getattr(self.struct, name))
+    t.jitter, t.flags = self._no_jitter, self.struct.flags & ~TEMPORAL_TAA
+    if self._centre_depths is not None:
+      t.gz = self._centre_depths
+    return self._centres
 
   def adopt[NPixel: IntVar](
     self,
@@ -343,20 +386,11 @@ class History[NWorld: IntVar]:
     motion: wp.array[wp.vec2, [NWorld, NPixel]] | wp.array[wp.vec2h, [NWorld, NPixel]] | None,
     *,
     status: bool,
-    resolution: tuple[int, int],
-    svgf: bool = False,
-    tsr: bool = False,
+    npixel: int,
   ) -> bool:
     """Takes the Features `f` when this state's buffers serve them (the same "motion" output
-    `motion` and its `status`, the same `resolution` (width, height), `svgf` and `tsr`
-    storage); False: a new History is needed."""
-    if (
-      motion is not self.motion
-      or status != self.status
-      or svgf != self.svgf
-      or tsr != self.tsr
-      or (self.width, self.height) != resolution
-    ):
+    `motion` and its `status`, the same number of pixels); False: a new History is needed."""
+    if motion is not self.motion or status != self.status or npixel != self.npixel:
       return False
     self.features = f
     return True
@@ -384,16 +418,17 @@ class History[NWorld: IntVar]:
     camera_rot: wp.array[wp.mat33, [NWorld, NCam]],
     *,
     taa: bool = False,
-    svgf: bool = False,
-    tsr: bool = False,
+    scale: float = 1.0,
     auto_valid: wp.array[wp.int32, [int, int]] | None = None,
     auto_view: wp.array[float, [int]] | None = None,
     world_skip: wp.array[bool, [int]] | None = None,
     cut_dist: float = 0.0,
     static_cameras: bool = False,
+    lights_vary: bool = False,
   ) -> None:
-    """Before the render: previous-pose buffers, automatic hard camera-cut detection, per-world
-    TAA Halton jitter and temporal flags."""
+    """Before the render: previous-pose buffers, automatic hard camera-cut detection, switched
+    lights (`lights_vary`: their emission is written between frames), per-world TAA Halton jitter
+    and temporal flags (`scale`: the traced image's size over the outputs')."""
     for name, a in self._poses(frame).items():
       self._prev_of(name, a)
     if not self._cameras_known:
@@ -418,17 +453,30 @@ class History[NWorld: IntVar]:
         ],
         device=self.device,
       )
-    self.struct.flags = (
-      (TEMPORAL_SVGF if svgf else 0)
-      | (TEMPORAL_TAA if taa else 0)
-      | (TEMPORAL_TSR if tsr else 0)
-      | (TEMPORAL_MOTION16 if self.motion_half else 0)
-    )
+    if lights_vary:
+      if self._light_power is None:
+        self._light_power = wp.zeros((self.nworld, frame.light_active.shape[1] + 1), dtype=float, device=self.device)
+      wp.launch(
+        _detect_new_light,
+        dim=self.nworld,
+        inputs=[
+          frame.light_active,
+          frame.light_color,
+          frame.light_strength,
+          frame.env_intensity,
+          self._no_skip if world_skip is None else world_skip,
+          self._light_power,
+        ],
+        outputs=[self.struct.new_light],
+        device=self.device,
+      )
+    self.struct.flags = (TEMPORAL_TAA if taa else 0) | (TEMPORAL_MOTION16 if self.motion_half else 0)
     if taa:
+      self.struct.jitter_phases = jitter_phases(scale)
       wp.launch(
         _update_jitter,
         dim=self.nworld,
-        inputs=[self.struct.frame, 1],
+        inputs=[self.struct.frame, self.struct.jitter_phases],
         outputs=[self.struct.jitter],
         device=self.device,
       )

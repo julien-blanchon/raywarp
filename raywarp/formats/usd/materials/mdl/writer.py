@@ -10,10 +10,11 @@ from collections.abc import Mapping
 from typing import Final, final
 
 from raywarp._base.named import replace_named
-from raywarp.formats.usd.materials.context import MeshNeeds, ShadeContext, UvRows, Where
-from raywarp.formats.usd.materials.mdl import memo, ops
+from raywarp.formats.usd.materials.context import ShadeContext, UvRows, Where
+from raywarp.formats.usd.materials.mdl import ops
 from raywarp.formats.usd.materials.mdl.bake import Baked, Bakes, Kind, Request, bake, encoding, rows_of
 from raywarp.formats.usd.materials.mdl.dag import Dag
+from raywarp.formats.usd.materials.mdl.memo import TextureOp
 from raywarp.formats.usd.materials.mdl.values import (
   RGB,
   Lin,
@@ -29,7 +30,7 @@ from raywarp.scene.model import normal_map
 from raywarp.scene.model.checks import COLOR_RANGES, FLOAT_RANGES
 from raywarp.scene.model.material import GEOMETRY_INPUTS, Material, OpenPbrExtras
 from raywarp.scene.model.normal_map import NORMAL_UNPACK
-from raywarp.scene.model.types import CHANNEL_RGB, UV_SET_WORLD, Slot, TextureId, TextureRef, Wrap
+from raywarp.scene.model.types import CHANNEL_RGB, NO_TEXTURE, UV_SET_WORLD, Slot, TextureId, TextureRef
 
 # A Material / OpenPbrExtras field value.
 type Field = float | tuple[float, ...] | bool
@@ -46,7 +47,8 @@ class Writer:
   """Accumulates the Material of one distilled material from its expressions."""
 
   def __init__(self, ctx: ShadeContext, dag: Dag, prim: Where, bakes: Bakes) -> None:
-    """A writer of `dag`'s material for `prim` (reports), its bakes kept in `bakes`."""
+    """A writer of `dag`'s material for `prim` (reports), its bakes kept in `bakes`; `ctx`'s
+    scene only checks that a texture's file is usable."""
     self.ctx = ctx
     self.dag = dag
     self.prim = prim
@@ -54,7 +56,8 @@ class Writer:
     self.mat = Material(specular_roughness=0.5)
     self.uv_sets: set[int] = set()
     self.binary_opacity = False
-    self.rec = memo.Recorder()  # the texture ops, for the conversion's disk cache
+    self.ops: list[TextureOp] = []  # the textures bound: the material's texture ids index them
+    self.kept = True  # whether the disk cache holds every bake bound
     # A planning pass (`plan`): the bakes the mapping asks for, made in parallel before the pass
     # that binds them.
     self.requests: list[Request] | None = None
@@ -141,9 +144,11 @@ class Writer:
       return 1.0
     baked = bake(self.ctx, self.dag, path, kind=kind, bakes=self.bakes)
     self._nonfinite(baked, path)
-    if baked is None or (baked.const is None and not self._bind_baked(slot, baked, kind, extra)):
+    if baked is None:
       self.report(f"bake_failed.{field}(unchanged)")
       return None
+    if baked.const is None:
+      self._bind_baked(slot, baked, kind, extra)
     for space in baked.gamuts:
       self.report(f"bake_gamut:{space}(primaries as Rec.709)", approx=True)
     self._set(field, baked.const or (1.0,) * n, factor)
@@ -193,34 +198,31 @@ class Writer:
     read = None if sv.tex is None or sv.uv is None or not sv.tex.path else rows_of(sv.uv, self.ctx.frame)
     if self.requests is not None:  # planning: no builder texture
       return read is not None
-    udim_set = None if sv.tex is None else self.ctx.udim_sets.get(sv.tex.path)
-    image = (
-      -1 if read is None or sv.tex is None else self.ctx.texture(sv.tex.path, slot, sv.tex.colorspace, sv.wrap, image=udim_set)
-    )
-    if read is None or image < 0 or sv.tex is None:
+    if read is None or sv.tex is None:
       return False
-    space = "" if sv.tex.colorspace is None else sv.tex.colorspace.value
-    op = None if udim_set is not None else ("file", sv.tex.path, int(slot), space, sv.wrap[0], sv.wrap[1])
-    self.rec.add(TextureId(image), op)
-    ref = TextureRef(TextureId(image), channel=sv.channel, scale=pad4(sv.scale, 1.0), bias=pad4(sv.bias, 0.0))
+    file, space = sv.tex.path, sv.tex.colorspace
+    if self.ctx.texture(file, slot, space, sv.wrap, image=self.ctx.udim_sets().get(file)) == NO_TEXTURE:
+      return False
+    texture = self._op(("file", file, int(slot), "" if space is None else space.value, *sv.wrap))
+    ref = TextureRef(texture, channel=sv.channel, scale=pad4(sv.scale, 1.0), bias=pad4(sv.bias, 0.0))
     self._ref(slot, ref, read, extra)
     return True
 
-  def _bind_baked(self, slot: Slot, baked: Baked, kind: Kind, extra: str | None) -> bool:
-    """Binds `slot` (`extra`: that extras input) to a baked image read through its domain (False:
-    the builder rejects its texels)."""
-    image = self.bakes.image(self.ctx.builder, baked, kind)
-    if image is None:
-      return False
+  def _op(self, op: TextureOp) -> TextureId:
+    """The index of texture `op`, added once."""
+    if op not in self.ops:
+      self.ops.append(op)
+    return TextureId(self.ops.index(op))
+
+  def _bind_baked(self, slot: Slot, baked: Baked, kind: Kind, extra: str | None) -> None:
+    """Binds `slot` (`extra`: that extras input) to a baked image read through its domain."""
     space = ColorSpace.SRGB_REC709 if encoding(kind) == "srgb" else ColorSpace.LIN_REC709
-    texture = self.ctx.builder.add_texture(image, colorspace=space, wrap=(Wrap.REPEAT, Wrap.REPEAT))
     transfer = "srgb" if encoding(kind) == "srgb" else "linear"
-    self.rec.add(
-      TextureId(texture), None if baked.file is None else ("baked", str(baked.file), transfer, space.value, baked.peak)
-    )
+    texture = self._op(("baked", baked.key, transfer, space.value, baked.peak))
+    self.kept = self.kept and baked.stored
     scale, bias = NORMAL_UNPACK if kind == "normal" else ((1.0,) * 4, (0.0,) * 4)
     channel = 0 if kind in ("scalar", "roughness") else CHANNEL_RGB
-    ref = TextureRef(TextureId(texture), channel=channel, scale=scale, bias=bias)
+    ref = TextureRef(texture, channel=channel, scale=scale, bias=bias)
     self._ref(slot, ref, (baked.domain.uv_set, baked.domain.rows), extra)
     self.ctx.report.count("mdl.baked")
     self.binary_opacity = self.binary_opacity or (slot == Slot.GEOMETRY_OPACITY and baked.binary)
@@ -231,7 +233,6 @@ class Writer:
       self.report(f"baked_world_window.{extra or slot.name.lower()}({what})", approx=True)
     elif not baked.domain.exact:
       self.report(f"baked_uv_grid.{extra or slot.name.lower()}(exact for mesh UVs in [0, 1])", approx=True)
-    return True
 
   def _ref(self, slot: Slot, ref: TextureRef, read: tuple[int, UvRows], extra: str | None) -> None:
     """Binds `slot` (`extra`: that `OpenPbrExtras.textures` input) to `ref` read through
@@ -245,6 +246,6 @@ class Writer:
     textures = tuple(sorted((*((k, r) for k, r in extras.textures if k != extra), (extra, ref)), key=operator.itemgetter(0)))
     self.mat = dataclasses.replace(self.mat, extras=dataclasses.replace(extras, textures=textures))
 
-  def needs(self) -> MeshNeeds:
+  def needs(self) -> tuple[str, ...]:
     """UV primvars the bound textures read: MDL texture_coordinate(i) is primvars:st / st<i>."""
-    return MeshNeeds(("st", "st1") if 1 in self.uv_sets else ("st",))
+    return ("st", "st1") if 1 in self.uv_sets else ("st",)

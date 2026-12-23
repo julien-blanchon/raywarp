@@ -20,7 +20,7 @@ from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Light, Lights
 from raywarp.core.shade.materials.material import Lobes
 from raywarp.core.trace import frame_structs
-from raywarp.formats.usd.materials.mdl.baker import ERROR as MDL_ERROR
+from raywarp.formats.usd.materials.mdl.converter import ERROR as MDL_ERROR
 
 CPU = wp.get_device("cpu")
 
@@ -248,7 +248,7 @@ def test_p0_2_grid_emit_skips_strictly_out_of_cone_spot_lattice_points() -> None
   sq.meta = wp.zeros(8, dtype=wp.vec3i, device=CPU)
   sq.shadow_aov = wp.zeros(2, dtype=float, device=CPU)
 
-  wp.launch(wf_gi.make_grid_emit(), dim=2, inputs=[lit, g, 0, 2], outputs=[sq], device=CPU)
+  wp.launch(wf_gi.make_grid_emit(), dim=2, inputs=[lit, g, 0], outputs=[sq], device=CPU)
   assert int(sq.count.numpy()[0]) == 1
   assert int(sq.meta.numpy()[0, 1]) == 0
 
@@ -387,7 +387,7 @@ def _eval_gi_bounce(
 
 @wp.kernel
 def _eval_sh9_one(env: EnvironmentArrays, n: wp.vec3, out: wp.array[wp.vec3]) -> None:
-  out[0] = envmap.eval_sh9(env.env_sh, 0, n)
+  out[0] = envmap.eval_sh9(env.env_maps, 0, n)
 
 
 def test_p1_3_gi_bounce_radiance_directional_vs_uniform_furnace() -> None:

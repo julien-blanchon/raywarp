@@ -64,7 +64,7 @@ def test_mujoco_warp_training_loop(color: rw.settings.ColorOutput) -> None:
       rgb = np.moveaxis(rgb.reshape(NWORLD, 2, 3, H, W), 2, -1)
     assert rgb.shape[:4] == (NWORLD, 2, H, W)
     assert rgb[..., :3].max() > 0  # lit, not an untouched buffer
-    assert r.explain().cost == "fast"
+    assert r.explain().cost == "direct"
     r.close()
 
 
@@ -84,7 +84,7 @@ def test_usd_to_video(tmp_path) -> None:
   UsdGeom.XformCommonAPI(UsdGeom.Camera.Define(stage, "/World/Camera")).SetTranslate((0.0, 0.0, 4.0))
   stage.Save()
   scene = usd.scene(stage_path, device="cpu")
-  settings = recipe("default").replace(gi={"enabled": False}, exposure={"mode": "manual", "ev100": 3.0})
+  settings = recipe("balanced").replace(gi={"enabled": False}, exposure={"mode": "manual", "ev100": 3.0})
   r = rw.Renderer(scene, nworld=1, cameras=None, resolution=(W, H), settings=settings)
   frames = []
   for _ in range(3):

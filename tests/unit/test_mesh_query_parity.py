@@ -182,21 +182,69 @@ def _same_closest(t: np.ndarray, other: np.ndarray) -> np.ndarray:
   return same & (t > 0)
 
 
+def _exact(tris: np.ndarray, start: np.ndarray, d: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+  """(distance, error bound) of ray i's hit on triangle `tris[i]` ((n, 3, 3)), in float64.
+
+  The bound is that of the watertight test in float32 (u = 2^-24 per operation, k the ray's largest
+  axis, x and y the others, M the largest coordinate of a vertex minus the origin, n the normal):
+  - a vertex's sheared x or y (3 rounded operands, a product, a sum) is off by up to 6 u M, and the
+    edge functions' relative error (3 u) moves the point they weigh by up to 6 u M more. A shift s
+    along x moves the hit by s |n_x / n.d|, whatever the triangle's shape;
+  - the sheared z, its products, sums and the division by the determinant: 10 u M / |d_k|.
+  Whether the compiler fuses the shear's product with its sum or rounds it first is within it."""
+  a, b, c = (tris[:, i].astype(np.float64) for i in range(3))
+  o, d = start.astype(np.float64), d.astype(np.float64)
+  n = np.cross(b - a, c - a)
+  nd = np.sum(n * d, axis=1)
+  extent = np.abs(tris.astype(np.float64) - o[:, None]).max(axis=(1, 2))
+  major = np.abs(d).argmax(axis=1)[:, None]
+  across = np.abs(n).sum(axis=1) - np.abs(np.take_along_axis(n, major, axis=1)[:, 0])
+  slope, depth = across / np.abs(nd), 1.0 / np.abs(np.take_along_axis(d, major, axis=1)[:, 0])
+  return np.sum(n * (a - o), axis=1) / nd, 2.0**-24 * extent * (12.0 * slope + 10.0 * depth)
+
+
+def _assert_warps_hits(
+  points: np.ndarray, indices: np.ndarray, start: np.ndarray, d: np.ndarray, ours: tuple, warps: tuple
+) -> None:
+  """Asserts that `ours` and `warps` (t, face, normal, any) are the same hits of the mesh.
+
+  CPU: `_same_closest`. CUDA: the compiler fuses another product of the shear in our triangle test
+  (its axes are chosen once per ray, by a dot product) than in Warp's, so the last bits of t differ:
+  each t is within the float32 bound of its triangle's exact distance (`_exact`), ours as
+  accurately as Warp's, and a face differs only at a tie within these bounds."""
+  (t, face, normal, hit), (wt, wface, wnormal, whit) = ours, warps
+  np.testing.assert_array_equal(t > 0, wt > 0)
+  np.testing.assert_array_equal(hit, whit)
+  np.testing.assert_array_equal(hit, t > 0)
+  if wp.get_device().is_cpu:
+    same = _same_closest(t, wt)
+    np.testing.assert_array_equal(face[same], wface[same])
+    np.testing.assert_allclose(normal[same], wnormal[same], atol=1e-6)
+    return
+  same = face == wface
+  assert same.mean() > 0.99
+  np.testing.assert_allclose(normal[same], wnormal[same], atol=1e-6)
+  tris = points[indices]
+  errors = []
+  for at, on in ((t, face), (wt, wface), (t, wface), (wt, face)):
+    exact, bound = _exact(tris[on[hit]], start[hit], d[hit])
+    errors.append(np.abs(at[hit] - exact))
+    assert np.all(errors[-1] <= bound)
+  assert errors[0].mean() <= 1.05 * errors[1].mean()
+
+
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("seed", [0, 1, 2])
 def test_closest_and_any_hit_match_warps(device: str, seed: int) -> None:
-  """Same t (bit for bit), face and normal as `mesh_query_ray`, same any hit as its any-hit
-  query, on random triangle soups."""
+  """The hits of `mesh_query_ray` and of its any-hit query (`_assert_warps_hits`), on random
+  triangle soups."""
   rng = np.random.default_rng(seed)
+  points, indices = _soup(rng, 3000)
+  start, d = _rays(rng, 4096)
   with wp.ScopedDevice(device):
-    mesh = _mesh(*_soup(rng, 3000))
-    (t, face, normal, hit), (wt, wface, wnormal, whit) = _query(mesh, *_rays(rng, 4096))
-  assert (t > 0).mean() > 0.3  # most rays meet the soup
-  same = _same_closest(t, wt)
-  np.testing.assert_array_equal(face[same], wface[same])
-  np.testing.assert_allclose(normal[same], wnormal[same], atol=1e-6)
-  np.testing.assert_array_equal(hit, whit)
-  np.testing.assert_array_equal(hit, t > 0)
+    ours, warps = _query(_mesh(points, indices), start, d)
+    assert (ours[0] > 0).mean() > 0.3  # most rays meet the soup
+    _assert_warps_hits(points, indices, start, d, ours, warps)
 
 
 @pytest.mark.parametrize("device", _DEVICES)
@@ -229,10 +277,11 @@ def test_group_roots_query_their_group_only(device: str) -> None:
     wp.launch(_group_roots, dim=3, inputs=[mesh.id], outputs=[roots])
     start, d = _rays(rng, 2048)
     for g, root in enumerate(roots.numpy()):
-      (t, face, _, hit), (wt, wface, _, whit) = _query(mesh, start, d, root=int(root))
-      np.testing.assert_array_equal(t, wt)
-      np.testing.assert_array_equal(face, wface)
-      np.testing.assert_array_equal(hit, whit)
+      ours, warps = _query(mesh, start, d, root=int(root))
+      _assert_warps_hits(points, indices, start, d, ours, warps)
+      t, face, _, _ = ours
+      if wp.get_device().is_cpu:
+        np.testing.assert_array_equal(t, warps[0])
       assert np.all(groups[face[t > 0]] == g)
       (alone, _, _, _), _ = _query(_mesh(points, indices[groups == g]), start, d)
       _same_closest(t, alone)

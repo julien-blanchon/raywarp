@@ -21,6 +21,7 @@ import warp as wp
 from raywarp._base.types import OPTICS_ROWS, TexRole
 from raywarp.core.kernels.abi.output_layout import OUT_SEG_SEMANTIC
 from raywarp.core.kernels.abi.rays import ray_floors, scene_extent
+from raywarp.core.kernels.abi.structs import SunDisc
 from raywarp.core.outputs.render_outputs import OutputTables
 from raywarp.core.outputs.semantic_classes import UNLABELLED, Semantics
 from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_transmit
@@ -29,19 +30,22 @@ from raywarp.core.pipeline.worlds.sharing import instance_names
 from raywarp.core.post.grading.transform import Grading
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.environment import ibl
-from raywarp.core.shade.lights.bvh import DEFAULT_LINK_MASK, LightBVH, LightExtras, build_light_extras
+from raywarp.core.shade.lights.linking import DEFAULT_LINK_MASK, LightLinks
 from raywarp.core.shade.lights.pack import LightPack, sun_discs
 from raywarp.core.shade.lights.portals import PortalTable, upload_portals
 from raywarp.core.shade.lights.punctual import falloff_floor_for_extent
-from raywarp.core.shade.materials.material import LayerConstants, SurfaceExt, default_surface_ext
+from raywarp.core.shade.materials.material import LayerConstants, MaterialModel, SurfaceExt, default_surface_ext
 from raywarp.scene.model.types import LightId
 
 if TYPE_CHECKING:
-  from raywarp._base.dims import AnyHostArray
+  from collections.abc import Mapping
+
+  from raywarp._base.dims import AnyDeviceArray, AnyHostArray
   from raywarp.core.kernels.abi.features import Features
   from raywarp.core.kernels.abi.structs import Cameras, Params
   from raywarp.core.outputs.render_outputs import Buffers
   from raywarp.core.pipeline.cameras import CameraRig
+  from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.worlds.sharing import Layout
@@ -84,9 +88,9 @@ class RendererTables:
 
   Attributes:
     shadow_transmit: (max(ninstance, 1),) RGB shadow transmittance under `shadows.translucent`
-      (rebuilt by each configuration; per world, world-major: `world_optics.WorldOptics`).
+      (rebuilt by each configuration).
     optics: (max(ninstance, 1), `types.OPTICS_ROWS`) the instances' optics rows
-      (`GpuScene.instance_optics`; per world as `shadow_transmit`).
+      (`GpuScene.instance_optics`).
     twosided: (max(ninstance, 1),) instances back-face culling skips, closed panes (per world as
       `shadow_transmit`).
     planes: (nplane,) the per-world analytic planes of the software traversal
@@ -114,13 +118,13 @@ class RendererTables:
       the Renderer at the start of each frame).
     sun_discs: per environment map, its sun's disc as the background draws it
       (`light_pack.sun_discs`).
+    links: the light and shadow links; `light_links` is its copy for the kernels, whose masks live
+      as long as this does.
     mesh_used: the meshes with their own BLAS / GAS in this Renderer's structures
       (`Meshes.used_now` at construction; None: every mesh); its validation checks the same mask.
     grading: the display transform's per-world look rows (`post/grading/transform.py`).
-    diffuse_source, no_diffuse_source: the materials' (base weight, eligible substrate) rows of
-      the EON diffuse lobe (`prepare_diffuse`; None without it) and their one-row placeholder.
-    material_shading: the materials' authored `ShadingFlag` bits (read by weighted shading and
-      deformable material evaluation).
+    material_model: each material's authored shading model (read by weighted shading, the rough
+      diffuse lobe and deformables).
   """
 
   shadow_transmit: wp.array[wp.vec3, [int]]
@@ -139,25 +143,19 @@ class RendererTables:
   falloff_floor: float
   no_gi: gi_lib.Volume
   portals: PortalTable
-  light_extras: wp.array[LightExtras, [int]]
-  light_link_dev: wp.array[wp.uint64, [int]]
-  shadow_link_dev: wp.array[wp.uint64, [int]]
-  inst_light_link_dev: wp.array[wp.uint64, [int]]
-  inst_shadow_link_dev: wp.array[wp.uint64, [int]]
+  light_links: wp.array[LightLinks, [int]]
+  links: LightLinks
   linking_active: bool
-  _bvh_ref: LightBVH | None = None
   no_view: wp.array[float, [int]]
   world_skip: wp.array[bool, [int]]
   launch_worlds: wp.array[int, [int]]
   light_pack: LightPack
-  sun_discs: tuple[wp.array[wp.vec4, [int]], wp.array[wp.vec3, [int]]]
-  no_diffuse_source: wp.array[wp.vec2, [int]]
-  material_shading: wp.array[int, [int]]
+  sun_discs: wp.array[SunDisc, [int]]
+  material_model: wp.array[MaterialModel, [int]]
   no_surface_ext: wp.array[SurfaceExt, [int, int]]
   mesh_used: np.ndarray[[int], np.dtype[np.bool_]] | None
   grading: Grading
   surface_ext: wp.array[SurfaceExt, [int, int]] | None = None
-  diffuse_source: wp.array[wp.vec2, [int]] | None = None
   # The layered carrier's static arrays (`prepare_layers`): per-material constants, the meshes'
   # vertex tangents, the cloth albedo table.
   layers: tuple[wp.array[LayerConstants, [int]], wp.array[wp.uint32, [int]], wp.Texture2D] | None = None
@@ -179,7 +177,6 @@ class RendererTables:
       if host is not None and i < len(host.flags):
         row.coat_darkening = float(host.coat_darkening[i])
         row.wrap = float(host.wrap[i])
-        row.wrap_tint = wp.vec3(*host.wrap_tint[i].tolist())
         row.flags = int(host.flags[i])
     tangent = host.mesh_tangent if host is not None and host.mesh_tangent is not None else np.zeros(0, np.uint32)
     self.layers = (
@@ -187,15 +184,6 @@ class RendererTables:
       wp.array(tangent, dtype=wp.uint32, device=device),
       ibl.cloth_texture(device),
     )
-
-  def prepare_diffuse[S](self, scene: GpuScene[S], *, enabled: bool) -> None:
-    """Uploads the materials' (base weight, eligible substrate) rows once while `enabled`
-    (Features.diffuse_roughness: the EON lobe); drops them otherwise."""
-    if enabled:
-      if self.diffuse_source is None:
-        self.diffuse_source = wp.array(scene.derive_inputs.diffuse_source, dtype=wp.vec2, device=scene.device)
-    else:
-      self.diffuse_source = None
 
   @staticmethod
   def transmittance[S](scene: GpuScene[S], translucent: Literal["off", "transmittance", "clear"]) -> wp.array[wp.vec3, [int]]:
@@ -230,26 +218,6 @@ class RendererTables:
             transmit[diffuser] = 1.0
     return wp.array(transmit, dtype=wp.vec3, device=scene.device)
 
-  def extras_for(
-    self, bvh: LightBVH | None, textures: wp.array[wp.Texture2D, [int]]
-  ) -> wp.array[LightExtras, [int]]:
-    """Returns the 1-element `LightExtras` array for `bvh` and `textures`, rebuilding only when
-    `bvh` changes (zero per-frame allocation)."""
-    if bvh is self._bvh_ref:
-      return self.light_extras
-    self._bvh_ref = bvh
-    self.light_extras = build_light_extras(
-      device=self.light_extras.device,
-      bvh=bvh,
-      textures=textures,
-      light_link=self.light_link_dev,
-      shadow_link=self.shadow_link_dev,
-      inst_light_link=self.inst_light_link_dev,
-      inst_shadow_link=self.inst_shadow_link_dev,
-      linking_active=self.linking_active,
-    )
-    return self.light_extras
-
   @staticmethod
   def build[S](scene: GpuScene[S], layout: Layout, nworld: int) -> RendererTables:
     """The tables of `scene` under `layout` for `nworld` worlds (all rendered), all on the scene's
@@ -281,20 +249,12 @@ class RendererTables:
       k = min(len(scene.inst_shadow_link_mask), n)
       isl_host[:k] = scene.inst_shadow_link_mask[:k]
     linking_active = scene.capabilities.has_light_linking
-    ll_dev = wp.array(ll_host, dtype=wp.uint64, device=device)
-    sl_dev = wp.array(sl_host, dtype=wp.uint64, device=device)
-    ill_dev = wp.array(ill_host, dtype=wp.uint64, device=device)
-    isl_dev = wp.array(isl_host, dtype=wp.uint64, device=device)
-    light_extras = build_light_extras(
-      device=device,
-      bvh=None,
-      textures=scene.texture_array,
-      light_link=ll_dev,
-      shadow_link=sl_dev,
-      inst_light_link=ill_dev,
-      inst_shadow_link=isl_dev,
-      linking_active=linking_active,
-    )
+    links = LightLinks()
+    links.light = wp.array(ll_host, dtype=wp.uint64, device=device)
+    links.shadow = wp.array(sl_host, dtype=wp.uint64, device=device)
+    links.instance_light = wp.array(ill_host, dtype=wp.uint64, device=device)
+    links.instance_shadow = wp.array(isl_host, dtype=wp.uint64, device=device)
+    links.active = int(linking_active)
     return RendererTables(
       shadow_transmit=wp.zeros(n, dtype=wp.vec3, device=device),
       optics=wp.array(_optics_rows(scene.instance_optics, n), dtype=wp.vec4, device=device),
@@ -310,27 +270,21 @@ class RendererTables:
       emitter_light=_ints(device, emitter),
       all_lights=(_ints(device, [0, nlight]), _ints(device, np.arange(max(nlight, 1)))),
       dfg=ibl.dfg_texture(device),
-      no_diffuse_source=wp.zeros(1, dtype=wp.vec2, device=device),
-      material_shading=wp.array(scene.derive_inputs.shading, dtype=int, device=device),
+      material_model=_material_models(scene.derive_inputs, device),
       no_surface_ext=wp.zeros((0, 0), dtype=SurfaceExt, device=device),
       no_hfields=wp.zeros(0, dtype=wp.uint64, device=device),
       ray_floor=wp.array(ray_floors(scene.bound_radius, scene.init_pose.pos, types), dtype=float, device=device),
       falloff_floor=falloff_floor_for_extent(scene_extent(scene.bound_radius, scene.init_pose.pos, types)),
       no_gi=gi_lib.empty_volume(device),
       portals=upload_portals(scene.portals, device),
-      light_extras=light_extras,
-      light_link_dev=ll_dev,
-      shadow_link_dev=sl_dev,
-      inst_light_link_dev=ill_dev,
-      inst_shadow_link_dev=isl_dev,
+      light_links=wp.array([links], dtype=LightLinks, device=device),
+      links=links,
       linking_active=linking_active,
       no_view=wp.zeros(0, dtype=float, device=device),
       world_skip=wp.zeros(1, dtype=bool, device=device),
       launch_worlds=wp.zeros(0, dtype=int, device=device),
-      light_pack=LightPack(
-        nlight, scene.environment.suns, ies=scene.ies, visible=scene.light_visible, tex_ids=scene.light_tex_id, device=device
-      ),
-      sun_discs=sun_discs(scene.environment.suns, scene.environment.maps.scale.shape[0], device),
+      light_pack=LightPack(nlight, scene.environment.suns, ies=scene.ies, visible=scene.light_visible, device=device),
+      sun_discs=sun_discs(scene.environment.suns, scene.environment.maps.table.shape[0], device),
       mesh_used=scene.meshes.used_now(),
       grading=Grading(device, nworld),
     )
@@ -349,23 +303,30 @@ class FrameContext[S]:
       (`resolve.relight_build`; None without GI); `camera_model` the cameras' model (the program
       the render launches, `resolve.camera_model`).
     nworld: worlds; `cameras` the camera rig (resolution, poses, bundles).
-    buffers: the output buffers; `history` the temporal state (None without one).
+    buffers: the output buffers; `history` the temporal state (None without one); `left` the
+      pixels TAA should forget (`post/temporal/left.py`; None without TAA).
     software: the software traversal's structures (mutable, shared with the Renderer).
     tables: the Renderer's own tables.
     light_grid: the light visibility grid (None: off or not built).
     gi: the GI probe volume (None before its bake).
     background: linear radiance of rays that hit nothing without a background map.
     per_world_fields: the declared per-world appearance fields.
+    per_world_starts: declared field or derived slot -> its (1, ...) row before any write
+      (`PerWorldTables.starts`): the inputs the shared GI volume is baked with.
     shadow_light: the shadow output's light index (`Renderer` resolves `ShadowOutput.light`).
     generation: (renderer, baked structures) counters that change whenever the kernel structs
       must be rebuilt (struct caches compare it).
     dynamic_lights: the lights whose footprint may change (`PerWorld.dynamic_lights`: they bypass
       the light grid).
+    carried_lights: the lights of emissive instances with a pose per world (`CarriedLights.moving`:
+      they bypass the light grid too; the probes keep their bounce light of the bake).
     view_exposure: camera 0's metered exposure per world (`exposure.AutoExposure.view`; None: no
       metering).
     reference_exposure: (1,) the renderer's exposure (`Exposure.render_ev100()`, written in place
       when it changes): the exposure the GI probes light display-relative emission with
       (`frame_structs.probe_environment`), so a per-world exposure re-lights no probe.
+    lights_in_place: every world has its lights where world 0 has them (`Baked`: compared at the
+      bake, and on the device every frame): one set of shadow rays serves their indirect light.
     emission_varies: the lights' emission is written after the bakes (`bake_keys.emission_varies`,
       fixed for a renderer).
     static_poses: whether per-world acceleration-structure inputs (poses, sizes, visibility,
@@ -385,18 +346,21 @@ class FrameContext[S]:
   cameras: CameraRig
   buffers: Buffers
   history: History | None
+  left: wp.array[wp.uint8, [int, int, int]] | None
   software: SoftwareScene
   tables: RendererTables
   light_grid: Grid | None
-  light_bvh: LightBVH | None = None
   gi: gi_lib.ProbeVolume | None
   background: wp.vec3
   per_world_fields: frozenset[str]
+  per_world_starts: Mapping[str, AnyDeviceArray]
   generation: tuple[int, int]
   shadow_light: LightId
   reference_exposure: wp.array[float, [int]]
   emission_varies: bool
   dynamic_lights: tuple[int, ...] = ()
+  carried_lights: tuple[int, ...] = ()
+  lights_in_place: bool = False
   view_exposure: wp.array[float, [int]] | None = None
   static_poses: bool = False
 
@@ -414,6 +378,7 @@ class FrameContext[S]:
     (segment ids, or semantic class ids, every deformable unlabelled, when they are written
     alone), the semantic buffer's, the skipped worlds and the shadow output's light."""
     semantic = self.tables.semantics.ids
+    past = self.history.struct if self.history is not None and self.left is not None else None
     alone = self.buffers.layout.bits & OUT_SEG_SEMANTIC
     seg, flex = (semantic, UNLABELLED) if alone else (self.tables.segment_id, self.scene.flex_segment)
     return OutputTables(
@@ -423,6 +388,10 @@ class FrameContext[S]:
       semantic_id=semantic,
       semantic_flex=UNLABELLED,
       shadow_light=self.shadow_light,
+      left=self.left,
+      frame=None if past is None else past.frame,
+      before_pos=None if past is None else past.prev_instance_pos,
+      before_rot=None if past is None else past.prev_instance_rot,
       skip_hdr=self.params.skip_display == 2 and self.settings.outputs.hdr is None,
     )
 
@@ -430,6 +399,16 @@ class FrameContext[S]:
   def nray(self) -> int:
     """Camera rays per world (every camera's pixels)."""
     return self.cameras.nray
+
+
+def _material_models(inputs: DeriveInputs, device: wp.DeviceLike) -> wp.array[MaterialModel, [int]]:
+  """Each material's authored shading model (one unused row without materials)."""
+  rows = [MaterialModel() for _ in range(max(len(inputs.diffuse_source), 1))]
+  for row, (weight, rough) in zip(rows, inputs.diffuse_source, strict=False):
+    row.base_weight, row.rough_diffuse = float(weight), bool(rough)
+  for row, flags in zip(rows, inputs.shading, strict=False):
+    row.flags = int(flags)
+  return wp.array(rows, dtype=MaterialModel, device=device)
 
 
 def _ints(device: wp.DeviceLike, values: AnyHostArray | list[int]) -> wp.array[int, [int]]:

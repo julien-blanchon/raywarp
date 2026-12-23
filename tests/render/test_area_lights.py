@@ -3,19 +3,20 @@
 from __future__ import annotations
 
 import math
+from typing import Final, Literal
 
 import numpy as np
 import pytest
 import warp as wp
-from conftest import render_host, required
+from conftest import DOWN, NO_GI, render_host, required, traversal_device
 
 import raywarp as rw
 from raywarp._base.types import LightShape, LightType
-from raywarp.core.pipeline.upload import lights as host_lights
 from raywarp.core.shade.environment.ibl import dfg_texture
 from raywarp.core.shade.lights import area as A
 from raywarp.core.shade.lights import ltc, punctual
 from raywarp.core.shade.materials import brdf, material
+from raywarp.scene.lighting import derive as host_lights
 from raywarp.scene.lighting import emissive
 
 
@@ -273,10 +274,10 @@ def test_emissive_panels():
     np.array([[0, 0, 0], [2, 0, 0], [2, 1, 0], [1, 1, 0], [1, 2, 0], [0, 2, 0]], np.float32),
     np.array([[0, 1, 2], [0, 2, 3], [0, 3, 4], [0, 4, 5]]),
   )
-  b.add_instance("mesh", mesh=ell, xform=np.c_[np.eye(3), [-2, 0, 2.5]], material=glow)
-  b.add_instance("sphere", size=(0.3, 0, 0), xform=np.c_[np.eye(3), [0, 2, 1]], material=glow)
+  letter = b.add_instance("mesh", mesh=ell, xform=np.c_[np.eye(3), [-2, 0, 2.5]], material=glow)
+  ball = b.add_instance("sphere", size=(0.3, 0, 0), xform=np.c_[np.eye(3), [0, 2, 1]], material=glow)
   lit = _panel_lights(b.build())
-  assert lit.instance.tolist() == [panel, panel, up]
+  assert lit.instance.tolist() == [panel, panel, up, letter, ball]
   np.testing.assert_allclose(sorted([lit.width[0], lit.height[0]]), [0.4, 1.2], rtol=1e-5)
   # The (two-sided) box emits from both faces, each light in front of its face; the quad along
   # its normal.
@@ -287,11 +288,88 @@ def test_emissive_panels():
   np.testing.assert_allclose(-lit.xform[2][:, 2], [0, 0, 1], atol=1e-6)
   np.testing.assert_allclose(lit.xform[2][:2, 3], [2.5, 0.5], atol=1e-6)
   np.testing.assert_allclose(lit.radiance[:2], [[100, 100, 100]] * 2)
+  # The L is the 2 x 2 rectangle around it, with the power of its 3 square metres.
+  np.testing.assert_allclose([lit.width[3], lit.height[3]], [2.0, 2.0], rtol=1e-5)
+  np.testing.assert_allclose(lit.radiance[3], [75, 75, 75], rtol=1e-5)
+
+
+def test_a_glowing_bulb_lights_the_floor_through_its_own_mesh():
+  """The bulb (longer than wide, tip down) casts no shadow of itself: the floor under it gets the
+  irradiance of its sphere light, pi L (r / d)^2."""
+  b = rw.SceneBuilder()
+  b.add_instance("plane", size=(5, 5, 0), material=b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), specular_weight=0.0)))
+  glow = b.add_material(rw.Material(emission_luminance=1.0e4, emission_color=(1, 1, 1)))
+  octahedron = np.array([[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0], [0, 0, 1.2], [0, 0, -1.2]], np.float32) * 0.05
+  tris = [[k, (k + 1) % 4, 4] for k in range(4)] + [[(k + 1) % 4, k, 5] for k in range(4)]
+  bulb = b.add_mesh(octahedron, np.array(tris))
+  b.add_instance("mesh", mesh=bulb, xform=np.c_[np.eye(3), [0, 0, 1.0]], material=glow)
+  host = b.build()
+  light = _panel_lights(host)
+  expected = 0.5 * float(light.radiance[0, 0]) * float(light.radius[0]) ** 2  # albedo / pi x E at d = 1
+  # The camera looks down from under the bulb.
+  r = render_host(host, (0.0, 0.0, 0.5), fovy=5.0, res=16)
+  np.testing.assert_allclose(required(r.outputs.hdr).numpy()[0, 0, ..., 0], expected, rtol=0.02)
+
+
+# A glowing thing 1 m above the floor: (kind, size, rotation columns). The octahedron is a mesh.
+_GLOWING: Final[dict[str, tuple[Literal["mesh", "sphere", "capsule", "cylinder", "ellipsoid"], tuple[float, float, float]]]] = {
+  "bulb": ("mesh", (1, 1, 1)),
+  "sphere": ("sphere", (0.1, 0, 0)),
+  "capsule": ("capsule", (0.03, 0.3, 0)),
+  "cylinder": ("cylinder", (0.03, 0.3, 0)),
+  "ellipsoid": ("ellipsoid", (0.2, 0.15, 0.12)),
+}
+
+
+@pytest.mark.parametrize("samples", [1, 4])
+@pytest.mark.parametrize("area_lights", ["ltc", "point"])
+@pytest.mark.parametrize("shape", _GLOWING)
+@pytest.mark.parametrize("traversal", ["software", "optix"])
+def test_a_glowing_thing_does_not_shadow_its_own_light(
+  shape: str, area_lights: Literal["ltc", "point"], samples: int, traversal: Literal["software", "optix"]
+):
+  """The shadow rays end on the surface facing the floor, not inside the glowing geometry: alone in
+  the scene it lights the floor as if shadows were off, from every side of it."""
+  b = rw.SceneBuilder()
+  b.add_instance("plane", size=(5, 5, 0), material=b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), specular_weight=0.0)))
+  glow = b.add_material(rw.Material(emission_luminance=1.0e4, emission_color=(1, 1, 1)))
+  kind, size = _GLOWING[shape]
+  # Lying along x, turned a little: a tube's axis is its local z.
+  xform = np.array([[0.28, 0.0, 0.96, 0.0], [0.0, 1.0, 0.0, 0.0], [-0.96, 0.0, 0.28, 1.0]])
+  if kind == "mesh":
+    corners = np.array([[1, 0, 0], [0, 1, 0], [-1, 0, 0], [0, -1, 0], [0, 0, 1.2], [0, 0, -1.2]], np.float32) * 0.05
+    tris = [[k, (k + 1) % 4, 4] for k in range(4)] + [[(k + 1) % 4, k, 5] for k in range(4)]
+    b.add_instance("mesh", mesh=b.add_mesh(corners, np.array(tris)), xform=xform, material=glow)
+  else:
+    b.add_instance(kind, size=size, xform=xform, material=glow)
+  host = b.build()
+  gpu = rw.upload(host, traversal_device(traversal))
+  base = rw.RenderSettings(
+    environment=rw.settings.Environment(enabled=False),
+    gi=NO_GI,
+    lighting=rw.settings.Lights(area_lights=area_lights, camera_light=False, contact_ao=0.0),
+    outputs=rw.Outputs.of("hdr"),
+    performance=rw.settings.Performance(traversal=traversal),
+  )
+
+  def floor(shadows: rw.settings.Shadows) -> np.ndarray:
+    # Under the thing, looking down at a 2.8 m wide part of the floor.
+    r = rw.Renderer(
+      gpu, nworld=1, cameras=[rw.CameraSpec(fovy=120.0)], resolution=(24, 24), settings=base.replace(shadows=shadows)
+    )
+    r.camera_pose.assign(np.array([[[0.0, 0.0, 0.8, *DOWN]]], np.float32))
+    r.render()
+    return required(r.outputs.hdr).numpy()[0, 0, ..., 0].astype(np.float32)
+
+  lit = floor(rw.settings.Shadows(enabled=False))
+  assert lit.min() > 0.0
+  np.testing.assert_allclose(floor(rw.settings.Shadows(samples=samples)), lit, rtol=0.01)
 
 
 def test_textured_emissive_panel_is_its_emitting_part():
   # A fixture: a 1 x 1 m quad whose emission mask (texture alpha) lights only its centre
-  # 0.5 x 0.5 m (u, v in [0.25, 0.75]); a sign-like prop whose mask lights an L is no panel.
+  # 0.5 x 0.5 m (u, v in [0.25, 0.75]); a sign-like prop whose mask lights an L is the rectangle
+  # around the L.
   b = rw.SceneBuilder()
   mask = np.zeros((4, 4, 4), np.uint8)
   mask[1:3, 1:3, 3] = 255
@@ -326,10 +404,10 @@ def test_textured_emissive_panel_is_its_emitting_part():
       textures=((rw.scene.Slot.EMISSION_COLOR, rw.scene.TextureRef(b.add_texture(ring, colorspace="linear"), channel=3)),),
     ),
   )
-  b.add_instance("mesh", mesh=quad, xform=np.c_[np.eye(3), [3, 0, 2.5]], material=prop)
+  sign = b.add_instance("mesh", mesh=quad, xform=np.c_[np.eye(3), [3, 0, 2.5]], material=prop)
   b.add_instance("plane", size=(5, 5, 0))
   lit = _panel_lights(b.build())
-  assert lit.instance.tolist() == [fixture]
+  assert lit.instance.tolist() == [fixture, sign]
   np.testing.assert_allclose([lit.width[0], lit.height[0]], [0.5, 0.5], atol=1e-5)
   np.testing.assert_allclose(lit.xform[0][:2, 3], [0.5, 0.5], atol=1e-5)
   np.testing.assert_allclose(lit.radiance[0], [200, 200, 200], rtol=1e-5)  # factor x mean texel (2 x 1)

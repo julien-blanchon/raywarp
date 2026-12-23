@@ -240,3 +240,15 @@ def test_usd_options_reject_wrong_types_at_construction(bad):
   string of purposes must not become a substring test)."""
   with pytest.raises(ValueError, match=f"usd.Options.{next(iter(bad))}"):
     rw.formats.usd.Options(**bad)
+
+
+@pytest.mark.parametrize(
+  ("attribute", "flag"), [("unlit", rw.scene.MaterialFlags.UNLIT), ("displayEmission", rw.scene.MaterialFlags.DISPLAY_EMISSION)]
+)
+def test_raywarp_material_attributes_set_their_flag(tmp_path, attribute, flag):
+  stage = new_stage(tmp_path)
+  mat, _ = preview_material(stage, "/Looks/M")
+  mat.GetPrim().CreateAttribute(f"raywarp:{attribute}", Sdf.ValueTypeNames.Bool, custom=True).Set(True)
+  bind(quad(stage, "/Q"), mat)
+  scene = rw.formats.usd.read(stage).build()
+  assert int(scene.materials.ext_flags[int(scene.instances.material[0])]) & flag

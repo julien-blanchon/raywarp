@@ -2,7 +2,7 @@
 
 The canonical record keeps UsdLux's inputs (radiance [nits], `normalize`, shaping); these helpers
 derive the `intensity` that gives an authored photometric quantity, from the record as the
-renderer shades it (`core/pipeline/upload/lights.py`: the point form's lobe, cone, IES profile, area
+renderer shades it (`scene/lighting/derive.py`: the point form's lobe, cone, IES profile, area
 normalisation and stage units):
 
 * `with_power`: luminous flux [lm] (Filament §5.2.2.1). Spot cones either keep the flux in the
@@ -34,10 +34,11 @@ from typing import Final
 
 import numpy as np
 
-from raywarp._base.types import SPOT_INNER_FRACTION, LightType
+from raywarp._base.types import CONE_MIN_WIDTH, SPOT_INNER_FRACTION, LightType
 from raywarp.scene.images.colorspace import REC709_Y
 from raywarp.scene.lighting import ies_profile
 from raywarp.scene.lighting.blackbody import blackbody_rgb
+from raywarp.scene.lighting.derive import derive_lights, light_arrays
 from raywarp.scene.model import checks
 from raywarp.scene.model.lights import MAX_ANGLE_DEG, Illuminant, Light, Lights, SpotMode
 from raywarp.scene.model.types import Column, LightKind
@@ -181,7 +182,7 @@ def spectrum_color(nm: Column[np.float64], values: Column[np.float64]) -> tuple[
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class _PointForm:
-  """A record's point form as the renderer shades it (`core/pipeline/upload/lights.py`,
+  """A record's point form as the renderer shades it (`scene/lighting/derive.py`,
   `eval_light`).
 
   Attributes:
@@ -212,13 +213,8 @@ _NO_CONE: Final = -2.0
 
 def _point_form(light: Light) -> _PointForm:
   """The record derived as an upload would (one light)."""
-  # Imported here: the upload module imports the host scene's records (scene/ imports no core at
-  # module level).
-  from raywarp.core.pipeline.upload import lights as upload  # noqa: PLC0415
-  from raywarp.core.shade.lights.punctual import CONE_MIN_WIDTH  # noqa: PLC0415
-
-  derived = upload.derive_lights(Lights.from_records([light], bodies=[-1]))
-  slots, _ = upload.light_arrays(derived)
+  derived = derive_lights(Lights.from_records([light], bodies=[-1]))
+  slots, _ = light_arrays(derived)
   ltype = int(slots["light.type"][0, 0])
   # The cone as `core/shade/lights/pack.cone` derives it (cutoff in degrees: < 90 is a cosine
   # lobe's cone).
@@ -245,8 +241,6 @@ def _point_form(light: Light) -> _PointForm:
 def _relative(pf: _PointForm, local: Dirs) -> Column[np.float64]:
   """(n,) intensity toward light-local unit directions, relative to the peak (`eval_light`'s
   angular terms times the IES profile)."""
-  from raywarp._base.types import LightType  # noqa: PLC0415
-
   axis = np.array([1.0, 0.0, 0.0]) if pf.ltype == int(LightType.TUBE) else np.array([0.0, 0.0, -1.0])
   cos_t = local @ axis
   out = np.ones(len(local))
@@ -270,8 +264,6 @@ def luminous_flux(light: Light) -> float:
   """
   if light.kind not in (LightKind.SPHERE, LightKind.RECT, LightKind.DISK, LightKind.CYLINDER):
     raise ValueError(f"a {light.kind.name.lower()} light has no luminous flux (distant lights are given in lux)")
-  from raywarp._base.types import LightType  # noqa: PLC0415
-
   pf = _point_form(light)
   # Axially symmetric about local -Z (no tube lobe, no 2D profile): one azimuth sample per ring.
   axial = (pf.grid is None or pf.grid.nb == 1) and pf.ltype != int(LightType.TUBE)

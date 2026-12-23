@@ -132,9 +132,7 @@ def test_bloom_renderer_end_to_end_halo(scene) -> None:
   """
   kw = {"cam_res": (64, 64), "exposure.mode": "manual", "gi.enabled": False}
   img_off = scene(xml, **kw).render().rgb()[0].astype(np.float32)
-  img_on = scene(xml, **kw, **{"post.bloom_strength": 0.4, "post.bloom_threshold": 1.0}).render().rgb()[0].astype(
-    np.float32
-  )
+  img_on = scene(xml, **kw, **{"post.bloom_strength": 0.4, "post.bloom_threshold": 1.0}).render().rgb()[0].astype(np.float32)
 
   assert np.isfinite(img_on).all()
   # Outside the small central sphere (dark background ring), bloom raises luminance.
@@ -176,14 +174,12 @@ def test_bloom_exposed_hdr_non_mutating_all_kinds_and_active_worlds(scene) -> No
     </worldbody>
   </mujoco>
   """
-  # Kernel registration in deferred.first_frame_kernels and deferred.reachable_kernels.
+  # Kernel registration in deferred.first_frame_kernels.
   s_bloom = rw.RenderSettings(post=rw.settings.Post(bloom_strength=0.3))
   ff = set(deferred.first_frame_kernels(s_bloom))
-  rc = set(deferred.reachable_kernels())
   assert bloom_lib.extract_source in ff
-  assert bloom_lib.extract_source in rc
   for k in bloom_lib.PYRAMID_KERNELS:
-    assert k in ff and k in rc
+    assert k in ff
 
   # Unmutated HDR output and identical bloom halo across float32, float16, and sqrt-float16 HDR.
   # Use ev100=0 and dark sky so emission=25 fits in float16 without clipping the dark floor.
@@ -228,13 +224,6 @@ def test_bloom_exposed_hdr_non_mutating_all_kinds_and_active_worlds(scene) -> No
     ).render()
     ring_h = float(run_h.rgb()[0, 8:24, 8:12, :].mean())
     assert ring_h == pytest.approx(ring, rel=0.05, abs=0.01)
-
-  # SSS and post DoF still require float32 linear HDR.
-  with pytest.raises(ValueError, match="float32 linear"):
-    rw.RenderSettings(
-      outputs=rw.Outputs(rgb=rw.settings.ColorOutput(), hdr=rw.settings.FloatOutput(dtype="float16")),
-      post=rw.settings.Post(sss_strength=0.5),
-    ).check()
 
   # Active-worlds mask: skipped world 1 keeps its previous RGB buffer untouched.
   batch = scene(

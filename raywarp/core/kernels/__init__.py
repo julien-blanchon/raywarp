@@ -16,7 +16,7 @@
   wf_primary     Stage 2 Wavefront primary shading and geometry-only kernels
   wf_secondary   Stage 3 Wavefront reflection, translucent layer, and soft area-shadow kernels
   wf_finalize    Stage 4 Wavefront tone-map / fog / motion finalize kernels
-  wf_gi          Wavefront GI probe shading kernels
+  wf_gi          kernels around the rays of the indirect light's bake
 
 Modules are imported by path, like the other core packages.
 """

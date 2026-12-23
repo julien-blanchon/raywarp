@@ -3,7 +3,7 @@
 The records keep UsdLux's inputs and units (`raywarp.scene.model.lights`): `intensity * 2^exposure
 * color * blackbody(colorTemperature)` is the surface radiance [nits] of an area light, or the
 illuminance [lux] of a DistantLight, derived at upload
-(`raywarp.core.pipeline.upload.lights.derive_lights`).
+(`raywarp.scene.lighting.derive.derive_lights`).
 With `normalize`, the upload divides the radiance by the light's world-space surface area in stage
 units (`meters_per_unit` is the stage's), as the UsdLux spec says, so the emitted power does not
 depend on the light's size (Omniverse RTX agrees). Sizes are scaled to world metres by the light's
@@ -286,15 +286,8 @@ def read_light(  # noqa: PLR0913  # the reader's context, then the stage's frame
   normalize = _get_bool(prim, "normalize", default=False, time=time)
   if kind == LightKind.DISTANT and not normalize and dialect(report, prim, time, lux_dialect) == Dialect.SPEC:
     p["intensity"] *= _distant_size_factor(angle)
-  tex_id = NO_TEXTURE
   if kind in (LightKind.RECT, LightKind.SPHERE) and _authored_input(prim, "texture:file"):
-    tex_file = util.asset_value(prim, input_names("texture:file"), time)
-    if tex_file:
-      attr = next((a for a in map(prim.GetAttribute, input_names("texture:file")) if a and a.HasAuthoredValue()), None)
-      cs = util.colorspace_of(attr, report=report, where=prim) or auto_colorspace(tex_file, color=True)
-      tex_id = builder.add_texture(tex_file, colorspace=cs, wrap=(Wrap.CLAMP, Wrap.CLAMP))
-    else:
-      report.drop(f"{type_name}.texture:file.unresolved", prim)
+    report.drop(f"{type_name}.texture:file", prim)
   light = Light(
     kind=kind,
     **p,
@@ -312,7 +305,6 @@ def read_light(  # noqa: PLR0913  # the reader's context, then the stage's frame
     shaping=_shaping(builder, report, prim, time),
     shadow_enable=_get_bool(prim, "shadow:enable", default=True, time=time),
     visible_in_primary_ray=util.bool_value(prim, (_PRIMARY_RAY,), default=False, time=time),
-    texture=tex_id,
     path=str(prim.GetPath()),
   )
   return physical.read(report, prim, light, time)
@@ -377,12 +369,9 @@ def _authored_input(prim: Usd.Prim, name: str) -> bool:
 
 def _ies(builder: SceneBuilder, report: LoadReport, prim: Usd.Prim, time: Time) -> str:
   """The text of the light's `shaping:ies:file` ("" none; an unresolved or malformed file is
-  reported and dropped). The file (or its package) is a cache dependency of the scene."""
-  if not _authored_input(prim, "shaping:ies:file"):
-    return ""
-  path = util.asset_value(prim, input_names("shaping:ies:file"), time)
+  reported). The file (or its package) is a cache dependency of the scene."""
+  path = util.asset_value(prim, input_names("shaping:ies:file"), time, report)
   if not path:
-    report.drop("ShapingAPI.ies.unresolved", prim)
     return ""
   holder = files.container(path)
   builder.dependencies.add(holder)
@@ -514,9 +503,7 @@ def _valid_prim(stage: Usd.Stage, path: str) -> Usd.Prim | None:
   return prim if (prim and prim.IsValid()) else None
 
 
-def resolve_light_linking(
-  stage: Usd.Stage, builder: SceneBuilder, *, source_paths: Sequence[str] | None = None
-) -> None:
+def resolve_light_linking(stage: Usd.Stage, builder: SceneBuilder, *, source_paths: Sequence[str] | None = None) -> None:
   """Resolves UsdLux `collection:lightLink` and `collection:shadowLink` relationships on all
   emitted lights into 64-bit per-light and per-instance bitmasks stored in `builder.meta`."""
   emitted_lights = builder._lights  # noqa: SLF001  # USD stage finalizer builds scene metadata
@@ -666,7 +653,7 @@ def _dome(  # noqa: PLR0913  # the reader's context, then the dome's values keyw
   `texture:format`s resampled to latlong: `dome_formats`, invalid formats reported and dropped),
   photometric inputs and map frame (`rotation`: map frame -> the dome's local frame;
   `emit_light` turns it to world)."""
-  file = util.asset_value(prim, input_names("texture:file"), time)
+  file = util.asset_value(prim, input_names("texture:file"), time, report)
   texture = NO_TEXTURE
   resampled = False
   if file:
@@ -678,8 +665,6 @@ def _dome(  # noqa: PLR0913  # the reader's context, then the dome's values keyw
     else:
       texture = _resampled_texture(builder, report, prim, file, cs, fmt)
       resampled = texture != NO_TEXTURE
-  elif _authored_input(prim, "texture:file"):
-    report.drop("DomeLight.texture:file.unresolved", prim)
   frame = _dome_frame(report, prim, time, up_z=up_z, default=lux_dialect, resampled=resampled)
   # The GPU upload resamples what is not a yaw about +z (a Y-up stage's dome, a tilted one).
   return EnvironmentLight(

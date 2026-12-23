@@ -36,28 +36,30 @@ _LENS_PREFIX: Final = "omni:lensdistortion:"
 _LENS_MODEL_ATTR: Final = f"{_LENS_PREFIX}model"
 # Standard UsdGeom.Camera / Imageable / Xformable attributes consumed by `read_camera`.
 # Excluded so `report_attributes` reports them: `stereoRole`, `shutter:open`, `shutter:close`.
-_CAMERA_ATTRS: Final = frozenset({
-  "projection",
-  "focalLength",
-  "horizontalAperture",
-  "verticalAperture",
-  "horizontalApertureOffset",
-  "verticalApertureOffset",
-  "clippingRange",
-  "clippingPlanes",
-  "fStop",
-  "focusDistance",
-  "exposure",
-  "exposure:iso",
-  "exposure:time",
-  "exposure:fStop",
-  "exposure:responsivity",
-  "visibility",
-  "purpose",
-  "proxyPrim",
-  "xformOpOrder",
-  "kind",
-})
+_CAMERA_ATTRS: Final = frozenset(
+  {
+    "projection",
+    "focalLength",
+    "horizontalAperture",
+    "verticalAperture",
+    "horizontalApertureOffset",
+    "verticalApertureOffset",
+    "clippingRange",
+    "clippingPlanes",
+    "fStop",
+    "focusDistance",
+    "exposure",
+    "exposure:iso",
+    "exposure:time",
+    "exposure:fStop",
+    "exposure:responsivity",
+    "visibility",
+    "purpose",
+    "proxyPrim",
+    "xformOpOrder",
+    "kind",
+  }
+)
 # Applied schema name -> `omni:lensdistortion:<key>:` namespace key.
 _APPLIED_SCHEMAS: Final = (
   ("OmniLensDistortionOpenCvPinholeAPI", "opencvPinhole"),

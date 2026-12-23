@@ -1,6 +1,6 @@
-"""The probe maps as hardware-filtered texture atlases: what the shading's lookup samples.
+"""The probes' distance maps as a hardware-filtered texture atlas: what the probe lookup samples.
 
-The blends write the maps in their (row, texel) arrays (`probes.Volume.irradiance` / `distance`);
+The blend writes the maps in their (row, texel) array (`probes.Volume.distance`);
 after each blend `Atlas.refresh` copies them into a float16 2D texture of tiles, one tile of
 (n + 2)² texels per map row: the n x n octahedral map plus a one-texel border holding the texels
 across the octahedron's edges (RTXGI's border, `fold`). A bilinear texture fetch at the
@@ -54,24 +54,6 @@ def fold(
 
 
 @wp.kernel
-def fill_irradiance(
-  # In:
-  maps: wp.array2d[wp.vec4h],
-  n: int,
-  tiles: int,
-  # Out:
-  texels: wp.array3d[wp.float16],
-):
-  """Texel (bx, by) of map row `row`'s tile (border included)."""
-  row, by, bx = wp.tid()
-  v = maps[row, fold(bx - 1, by - 1, n)]
-  y = (row // tiles) * (n + 2) + by
-  x = (row % tiles) * (n + 2) + bx
-  for c in range(4):
-    texels[y, x, c] = v[c]
-
-
-@wp.kernel
 def fill_distance(
   # In:
   maps: wp.array2d[wp.vec2h],
@@ -108,9 +90,7 @@ def tile_uv(
 def layout(rows: int, n: int) -> tuple[int, int, int]:
   """(tiles per atlas row, atlas width, atlas height) [texels] of `rows` tiles of (n + 2)².
 
-  Power-of-two tile counts per side: with power-of-two tiles (the irradiance maps' 8 texels) the
-  atlas size is a power of two, so the normalisation of a texel coordinate (Warp's CPU sampler
-  divides by the size) is exact and a tile filters the same whatever the number of groups.
+  Power-of-two tile counts per side.
   """
   side = n + 2
   tiles = 1 << (max(1, min(rows, math.ceil(math.sqrt(rows)), MAX_SIDE // side)).bit_length() - 1)
@@ -123,14 +103,14 @@ class Atlas:
   """A map array's texture atlas and its staging texels (`refresh` copies the maps in).
 
   Args:
-    rows: map rows (tiles); n: texels per map side; channels: 4 (irradiance) or 2 (distance).
+    rows: map rows (tiles); n: texels per map side.
   """
 
-  def __init__(self, rows: int, n: int, channels: int, device: wp.Device) -> None:
+  def __init__(self, rows: int, n: int, device: wp.Device) -> None:
     """Allocates the staging texels and the texture."""
-    self.n, self.channels, self.device = n, channels, device
+    self.n, self.device = n, device
     self.tiles, width, height = layout(rows, n)
-    self.texels = wp.zeros((height, width, channels), dtype=wp.float16, device=device)
+    self.texels = wp.zeros((height, width, 2), dtype=wp.float16, device=device)
     texture = wp.Texture2D(
       self.texels,
       filter_mode=wp.TextureFilterMode.LINEAR,
@@ -146,13 +126,14 @@ class Atlas:
     """Device memory of the staging texels and the texture."""
     return 2 * int(self.texels.capacity)
 
-  def refresh[NRow: IntVar, NTexel: IntVar](
-    self, maps: wp.array[wp.vec4h, [NRow, NTexel]] | wp.array[wp.vec2h, [NRow, NTexel]]
-  ) -> None:
+  def refresh[NRow: IntVar, NTexel: IntVar](self, maps: wp.array[wp.vec2h, [NRow, NTexel]]) -> None:
     """Copies `maps` into the atlas (tiles and borders), then into the texture."""
-    kernel = fill_irradiance if self.channels == 4 else fill_distance
     side = self.n + 2
     wp.launch(
-      kernel, dim=(maps.shape[0], side, side), inputs=[maps, self.n, self.tiles], outputs=[self.texels], device=self.device
+      fill_distance,
+      dim=(maps.shape[0], side, side),
+      inputs=[maps, self.n, self.tiles],
+      outputs=[self.texels],
+      device=self.device,
     )
     self.texture.copy_from(self.texels)

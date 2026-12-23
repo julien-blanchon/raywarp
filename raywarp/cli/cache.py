@@ -2,8 +2,8 @@
 
 info: the cache directory (RAYWARP_CACHE_DIR) and what each cache in it holds.
 prune: deletes the least recently used entries of the content-keyed caches (bakes, textures,
-`.rayw` scenes, PTX, exported glTF stages) until they fit (`raywarp.cache.prune`); the kernel store
-and OptiX's cache are left alone.
+`.rayw` scenes, MDL conversions) until they fit (`raywarp.cache.prune`, which also bounds them after
+every write); compiled kernels are left alone.
 """
 
 from __future__ import annotations

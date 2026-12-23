@@ -1,23 +1,15 @@
 """MDL modules loaded, instantiated with authored arguments, compiled and distilled by the SDK.
 
-Search paths, in order: the module's own root (its directory, or the root of the package its
-absolute imports name), the directories of the stage layers that author MDL shaders,
-`MDL_USER_PATH` / `MDL_SYSTEM_PATH`, Omniverse's own library shipped in `library/` (OmniPBR,
-OmniGlass, OmniSurface and its presets, SimPBR, OmniHair, OmniUe4: a stage's own copy wins), and
-the bundled SDK's modules (`::nvidia::core_definitions`). Modules live in one DB scope per root,
-so two stages (or two folders of one stage) may each ship their own `OmniUe4Base.mdl`.
+Modules live in one DB scope per search root (`modules`), so two stages (or two folders of one
+stage) may each ship their own `OmniUe4Base.mdl`.
 """
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import gc
 import hashlib
-import os
-import re
 from collections.abc import Sequence
-from pathlib import Path
 from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
@@ -25,38 +17,18 @@ from pxr import Sdf
 
 from raywarp.formats.usd.materials.mdl import sdk
 from raywarp.formats.usd.materials.mdl.bake import PROCEDURAL_SIZE
-from raywarp.formats.usd.options import MDL_LIBRARY, MDL_PATH_VARIABLES
-from raywarp.formats.usd.util import UsdValue, floats
+from raywarp.formats.usd.materials.mdl.modules import MAX_MODULE_BYTES, Input, ModuleRef, Modules
+from raywarp.formats.usd.materials.mdl.shading import TARGET
+from raywarp.formats.usd.util import floats
 from raywarp.scene.images import colorspace, files
 from raywarp.scene.images import decode as images
 from raywarp.scene.images.colorspace import ColorSpace
 
 if TYPE_CHECKING:
+  from pathlib import Path
+
   from raywarp.formats.usd.materials.mdl import sdk_types as st
 
-# Omniverse's own MDL library shipped with raywarp (Omniverse Core Materials 2.1.4, BSD-3;
-# library/NOTICE.md), and its search roots.
-LIBRARY: Final = MDL_LIBRARY
-LIBRARY_ROOTS: Final = (str(LIBRARY), *(str(LIBRARY / d) for d in ("Base", "Ue4", "mdl")))
-# The distiller target: the SDK's PBR model closest to the OpenPBR subset the core renders.
-TARGET: Final = "transmissive_pbr"
-# Top-level packages found on the SDK's own paths (standard modules, the bundled nvidia::).
-_SDK_PACKAGES: Final = frozenset({"df", "state", "math", "tex", "anno", "base", "debug", "limits", "scene", "std", "nvidia"})
-_IMPORT: Final = re.compile(r"\b(?:import|using)\s+::(\w+)::")
-_PARENT_IMPORT: Final = re.compile(r"\b(?:import|using)\s+((?:\.\.::)+)")
-# A resource climbing out of the module's directory (`texture_2d("../textures/x.png")`).
-_PARENT_RESOURCE: Final = re.compile(
-  r'\b(?:texture_2d|texture_3d|texture_cube|light_profile|bsdf_measurement)\s*\(\s*"(?:\./)?((?:\.\./)+)'
-)
-# The most directories a module's imports / resources may climb to find its root; the largest
-# module file read (the SDK parses what it loads: a bound on what a stage makes it read).
-_MAX_CLIMB: Final = 4
-MAX_MODULE_BYTES: Final = 32 << 20
-# Threads stat-ing a module's candidate files (`Session.candidates`: one network round trip each).
-_STAT_THREADS: Final = 32
-_MODULE_PART: Final = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]*")
-# A resource a module body names (`texture_2d("./textures/x.png", ...)`).
-_RESOURCE: Final = re.compile(r'\b(?:texture_2d|texture_3d|texture_cube|light_profile|bsdf_measurement)\s*\(\s*"([^"]+)"')
 # The SDK's error code of a resource file it cannot find.
 _MISSING_RESOURCE: Final = "C298"
 # The SDK texture gamma of the sRGB transfer (the SDK has no piecewise sRGB) and of a file's own
@@ -69,111 +41,29 @@ _RGB: Final = 3
 
 
 @final
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class ModuleRef:
-  """A module to load: its MDL name, the search root it needs ('' when it is searched on the
-  session's paths) and its file ('' when only its name is known)."""
-
-  name: str
-  root: str
-  file: str
-
-
-def module_of(file: str) -> ModuleRef:
-  """The module of file `file`, named under the root its imports need: the root of the package
-  its absolute imports name when the file sits in it (vMaterials, `::nvidia::sdk_examples`), the
-  ancestor its `..::` imports or `../` resources climb to (the OmniSurface presets'
-  `..::Templates`), else its own directory (`::<stem>`)."""
-  path = Path(file)
-  text = _source(file)
-  packages = set(_IMPORT.findall(text)) - (_SDK_PACKAGES - {"nvidia"})
-  for ancestor in path.parents:
-    if ancestor.name in packages:
-      ref = _under(path, ancestor.parent)
-      if ref is not None:
-        return ref
-  up = max((m.count("..") for m in (*_PARENT_IMPORT.findall(text), *_PARENT_RESOURCE.findall(text))), default=0)
-  if 0 < up <= _MAX_CLIMB and up < len(path.parents):
-    ref = _under(path, path.parents[up])
-    if ref is not None:
-      return ref
-  return ModuleRef(name=f"::{path.stem}", root=str(path.parent), file=file)
-
-
-def _under(path: Path, root: Path) -> ModuleRef | None:
-  """The module of `path` under search root `root` (None: a path segment is not a valid MDL 1.6+
-  package/module segment, e.g. contains parentheses, commas, or leading dots)."""
-  rel = path.relative_to(root).with_suffix("")
-  if not rel.parts or not all(_MODULE_PART.fullmatch(p) for p in rel.parts):
-    return None
-  return ModuleRef(name="::" + "::".join(rel.parts), root=str(root), file=str(path))
-
-
-def module_named(authored: str) -> ModuleRef | None:
-  """The module of an unresolved authored path searched on the MDL paths (`OmniPBR.mdl`,
-  `nvidia/core_definitions.mdl`; None for paths that cannot name one)."""
-  rel = Path(authored.removeprefix("./")).with_suffix("")
-  if "://" in authored or not rel.parts or not all(_MODULE_PART.fullmatch(p) for p in rel.parts):
-    return None
-  return ModuleRef(name="::" + "::".join(rel.parts), root="", file="")
-
-
-def resources(file: str) -> set[str]:
-  """The files the relative resource literals of module `file` name next to it (a module that
-  loads with missing resources depends on them)."""
-  here = Path(file).parent
-  return {os.path.normpath(here / r.removeprefix("./")) for r in _RESOURCE.findall(_source(file)) if not r.startswith("/")}
-
-
-def _source(file: str) -> str:
-  """The text of module file `file`, at most `MAX_MODULE_BYTES` ('' when it cannot be read)."""
-  try:
-    return files.read(file, MAX_MODULE_BYTES).decode(errors="replace")
-  except OSError:
-    return ""
-
-
-def env_paths() -> tuple[str, ...]:
-  """The directories of MDL_USER_PATH and MDL_SYSTEM_PATH."""
-  return tuple(d for var in MDL_PATH_VARIABLES for d in os.environ.get(var, "").split(os.pathsep) if d)
-
-
-@final
 class Session:
-  """One stage read's SDK state: a DB scope (and transaction) per module root, the stage's search
-  roots, the textures created for authored inputs."""
+  """One conversion's SDK state: a DB scope (and transaction) per module root, the textures
+  created for authored inputs."""
 
-  def __init__(self, api: sdk.Api) -> None:
-    """A session of the started SDK `api`."""
+  def __init__(self, api: sdk.Api, modules: Modules, udims: dict[str, images.UdimSet], folder: Path) -> None:
+    """A session of the started SDK `api`, on the search paths of `modules`; `udims`: the UDIM
+    sets its textures may name, by template; `folder`: a directory for the files it writes."""
     self.api = api
-    self.roots: list[str] = []  # stage layer directories, in discovery order
+    self.modules = modules
+    self.udims = udims
+    self.folder = folder
     self.scopes: dict[str, st.IScope] = {}
     # The open transactions by (root, lane). Neuray documents transactions and const DB
     # access as thread-safe, but mutable DB elements and their interfaces need serial use.
     # Separate lanes also keep each worker's edit/commit and SDK handle lifetimes isolated;
-    # lane 0 is the read's.
+    # lane 0 is the caller's.
     self.transactions: dict[tuple[str, int], st.ITransaction] = {}
     # The file and authored color space (None: the file's) of each texture made for an input, by
     # DB name (one per module root's scope: a texture is visible in its own scope only).
     self.textures: dict[sdk.DbName, tuple[str, ColorSpace | None]] = {}
-    self.udims: dict[str, images.UdimSet] = {}
-    self.refs: dict[str, ModuleRef | None] = {}  # `module_ref` by source
+    self.unit_normals: dict[str, bool] = {}  # whether an image stores unit normals, by file (`Dag`)
     self.undecodable: set[sdk.DbName] = set()  # the input textures that do not decode (tried once)
     self._no_default: dict[tuple[str, str], tuple[str, ...]] = {}  # parameters without defaults per (root, def)
-    self._ids: dict[str, tuple[int, int] | None] = {}  # `file_ids` by path
-
-  def module_ref(self, resolved: str, authored: str) -> ModuleRef | None:
-    """The module of a shader's source (`module_of` its resolved file, else `module_named` its
-    authored path), once per session (a module file is scanned once)."""
-    key = resolved or authored
-    if key not in self.refs:
-      self.refs[key] = module_of(resolved) if resolved else module_named(authored)
-    return self.refs[key]
-
-  def add_root(self, directory: str) -> None:
-    """Adds a stage layer directory to the search roots."""
-    if directory and directory not in self.roots:
-      self.roots.append(directory)
 
   def transaction(self, root: str, lane: int = 0) -> st.ITransaction:
     """The transaction of lane `lane` in `root`'s scope (scope and transaction made on first
@@ -192,13 +82,9 @@ class Session:
     for tr in open_:
       tr.commit()
 
-  def paths(self, root: str) -> tuple[str, ...]:
-    """The search paths of a module of `root`, in order."""
-    return tuple(dict.fromkeys(p for p in (root, *self.roots, *env_paths(), *LIBRARY_ROOTS, *self.api.system_paths) if p))
-
   def search(self, root: str) -> None:
     """Sets the SDK's search paths (global to the process) for a module of `root`."""
-    paths = self.paths(root)
+    paths = self.modules.paths(root)
     with sdk.LOCK:
       if paths == sdk.SEARCH.applied:
         return
@@ -209,31 +95,6 @@ class Session:
         cfg.add_mdl_path(p)
         cfg.add_resource_path(p)
       sdk.SEARCH.applied = paths
-
-  def candidates(self, ref: ModuleRef, found: str = "") -> list[str]:
-    """The files a module of `ref`'s name would be found at on its search paths, up to the one
-    it was `found` at (the read depends on them: one appearing later shadows it or makes a
-    failed load succeed)."""
-    rel = Path(*ref.name.removeprefix("::").split("::")).with_suffix(".mdl")
-    out = [str(Path(p) / rel) for p in self.paths(ref.root)]
-    if not found:
-      return out
-    # The found file by identity (`file_id`): a `realpath` lstat-s every component of every
-    # candidate, ~13 per module and 4 ms each on a network mount (NVIDIA's Residential Lobby: 19k
-    # lstats, 78 s); its modules share most candidates.
-    found_id, *ids = self.file_ids([found, *out])
-    cut = next((i for i, c in enumerate(ids) if found_id is not None and c == found_id), len(out))
-    return out[:cut]
-
-  def file_ids(self, paths: Sequence[str]) -> list[tuple[int, int] | None]:
-    """(device, inode) of the file each path names (symbolic links followed; what
-    `os.path.samefile` compares), None for a missing one; stat-ed once per session (the read's
-    snapshot of its files), the new ones in parallel."""
-    new = [p for p in dict.fromkeys(paths) if p not in self._ids]
-    if new:
-      with concurrent.futures.ThreadPoolExecutor(min(_STAT_THREADS, len(new))) as pool:
-        self._ids.update(zip(new, pool.map(_file_id, new), strict=True))
-    return [self._ids[p] for p in paths]
 
   def load(self, ref: ModuleRef) -> tuple[st.IModule | None, str]:
     """(the loaded module, '') or (None, the SDK's error). A module whose resources (textures)
@@ -297,29 +158,44 @@ class Session:
 
   def _decoded(self, image: st.IImage, path: str) -> bool:
     """Sets `image` from raywarp's decode of a file the SDK's image plugins do not read (a
-    Pillow format without an SDK image plugin, or a resolved UDIM atlas); False when that fails
-    too."""
-    udim_set = self.udims.get(path)
-    source = images.ImageSource(path=path, udim=udim_set, max_size=PROCEDURAL_SIZE)  # the bakes' largest side
+    Pillow format without an SDK image plugin, a packaged file); False when that fails too."""
+    if path not in self.udims:
+      canvas = self._canvas(path)
+      return canvas is not None and image.set_from_canvas(canvas)
+    # The SDK takes a set as files only: its tiles are written out for it.
+    name = hashlib.sha1(path.encode(), usedforsecurity=False).hexdigest()[:20]
+    suffix = ""
+    for (u, v), file in self.udims[path].tiles:
+      canvas = self._canvas(file)
+      if canvas is None:
+        return False
+      suffix = suffix or ("png" if canvas.get_type() == "Rgba" else "exr")  # one format per set
+      if self.api.impexp.export_canvas(str(self.folder / f"{name}.{1001 + u + 10 * v}.{suffix}"), canvas) != 0:
+        return False
+    return image.reset_file(str(self.folder / f"{name}.<UDIM>.{suffix}")) == 0
+
+  def _canvas(self, path: str) -> st.ICanvas | None:
+    """The image file `path` as an SDK canvas, decoded by raywarp (None: it does not decode)."""
+    source = images.ImageSource(path=path, max_size=PROCEDURAL_SIZE)  # the bakes' largest side
     info = images.probe(source)
     texels, error = images.decode_base(source, info)
     if info.error or error:
-      return False
+      return None
     rgba = np.asarray(texels)[..., _RGBA[texels.shape[2]]]
     if rgba.shape[2] == _RGB:
       rgba = np.concatenate([rgba, np.full_like(rgba[..., :1], 255 if rgba.dtype == np.uint8 else 1.0)], axis=2)
     pixel, dtype = ("Rgba", np.uint8) if rgba.dtype == np.uint8 else ("Color", np.float32)
     canvas = self.api.images.create_canvas(pixel, rgba.shape[1], rgba.shape[0])
     if canvas is None or not sdk.valid(canvas):
-      return False
+      return None
     tile = canvas.get_tile()
     if tile is None or not sdk.valid(tile):
-      return False
+      return None
     view = tile.get_data_numpy()  # the canvas's own buffer, row 0 at the bottom
     if view is None:
-      return False
+      return None
     view.reshape(-1)[:] = np.ascontiguousarray(rgba[::-1], dtype).view(view.dtype).reshape(-1)
-    return image.set_from_canvas(canvas)
+    return canvas
 
   def close(self) -> None:
     """Collects collectable SWIG handles, commits every transaction (`commit`) and removes the
@@ -355,16 +231,6 @@ def definition(session: Session, ref: ModuleRef, name: str, lane: int = 0) -> st
 
 
 # Authored inputs -> arguments ----------------------------------------------------------------
-
-
-@final
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class Input:
-  """An authored shader input: name, value, and its color space (asset inputs)."""
-
-  name: str
-  value: UsdValue
-  space: ColorSpace | None
 
 
 @final
@@ -520,13 +386,3 @@ def distill(api: sdk.Api, compiled: st.ICompiled_material) -> st.ICompiled_mater
   if distilled is None or not sdk.valid(distilled) or rc.value != 0:
     return f"distill ({rc.value})"
   return distilled
-
-
-def _file_id(path: str) -> tuple[int, int] | None:
-  """(device, inode) of the file `path` names (symbolic links followed), None when it does not
-  exist."""
-  try:
-    st = os.stat(path)
-  except OSError:
-    return None
-  return (st.st_dev, st.st_ino)

@@ -1,44 +1,31 @@
-"""The documented settings recipes by name, for the tooling (benchmarks, the zero-compile walk, the
-web UI): the default (`RenderSettings()`), the fast field set (`rw.FAST`) and the looks of
-docs/settings.md "Recipes", each as dotted changes of the default. The library has no named
-configurations: users write these fields (docs/settings.md). `tests/unit/test_default_settings.py`
-snapshots each recipe's settings and resolved features.
+"""Settings recipes by name, for the tooling and the tests: the presets (`raywarp.settings.PRESETS`)
+and the looks of docs/settings.md "Recipes", each a dict of "group.field" values over the defaults.
 
-  from tools.recipes import settings
-  s = settings("quality")  # RenderSettings
+  from tools.recipes import RECIPES
+  s = RenderSettings().replace(RECIPES["reference"])
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Final
+from collections.abc import Mapping
+from typing import Final
 
-if TYPE_CHECKING:
-  from raywarp.settings import RenderSettings
+from raywarp.settings import PRESETS
 
-# Recipe -> its dotted changes of the default ("fast": `rw.FAST`; "rtx_look": the USD map's base
-# for RTX's RealTimePathTracing, `raywarp/formats/usd/render_settings.py`).
-RECIPES: Final[dict[str, dict[str, object]]] = {
-  "default": {},
-  "fast": {},  # `rw.FAST`
-  "unlit": {"surfaces.shading": "unlit", "surfaces.anisotropy": 1},
-  "quality": {
-    "aa.spp": 2,
-    "shadows.samples": 2,
-    "shadows.max_casters": 16,
-    "lighting.max_exact": 8,
-    "reflections.max_exact": 4,
-    "reflections.shadows": "sun",
-    "transparency.max_layers": 8,
-  },
+RECIPES: Final[dict[str, Mapping[str, object]]] = {
+  **PRESETS,
+  "unlit": {"aa.mode": "none", "surfaces.shading": "unlit", "surfaces.anisotropy": 1},
   "reference": {
+    "aa.mode": "none",
     "aa.spp": 2,
     "shadows.samples": 8,
-    "shadows.max_casters": 16,
+    "shadows.max_casters": None,
     "lighting.max_exact": None,
     "reflections.max_exact": None,
     "reflections.shadows": "sun",
     "transparency.max_layers": 8,
   },
+  # The base of a stage authored for RTX (`raywarp/formats/usd/render_settings.py`).
   "rtx_look": {
     "gi.normal_bias": 0.3,
     "lighting.max_exact": None,
@@ -50,16 +37,3 @@ RECIPES: Final[dict[str, dict[str, object]]] = {
     "post.tone_mapper": "aces_rtx",
   },
 }
-
-
-def settings(name: str) -> RenderSettings:
-  """The settings of recipe `name` (`RECIPES`).
-
-  Raises:
-    ValueError: for an unknown recipe.
-  """
-  from raywarp.settings import FAST, RenderSettings  # tooling imports raywarp late
-
-  if name not in RECIPES:
-    raise ValueError(f"unknown recipe {name!r}: one of {list(RECIPES)}")
-  return RenderSettings().replace(FAST if name == "fast" else RECIPES[name])

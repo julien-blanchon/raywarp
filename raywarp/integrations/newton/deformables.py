@@ -130,9 +130,7 @@ class ParticleMeshes:
     """
     r = self.rows
     if r.start < 0 or r.count < 0 or r.stride < 0 or r.nsource < 1:
-      raise ValueError(
-        f"invalid ParticleRows (start={r.start}, count={r.count}, stride={r.stride}, nsource={r.nsource})"
-      )
+      raise ValueError(f"invalid ParticleRows (start={r.start}, count={r.count}, stride={r.stride}, nsource={r.nsource})")
     if vert.shape[1] != r.count:
       raise ValueError(f"vert width ({vert.shape[1]}) must equal particle count ({r.count})")
     if particle_q.shape[0] < r.start + (r.nsource - 1) * r.stride + r.count:

@@ -1,5 +1,5 @@
 """Shapes fitted to emitting triangles (numpy; in a mesh's frame or world space): flat rectangles,
-flat disks, tubes; `placed` moves a fit by a similarity transform.
+flat disks, tubes, balls; `placed` moves a fit by a similarity transform.
 
 `raywarp.scene.lighting.emissive` turns them into lights:
 
@@ -11,7 +11,9 @@ flat disks, tubes; `placed` moves a fit by a similarity transform.
   covering `min_fill` of the cylinder through the farthest point, their centroids near that
   radius (a fluorescent tube; a square bar is no tube). Its light is the tube's silhouette (2 r x
   l) facing the direction in which its emission leaves the instance's own geometry
-  (`emitter_fixture.open_side`; none when no side dominates, e.g. a bare tube).
+  (`emitter_fixture.open_side`), a tube light when no side dominates (a bare tube);
+* a ball (`mesh_ball`): a closed, compact surface (a light bulb). Its light is the sphere around its
+  globe.
 
 `components` splits emitting faces into connected parts (points welded), one shape per part.
 `emitter_fixture` relates the fits to their fixture (open sides, coplanar rectangles merged).
@@ -26,7 +28,7 @@ from typing import TYPE_CHECKING, Final
 import numpy as np
 
 from raywarp.scene.model import geometry
-from raywarp.scene.model.types import Column, Rows
+from raywarp.scene.model.types import Column, InstanceKind, Rows
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
@@ -40,6 +42,12 @@ _SEGMENT: Final = 2
 _TRIANGLE: Final = 3
 _TUBE_POINTS: Final = 6
 _HELPER_COS: Final = 0.9
+# A ball: |sum of face normals x area| at most this share of the area (0: closed; a hemisphere 0.5),
+MAX_OPEN: Final = 0.1
+# and at least this roundness, 36 pi V^2 / A^3 (a sphere 1, a light bulb 0.75, a cube 0.52).
+MIN_ROUNDNESS: Final = 0.55
+# Its light's sphere holds this share of its surface: a light bulb's globe without the neck.
+GLOBE_SHARE: Final = 0.8
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
@@ -74,11 +82,33 @@ class Disk:
   side: int
 
 
-type Emitter = Panel | Disk
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+class Ball:
+  """An emitting sphere in world space."""
+
+  centre: Vec3
+  radius: float
+
+
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+class Tube:
+  """An emitting cylinder in world space, its ends open: centre, unit axis, radius, length."""
+
+  centre: Vec3
+  axis: Vec3
+  radius: float
+  length: float
+
+
+type Emitter = Panel | Disk | Ball | Tube
 
 
 def area(e: Emitter) -> float:
   """Emitting area of one side [m^2]."""
+  if isinstance(e, Ball):
+    return 4.0 * math.pi * e.radius * e.radius
+  if isinstance(e, Tube):
+    return 2.0 * math.pi * e.radius * e.length
   if isinstance(e, Disk):
     return math.pi * e.radius * e.radius
   return 4.0 * float(e.half[0] * e.half[1])
@@ -228,16 +258,6 @@ def mesh_disk(f: Flat | None, *, min_fill: float) -> Disk | None:
   return Disk(centre=p.centre, normal=p.normal, radius=f.radius, half_thickness=p.half_thickness, side=p.side)
 
 
-@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
-class Tube:
-  """An emitting cylinder in world space: centre, unit axis, radius, length."""
-
-  centre: Vec3
-  axis: Vec3
-  radius: float
-  length: float
-
-
 def mesh_tube[V: IntVar](
   points: np.ndarray[[V, 3], np.dtype[np.float64]], tris: Rows[np.int64, 3], min_fill: float
 ) -> Tube | None:
@@ -266,6 +286,31 @@ def mesh_tube[V: IntVar](
   if float((dist * face_area[across]).sum() / face_area[across].sum()) < 0.85 * radius:
     return None
   return Tube(centre=centroid + axis * (0.5 * (t.max() + t.min())), axis=axis, radius=radius, length=length)
+
+
+def mesh_ball[V: IntVar](
+  points: np.ndarray[[V, 3], np.dtype[np.float64]], tris: Rows[np.int64, 3], *, offset: float
+) -> Ball | None:
+  """The sphere `offset` outside the globe of a closed, compact mesh facing outwards (MAX_OPEN,
+  MIN_ROUNDNESS), or None: about the volume's centroid, holding GLOBE_SHARE of the surface. Shadow
+  rays towards it end before the globe. The rest (a bulb's neck) sticks out and shadows its side: a
+  sphere around it all would reach through the lamp's shade and light it from outside."""
+  origin = points.mean(0)
+  a, b, c = (points[tris[:, k]] - origin for k in range(3))
+  cross = np.cross(b - a, c - a)
+  areas = 0.5 * np.linalg.norm(cross, axis=1)
+  area = float(areas.sum())
+  volumes = (a * cross).sum(1) / 6.0  # of the tetrahedra to the origin
+  volume = float(volumes.sum())
+  if volume <= 0.0 or norm3(cross.sum(0)) > MAX_OPEN * 2.0 * area:
+    return None
+  if 36.0 * math.pi * volume**2 < MIN_ROUNDNESS * area**3:
+    return None
+  centre = volumes @ (a + b + c) / (4.0 * volume)
+  reach = np.max([np.linalg.norm(p - centre, axis=1) for p in (a, b, c)], axis=0)  # farthest corner
+  order = np.argsort(reach)
+  held = np.cumsum(areas[order]) <= GLOBE_SHARE * area
+  return Ball(centre=origin + centre, radius=float(reach[order][held].max()) + offset)
 
 
 def mesh_box[V: IntVar](
@@ -363,6 +408,46 @@ def components(points: Rows[np.float64, 3], tris: Rows[np.int64, 3]) -> list[np.
   return [np.nonzero(face_label == g)[0] for g in np.unique(face_label)]
 
 
+def capsule(centre: Vec3, axis: Vec3, radius: float, half_length: float) -> list[Emitter]:
+  """A capsule (`half_length` of its cylinder part): a tube as long as the capsule with its tips, a
+  ball around one shorter than two diameters. The caller spreads its power (`primitive_area`)."""
+  reach = half_length + radius
+  if reach < 2.0 * radius:
+    return [Ball(centre=centre, radius=reach)]
+  return [Tube(centre=centre, axis=axis, radius=radius, length=2.0 * reach)]
+
+
+def cylinder(centre: Vec3, axis: Vec3, radius: float, half_length: float) -> list[Emitter]:
+  """A cylinder's side as a tube and its two ends as disks emitting outwards."""
+  side = Tube(centre=centre, axis=axis, radius=radius, length=2.0 * half_length)
+  ends = [Disk(centre=centre + n * half_length, normal=n, radius=radius, half_thickness=0.0, side=1) for n in (axis, -axis)]
+  return [side, *ends]
+
+
+def ellipsoid(centre: Vec3, axes: np.ndarray[[3, 3], np.dtype[np.float64]], semi: Vec3) -> list[Emitter]:
+  """An ellipsoid of `semi`-axes along the unit columns of `axes`: a ball around it when compact, a
+  two-sided disk when flat, else a tube of the ellipsoid's silhouette."""
+  order = np.argsort(-semi)
+  a, b, c = (float(semi[k]) for k in order)
+  if a < 2.0 * c:
+    return [Ball(centre=centre, radius=a)]
+  if a < 2.0 * b:
+    return [Disk(centre=centre, normal=axes[:, order[2]], radius=math.sqrt(a * b), half_thickness=c, side=0)]
+  return [Tube(centre=centre, axis=axes[:, order[0]], radius=b, length=0.5 * math.pi * a)]
+
+
+def primitive_area(kind: InstanceKind, size: Vec3) -> float:
+  """Surface of a capsule, cylinder or ellipsoid (Thomsen's formula, within 1.1 %) of `size`."""
+  r, h = float(size[0]), float(size[1])
+  if kind == InstanceKind.CAPSULE:
+    return 4.0 * math.pi * r * (h + r)
+  if kind == InstanceKind.CYLINDER:
+    return 2.0 * math.pi * r * (2.0 * h + r)
+  p = 1.6075
+  a, b, c = (float(s) ** p for s in size)
+  return 4.0 * math.pi * ((a * b + a * c + b * c) / 3.0) ** (1.0 / p)
+
+
 # A transform is a similarity when its Gram matrix is s^2 I within this relative tolerance; its
 # scale is keyed to _SCALE_DIGITS significant digits (fits are shared by equal scales).
 _SIMILARITY_TOL: Final = 1e-6
@@ -385,6 +470,11 @@ def placed(e: Emitter, xform: np.ndarray[[3, 4], np.dtype[np.float64]], scale: f
   lin = xform[:, :3]
   rot = lin / scale
   centre = lin @ e.centre + xform[:, 3]
+  if isinstance(e, Ball):
+    return Ball(centre=centre, radius=e.radius * scale)
+  if isinstance(e, Tube):
+    axis = rot @ e.axis
+    return Tube(centre=centre, axis=axis / norm3(axis), radius=e.radius * scale, length=e.length * scale)
   normal = rot @ e.normal
   normal = normal / norm3(normal)
   if isinstance(e, Disk):

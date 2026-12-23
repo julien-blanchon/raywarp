@@ -5,23 +5,28 @@ Guards against regressions of bug/codegen classes discovered during audits:
    generates unused backward kernels or bloats compile time / register usage.
 2. No `wp.where(cond, ...)` eagerly indexes a device array using a variable guarded by `< 0`,
    `>= 0`, `!= -1`, or `< shape` (Warp evaluates both branches, causing GPU OOB reads).
+3. A kernel is launched with the block size of its module, the one `raywarp warmup` compiles.
 """
 
 from __future__ import annotations
 
 import ast
+import importlib
 
+import warp as wp
 from conftest import REPO
 
 ROOT = REPO / "raywarp"
 
 # Wavefront factories inherit `_WF_MODULE_OPTIONS` (`enable_backward=False`) from `wf_common`.
-_INHERITS_WF_MODULE_OPTIONS = frozenset({
-  "raywarp/core/kernels/wf_finalize.py",
-  "raywarp/core/kernels/wf_gi.py",
-  "raywarp/core/kernels/wf_primary.py",
-  "raywarp/core/kernels/wf_secondary.py",
-})
+_INHERITS_WF_MODULE_OPTIONS = frozenset(
+  {
+    "raywarp/core/kernels/wf_finalize.py",
+    "raywarp/core/kernels/wf_gi.py",
+    "raywarp/core/kernels/wf_primary.py",
+    "raywarp/core/kernels/wf_secondary.py",
+  }
+)
 
 
 def _kernel_files() -> list[tuple[str, str, ast.Module]]:
@@ -85,3 +90,30 @@ def test_no_eager_wp_where_bounds_guard_subscript() -> None:
           if slice_names & guarded_vars:
             offenders.append(f"{rel}:{n.lineno}: {ast.unparse(n)} (cond={cond})")
   assert not offenders, "Eager wp.where OOB subscript(s) found:\n" + "\n".join(offenders)
+
+
+def test_module_level_kernels_launch_with_their_modules_block_size() -> None:
+  """Warp compiles a module once per block size, and a launch without `block_dim` uses 256 whatever
+  the module's option says. Launches whose kernel is a local variable are not seen here."""
+  offenders: list[str] = []
+  checked = 0
+  for rel, _src, tree in _kernel_files():
+    launches = [
+      n for n in ast.walk(tree) if isinstance(n, ast.Call) and ast.unparse(n.func) in {"wp.launch", "wp.launch_tiled"}
+    ]
+    if not launches:
+      continue
+    scope = vars(importlib.import_module(rel.removesuffix(".py").replace("/", ".")))
+    for call in launches:
+      block = next((ast.unparse(k.value) for k in call.keywords if k.arg == "block_dim"), "256")
+      try:
+        kernel, size = (eval(source, scope) for source in (ast.unparse(call.args[0]), block))
+      except NameError:
+        continue  # a local variable
+      if not isinstance(kernel, wp.Kernel):
+        continue
+      checked += 1
+      if size != kernel.module.options["block_dim"]:
+        offenders.append(f"{rel}:{call.lineno}: {kernel.key} with {size}, its module has {kernel.module.options['block_dim']}")
+  assert checked
+  assert not offenders, "a second compile of the module:\n" + "\n".join(offenders)

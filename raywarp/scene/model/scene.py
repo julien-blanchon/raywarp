@@ -9,8 +9,7 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import struct
-from collections.abc import Callable, Mapping
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, final, override
 
 import numpy as np
@@ -159,32 +158,17 @@ class Scene:
 
     return with_lighting(self, lighting)
 
-  def save(
-    self,
-    path: str | os.PathLike[str],
-    write: Mapping[str, Callable[[rayw.Writer], None]] | None = None,
-    *,
-    compress: bool | rayw.Compression = False,
-    block_size: int = rayw.BLOCK_SIZE,
-    threads: int | None = None,
-  ) -> None:
-    """Writes the scene as a `.rayw` file (see `raywarp.scene.model.rayw`).
+  def save(self, path: str | os.PathLike[str]) -> None:
+    """Writes the scene as a `.rayw` file (see `raywarp.scene.model.rayw`)."""
+    with rayw.Writer(path) as writer:
+      self.write(writer)
 
-    `write`: arrays the caller writes itself, name -> `fn(writer)` (e.g. the texel blob, decoded
-    straight into the file); the scene holds them as placeholders of their final dtype and shape.
-    `compress`: False (default, zero-copy mmap) or True / "auto" / "lz4" / "zlib" for independent
-    `block_size`-byte compressed blocks.
-    """
+  def write(self, writer: rayw.Writer) -> None:
+    """Writes every array `writer` does not hold yet, the report and the metadata; closes it."""
     arrays = self.arrays() | {f"meshes.{name}": rows for name, rows in self.meshes.stored_rows().items()}
-    rayw.save(
-      path,
-      arrays,
-      lambda: {"report": self.report.to_dict(), "meta": self.meta},
-      write=write,
-      compress=compress,
-      block_size=block_size,
-      threads=threads,
-    )
+    for name in sorted(arrays.keys() - writer.layout.keys()):
+      writer.write(name, arrays[name])
+    writer.close({"report": self.report.to_dict(), "meta": self.meta})
 
   @staticmethod
   def load(path: str | os.PathLike[str]) -> Scene:
@@ -192,12 +176,18 @@ class Scene:
     return Scene._of(*rayw.load(path))
 
   @staticmethod
-  def load_fresh(path: str | os.PathLike[str], key: rayw.CacheKey, *, verify: rayw.Verify = "files") -> Scene | None:
-    """`load` of a `.rayw` file fresh for `key` (`rayw.fresh`, `verify`), else None."""
+  def load_cached(
+    path: str | os.PathLike[str], key: rayw.CacheKey, *, verify: rayw.Verify = "files"
+  ) -> tuple[Scene, bool] | None:
+    """(the scene of `.rayw` file `path`, whether its files are unchanged) when it was built for
+    `key`, else None (`rayw.load_cached`)."""
+    found = rayw.load_cached(path, key, verify=verify)
+    if found is None:
+      return None
+    arrays, header, unchanged = found
     try:
-      found = rayw.load_fresh(path, key, verify=verify)
-      return None if found is None else Scene._of(*found)
-    except (OSError, ValueError, KeyError, struct.error):
+      return Scene._of(arrays, header), unchanged
+    except (ValueError, KeyError):  # a malformed table
       return None
 
   @staticmethod
@@ -379,12 +369,9 @@ def _validate_scene(scene: Scene) -> None:
   )
   _check_fk("Lights.body", lights.body, len(inst.bodies))
   _check_fk("Lights.instance", lights.instance, len(inst))
-  _check_fk("Lights.texture", lights.texture, len(tex))
 
   envs = scene.environments
-  _check_equal_lengths(
-    "Environments", {**{c: len(getattr(envs, c)) for c in Environments.SCHEMA}, "paths": len(envs.paths)}
-  )
+  _check_equal_lengths("Environments", {**{c: len(getattr(envs, c)) for c in Environments.SCHEMA}, "paths": len(envs.paths)})
   _check_fk("Environments.texture", envs.texture, len(tex))
 
   cams = scene.cameras

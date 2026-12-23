@@ -12,6 +12,7 @@ tensor views or Newton state alike), once per frame (`update_transforms`), copie
 
 from __future__ import annotations
 
+import dataclasses
 from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, final
 
@@ -131,8 +132,9 @@ class Cameras:
     rows, material addresses and per-world visibility."""
     paths = {"body_paths": source.body_paths, "world_local_roots": source.roots, "world_homes": source.homes}
     usd = usd_options.Options(lux_dialect=source.lux_dialect)
-    cache_key = source.cache_key(adapter=usd)
-    host = load_usd(model, source.stage, lighting=self.config.lighting, usd=usd, cache_key=cache_key, **paths)
+    options = SceneOptions(missing_files=self.config.missing_files)
+    cache_key = source.cache_key(options=options, adapter=usd)
+    host = load_usd(model, source.stage, options=options, lighting=self.config.lighting, usd=usd, cache_key=cache_key, **paths)
     binding = newton_binding(host, model, adapter=_RIGID, stage=source.stage, **paths)
     self._usd_shapes = source.shape_rows(host, model)
     native = host.instances.source >= 0
@@ -318,16 +320,13 @@ class Cameras:
     before_write: Callable[[], None] | None = None,
     input_names: Sequence[str] | None = None,
   ) -> MaterialWriter:
-    """Prepare shared live color storage before cameras (Isaac finalize_consumers order)."""
+    """Prepares the live colors every camera shares, and the writer of these materials."""
     layout = self._material_layout
     if layout is None:
       raise RuntimeError("Cameras: the scene is not initialized (initialize(sim) first)")
     prepared = self._material_colors
     if material_paths and prepared is None:
-      if self.sessions:
-        raise RuntimeError("prepare material writers before creating cameras")
       prepared = PreparedColors.create(self.scene, layout)
-
     writer = MaterialWriter(
       self.scene,
       layout=layout,
@@ -338,8 +337,20 @@ class Cameras:
       before_write=before_write,
       input_names=input_names,
     )
-    self._material_colors = prepared
+    if prepared is not self._material_colors:
+      self._material_colors = prepared
+      self._share_materials()
     return writer
+
+  def _share_materials(self) -> None:
+    """Gives the cameras that exist the material tables (Isaac Lab creates its cameras before its
+    material writers, and renders after both)."""
+    colors = None if self._material_colors is None else self._material_colors.table
+    for group in self.groups:
+      group.release()
+      group.appearance = dataclasses.replace(
+        group.appearance, material_colors=colors, material_scalars=dict(self._material_scalars)
+      )
 
   def _reset_material_worlds(self, changed: WorldMask) -> None:
     """Restarts the history of the worlds a material write changed, in every group's renderer
@@ -356,14 +367,13 @@ class Cameras:
     *,
     before_write: Callable[[], None] | None = None,
   ) -> ScalarWriter:
-    """Prepare one explicitly supported scalar channel before camera creation."""
+    """Prepares one supported scalar channel every camera shares, and its writer."""
     layout = self._material_layout
     if layout is None:
       raise RuntimeError("Cameras: initialize the scene before material preparation")
     table = self._material_scalars.get(spec.field)
+    created = table is None
     if table is None:
-      if self.sessions:
-        raise RuntimeError("prepare material writers before creating cameras")
       table = scalar_table(self.scene, len(layout.paths), spec)
     writer = ScalarWriter(
       self.scene,
@@ -376,7 +386,9 @@ class Cameras:
       reset=self._reset_material_worlds,
       before_write=before_write,
     )
-    self._material_scalars[spec.field] = table
+    if created:
+      self._material_scalars[spec.field] = table
+      self._share_materials()
     return writer
 
   def close(self) -> None:

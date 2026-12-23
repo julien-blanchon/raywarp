@@ -20,7 +20,7 @@ ROUGHNESS_FADE_BAND: Final = 0.10
 # never snap discontinuously from full reflection to zero at `dot(d, outward) == 0`.
 HORIZON_FADE_WIDTH: Final = 0.08
 # Post-fade minimum traced reflection weight (matching `reflections.MIN_WEIGHT`): below this
-# threshold, near-zero fade-tail rays (e.g. VNDF at `r = 0.49` where `smoothstep(0.04) = 0.0047`)
+# threshold, near-zero fade-tail rays (e.g. at `r = 0.49` where `smoothstep(0.04) = 0.0047`)
 # fold smoothly into ambient specular over `[cutoff, 2 * cutoff]` and cull before ray queuing.
 MIN_TRACE_WEIGHT: Final = 0.005
 

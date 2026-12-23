@@ -23,8 +23,6 @@ from raywarp.core.kernels.abi.rays import (
   no_hit,
   offset_floor,
   ray_offset,
-  world_transmit,
-  world_twosided,
 )
 from raywarp.core.kernels.abi.tables import batched, instance_visible
 from raywarp.core.kernels.generic import device_generic, specialize
@@ -259,7 +257,6 @@ def make_intersection(  # noqa: C901 (the program's compile-time branches)
   shadow: bool = False,
   alpha: AlphaTest | None = None,
   bound: int = 0,
-  world_optics: bool = False,
 ):
   """intersect(geo, prim_code) of custom primitive `world · nprim + k` (shared: k).
 
@@ -276,8 +273,6 @@ def make_intersection(  # noqa: C901 (the program's compile-time branches)
   software traversal); the test runs where the build word has an opacity map
   (`toggles.MAP_OPACITY`). `bound` (Features.bound): the visibility test and the two-sided
   exception run where the build word has them (`toggles.GEO_SHARED_VISIBLE`, `SCENE_TWO_SIDED`).
-  `world_optics` (Features.world_optics): the two-sided flags and the transmittance are the ray's
-  world's (`trace.world_entry`).
   """
   primitive_hit = make_primitive_hit(gtype=gtype, compact=compact, shared=shared, bound=bound)
   gate = toggles.bound_on(bound)
@@ -303,7 +298,7 @@ def make_intersection(  # noqa: C901 (the program's compile-time branches)
     gi = code
     # The ray's world (a shared primitive's: the payload's; its pose and size are world 0's).
     ray_world = worldid
-    if wp.static(shared and (visible or cut or world_optics)):
+    if wp.static(shared and (visible or cut)):
       ray_world = native.optix_payload_world() - SHARED_RAY
     if wp.static(visible):
       if gate(geo.bits, wp.static(toggles.GEO_SHARED_VISIBLE)):
@@ -322,10 +317,7 @@ def make_intersection(  # noqa: C901 (the program's compile-time branches)
       cull = (int(native.optix_ray_mask()) & RAY_MASK_CULL) != 0
       if wp.static(two_sided):
         if cull and gate(geo.bits, wp.static(toggles.SCENE_TWO_SIDED)):  # read only by culling rays
-          if wp.static(world_optics):
-            cull = (world_twosided(geo, ray_world, gi) & wp.static(TWO_SIDED)) == 0
-          else:
-            cull = (geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
+          cull = (geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
       if not tested:
         d = culled(vec, cull, d, n)
     if tested:
@@ -336,10 +328,7 @@ def make_intersection(  # noqa: C901 (the program's compile-time branches)
     # reports no intersection (`intrinsics.shadow_attenuate`).
     if wp.static(shadow):
       if d >= 0.0:
-        if wp.static(world_optics):
-          t = world_transmit(geo, ray_world, gi)
-        else:
-          t = geo.instance_shadow_transmit[gi]
+        t = geo.instance_shadow_transmit[gi]
         if wp.max(t[0], wp.max(t[1], t[2])) > 0.0:
           native.optix_shadow_attenuate(gi, t)
           d = -1.0

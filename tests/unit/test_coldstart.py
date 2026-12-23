@@ -88,7 +88,7 @@ def test_warmup_lists_the_relight_and_rebuild_modules():
   rebuilds: the warm-up compiles their modules, so no later frame does; none without them."""
   kw = {"cam_res": (8, 8), "nworld": 2, "gi": rw.settings.GI(enabled=True)}
   sw = rw.settings.Performance(traversal="software")
-  dr = make_scene(_XML, per_world=rw.PerWorld(material=["base_color"], pose=["*"]), performance=sw, **kw)
+  dr = make_scene(_XML, per_world=rw.PerWorld(material=["color"], pose=["*"]), performance=sw, **kw)
   default, _ = warmup.first_frame(dr.r.context(), dr.r._backend).modules()
   names = {m.name for m in default}
   assert "raywarp.core.shade.gi.relight" in names and "raywarp.core.shade.gi.slots" in names, names
@@ -107,26 +107,24 @@ def _optix_available() -> bool:
 
 
 @pytest.mark.skipif(not _optix_available(), reason="OptiX backend unavailable (CUDA / driver OptiX / SDK headers)")
-def test_cold_optix_build_compiles_one_ptx(tmp_path, monkeypatch):
-  """P21: a cold build (empty Warp kernel cache) compiles the programs' PTX once, for the device's
-  architecture capped at sm_89, off the render thread, and renders as the software traversal."""
-  from raywarp.core.trace.optix import pipeline
-  from raywarp.core.trace.optix.context import MAX_PTX_ARCH
+def test_cold_optix_build_compiles_each_program_once(tmp_path, monkeypatch):
+  """With empty caches every program's PTX compiles once, and the frame matches the software
+  traversal."""
+  from raywarp.core.trace.optix import ptx
 
-  archs = []
-  real = pipeline.PtxCompile._compile
+  compiled = []
+  compile_ptx = ptx.compile_ptx
 
-  def compile_ptx(module, arch, path, code):
-    archs.append(arch)
-    return real(module, arch, path, code)
+  def counted(module):
+    compiled.append(module.name)
+    return compile_ptx(module)
 
-  monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(compile_ptx))
-  monkeypatch.setattr(wp.config, "kernel_cache_dir", str(tmp_path))
-  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path / "raywarp"))  # no cached PTX either
-  monkeypatch.setattr(pipeline, "read_ptx", lambda *_a, **_k: None)  # nor the prebuilt bundle's
+  monkeypatch.setattr(ptx, "_PTX", {})
+  monkeypatch.setattr(ptx, "compile_ptx", counted)
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
   kw = {"cam_res": (24, 16), "outputs": rw.Outputs.of("rgb")}
   optix = make_scene(_XML, performance=rw.settings.Performance(traversal="optix"), **kw).render()
-  assert archs == [min(wp.get_device("cuda:0").arch, MAX_PTX_ARCH)]
+  assert compiled and len(set(compiled)) == len(compiled)
   software = make_scene(_XML, performance=rw.settings.Performance(traversal="software"), **kw).render()
   np.testing.assert_allclose(optix.rgb(), software.rgb(), atol=3 / 255)
 

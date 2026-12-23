@@ -122,9 +122,7 @@ def check_lens(spec: CameraSpec) -> None:  # noqa: C901  # validates all project
       if (c != 0.0 or d != 0.0 or e != 0.0) and abs(c - d * e) <= 1.0e-8:
         raise ValueError(f"CameraSpec.distortion[9:12] (ftheta linear_cde) is singular: {(c, d, e)}")
   if spec.rays is not None and spec.projection in ("fisheye", "ftheta", "double_sphere"):
-    raise ValueError(
-      f"CameraSpec.rays replace the projection: a {spec.projection} camera has none (its rays are its model's)"
-    )
+    raise ValueError(f"CameraSpec.rays replace the projection: a {spec.projection} camera has none (its rays are its model's)")
   if spec.outputs is not None and (
     not isinstance(spec.outputs, tuple)
     or not spec.outputs

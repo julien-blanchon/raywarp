@@ -1,7 +1,5 @@
 """Targeted regression tests for Wave-3 W3-7 visual & speed defect fixes:
 
-1. Defect #1: `LIGHT_BVH_MIN_LIGHTS == 256` (216-light interiors use `LightGrid`), and deterministic
-   stackless Barnes-Hut `LightBVH` cut produces zero salt-and-pepper grain on 300+ lights.
 2. Defect #2: Canonical 3-DOF `raywarp/data/ltc_ggx.npz` has zero grazing camera-side lobe energy
    leak (`D_ltc(back)` matches GGX near zero at `iy=63`, eliminating pure-white floor blotches).
 3. Defect #3: `Post` / `QUALITY` bloom threshold & soft knee spare diffuse surfaces and normal
@@ -19,7 +17,6 @@ import warp as wp
 
 import raywarp as rw
 from raywarp.core.post.display import bloom as bloom_lib
-from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import ltc as ltc_lib
 from raywarp.core.trace.optix import dispatch as optix_dispatch
 
@@ -39,63 +36,6 @@ def _look_at(eye: tuple[float, float, float], target: tuple[float, float, float]
     [e[0], e[1], e[2], (rot[2, 1] - rot[1, 2]) / s, (rot[0, 2] - rot[2, 0]) / s, (rot[1, 0] - rot[0, 1]) / s, 0.25 * s],
     dtype=np.float32,
   )
-
-
-def test_defect1_light_bvh_deterministic_216_and_300_lights() -> None:
-  """216-light and 300-light scenes use deterministic stackless Barnes-Hut `LightBVH`
-  (`LIGHT_BVH_MIN_LIGHTS == 128`) with zero salt-and-pepper noise vs exact all-lights ref."""
-  assert bvh_lib.LIGHT_BVH_MIN_LIGHTS == 128
-
-  def _make_hall(n_lights: int) -> rw.Scene:
-    b = rw.SceneBuilder()
-    matte = b.add_material(rw.Material(base_color=(0.75, 0.75, 0.75), specular_roughness=0.85))
-    b.add_instance("box", size=(12.0, 12.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=matte)
-    rng = np.random.default_rng(700 + n_lights)
-    for _i in range(n_lights):
-      b.add_light(
-        rw.Light(
-          kind=rw.scene.LightKind.SPHERE,
-          intensity=15.0,
-          radius=0.0,
-          treat_as_point=True,
-          shadow_enable=False,
-          color=(1.0, 0.92, 0.85),
-          xform=np.c_[np.eye(3), [float(rng.uniform(-6.0, 6.0)), float(rng.uniform(-6.0, 6.0)), 2.2]],
-        )
-      )
-    return b.build()
-
-  pose = _look_at((0.0, -4.5, 2.5), (0.0, 0.0, 0.0)).reshape(1, 1, 7)
-  cam = rw.CameraSpec(fovy=55.0)
-  base = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=False),
-    shadows=rw.settings.Shadows(enabled=False),
-    environment=rw.settings.Environment(enabled=False),
-    reflections=rw.settings.Reflections(enabled=False),
-    outputs=rw.Outputs.of("hdr"),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-
-  with wp.ScopedDevice("cpu"):
-    # 216 lights (auto) -> deterministic LightBVH Barnes-Hut, smooth & accurate vs exact ref.
-    gpu216 = rw.upload(_make_hall(216), device="cpu")
-    s_ref = base.replace(lighting=rw.settings.Lights(max_exact=None, light_grid=False, light_bvh=False))
-    s_bvh = base.replace(lighting=rw.settings.Lights(max_exact=4, light_bvh="auto"))
-    with rw.Renderer(gpu216, nworld=1, cameras=[cam], resolution=(16, 16), settings=s_ref) as r_ref:
-      r_ref.camera_pose.assign(pose)
-      r_ref.render()
-      assert r_ref.outputs.hdr is not None
-      ref = r_ref.outputs.hdr.numpy()[0, 0].copy()
-    with rw.Renderer(gpu216, nworld=1, cameras=[cam], resolution=(16, 16), settings=s_bvh) as r_bvh:
-      r_bvh.camera_pose.assign(pose)
-      r_bvh.render()
-      assert r_bvh.context().light_bvh is not None
-      assert r_bvh.outputs.hdr is not None
-      got = r_bvh.outputs.hdr.numpy()[0, 0].copy()
-
-  assert np.isfinite(got).all()
-  rel_rmse = float(np.sqrt(np.mean((got - ref) ** 2)) / max(float(ref.mean()), 1e-6))
-  assert rel_rmse < 0.05, f"216-light LightBVH per-pixel relative RMSE too high ({rel_rmse:.4f})"
 
 
 def test_defect2_ltc_table_no_grazing_backward_energy_leak() -> None:
@@ -158,18 +98,24 @@ def test_defect4_fast_simple_alpha_stays_in_fast_tier() -> None:
   b.add_instance("box", size=(2.0, 2.0, 0.1), xform=np.c_[np.eye(3), [0.0, 0.0, -0.1]], material=opaque)
   b.add_instance("box", size=(0.02, 0.02, 0.02), xform=np.c_[np.eye(3), [0.0, 0.0, 0.1]], material=debug_cube)
   b.add_light(
-    rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=2.0, xform=np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)])
+    rw.Light(
+      kind=rw.scene.LightKind.DISTANT, intensity=2.0, xform=np.c_[np.eye(3, dtype=np.float32), np.zeros(3, dtype=np.float32)]
+    )
   )
   scene = b.build()
 
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(scene, device="cpu")
-    s_fast = rw.RenderSettings().replace(rw.FAST).replace(
-      performance=rw.settings.Performance(traversal="software"),
-      outputs=rw.Outputs.of("rgb"),
+    s_fast = (
+      rw.RenderSettings()
+      .replace(rw.FAST)
+      .replace(
+        performance=rw.settings.Performance(traversal="software"),
+        outputs=rw.Outputs.of("rgb"),
+      )
     )
     with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(32, 32), settings=s_fast) as r:
       ctx = r.context()
-      tier = optix_dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits, has_optix_tracer=True)
+      tier = optix_dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits)
       assert ctx.effective.transparency and not ctx.effective.transmissive
       assert tier == "fast"

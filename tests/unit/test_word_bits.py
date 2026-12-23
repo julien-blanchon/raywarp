@@ -62,8 +62,6 @@ def test_the_field_bits_are_the_second_half_s() -> None:
 
   runtime_ext = {
     toggles.SURF_EXT,
-    toggles.SURF_TRANSLUCENCY,
-    toggles.SURF_SPECULAR_COLOR,
   }
   values = list(tiers.FIELD_BITS.values())
   assert len(set(values)) == len(values)

@@ -1,14 +1,15 @@
-"""Wavefront GI bake & light-grid visibility kernels (`module="unique"`, scene-free).
+"""The kernels around the rays of the indirect light's bake (`trace/optix/gi_rays.py` traces them).
 
-Routes all GI placement (`survey`, `static`, `walls`, `ao`), GI probe shading (`probe`), and
-light-grid visibility (`grid`) ray queries through the single fixed `OptixThinTracer` (or
-`SoftwareThinTracer` for CPU parity), eliminating per-scene `trace_probe_rays` / `walls_kernel` /
-`visibility_kernel` recompilations.
+Three kinds of rays, each a pair of kernels around the tracer: the light grid's visibility rays,
+the placement rays (`survey`, `static`, `walls`, `ao`: where probes may stand and what they see)
+and the probe rays, whose hits are lit. One function lights a hit for all of them
+(`_make_light_hit`), whether the ray is a probe's own, or one that all worlds share.
 """
 
 from __future__ import annotations
 
 import functools
+from typing import Final
 
 import warp as wp
 
@@ -16,9 +17,10 @@ from raywarp._base.types import MAXVAL as MJ_MAXVAL
 from raywarp.core.kernels import layer
 from raywarp.core.kernels import probe as probe_lib
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.rays import UNBOUNDED_SHADOW_DIST, Hit, offset_floor, ray_offset
+from raywarp.core.kernels.abi.rays import UNBOUNDED_SHADOW_DIST, offset_floor, ray_offset
 from raywarp.core.kernels.abi.structs import EnvironmentArrays
 from raywarp.core.kernels.abi.tables import emission_radiance, exposure_at, table_row
+from raywarp.core.kernels.ambient import base_ambient
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.reflections import panel_light
 from raywarp.core.kernels.surface import env_radiance
@@ -35,7 +37,6 @@ from raywarp.core.kernels.wf_common import (
   _pack_wf,
   _push_closest_ray,
   _push_shadow_ray,
-  _thin_shadow_origin_normal,
   decode_vis_hit,
   load_vis_raw,
   make_gi_light_evaluators,
@@ -44,18 +45,21 @@ from raywarp.core.kernels.wf_common import (
   vis_t,
   wf_kernel_options,
 )
-from raywarp.core.post.grading import color as grading_color
 from raywarp.core.shade import gi as gi_lib
-from raywarp.core.shade.gi import basis as gi_basis
 from raywarp.core.shade.gi import kernels as gi_kernels
-from raywarp.core.shade.gi.cube import FACES, INSIDE_BIT, WALL_STEPS
+from raywarp.core.shade.gi.cube import FACES, FILLED_BIT, INSIDE_BIT, WALL_STEPS, Cube
 from raywarp.core.shade.gi.groups import group_used
-from raywarp.core.shade.gi.probes import MISS_DISTANCE, fibonacci_direction, probe_cell, probe_corner, probe_position
+from raywarp.core.shade.gi.probes import (
+  MISS_DISTANCE,
+  face_axis,
+  fibonacci_direction,
+  probe_cell,
+  probe_corner,
+  probe_position,
+)
 from raywarp.core.shade.lights import area as area_lights
-from raywarp.core.shade.lights import bvh as bvh_lib
 from raywarp.core.shade.lights import flood as light_flood
-from raywarp.core.shade.lights import ltc, punctual, sources
-from raywarp.core.shade.lights import pack as light_pack
+from raywarp.core.shade.lights import punctual, sources
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.evaluate import make_eval_surface
@@ -64,43 +68,125 @@ from raywarp.core.shade.materials.octahedral import pack_unit
 
 wp.set_module_options(dict(WF_MODULE_OPTIONS))
 
-# Unbiased shadowed LightBVH RIS samples & candidates per GI probe ray (`nlight > 128`):
-# eliminates X-ray wall bleed in multi-room offices while staying O(log N) for 10k lights.
-GI_BVH_RIS_SAMPLES: int = 4
-GI_BVH_RIS_CANDIDATES: int = 8
+
+# The lights a probe ray's hit traces: every one of a list of at most EXACT_LIGHTS; of a longer one
+# the first LEADING_LIGHTS and DRAWN_LIGHTS for the others. So a hit queues at most EXACT_LIGHTS
+# shadow rays. A cell of the light grid lists its strongest lights first, so the others are weak and
+# each is drawn from DRAWN_FROM. A list in any other order can hide a sun: all of it is looked at.
+EXACT_LIGHTS: Final = 64
+LEADING_LIGHTS: Final = 16
+DRAWN_LIGHTS: Final = 12
+DRAWN_FROM: Final = 4
+
+# What `LayerRays.flags` holds: whether the ray still travels, then what a placement ray found
+# (its instance + 1 from bit 4 on) or how far the record of a probe ray is.
+_ACTIVE: Final = 1
+_BACK: Final = 2  # placement: the hit is the back face of a solid
+_HIT: Final = 4
+_BEHIND: Final = 8  # placement: the hit is the far side of a two-sided surface
+_FOUND: Final = 2  # probe: the first solid surface's distance is recorded
+_PLACED: Final = 4  # probe: the hit that a later update relights is recorded
+
+# Rays of a cell of the ambient cube: to the 8 probes around it, then along the 6 half axes.
+WALL_RAYS: Final = 14
 
 
 @wp.struct
-class ProbeChunkState:
-  """Per-ray state across translucent layers for one chunk of `ProbeLaunch` / local-probe rays."""
+class LayerRays:
+  """Rays that pass through layers: each restarts behind a surface it does not stop at."""
 
-  origin: wp.array1d[wp.vec3]
-  direction: wp.array1d[wp.vec3]
-  travelled: wp.array1d[wp.float32]
-  throughput: wp.array1d[wp.float32]
-  tint: wp.array1d[wp.vec3]
-  dist: wp.array1d[wp.float32]
-  sky: wp.array1d[wp.float32]
-  weight: wp.array1d[wp.vec3]
-  at: wp.array1d[wp.float32]
-  normals: wp.array1d[wp.vec2ui]
-  flags: wp.array1d[wp.int32]  # bit 0: active, bit 1: found, bit 2: placed
-
-
-@wp.struct
-class FreeChunkState:
-  """Per-ray state across `SEE_THROUGH_LAYERS` for `static`, `walls`, and `ao` ray batches."""
-
+  world: wp.array1d[wp.int32]  # whose cut-outs it meets
   origin: wp.array1d[wp.vec3]
   direction: wp.array1d[wp.vec3]
   length: wp.array1d[wp.float32]
   travelled: wp.array1d[wp.float32]
-  result_t: wp.array1d[wp.float32]
-  flags: wp.array1d[wp.int32]  # bit 0: active, bit 1: backface, bit 2: hit
+  dist: wp.array1d[wp.float32]  # of the surface found, else MISS_DISTANCE
+  flags: wp.array1d[wp.int32]
+
+
+@wp.struct
+class ProbeRays:
+  """What probe rays carry through their layers besides `LayerRays`, and record of their hits."""
+
+  stream: wp.array1d[wp.int32]
+  throughput: wp.array1d[wp.float32]
+  tint: wp.array1d[wp.vec3]
+  sky: wp.array1d[wp.float32]
+  weight: wp.array1d[wp.vec3]
+  at: wp.array1d[wp.float32]
+  normals: wp.array1d[wp.vec2ui]
+
+
+@wp.func
+def _start(
+  # Out:
+  rays: LayerRays,
+  # In:
+  i: int,
+  world: int,
+  origin: wp.vec3,
+  direction: wp.vec3,
+  length: float,
+):
+  """Starts ray `i` in `world`."""
+  rays.world[i] = world
+  rays.origin[i] = origin
+  rays.direction[i] = direction
+  rays.length[i] = length
+  rays.travelled[i] = 0.0
+  rays.flags[i] = wp.static(_ACTIVE)
+
+
+@wp.func
+def _push(
+  # Out:
+  cb: ClosestBatch,
+  # In:
+  i: int,
+  world: int,
+  origin: wp.vec3,
+  direction: wp.vec3,
+  length: float,
+):
+  """Queues ray `i` against `world`'s geometry, both faces (length <= 0: not traced)."""
+  _push_closest_ray(cb, i, origin, direction, length, _pack_wf(world, wp.static(CL_FLAG_UNCULLED)), -1)
+
+
+@wp.func
+def _skip(
+  # Out:
+  cb: ClosestBatch,
+  # In:
+  i: int,
+):
+  """Leaves slot `i` of the batch without a ray."""
+  cb.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
+
+
+@functools.cache
+def make_emit() -> wp.Kernel:
+  """Queues the rays that still travel."""
+
+  @wp.kernel(**wf_kernel_options(max_registers=64))
+  def emit(
+    # In:
+    rays: LayerRays,
+    # Out:
+    cb: ClosestBatch,
+  ):
+    """Queues ray `tid` over the length it has left."""
+    i = wp.tid()
+    left = rays.length[i] - rays.travelled[i]
+    if (rays.flags[i] & wp.static(_ACTIVE)) == 0 or left <= 0.0:
+      _skip(cb, i)
+      return
+    _push(cb, i, rays.world[i], rays.origin[i], rays.direction[i], left)
+
+  return emit
 
 
 # ---------------------------------------------------------------------------
-# Back-face reverse-ray pass for OptiX curve primitives (`with_back_faces`)
+# The far side of curves, which OptiX does not report: a second ray, backwards
 # ---------------------------------------------------------------------------
 
 
@@ -115,14 +201,11 @@ def make_backface_emit() -> wp.Kernel:
     geo: WavefrontGeo,
     # In:
     cb_fwd: ClosestBatch,
-    n: int,
     # Out:
     cb_rev: ClosestBatch,
   ):
     """For each active forward ray `i`, emits the reverse ray needed by `with_back_faces`."""
     i = wp.tid()
-    if i >= n:
-      return
     r0 = cb_fwd.ray0[i]
     max_dist = r0[3]
     if max_dist <= 0.0:
@@ -151,14 +234,11 @@ def make_backface_merge() -> wp.Kernel:
   def backface_merge(
     # In:
     cb_rev: ClosestBatch,
-    n: int,
     # Out:
     cb_fwd: ClosestBatch,
   ):
     """Replaces `cb_fwd.vis[i]` when the reverse ray finds a nearer exit face."""
     i = wp.tid()
-    if i >= n:
-      return
     end = cb_rev.ray0[i][3]
     if end <= 0.0:
       return
@@ -174,11 +254,6 @@ def make_backface_merge() -> wp.Kernel:
   return backface_merge
 
 
-# ---------------------------------------------------------------------------
-# Light-grid visibility (`grid_tracer`)
-# ---------------------------------------------------------------------------
-
-
 @functools.cache
 def make_grid_emit() -> wp.Kernel:
   """Emits light-grid visibility occlusion rays for a chunk of `flood.Pass` pairs into `sq`."""
@@ -190,14 +265,11 @@ def make_grid_emit() -> wp.Kernel:
     # In:
     g: light_flood.Pass,
     first: int,
-    count: int,
     # Out:
     sq: ShadowBatch,
   ):
     """Emits 1 (punctual/directional) or up to 5 (area) occlusion rays for pair `first + tid`."""
     local = wp.tid()
-    if local >= count:
-      return
     sq.shadow_aov[local] = 0.0
     i = first + local
     pair = g.pairs[i]
@@ -218,7 +290,7 @@ def make_grid_emit() -> wp.Kernel:
       if one_sided and wp.dot(p - a.center, a.normal) <= 0.0:
         return
       for s in range(samples):
-        to_l = area_lights.shape_points(a, s) - p
+        to_l = area_lights.shape_ray(a, p, s)
         dist = wp.length(to_l)
         if dist <= 0.0:
           sq.shadow_aov[local] = 1.0
@@ -271,13 +343,10 @@ def make_grid_finish() -> wp.Kernel:
     # In:
     g: light_flood.Pass,
     first: int,
-    count: int,
     sq: ShadowBatch,
   ):
     """Updates `g.pairs[first + tid]` when any occlusion ray was unoccluded."""
     local = wp.tid()
-    if local >= count:
-      return
     if sq.shadow_aov[local] > 0.0:
       i = first + local
       pair = g.pairs[i] & wp.static(light_flood.MARKED - 1)
@@ -287,42 +356,38 @@ def make_grid_finish() -> wp.Kernel:
 
 
 # ---------------------------------------------------------------------------
-# GI Placement: Survey, Static, Walls, AO
+# Placement: survey, static, walls, ao
 # ---------------------------------------------------------------------------
 
 
 @functools.cache
 def make_survey_emit() -> wp.Kernel:
-  """Emits survey rays (`RELOCATE_RAYS` per moving point) into `ClosestBatch`."""
+  """Queues survey rays (`RELOCATE_RAYS` per moving point)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def survey_emit(
     # In:
     q: gi_kernels.SurveyLaunch,
-    first_unit: int,
-    count: int,
+    first: int,
     # Out:
     cb: ClosestBatch,
   ):
-    """Emits survey ray `(point, r)` for chunk slot `tid`."""
-    local = wp.tid()
-    if local >= count:
-      return
-    unit = first_unit + local
+    """Queues survey ray `first + tid`: ray r of a point."""
+    i = wp.tid()
+    unit = first + i
     r = unit // q.npoint
     point = q.first + (unit - r * q.npoint)
     if q.moving[point] == 0:
-      cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
+      _skip(cb, i)
       return
-    d = fibonacci_direction(r, wp.static(gi_kernels.RELOCATE_RAYS))
-    _push_closest_ray(cb, local, q.origins[point], d, 1.0e30, _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1)
+    _push(cb, i, 0, q.origins[point], fibonacci_direction(r, wp.static(gi_kernels.RELOCATE_RAYS)), 1.0e30)
 
   return survey_emit
 
 
 @functools.cache
 def make_survey_finish() -> wp.Kernel:
-  """Writes `SurveyLaunch.kinds` and `dists` from traced `ClosestBatch.vis`."""
+  """Writes what each survey ray met (`SurveyLaunch.kinds`, `dists`)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   @concrete(geo=WavefrontGeo, mats=Materials)
@@ -332,21 +397,18 @@ def make_survey_finish() -> wp.Kernel:
     mats: Materials,
     # In:
     q: gi_kernels.SurveyLaunch,
-    first_unit: int,
-    count: int,
+    first: int,
     cb: ClosestBatch,
   ):
-    """Classifies each survey ray hit matching `gi.kernels.make_survey_ray`."""
-    local = wp.tid()
-    if local >= count:
-      return
-    unit = first_unit + local
+    """Classifies the hit of survey ray `first + tid`."""
+    i = wp.tid()
+    unit = first + i
     r = unit // q.npoint
     point = q.first + (unit - r * q.npoint)
     if q.moving[point] == 0:
       return
     d = fibonacci_direction(r, wp.static(gi_kernels.RELOCATE_RAYS))
-    hit = decode_vis_hit(geo, mats, cb.vis, 0, local, q.origins[point], d)
+    hit = decode_vis_hit(geo, mats, cb.vis, 0, i, q.origins[point], d)
     kind = wp.static(gi_kernels.SURVEY_NONE)
     dist = 1.0e30
     if hit.instance_id != -1:
@@ -367,7 +429,7 @@ def make_survey_finish() -> wp.Kernel:
 
 @functools.cache
 def make_free_step() -> wp.Kernel:
-  """Advances a chunk of `FreeChunkState` rays through one `SEE_THROUGH_LAYERS` iteration."""
+  """Takes placement rays past glass, or ends them at the first surface that is not."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   @concrete(geo=WavefrontGeo, mats=Materials)
@@ -375,330 +437,252 @@ def make_free_step() -> wp.Kernel:
     # Model:
     geo: WavefrontGeo,
     mats: Materials,
+    # In:
     see_through: wp.array1d[wp.int32],
     cb: ClosestBatch,
-    count: int,
     # Out:
-    st: FreeChunkState,
+    rays: LayerRays,
   ):
-    """Steps active rays past `see_through` glass or records the first opaque hit & backface bit."""
+    """Reads the hit of ray `tid`: the next start, or the distance and what was hit."""
     i = wp.tid()
-    if i >= count:
+    if (rays.flags[i] & wp.static(_ACTIVE)) == 0:
       return
-    fl = st.flags[i]
-    if (fl & 1) == 0:
-      return
-    hit = decode_vis_hit(geo, mats, cb.vis, 0, i, st.origin[i], st.direction[i])
-    if hit.instance_id == -1:
-      st.flags[i] = fl & ~1
-      return
-    t = st.travelled[i] + hit.dist
-    if t >= st.length[i]:
-      st.flags[i] = fl & ~1
+    o = rays.origin[i]
+    d = rays.direction[i]
+    hit = decode_vis_hit(geo, mats, cb.vis, 0, i, o, d)
+    t = rays.travelled[i] + hit.dist
+    if hit.instance_id == -1 or t >= rays.length[i]:
+      rays.flags[i] = 0
       return
     if hit.instance_id >= 0 and hit.instance_id < see_through.shape[0]:
       if see_through[hit.instance_id] != 0:
-        d = st.direction[i]
-        o = st.origin[i]
-        p = o + d * hit.dist
-        st.origin[i] = o + d * (hit.dist + ray_offset(p, offset_floor(geo, hit.instance_id)))
-        st.travelled[i] = t
+        rays.origin[i] = o + d * (hit.dist + ray_offset(o + d * hit.dist, offset_floor(geo, hit.instance_id)))
+        rays.travelled[i] = t
         return
-    is_back = 2 if gi_kernels.back_face(geo, hit, st.direction[i]) else 0
-    is_ts_back = 8 if (is_back == 0 and wp.dot(hit.normal, st.direction[i]) > 0.0) else 0
-    inst_packed = ((hit.instance_id + 1) & 0x07FFFFFF) << 4
-    st.result_t[i] = t
-    st.flags[i] = 4 | is_back | is_ts_back | inst_packed
+    flags = wp.static(_HIT) | (((hit.instance_id + 1) & 0x07FFFFFF) << 4)
+    if gi_kernels.back_face(geo, hit, d):
+      flags = flags | wp.static(_BACK)
+    elif wp.dot(hit.normal, d) > 0.0:
+      flags = flags | wp.static(_BEHIND)
+    rays.dist[i] = t
+    rays.flags[i] = flags
 
   return free_step
 
 
 @functools.cache
-def make_free_emit() -> wp.Kernel:
-  """Emits active `FreeChunkState` rays into `ClosestBatch`."""
+def make_static_start() -> wp.Kernel:
+  """Starts the rays of the static bake."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
-  def free_emit(
-    # In:
-    st: FreeChunkState,
-    count: int,
-    # Out:
-    cb: ClosestBatch,
-  ):
-    """Queues active rays with remaining length `length - travelled` (unculled)."""
-    i = wp.tid()
-    if i >= count:
-      return
-    if (st.flags[i] & 1) == 0:
-      cb.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
-      return
-    rem = st.length[i] - st.travelled[i]
-    if rem <= 0.0:
-      cb.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
-      return
-    _push_closest_ray(cb, i, st.origin[i], st.direction[i], rem, _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1)
-
-  return free_emit
-
-
-@functools.cache
-def make_static_init() -> wp.Kernel:
-  """Initializes a chunk of `StaticLaunch` rays into `FreeChunkState`."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def static_init(
+  def static_start(
     # In:
     q: gi_kernels.StaticLaunch,
-    first_unit: int,
-    count: int,
+    first: int,
     # Out:
-    st: FreeChunkState,
+    rays: LayerRays,
   ):
-    """Initializes `ray_radiance` to `MISS_DISTANCE` and populates active static rays."""
-    local = wp.tid()
-    if local >= count:
-      return
-    unit = first_unit + local
+    """Starts ray `first + tid`: ray r of a probe."""
+    i = wp.tid()
+    unit = first + i
     r = unit // q.nprobe
     probe = q.first + (unit - r * q.nprobe)
-    q.ray_radiance[probe, r] = wp.vec4(0.0, 0.0, 0.0, wp.static(MISS_DISTANCE))
     if q.active[probe] == 0:
-      st.flags[local] = 0
+      rays.flags[i] = 0
       return
     x = probe % q.counts[0]
     y = (probe // q.counts[0]) % q.counts[1]
     z = probe // (q.counts[0] * q.counts[1])
-    st.origin[local] = q.origin + wp.cw_mul(q.spacing, wp.vec3(float(x), float(y), float(z))) + q.offset[probe]
-    st.direction[local] = q.dirs[r]
-    st.length[local] = q.length
-    st.travelled[local] = 0.0
-    st.result_t[local] = wp.static(MISS_DISTANCE)
-    st.flags[local] = 1
+    at = q.origin + wp.cw_mul(q.spacing, wp.vec3(float(x), float(y), float(z))) + q.offset[probe]
+    _start(rays, i, 0, at, q.dirs[r], q.length)
 
-  return static_init
+  return static_start
 
 
 @functools.cache
 def make_static_finish() -> wp.Kernel:
-  """Writes finished `FreeChunkState` static ray distances into `StaticLaunch.ray_radiance`."""
+  """Writes the static rays' distances (`StaticLaunch.ray_radiance`)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def static_finish(
     # In:
     q: gi_kernels.StaticLaunch,
-    first_unit: int,
-    count: int,
-    st: FreeChunkState,
+    first: int,
+    rays: LayerRays,
   ):
-    """Writes hit distance (negative on back faces) matching `gi.kernels.make_static_ray`."""
-    local = wp.tid()
-    if local >= count:
-      return
-    fl = st.flags[local]
-    if (fl & 4) == 0:
-      return
-    unit = first_unit + local
+    """Writes the distance of ray `first + tid`, negative at a back face."""
+    i = wp.tid()
+    unit = first + i
     r = unit // q.nprobe
     probe = q.first + (unit - r * q.nprobe)
-    t = st.result_t[local]
-    if (fl & 2) != 0:
-      t = t * wp.static(gi_kernels.BACKFACE_DISTANCE)
+    fl = rays.flags[i]
+    t = wp.static(MISS_DISTANCE)
+    if (fl & wp.static(_HIT)) != 0:
+      t = rays.dist[i]
+      if (fl & wp.static(_BACK)) != 0:
+        t = t * wp.static(gi_kernels.BACKFACE_DISTANCE)
     q.ray_radiance[probe, r] = wp.vec4(0.0, 0.0, 0.0, t)
 
   return static_finish
 
 
+@wp.func
+def _wall_texel(cube: Cube, t: int) -> wp.vec3i:
+  """Texel `t` of the ambient cube, as (i, j, k)."""
+  nx = cube.counts[0]
+  ny = cube.counts[1]
+  return wp.vec3i(t % nx, (t // nx) % ny, t // (nx * ny))
+
+
 @functools.cache
-def make_walls_init() -> wp.Kernel:
-  """Initializes 14 rays per texel (8 corner-sight + 6 axis/inside rays) for `WallsLaunch`."""
+def make_walls_start() -> wp.Kernel:
+  """Starts the `WALL_RAYS` rays of each texel."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
-  def walls_init(
+  def walls_start(
     # In:
     q: gi_kernels.WallsLaunch,
-    first_texel: int,
-    n_texel: int,
+    first: int,
     # Out:
-    st: FreeChunkState,
+    rays: LayerRays,
   ):
-    """Populates rays `0..13` for chunk texel `local_tex`."""
-    local = wp.tid()
-    if local >= n_texel * 14:
-      return
-    local_tex = local // 14
-    ray_k = local - local_tex * 14
-    t_idx = first_texel + local_tex
+    """Starts ray `tid` of the batch whose first texel is `first`."""
+    i = wp.tid()
+    texel = i // wp.static(WALL_RAYS)
+    r = i - texel * wp.static(WALL_RAYS)
     vol = q.vol
-    cube = vol.cube
-    nx = cube.counts[0]
-    ny = cube.counts[1]
-    i = t_idx % nx
-    j = (t_idx // nx) % ny
-    k = t_idx // (nx * ny)
-    p = gi_kernels.texel_centre(cube, i, j, k)
-    st.origin[local] = p
-    st.travelled[local] = 0.0
-    st.result_t[local] = wp.static(MISS_DISTANCE)
-    if ray_k < 8:
-      base, alpha = probe_cell(vol, p)
-      probe, _t = probe_corner(vol, base, alpha, ray_k)
-      if vol.active[probe] == 0:
-        st.flags[local] = 0
-        return
-      to = probe_position(vol, probe) - p
-      dist = wp.length(to)
-      if dist <= 1.0e-6:
-        st.flags[local] = 0
-        return
-      st.direction[local] = to / dist
-      st.length[local] = dist
-      st.flags[local] = 1
-    else:
-      d = ray_k - 8
-      axis = wp.vec3(0.0)
-      axis[d // 2] = wp.where(d % 2 == 0, 1.0, -1.0)
-      st.direction[local] = axis
-      st.length[local] = wp.static(MISS_DISTANCE)
-      st.flags[local] = 1
+    c = _wall_texel(vol.cube, first + texel)
+    p = gi_kernels.texel_centre(vol.cube, c[0], c[1], c[2])
+    if r >= 8:
+      _start(rays, i, 0, p, face_axis(r - 8), wp.static(MISS_DISTANCE))
+      return
+    base, alpha = probe_cell(vol, p)
+    probe, _t = probe_corner(vol, base, alpha, r)
+    rays.flags[i] = 0
+    if vol.active[probe] == 0:
+      return
+    to = probe_position(vol, probe) - p
+    dist = wp.length(to)
+    if dist > 1.0e-6:
+      _start(rays, i, 0, p, to / dist, dist)
 
-  return walls_init
+  return walls_start
 
 
 @functools.cache
 def make_walls_finish() -> wp.Kernel:
-  """Reduces the 14 traced rays per texel into `WallsLaunch.walls`."""
+  """Packs the rays of each texel into `WallsLaunch.walls`."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def walls_finish(
     # In:
     q: gi_kernels.WallsLaunch,
-    first_texel: int,
-    n_texel: int,
-    st: FreeChunkState,
+    first: int,
+    rays: LayerRays,
   ):
-    """Writes channels 0..3 of `q.walls[k, j, i, :]` matching `gi.kernels.make_walls_texel`."""
-    local_tex = wp.tid()
-    if local_tex >= n_texel:
-      return
-    t_idx = first_texel + local_tex
+    """Writes texel `first + tid`: how far each half axis is free, which probes it sees, and
+    whether it is inside a solid. Where two solids touch, a ray reports the face of either, so the
+    count behind `INSIDE_BIT` can differ; `FILLED_BIT` needs one axis that leaves a solid both
+    ways."""
+    texel = wp.tid()
     vol = q.vol
-    cube = vol.cube
-    nx = cube.counts[0]
-    ny = cube.counts[1]
-    i = t_idx % nx
-    j = (t_idx // nx) % ny
-    k = t_idx // (nx * ny)
-    p = gi_kernels.texel_centre(cube, i, j, k)
+    c = _wall_texel(vol.cube, first + texel)
+    p = gi_kernels.texel_centre(vol.cube, c[0], c[1], c[2])
     base, alpha = probe_cell(vol, p)
-    ray_base = local_tex * 14
+    first_ray = texel * wp.static(WALL_RAYS)
 
     sight = int(0)
-    for c in range(8):
-      probe, _t = probe_corner(vol, base, alpha, c)
-      if vol.active[probe] != 0:
-        fl = st.flags[ray_base + c]
-        if (fl & 4) == 0:
-          sight = sight | (1 << c)
+    for corner in range(8):
+      probe, _t = probe_corner(vol, base, alpha, corner)
+      if vol.active[probe] != 0 and (rays.flags[first_ray + corner] & wp.static(_HIT)) == 0:
+        sight = sight | (1 << corner)
 
     backs = int(0)
-    raw_backs = int(0)
-    opp_same_pairs = int(0)
-    steps = float(wp.static(WALL_STEPS))
+    behinds = int(0)
+    same_solid = int(0)
+    filled = int(0)
     for a in range(3):
-      length = 1.0 / cube.inv_cell[a]
-      fl_pos = st.flags[ray_base + 8 + 2 * a]
-      fl_neg = st.flags[ray_base + 8 + 2 * a + 1]
-      pos_hit = (fl_pos & 4) != 0
-      neg_hit = (fl_neg & 4) != 0
-      if pos_hit and (fl_pos & 2) != 0:
-        backs += 1
-      if neg_hit and (fl_neg & 2) != 0:
-        backs += 1
-      pos_raw = pos_hit and (fl_pos & 10) != 0
-      neg_raw = neg_hit and (fl_neg & 10) != 0
-      if pos_raw:
-        raw_backs += 1
-      if neg_raw:
-        raw_backs += 1
-      if pos_raw and neg_raw and (fl_pos >> 4) == (fl_neg >> 4) and (fl_pos >> 4) != 0:
-        opp_same_pairs += 1
-      t_pos = st.result_t[ray_base + 8 + 2 * a]
-      t_neg = st.result_t[ray_base + 8 + 2 * a + 1]
-      frac_pos = wp.min(t_pos / length, 1.0) if pos_hit else 1.0
-      frac_neg = wp.min(t_neg / length, 1.0) if neg_hit else 1.0
-      step_pos = int(wp.floor(frac_pos * steps))
-      step_neg = int(wp.floor(frac_neg * steps))
-      q.walls[k, j, i, a] = wp.uint16(step_pos * 256 + step_neg)
+      length = 1.0 / vol.cube.inv_cell[a]
+      packed = int(0)
+      both = int(0)
+      backs_before = backs + 0
+      for side in range(2):
+        ray = first_ray + 8 + 2 * a + side
+        fl = rays.flags[ray]
+        free = float(1.0)
+        if (fl & wp.static(_HIT)) != 0:
+          free = wp.min(rays.dist[ray] / length, 1.0)
+          if (fl & wp.static(_BACK)) != 0:
+            backs += 1
+          if (fl & wp.static(_BACK | _BEHIND)) != 0:
+            behinds += 1
+            both += 1
+        packed = packed * 256 + int(wp.floor(free * wp.static(float(WALL_STEPS))))
+      q.walls[c[2], c[1], c[0], a] = wp.uint16(packed)
+      solid = rays.flags[first_ray + 8 + 2 * a] >> 4
+      if both == 2 and solid == (rays.flags[first_ray + 9 + 2 * a] >> 4) and solid != 0:
+        same_solid += 1
+        filled = 1
+      if backs - backs_before == 2:
+        filled = 1
 
-    if backs >= wp.static(gi_kernels.INSIDE_AXES) or (
-      raw_backs >= wp.static(gi_kernels.INSIDE_AXES) and opp_same_pairs >= 2
-    ):
+    inside = wp.static(gi_kernels.INSIDE_AXES)
+    if backs >= inside or (behinds >= inside and same_solid >= 2):
       sight = sight | (1 << wp.static(INSIDE_BIT))
-    q.walls[k, j, i, 3] = wp.uint16(sight)
+      filled = 1
+    q.walls[c[2], c[1], c[0], 3] = wp.uint16(sight | (filled << wp.static(FILLED_BIT)))
 
   return walls_finish
 
 
 @functools.cache
-def make_ao_init() -> wp.Kernel:
-  """Initializes `AO_RAYS` rays per listed texel for `AoLaunch`."""
+def make_ao_start() -> wp.Kernel:
+  """Starts the `AO_RAYS` contact-occlusion rays of each listed texel."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
-  def ao_init(
+  def ao_start(
     # In:
     q: gi_kernels.AoLaunch,
-    first_texel: int,
-    n_texel: int,
+    first: int,
     # Out:
-    st: FreeChunkState,
+    rays: LayerRays,
   ):
-    """Populates contact-occlusion ray `r` of listed texel `first_texel + local_tex`."""
-    local = wp.tid()
-    n_rays = wp.static(gi_kernels.AO_RAYS)
-    if local >= n_texel * n_rays:
-      return
-    local_tex = local // n_rays
-    r = local - local_tex * n_rays
-    c = q.cells[first_texel + local_tex]
-    st.origin[local] = gi_kernels.texel_centre(q.cube, c[0], c[1], c[2])
-    st.direction[local] = fibonacci_direction(r, n_rays)
-    st.length[local] = q.reach
-    st.travelled[local] = 0.0
-    st.result_t[local] = q.reach
-    st.flags[local] = 1
+    """Starts ray `tid` of the batch whose first listed texel is `first`."""
+    i = wp.tid()
+    n = wp.static(gi_kernels.AO_RAYS)
+    texel = i // n
+    c = q.cells[first + texel]
+    _start(rays, i, 0, gi_kernels.texel_centre(q.cube, c[0], c[1], c[2]), fibonacci_direction(i - texel * n, n), q.reach)
 
-  return ao_init
+  return ao_start
 
 
 @functools.cache
 def make_ao_finish() -> wp.Kernel:
-  """Reduces `AO_RAYS` traced distances per texel into the 6 face channels of `AoLaunch.ao`."""
+  """Reduces the rays of each listed texel into the 6 directions of `AoLaunch.ao`."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def ao_finish(
     # In:
     q: gi_kernels.AoLaunch,
-    first_texel: int,
-    n_texel: int,
-    st: FreeChunkState,
+    first: int,
+    rays: LayerRays,
   ):
-    """Writes 6-face contact occlusion matching `gi.kernels.make_ao_texel`."""
-    local_tex = wp.tid()
-    if local_tex >= n_texel:
-      return
-    c = q.cells[first_texel + local_tex]
-    n_rays = wp.static(gi_kernels.AO_RAYS)
-    ray_base = local_tex * n_rays
+    """Writes the openness of listed texel `first + tid`."""
+    texel = wp.tid()
+    c = q.cells[first + texel]
+    n = wp.static(gi_kernels.AO_RAYS)
     occluded = wp.vector(0.0, length=6, dtype=float)
     weight = wp.vector(0.0, length=6, dtype=float)
     inv_reach = 1.0 / wp.max(q.reach, 1.0e-20)
-    for r in range(n_rays):
-      d = fibonacci_direction(r, n_rays)
-      fl = st.flags[ray_base + r]
-      free_frac = wp.min(st.result_t[ray_base + r] * inv_reach, 1.0) if (fl & 4) != 0 else 1.0
-      occ = (1.0 - free_frac) * wp.static(gi_kernels.CONTACT_AO_STRENGTH)
+    for r in range(n):
+      d = fibonacci_direction(r, n)
+      free = float(1.0)
+      if (rays.flags[texel * n + r] & wp.static(_HIT)) != 0:
+        free = wp.min(rays.dist[texel * n + r] * inv_reach, 1.0)
+      occ = (1.0 - free) * wp.static(gi_kernels.CONTACT_AO_STRENGTH)
       for f in range(wp.static(FACES)):
-        w = wp.max(0.0, wp.dot(d, gi_kernels._face_axis(f)))
+        w = wp.max(0.0, wp.dot(d, face_axis(f)))
         occluded[f] += occ * w
         weight[f] += w
     for f in range(wp.static(FACES)):
@@ -708,662 +692,479 @@ def make_ao_finish() -> wp.Kernel:
 
 
 # ---------------------------------------------------------------------------
-# GI Probe Shading (`GiRays.probe`)
-# ---------------------------------------------------------------------------
-
-
-@functools.cache
-def make_probe_init() -> wp.Kernel:
-  """Initializes one chunk of `ProbeLaunch` rays into `ProbeChunkState` + `ShadowBatch`."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def probe_init(
-    # Model:
-    env: EnvironmentArrays,
-    # In:
-    q: gi_kernels.ProbeLaunch,
-    first_unit: int,
-    count: int,
-    # Out:
-    st: ProbeChunkState,
-    sq: ShadowBatch,
-  ):
-    """Initializes probe ray state (respecting `group_used` gate on device for CUDA graphs)."""
-    local = wp.tid()
-    if local >= count:
-      return
-    unit = first_unit + local
-    rp = q.nray * q.nprobe
-    gi_grp = unit // rp
-    rem = unit - gi_grp * rp
-    r = rem // q.nprobe
-    probe = q.first + (rem - r * q.nprobe)
-    g = q.first_group + gi_grp
-    sq.accum_hdr[local] = wp.vec3(0.0)
-    sq.accum_direct[local] = wp.vec3(0.0)
-    st.dist[local] = wp.static(MISS_DISTANCE)
-    st.sky[local] = 0.0
-    st.weight[local] = wp.vec3(0.0)
-    st.at[local] = -1.0
-    st.normals[local] = wp.vec2ui(pack_unit(wp.vec3(0.0, 0.0, 1.0)), pack_unit(wp.vec3(0.0, 0.0, 1.0)))
-    st.travelled[local] = 0.0
-    st.throughput[local] = 1.0
-    st.tint[local] = wp.vec3(1.0)
-    if not group_used(q.gate, q.rep, q.nworld, g):
-      st.flags[local] = 0
-      return
-    vol = env.gi
-    if vol.active[probe] == 0:
-      st.flags[local] = 0
-      return
-    pos = probe_position(vol, probe)
-    update_seed = wp.static(gi_kernels.SEED_STRIDE) * q.updates[0]
-    d, _mis_w = gi_kernels._probe_ray_dir(q.portals, pos, q.dirs[r], update_seed, probe * q.nray + r)
-    st.origin[local] = pos
-    st.direction[local] = d
-    st.flags[local] = 1
-
-  return probe_init
-
-
-@functools.cache
-def make_probe_emit() -> wp.Kernel:
-  """Emits active probe rays from `ProbeChunkState` into `ClosestBatch` (world 0, unculled)."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def probe_emit(
-    # In:
-    _q: gi_kernels.ProbeLaunch,
-    st: ProbeChunkState,
-    _first_unit: int,
-    count: int,
-    # Out:
-    cb: ClosestBatch,
-  ):
-    """Writes active probe rays to `cb` (inactive slots get `max_dist = -1.0`)."""
-    local = wp.tid()
-    if local >= count:
-      return
-    if (st.flags[local] & 1) == 0:
-      cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
-      return
-    _push_closest_ray(
-      cb, local, st.origin[local], st.direction[local], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1
-    )
-
-  return probe_emit
-
-
-@functools.cache
-def _make_probe_hit_stepper():  # noqa: C901, PLR0915 (shared probe + relight + local-probe step helper)
-  """Returns the shared lean single-layer probe shading `@wp.func` (`WAVEFRONT_GI_FEATURES`)
-  used by `probe_shade_step` and `relight_shade_step`."""
-  f = WAVEFRONT_GI_FEATURES
-  eval_surface = make_eval_surface(f)
-  shading_lobes = material.lobes_of(f)
-  cover_fn = layer.make_coverage(f, fold=False)
-  relative_emission = material.make_relative_emission(f)
-  area_eval, cam_source = make_gi_light_evaluators()
-  ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
-  cam_begin = cam_source.begin_for or cam_source.begin
-  cam_light_of, cam_rem = cam_source.light_of, cam_source.remainder
-  gi_est = sources._make_estimate(has_spot=True, bound=f.bound)
-  gi_ies_est = sources._make_ies_estimate(has_spot=True, bound=f.bound)
-
-  @wp.func
-  def _gi_eval_surface(
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    worldid: int,
-    hit: Hit,
-    point: wp.vec3,
-    direction: wp.vec3,
-    footprint: float,
-  ) -> tuple[material.Surface, wp.vec3]:
-    return eval_surface(geo, mats, worldid, hit, point, direction, footprint)
-
-  @wp.func
-  def _gi_unshadowed(
-    lit: Lights,
-    light: punctual.Light,
-    lobes: material.Lobes,
-    ctx: ltc.Frame,
-    point: wp.vec3,
-    normal: wp.vec3,
-    view: wp.vec3,
-    nov: float,
-  ) -> tuple[wp.vec3, bool]:
-    return unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
-
-  @wp.func
-  def _gi_cam_begin(
-    geo: WavefrontGeo,
-    lit: Lights,
-    worldid: int,
-    point: wp.vec3,
-    normal: wp.vec3,
-    inst_id: int,
-  ):
-    return cam_begin(geo, lit, worldid, point, normal, inst_id)  # pyrefly: ignore[bad-argument-count]
-
-  @wp.func
-  def _gi_irradiance(
-    vol: gi_lib.Volume,
-    worldid: int,
-    point: wp.vec3,
-    amb_normal: wp.vec3,
-    outward: wp.vec3,
-  ) -> wp.vec4:
-    return gi_lib.irradiance(vol, worldid, point, amb_normal, outward)
-
-  @wp.func
-  def step_probe_ray(  # noqa: C901, PLR0915
-    # Model:
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    lit: Lights,
-    env: EnvironmentArrays,
-    # In:
-    cb: ClosestBatch,
-    local: int,
-    world: int,
-    geo_world: int,
-    d: wp.vec3,
-    spread: float,
-    update_seed: int,
-    stream: int,
-    record_direct: int,
-    # Out:
-    st: ProbeChunkState,
-    sq: ShadowBatch,
-  ):
-    """Shades one layer hit for active probe/relight ray `local` and queues direct shadows."""
-    fl = st.flags[local]
-    if (fl & 1) == 0:
-      return
-    p = env.params
-    throughput = st.throughput[local]
-    tint = st.tint[local]
-
-    hit = decode_vis_hit(geo, mats, cb.vis, geo_world, local, st.origin[local], d)
-    if hit.instance_id == -1:
-      amb = env.ambient_radiance[table_row(world, env.ambient_radiance.shape[0])]
-      if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (p.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-        amb = amb + env_radiance(env, p, world, d, spread)
-      light_sky = amb * throughput
-      if (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
-        light_sky = wp.cw_mul(light_sky, tint)
-      sq.accum_hdr[local] = sq.accum_hdr[local] + light_sky
-      if record_direct != 0:
-        sq.accum_direct[local] = sq.accum_direct[local] + light_sky
-        st.sky[local] = throughput
-      st.flags[local] = fl & ~1
-      return
-
-    origin = st.origin[local]
-    point = origin + d * hit.dist
-    t = st.travelled[local] + hit.dist
-    surf, normal = _gi_eval_surface(geo, mats, world, hit, point, d, spread * t)
-    layered = (p.rt.flags & wp.static(toggles.TRANSPARENCY)) != 0 and (env.bits2 & wp.static(toggles.TRANSPARENCY)) != 0
-    opacity = float(1.0)
-    if layered:
-      opacity = wp.clamp(surf.alpha, 0.0, 1.0)
-      if opacity < wp.static(material.OPAQUE) and wp.dot(hit.normal, d) > 0.0:
-        st.travelled[local] = t
-        st.origin[local] = point + d * ray_offset(point, offset_floor(geo, hit.instance_id))
-        return
-
-    found = (fl & 2) != 0
-    if not found and opacity >= wp.static(probe_lib._SOLID):
-      fl = fl | 2
-      if record_direct != 0:
-        st.dist[local] = t
-      if opacity >= wp.static(material.OPAQUE) and gi_kernels.back_face(geo, hit, d):
-        sq.accum_hdr[local] = wp.vec3(0.0)
-        if record_direct != 0:
-          sq.accum_direct[local] = wp.vec3(0.0)
-          st.dist[local] = wp.static(gi_kernels.BACKFACE_DISTANCE) * t
-          st.sky[local] = 0.0
-          st.weight[local] = wp.vec3(0.0)
-          st.at[local] = -1.0
-        st.flags[local] = 0
-        return
-
-    if panel_light(mats, lit, world, hit.instance_id):
-      surf.emissive = wp.vec3(0.0)
-
-    view = -d
-    nov = wp.max(wp.dot(normal, view), 1.0e-4)
-    lobes = shading_lobes(env.dfg_lut, surf, nov)
-    bounce = lobes.diffuse_color * (surf.occlusion * wp.static(probe_lib.BOUNCE_ENERGY)) * (1.0 - lobes.coat_albedo)
-    rel = relative_emission(p.relative_emission, surf)
-    emitted = emission_radiance(surf.emissive, exposure_at(env.exposure, world), rel)
-
-    if layered and (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0:
-      cover = cover_fn(geo, env, surf, normal, d, hit)
-      share, next_t, next_tint = layer.composite_transmissive(wp.vec3(0.0), throughput, tint, wp.vec3(1.0), cover)
-    else:
-      share, next_t = layer.composite(wp.vec3(0.0), throughput, wp.vec3(1.0), opacity)
-      next_tint = tint
-
-    ctx = ctx_fn(lit, lobes, normal, view, nov)
-    shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
-    sh_flag = wp.static(SH_FLAG_DIRECT) if record_direct != 0 else 0
-    direct_imm = wp.vec3(0.0)
-    use_bvh_ris = (
-      shadowed
-      and lit.extras.shape[0] > 0
-      and lit.extras[0].bvh_active != 0
-      and lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS)
-    )
-    if use_bvh_ris:
-      extras = lit.extras[0]
-      profiled = (lit.bits & wp.static(toggles.CLASS_IES)) != 0
-      for di in range(extras.bvh_ndir):
-        li = extras.bvh_dir_lights[di]
-        light = punctual.fetch(lit, world, li)
-        c, caster = _gi_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
-        if caster and wp.length_sq(c) > 0.0:
-          w_ray = wp.cw_mul(share, c)
-          if wp.length_sq(w_ray) > 0.0:
-            sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-            _emit_light_shadows(
-              geo, lit, sq, world, light, li, point, sh_n, sh_org, update_seed, stream, w_ray, local, sh_flag
-            )
-        else:
-          direct_imm += c
-      if extras.bvh_nnode > 0:
-        rng = wp.rand_init(update_seed ^ (world * 73856093) ^ 0x517CC1B7, stream)
-        inv_s = wp.static(1.0 / float(GI_BVH_RIS_SAMPLES))
-        inv_m = wp.static(1.0 / float(GI_BVH_RIS_CANDIDATES))
-        for _s_idx in range(wp.static(GI_BVH_RIS_SAMPLES)):
-          res = bvh_lib.reservoir_empty()
-          for m_idx in range(wp.static(GI_BVH_RIS_CANDIDATES)):
-            u_draw = (float(m_idx) + wp.randf(rng)) * inv_m
-            cand_li, pmf = bvh_lib.sample_bvh_light(extras, point, normal, u_draw)
-            u_sel = wp.randf(rng)
-            if cand_li >= 0 and pmf > 0.0 and bvh_lib.light_linked(extras, cand_li, surf.instance_id):
-              if profiled:
-                _rk, est_e = gi_ies_est(lit, world, cand_li, point, normal)
-              else:
-                _rk, est_e = gi_est(lit, world, cand_li, point, normal)
-              target_hat = grading_color.luminance(est_e)
-              w_ris = target_hat / pmf if target_hat > 0.0 else 0.0
-              res = bvh_lib.reservoir_update(res, cand_li, target_hat, est_e, w_ris, u_sel)
-            else:
-              res = bvh_lib.reservoir_update(res, -1, 0.0, wp.vec3(0.0), 0.0, u_sel)
-          win_li = res.light
-          win_w = bvh_lib.reservoir_weight(res) * inv_s
-          if win_li >= 0 and win_w > 0.0:
-            light = punctual.fetch(lit, world, win_li)
-            c, caster = _gi_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
-            c = c * win_w
-            if caster and wp.length_sq(c) > 0.0:
-              w_ray = wp.cw_mul(share, c)
-              if wp.length_sq(w_ray) > 0.0:
-                sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-                _emit_light_shadows(
-                  geo, lit, sq, world, light, win_li, point, sh_n, sh_org, update_seed, stream, w_ray, local, sh_flag
-                )
-            else:
-              direct_imm += c
-    else:
-      slots, first_li, last_li, rest = _gi_cam_begin(geo, lit, world, point, normal, surf.instance_id)
-      for j in range(first_li, last_li):
-        li = cam_light_of(lit, slots, j)
-        light = punctual.fetch(lit, world, li)
-        c, caster = _gi_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
-        if shadowed and caster and wp.length_sq(c) > 0.0:
-          w_ray = wp.cw_mul(share, c)
-          if wp.length_sq(w_ray) > 0.0:
-            sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-            _emit_light_shadows(
-              geo,
-              lit,
-              sq,
-              world,
-              light,
-              li,
-              point,
-              sh_n,
-              sh_org,
-              update_seed,
-              stream,
-              w_ray,
-              local,
-              sh_flag,
-            )
-        else:
-          direct_imm += c
-      direct_imm += cam_rem(rest, lobes)
-
-    fixed_add = wp.cw_mul(share, direct_imm + emitted)
-    bounce_share = wp.cw_mul(share, bounce)
-    e = _gi_irradiance(env.gi, world, point, surf.ambient_normal, surf.outward)
-    sq.accum_hdr[local] = sq.accum_hdr[local] + fixed_add + wp.cw_mul(bounce_share, wp.vec3(e[0], e[1], e[2]))
-    if record_direct != 0:
-      sq.accum_direct[local] = sq.accum_direct[local] + fixed_add
-      st.weight[local] = st.weight[local] + bounce_share
-      placed = (fl & 4) != 0
-      if not placed:
-        st.at[local] = t
-        st.normals[local] = wp.vec2ui(pack_unit(surf.ambient_normal), pack_unit(surf.outward))
-        if opacity >= wp.static(probe_lib._SOLID):
-          fl = fl | 4
-
-    st.throughput[local] = next_t
-    st.tint[local] = next_tint
-    if next_t < wp.static(layer.MIN_THROUGHPUT):
-      st.flags[local] = fl & ~1
-    else:
-      st.travelled[local] = t
-      st.origin[local] = point + d * ray_offset(point, offset_floor(geo, hit.instance_id))
-      st.flags[local] = fl
-
-  return step_probe_ray
-
-
-@functools.cache
-def make_probe_shade_step() -> wp.Kernel:
-  """Single scene-free GI probe shading kernel matching `kernels/probe.make_probe_shading`."""
-  step_probe_ray = _make_probe_hit_stepper()
-
-  @wp.kernel(**wf_kernel_options(max_registers=96))
-  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def probe_shade_step(
-    # Model:
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    lit: Lights,
-    env: EnvironmentArrays,
-    # In:
-    q: gi_kernels.ProbeLaunch,
-    cb: ClosestBatch,
-    first_unit: int,
-    count: int,
-    # Out:
-    st: ProbeChunkState,
-    sq: ShadowBatch,
-  ):
-    """Shades one layer hit for each active probe ray and queues direct-light shadows in `sq`."""
-    local = wp.tid()
-    if local >= count:
-      return
-    unit = first_unit + local
-    rp = q.nray * q.nprobe
-    gi_grp = unit // rp
-    rem = unit - gi_grp * rp
-    r = rem // q.nprobe
-    probe = q.first + (rem - r * q.nprobe)
-    g = q.first_group + gi_grp
-    world = q.rep[g]
-    update_seed = wp.static(gi_kernels.SEED_STRIDE) * q.updates[0]
-    stream = probe * q.nray + r
-    step_probe_ray(geo, mats, lit, env, cb, local, world, 0, st.direction[local], q.spread, update_seed, stream, 1, st, sq)
-
-  return probe_shade_step
-
-
-@functools.cache
-def make_probe_write_out() -> wp.Kernel:
-  """Flushes finished `ProbeChunkState` + `ShadowBatch` results into `ProbeLaunch` outputs."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def probe_write_out(
-    # Model:
-    env: EnvironmentArrays,
-    # In:
-    q: gi_kernels.ProbeLaunch,
-    st: ProbeChunkState,
-    sq: ShadowBatch,
-    first_unit: int,
-    count: int,
-  ):
-    """Writes `ray_radiance`, `ray_sky`, and optional `hits` for each chunk unit."""
-    local = wp.tid()
-    if local >= count:
-      return
-    unit = first_unit + local
-    rp = q.nray * q.nprobe
-    gi_grp = unit // rp
-    rem = unit - gi_grp * rp
-    r = rem // q.nprobe
-    probe = q.first + (rem - r * q.nprobe)
-    g = q.first_group + gi_grp
-    if not group_used(q.gate, q.rep, q.nworld, g):
-      return
-    vol = env.gi
-    row = gi_grp * vol.nprobe + probe
-    record = q.hits.at.shape[0] != 0
-    if vol.active[probe] == 0:
-      q.ray_radiance[row, r] = wp.vec4(0.0, 0.0, 0.0, wp.static(MISS_DISTANCE))
-      q.ray_sky[row, r] = 0.0
-      if record:
-        q.hits.fixed[row, r] = wp.vec3(0.0)
-        q.hits.at[row, r] = -1.0
-      return
-    rad = sq.accum_hdr[local]
-    q.ray_radiance[row, r] = wp.vec4(rad[0], rad[1], rad[2], st.dist[local])
-    q.ray_sky[row, r] = st.sky[local]
-    if record:
-      q.hits.fixed[row, r] = sq.accum_direct[local]
-      q.hits.weight[row, r] = wp.vec3h(st.weight[local])
-      q.hits.at[row, r] = st.at[local]
-      q.hits.normals[row, r] = st.normals[local]
-
-  return probe_write_out
-
-
-# ---------------------------------------------------------------------------
-# GI Per-World Relight (`RelightTracer` via `ThinTracer`)
+# The light of a probe ray
 # ---------------------------------------------------------------------------
 
 
 @wp.func
-def _relight_world(q: gi_kernels.RelightLaunch, row: int) -> int:
-  """Resolves compacted relight `row` to its world index, or `-1` when inactive/skipped."""
-  if q.fixed_world >= 0:
-    if q.gate[0] == 0:
-      return -1
-    return q.fixed_world
-  if q.world_ids.shape[0] > 0:
-    if row >= q.dirty_count[0]:
-      return -1
-    return q.world_ids[row]
-  if q.gate[0] == 0 and q.changed[row] == 0:
-    return -1
-  return row
+def _bounce_albedo(lobes: material.Lobes) -> wp.vec3:
+  """The share of uniform light a probe hit sends back along the ray, of all its lobes: the diffuse
+  and specular ones under the coat, and the coat's own. A metal or a gloss bounces its light from
+  the volume's irradiance too: its energy and colour are right, its direction is not."""
+  base = base_ambient(lobes, wp.vec3(1.0), wp.vec3(1.0))
+  return base * (1.0 - lobes.coat_albedo) + wp.vec3(lobes.coat_albedo)
+
+
+@wp.func
+def _sky(
+  # Model:
+  env: EnvironmentArrays,
+  # In:
+  world: int,
+  direction: wp.vec3,
+  spread: float,
+) -> wp.vec3:
+  """The light of a probe ray that leaves the scene."""
+  light = env.ambient_radiance[table_row(world, env.ambient_radiance.shape[0])]
+  if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (env.params.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
+    light = light + env_radiance(env, env.params, world, direction, spread)
+  return light
+
+
+@wp.struct
+class RayPoint:
+  """A probe ray's hit, as its lights see it, and where the light that reaches it goes."""
+
+  world: int
+  point: wp.vec3
+  direction: wp.vec3  # of the ray
+  normal: wp.vec3
+  nov: float
+  share: wp.vec3  # of the hit's light, that the layers in front let through
+  seed: int
+  stream: int
+  slot: int  # the row that shadow rays add to; with shared shadows the row of light 0's visibility
+  shadow_flags: int
 
 
 @functools.cache
-def make_relight_init() -> wp.Kernel:
-  """Initializes one chunk of `RelightLaunch` rays (`cnt_samples * nray`) into `ProbeChunkState`."""
+def _make_light_hit(*, shared_shadows: bool):  # noqa: PLR0915 (one hit: its surface, every light, the indirect light)
+  """Returns the one function that lights the hit of a probe ray. Its shadows: rays it queues, or
+  (`shared_shadows`) the visibility of each light, traced before and shared by all worlds."""
+  f = WAVEFRONT_GI_FEATURES
+  shading_lobes = material.lobes_of(f)
+  relative_emission = material.make_relative_emission(f)
+  evaluators, source = make_gi_light_evaluators()
+  frame_of, unshadowed = evaluators.context, evaluators.unshadowed
+  begin, light_of, remainder = source.begin_for or source.begin, source.light_of, source.remainder
 
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def relight_init(
+  @wp.func
+  def light_hit(
     # Model:
+    geo: WavefrontGeo,
+    lit: Lights,
     env: EnvironmentArrays,
     # In:
-    q: gi_kernels.RelightLaunch,
-    first_sample: int,
-    cnt_samples: int,
-    # Out:
-    st: ProbeChunkState,
+    h: RayPoint,
+    surf: material.Surface,
+    # In / Out:
     sq: ShadowBatch,
-  ):
-    """Initializes relight ray state respecting `q.gate` / `q.changed` on device."""
-    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
-      return
-    local = wp.tid()
-    nray = q.dirs.shape[0]
-    if local >= cnt_samples * nray:
-      return
-    sample_local = local // nray
-    sample_idx = first_sample + sample_local
-    cs = q.ncell * q.nsample
-    row = sample_idx // cs
-    rem = sample_idx - row * cs
-    c = rem // q.nsample
-    s = rem - c * q.nsample
-    w = _relight_world(q, row)
-    sq.accum_hdr[local] = wp.vec3(0.0)
-    st.travelled[local] = 0.0
-    st.throughput[local] = 1.0
-    st.tint[local] = wp.vec3(1.0)
-    if w < 0:
-      st.flags[local] = 0
-      return
-    vol = env.gi
-    probe = q.samples[c, s]
-    if vol.active[probe] == 0:
-      st.flags[local] = 0
-      return
-    st.origin[local] = probe_position(vol, probe)
-    st.flags[local] = 1
+  ) -> tuple[wp.vec3, wp.vec3, wp.vec3]:
+    """(light that needs no shadow ray, albedo, irradiance the volume holds) of a hit."""
+    h.nov = wp.max(wp.dot(h.normal, -h.direction), 1.0e-4)
+    lobes = shading_lobes(env.dfg_lut, surf, h.nov)
+    frame = frame_of(lit, lobes, h.normal, -h.direction, h.nov)
+    relative = relative_emission(env.params.relative_emission, surf)
+    light = emission_radiance(surf.emissive, exposure_at(env.exposure, h.world), relative)
+    shadowed = (geo.rt.flags & geo.bits2 & wp.static(toggles.SHADOWS)) != 0
+    slots, first, last, rest = begin(geo, lit, h.world, h.point, h.normal, surf.instance_id)  # pyrefly: ignore[bad-argument-count]
+    # A long list: its leading lights, then draws. Its other lights are cut into equal strata (of
+    # one light each where the list has no order); one light is drawn from each stratum, and one of
+    # each group of strata, by its light, stands for the group.
+    exact = last - first
+    draws = int(0)
+    if exact > wp.static(EXACT_LIGHTS):
+      exact = wp.static(LEADING_LIGHTS)
+      draws = last - first - exact
+      if slots == wp.static(sources.STATIC_CELL):
+        draws = wp.min(draws, wp.static(DRAWN_LIGHTS * DRAWN_FROM))
+    width = float(last - first - exact) / float(wp.max(draws, 1))
+    group = int(-1)
+    rng = wp.rand_init(h.seed ^ 0x517CC1B7, h.stream)
+    li = int(-1)
+    c = wp.vec3(0.0)
+    caster = bool(False)
+    weight = float(0.0)
+    total = float(0.0)
+    for k in range(exact + draws):
+      drawn = k - exact
+      j = first + k
+      if drawn >= 0:
+        j = wp.min(first + exact + int((float(drawn) + wp.randf(rng)) * width), last - 1)
+      lj = light_of(lit, slots, j)
+      cj, casts = unshadowed(lit, punctual.fetch(lit, h.world, lj), lobes, frame, h.point, h.normal, -h.direction, h.nov)
+      if drawn < 0:
+        li, c, caster = lj, cj, casts
+      else:
+        if drawn * wp.static(DRAWN_LIGHTS) // draws != group:
+          group = drawn * wp.static(DRAWN_LIGHTS) // draws
+          total = 0.0
+          c = wp.vec3(0.0)
+        own = cj[0] + cj[1] + cj[2]
+        total += own
+        if wp.randf(rng) * total < own:
+          li, c, caster, weight = lj, cj, casts, own
+        if (drawn + 1) * wp.static(DRAWN_LIGHTS) // draws == group or total <= 0.0:
+          continue
+        c = c * (width * total / weight)
+      if not (shadowed and caster and wp.length_sq(c) > 0.0):
+        light += c
+      elif wp.static(shared_shadows):
+        light += wp.cw_mul(c, sq.accum_direct[h.slot + li])
+      else:
+        ray = wp.cw_mul(h.share, c)
+        if wp.length_sq(ray) > 0.0:
+          source_light = punctual.fetch(lit, h.world, li)
+          at = surf.origin
+          _emit_light_shadows(
+            geo, lit, sq, h.world, source_light, li, h.point, h.normal, at, h.seed, h.stream, ray, h.slot, h.shadow_flags
+          )
+    light += remainder(rest, lobes)
+    e = gi_lib.irradiance(env.gi, h.world, h.point, surf.ambient_normal, surf.outward)
+    return light, _bounce_albedo(lobes) * surf.occlusion, wp.vec3(e[0], e[1], e[2])
 
-  return relight_init
+  return light_hit
 
 
 @functools.cache
-def make_relight_emit() -> wp.Kernel:
-  """Emits active relight rays from `ProbeChunkState` into `ClosestBatch` (world 0, unculled)."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def relight_emit(
-    # In:
-    q: gi_kernels.RelightLaunch,
-    st: ProbeChunkState,
-    cnt_rays: int,
-    # Out:
-    cb: ClosestBatch,
-  ):
-    """Writes active relight rays to `cb` (inactive slots get `max_dist = -1.0`)."""
-    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
-      return
-    local = wp.tid()
-    if local >= cnt_rays:
-      return
-    if (st.flags[local] & 1) == 0:
-      cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
-      return
-    nray = q.dirs.shape[0]
-    r = local - (local // nray) * nray
-    _push_closest_ray(cb, local, st.origin[local], q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1)
-
-  return relight_emit
-
-
-@functools.cache
-def make_relight_shade_step() -> wp.Kernel:
-  """Single scene-free GI relight shading kernel matching `gi.kernels.make_relight_sample`."""
-  step_probe_ray = _make_probe_hit_stepper()
+def make_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (one layer: sky, back faces, coverage, light, record)
+  """Lights the hit of each probe ray and takes the ray on behind it, if light comes through."""
+  f = WAVEFRONT_GI_FEATURES
+  eval_surface = make_eval_surface(f)
+  coverage = layer.make_coverage(f, fold=False)
+  light_hit = _make_light_hit(shared_shadows=False)
 
   @wp.kernel(**wf_kernel_options(max_registers=96))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def relight_shade_step(
+  def shade_layer(  # noqa: C901, PLR0915 (as above)
     # Model:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
     lit: Lights,
     env: EnvironmentArrays,
     # In:
-    q: gi_kernels.RelightLaunch,
     cb: ClosestBatch,
-    first_sample: int,
-    cnt_samples: int,
+    spread: float,
+    updates: wp.array1d[wp.int32],
+    record: int,
     # Out:
-    st: ProbeChunkState,
+    rays: LayerRays,
+    probe: ProbeRays,
     sq: ShadowBatch,
   ):
-    """Shades one layer hit for each active relight ray and queues direct-light shadows in `sq`."""
-    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
+    """Adds the light of ray `tid`'s hit to `sq.accum_hdr`, and queues its shadow rays (`record`:
+    also what a later update relights the hit with; `updates`: the update's number, if any)."""
+    i = wp.tid()
+    fl = rays.flags[i]
+    if (fl & wp.static(_ACTIVE)) == 0:
       return
-    local = wp.tid()
-    nray = q.dirs.shape[0]
-    if local >= cnt_samples * nray:
-      return
-    sample_local = local // nray
-    r = local - sample_local * nray
-    sample_idx = first_sample + sample_local
-    cs = q.ncell * q.nsample
-    row = sample_idx // cs
-    rem = sample_idx - row * cs
-    c = rem // q.nsample
-    s = rem - c * q.nsample
-    w = _relight_world(q, row)
-    if w < 0:
-      return
-    stream = (c * q.nsample + s) * nray + r
-    step_probe_ray(geo, mats, lit, env, cb, local, w, 0, q.dirs[r], q.spread, 0, stream, 0, st, sq)
+    world = rays.world[i]
+    d = rays.direction[i]
+    throughput = probe.throughput[i]
+    tint = probe.tint[i]
+    transmissive = (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0
 
-  return relight_shade_step
+    hit = decode_vis_hit(geo, mats, cb.vis, world, i, rays.origin[i], d)
+    if hit.instance_id == -1:
+      sky = _sky(env, world, d, spread) * throughput
+      if transmissive:
+        sky = wp.cw_mul(sky, tint)
+      sq.accum_hdr[i] = sq.accum_hdr[i] + sky
+      if record != 0:
+        sq.accum_direct[i] = sq.accum_direct[i] + sky
+        probe.sky[i] = throughput
+      rays.flags[i] = 0
+      return
+
+    h = RayPoint()
+    h.world = world
+    h.point = rays.origin[i] + d * hit.dist
+    h.direction = d
+    if updates.shape[0] > 0:
+      h.seed = wp.static(gi_kernels.SEED_STRIDE) * updates[0]
+    h.stream = probe.stream[i]
+    h.slot = i
+    h.shadow_flags = wp.where(record != 0, wp.static(SH_FLAG_DIRECT), 0)
+    t = rays.travelled[i] + hit.dist
+    behind = h.point + d * ray_offset(h.point, offset_floor(geo, hit.instance_id))
+    surf, normal = eval_surface(geo, mats, world, hit, h.point, d, spread * t)
+    h.normal = normal
+    layered = (env.params.rt.flags & env.bits2 & wp.static(toggles.TRANSPARENCY)) != 0
+    opacity = float(1.0)
+    if layered:
+      opacity = wp.clamp(surf.alpha, 0.0, 1.0)
+      if opacity < wp.static(material.OPAQUE) and wp.dot(hit.normal, d) > 0.0:
+        rays.travelled[i] = t
+        rays.origin[i] = behind
+        return
+
+    solid = opacity >= wp.static(probe_lib._SOLID)
+    if solid and (fl & wp.static(_FOUND)) == 0:
+      fl = fl | wp.static(_FOUND)
+      rays.dist[i] = t
+      if opacity >= wp.static(material.OPAQUE) and gi_kernels.back_face(geo, hit, d):
+        sq.accum_hdr[i] = wp.vec3(0.0)
+        if record != 0:
+          sq.accum_direct[i] = wp.vec3(0.0)
+          rays.dist[i] = wp.static(gi_kernels.BACKFACE_DISTANCE) * t
+          probe.sky[i] = 0.0
+          probe.weight[i] = wp.vec3(0.0)
+          probe.at[i] = -1.0
+        rays.flags[i] = 0
+        return
+
+    if panel_light(mats, lit, world, hit.instance_id):
+      surf.emissive = wp.vec3(0.0)
+    if layered and transmissive:
+      cover = coverage(geo, env, surf, normal, d, hit)
+      share, through, tint = layer.composite_transmissive(wp.vec3(0.0), throughput, tint, wp.vec3(1.0), cover)
+    else:
+      share, through = layer.composite(wp.vec3(0.0), throughput, wp.vec3(1.0), opacity)
+    h.share = share
+
+    light, albedo, irradiance = light_hit(geo, lit, env, h, surf, sq)
+    light = wp.cw_mul(share, light)
+    weight = wp.cw_mul(share, albedo)
+    sq.accum_hdr[i] = sq.accum_hdr[i] + light + wp.cw_mul(weight, irradiance)
+    if record != 0:
+      sq.accum_direct[i] = sq.accum_direct[i] + light
+      probe.weight[i] = probe.weight[i] + weight
+      if (fl & wp.static(_PLACED)) == 0:
+        probe.at[i] = t
+        probe.normals[i] = wp.vec2ui(pack_unit(surf.ambient_normal), pack_unit(surf.outward))
+        if solid:
+          fl = fl | wp.static(_PLACED)
+    if through < wp.static(layer.MIN_THROUGHPUT):
+      rays.flags[i] = 0
+      return
+    probe.throughput[i] = through
+    probe.tint[i] = tint
+    rays.travelled[i] = t
+    rays.origin[i] = behind
+    rays.flags[i] = fl
+
+  return shade_layer
+
+
+# ---------------------------------------------------------------------------
+# An update's probe rays (`ProbeLaunch`)
+# ---------------------------------------------------------------------------
+
+
+@wp.struct
+class ProbeRay:
+  """Which ray of a `ProbeLaunch` a unit is."""
+
+  ray: int
+  probe: int
+  group: int  # among all groups
+  row: int  # of the launch's outputs
+
+
+@wp.func
+def _probe_ray(env: EnvironmentArrays, q: gi_kernels.ProbeLaunch, unit: int) -> ProbeRay:
+  """Unit `unit` of the launch: probes vary fastest, then rays, then groups."""
+  p = ProbeRay()
+  per_group = q.nray * q.nprobe
+  group = unit // per_group
+  unit = unit - group * per_group
+  p.ray = unit // q.nprobe
+  p.probe = q.first + (unit - p.ray * q.nprobe)
+  p.group = q.first_group + group
+  p.row = group * env.gi.nprobe + p.probe
+  return p
+
+
+@wp.func
+def _start_probe_ray(
+  # Out:
+  probe: ProbeRays,
+  sq: ShadowBatch,
+  # In:
+  i: int,
+  stream: int,
+):
+  """Starts what probe ray `i` carries: nothing in front of it, no light yet."""
+  probe.stream[i] = stream
+  probe.throughput[i] = 1.0
+  probe.tint[i] = wp.vec3(1.0)
+  sq.accum_hdr[i] = wp.vec3(0.0)
 
 
 @functools.cache
-def make_relight_reduce() -> wp.Kernel:
-  """Reduces finished `RelightLaunch` ray radiances into 6 directional cosine-weighted sums."""
+def make_probe_start() -> wp.Kernel:
+  """Starts the probe rays of an update."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
-  def relight_reduce(
+  def probe_start(
+    # Model:
+    env: EnvironmentArrays,
+    # In:
+    q: gi_kernels.ProbeLaunch,
+    first: int,
+    # Out:
+    rays: LayerRays,
+    probe: ProbeRays,
+    sq: ShadowBatch,
+  ):
+    """Starts ray `first + tid`, unless its group does not update or its probe is off."""
+    i = wp.tid()
+    p = _probe_ray(env, q, first + i)
+    stream = p.probe * q.nray + p.ray
+    rays.dist[i] = wp.static(MISS_DISTANCE)
+    rays.flags[i] = 0
+    _start_probe_ray(probe, sq, i, stream)
+    sq.accum_direct[i] = wp.vec3(0.0)
+    probe.sky[i] = 0.0
+    probe.weight[i] = wp.vec3(0.0)
+    probe.at[i] = -1.0
+    probe.normals[i] = wp.vec2ui(pack_unit(wp.vec3(0.0, 0.0, 1.0)), pack_unit(wp.vec3(0.0, 0.0, 1.0)))
+    if not group_used(q.gate, q.rep, q.nworld, p.group) or env.gi.active[p.probe] == 0:
+      return
+    at = probe_position(env.gi, p.probe)
+    seed = wp.static(gi_kernels.SEED_STRIDE) * q.updates[0]
+    d, _mis = gi_kernels._probe_ray_dir(q.portals, at, q.dirs[p.ray], seed, stream)
+    _start(rays, i, q.rep[p.group], at, d, wp.static(float(MJ_MAXVAL)))
+
+  return probe_start
+
+
+@functools.cache
+def make_probe_finish() -> wp.Kernel:
+  """Writes the light and the record of an update's probe rays."""
+
+  @wp.kernel(**wf_kernel_options(max_registers=64))
+  def probe_finish(
+    # Model:
+    env: EnvironmentArrays,
+    # In:
+    q: gi_kernels.ProbeLaunch,
+    rays: LayerRays,
+    probe: ProbeRays,
+    sq: ShadowBatch,
+    first: int,
+  ):
+    """Writes ray `first + tid` (a probe that is off: no light, no hit)."""
+    i = wp.tid()
+    p = _probe_ray(env, q, first + i)
+    if not group_used(q.gate, q.rep, q.nworld, p.group):
+      return
+    light = sq.accum_hdr[i]
+    q.ray_radiance[p.row, p.ray] = wp.vec4(light[0], light[1], light[2], rays.dist[i])
+    q.ray_sky[p.row, p.ray] = probe.sky[i]
+    if q.hits.at.shape[0] != 0:
+      q.hits.fixed[p.row, p.ray] = sq.accum_direct[i]
+      q.hits.weight[p.row, p.ray] = wp.vec3h(probe.weight[i])
+      q.hits.at[p.row, p.ray] = probe.at[i]
+      q.hits.normals[p.row, p.ray] = probe.normals[i]
+
+  return probe_finish
+
+
+# ---------------------------------------------------------------------------
+# Each world's own light (`RelightLaunch`)
+# ---------------------------------------------------------------------------
+
+
+@wp.struct
+class RelightRay:
+  """Which ray of a `RelightLaunch` a unit is."""
+
+  world: int  # -1: the unit has no work this frame
+  row: int  # of `sums`
+  cell: int
+  sample: int
+  probe: int
+  base: int  # the ray's number within its row: the same ray in every world
+
+
+@wp.func
+def _relight_idle(q: gi_kernels.RelightLaunch) -> bool:
+  """Whether no world's light changed this frame."""
+  return q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0
+
+
+@wp.func
+def _relight_ray(q: gi_kernels.RelightLaunch, unit: int) -> RelightRay:
+  """Unit `unit` of the launch: rays vary fastest, then samples, cells and rows."""
+  u = RelightRay()
+  nray = q.dirs.shape[0]
+  per_row = q.ncell * q.nsample * nray
+  row = unit // per_row
+  u.base = unit - row * per_row
+  sample = u.base // nray
+  u.cell = sample // q.nsample
+  u.sample = sample - u.cell * q.nsample
+  u.probe = q.samples[u.cell, u.sample]
+  u.world = -1
+  if _relight_idle(q):
+    return u
+  if q.fixed_world >= 0:
+    u.row = row
+    if q.gate[0] != 0:
+      u.world = q.fixed_world
+    return u
+  if q.world_ids.shape[0] > 0:
+    if row < q.dirty_count[0]:
+      u.world = q.world_ids[row]
+  elif q.gate[0] != 0 or q.changed[row] != 0:
+    u.world = row
+  u.row = u.world
+  return u
+
+
+@wp.kernel(enable_backward=False)
+def set_relight_count(
+  # In:
+  q: gi_kernels.RelightLaunch,
+  first: int,
+  n: int,
+  # Out:
+  count: wp.array1d[wp.int32],
+):
+  """Queues the rays of units [first, first + n) that belong to a world with work (device side:
+  the frame may be a recorded graph)."""
+  if _relight_idle(q):
+    count[0] = 0
+  elif q.dirty_count.shape[0] > 0:
+    count[0] = wp.clamp(q.dirty_count[0] * q.ncell * q.nsample * q.dirs.shape[0] - first, 0, n)
+  else:
+    count[0] = n
+
+
+@functools.cache
+def make_relight_start() -> wp.Kernel:
+  """Starts relight rays that pass through layers, each world its own."""
+
+  @wp.kernel(**wf_kernel_options(max_registers=64))
+  def relight_start(
     # Model:
     env: EnvironmentArrays,
     # In:
     q: gi_kernels.RelightLaunch,
+    first: int,
+    # Out:
+    rays: LayerRays,
+    probe: ProbeRays,
     sq: ShadowBatch,
-    first_sample: int,
-    cnt_samples: int,
   ):
-    """Writes `q.sums[row, c, s * 6 + 0..5]` matching `gi.kernels.make_relight_sample`."""
-    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
+    """Starts ray `first + tid`, if its world has work and its probe is on."""
+    i = wp.tid()
+    u = _relight_ray(q, first + i)
+    rays.flags[i] = 0
+    if u.world < 0:
       return
-    sample_local = wp.tid()
-    if sample_local >= cnt_samples:
-      return
-    sample_idx = first_sample + sample_local
-    cs = q.ncell * q.nsample
-    row = sample_idx // cs
-    rem = sample_idx - row * cs
-    c = rem // q.nsample
-    s = rem - c * q.nsample
-    w = _relight_world(q, row)
-    if w < 0:
-      return
-    px = wp.vec3(0.0)
-    nx = wp.vec3(0.0)
-    py = wp.vec3(0.0)
-    ny = wp.vec3(0.0)
-    pz = wp.vec3(0.0)
-    nz = wp.vec3(0.0)
-    probe = q.samples[c, s]
-    if env.gi.active[probe] != 0:
-      nray = q.dirs.shape[0]
-      ray_base = sample_local * nray
-      for r in range(nray):
-        radiance = sq.accum_hdr[ray_base + r]
-        if not wp.isfinite(radiance):
-          continue
-        d = q.dirs[r]
-        px += radiance * wp.max(d[0], 0.0)
-        nx += radiance * wp.max(-d[0], 0.0)
-        py += radiance * wp.max(d[1], 0.0)
-        ny += radiance * wp.max(-d[1], 0.0)
-        pz += radiance * wp.max(d[2], 0.0)
-        nz += radiance * wp.max(-d[2], 0.0)
-    out_row = row if q.fixed_world >= 0 else w
-    at = s * 6
-    q.sums[out_row, c, at] = px
-    q.sums[out_row, c, at + 1] = nx
-    q.sums[out_row, c, at + 2] = py
-    q.sums[out_row, c, at + 3] = ny
-    q.sums[out_row, c, at + 4] = pz
-    q.sums[out_row, c, at + 5] = nz
+    _start_probe_ray(probe, sq, i, u.base)
+    if env.gi.active[u.probe] != 0:
+      d = q.dirs[u.base % q.dirs.shape[0]]
+      _start(rays, i, u.world, probe_position(env.gi, u.probe), d, wp.static(float(MJ_MAXVAL)))
 
-  return relight_reduce
+  return relight_start
 
 
 @functools.cache
 def make_relight_base_emit() -> wp.Kernel:
-  """Emits the unique static world-0 closest-hit rays once for all worlds."""
+  """Queues the rays that all worlds share (their static geometry is world 0's)."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def relight_base_emit(
@@ -1374,33 +1175,24 @@ def make_relight_base_emit() -> wp.Kernel:
     # Out:
     cb: ClosestBatch,
   ):
-    """Writes one world-0 unculled probe ray per `(c, s, r)` into `cb` (shared across all rows)."""
-    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
-      return
+    """Queues shared ray `tid`."""
     b = wp.tid()
+    if _relight_idle(q):
+      return
     nray = q.dirs.shape[0]
-    base_samples = q.ncell * q.nsample
-    if b >= base_samples * nray:
+    sample = b // nray
+    probe = q.samples[sample // q.nsample, sample % q.nsample]
+    if env.gi.active[probe] == 0:
+      _skip(cb, b)
       return
-    sample_idx = b // nray
-    r = b - sample_idx * nray
-    c = sample_idx // q.nsample
-    s = sample_idx - c * q.nsample
-    vol = env.gi
-    probe = q.samples[c, s]
-    if vol.active[probe] == 0:
-      cb.ray0[b] = wp.vec4(0.0, 0.0, 0.0, -1.0)
-      return
-    _push_closest_ray(
-      cb, b, probe_position(vol, probe), q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1
-    )
+    _push(cb, b, 0, probe_position(env.gi, probe), q.dirs[b - sample * nray], wp.static(float(MJ_MAXVAL)))
 
   return relight_base_emit
 
 
 @functools.cache
-def make_relight_base_shadows() -> wp.Kernel:  # noqa: C901 (shared relight base-shadow emission)
-  """Emits shared world-0 shadow rays once per `(base_ray, light)` when light geometry is shared."""
+def make_relight_base_shadows() -> wp.Kernel:
+  """Queues the shadow rays that all worlds share: every light that casts in some world."""
   f = WAVEFRONT_GI_FEATURES
   eval_surface = make_eval_surface(f)
   shading_lobes = material.lobes_of(f)
@@ -1419,64 +1211,41 @@ def make_relight_base_shadows() -> wp.Kernel:  # noqa: C901 (shared relight base
     # Out:
     sq: ShadowBatch,
   ):
-    """Queues world-0 shadow visibility rays into `sq.accum_direct[b * nlight + li]`."""
-    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
-      return
+    """Traces the visibility of light `li` from shared hit `tid` into
+    `sq.accum_direct[tid * nlight + li]`."""
     b = wp.tid()
-    nray = q.dirs.shape[0]
-    base_samples = q.ncell * q.nsample
-    if b >= base_samples * nray:
+    if _relight_idle(q):
       return
-    nlight = lit.nlight
-    base_slot = b * nlight
-    for li in range(nlight):
-      sq.accum_direct[base_slot + li] = wp.vec3(0.0)
-    sample_idx = b // nray
-    r = b - sample_idx * nray
-    c = sample_idx // q.nsample
-    s = sample_idx - c * q.nsample
-    vol = env.gi
-    probe = q.samples[c, s]
-    if vol.active[probe] == 0:
+    row = b * lit.nlight
+    for li in range(lit.nlight):
+      sq.accum_direct[row + li] = wp.vec3(0.0)
+    r0 = cb.ray0[b]
+    if r0[3] <= 0.0:
       return
-    origin = probe_position(vol, probe)
-    d = q.dirs[r]
+    origin = wp.vec3(r0[0], r0[1], r0[2])
+    d = cb.direction[b]
     hit = decode_vis_hit(geo, mats, cb.vis, 0, b, origin, d)
     if hit.instance_id == -1 or gi_kernels.back_face(geo, hit, d):
       return
     point = origin + d * hit.dist
     surf, normal = eval_surface(geo, mats, 0, hit, point, d, q.spread * hit.dist)
-    nov = wp.max(wp.dot(normal, -d), 1.0e-4)
-    lobes = shading_lobes(env.dfg_lut, surf, nov)
-    for li in range(nlight):
+    lobes = shading_lobes(env.dfg_lut, surf, wp.max(wp.dot(normal, -d), 1.0e-4))
+    for li in range(lit.nlight):
       light = punctual.fetch(lit, 0, li)
-      if not light.cast_shadow:
+      active = light.active
+      for w in range(1, lit.lights.shape[0]):
+        if active:
+          break
+        active = lit.lights[w, li].active
+      if not (light.cast_shadow and active):
         continue
-      any_active = light.active
-      if not any_active and lit.lights.shape[0] > 1:
-        for rw in range(1, lit.lights.shape[0]):
-          if lit.lights[rw, li].active:
-            any_active = True
-            break
-      if not any_active:
-        continue
-      is_area = (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE)
-      can_back = lobes.thin_walled and lobes.subsurface_weight > 0.0
-      if is_area:
-        al = area_lights.area_of(light)
-        front_ok = area_lights.above_horizon(al, point, normal)
-        if not front_ok and (not can_back or not area_lights.above_horizon(al, point, -normal)):
+      if (lit.bits & wp.static(toggles.CLASS_AREA)) != 0 and light.shape != wp.static(area_lights.SHAPE_NONE):
+        if not area_lights.above_horizon(area_lights.area_of(light), point, normal):
           continue
       else:
-        l_dir = (
-          -light.dir
-          if light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
-          else (light.pos - point)
-        )
-        nol = wp.dot(normal, l_dir)
-        if not can_back and nol <= -lobes.wrap * wp.length(l_dir):
+        to_light = -light.dir if light.type == wp.static(punctual.LIGHT_DIRECTIONAL) else light.pos - point
+        if wp.dot(normal, to_light) <= -lobes.wrap * wp.length(to_light):
           continue
-      sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
       _emit_light_shadows(
         geo,
         lit,
@@ -1485,12 +1254,12 @@ def make_relight_base_shadows() -> wp.Kernel:  # noqa: C901 (shared relight base
         light,
         li,
         point,
-        sh_n,
-        sh_org,
+        normal,
+        surf.origin,
         0,
         b,
         wp.vec3(1.0),
-        base_slot + li,
+        row + li,
         wp.static(SH_FLAG_DIRECT),
       )
 
@@ -1498,21 +1267,16 @@ def make_relight_base_shadows() -> wp.Kernel:  # noqa: C901 (shared relight base
 
 
 @functools.cache
-def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp relight kernel)
-  """1-thread-per-ray opaque relight shading reading shared world-0 hits `cb` and shared shadow vis
-  `sq.accum_direct[b * nlight + li]`, writing `sq.accum_hdr[local]` (zero per-world OptiX rays)."""
+def make_relight_shade(*, shared_shadows: bool) -> wp.Kernel:
+  """Lights each world's copy of the shared hits: with its own shadow rays, or (`shared_shadows`)
+  with the visibility of the lights that all worlds share."""
   f = WAVEFRONT_GI_FEATURES
   eval_surface = make_eval_surface(f)
-  shading_lobes = material.lobes_of(f)
-  relative_emission = material.make_relative_emission(f)
-  area_eval, cam_source = make_gi_light_evaluators()
-  ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
-  cam_begin = cam_source.begin_for or cam_source.begin
-  cam_light_of, cam_rem = cam_source.light_of, cam_source.remainder
+  light_hit = _make_light_hit(shared_shadows=shared_shadows)
 
   @wp.kernel(**wf_kernel_options(max_registers=96))
   @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def relight_shade_shared_ray(
+  def relight_shade(
     # Model:
     geo: WavefrontGeo,
     mats: LayeredMaterials,
@@ -1521,502 +1285,107 @@ def make_relight_shade_shared_ray() -> wp.Kernel:  # noqa: PLR0915 (inline Warp 
     # In:
     q: gi_kernels.RelightLaunch,
     cb: ClosestBatch,
-    first_sample: int,
-    cnt_samples: int,
+    first: int,
     # In / Out:
     sq: ShadowBatch,
   ):
-    """Shades one ray `(row, c, s, r)` from shared base hits & shared shadow vis."""
-    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
+    """Writes the light of ray `first + tid` to `sq.accum_hdr[tid]`."""
+    i = wp.tid()
+    u = _relight_ray(q, first + i)
+    if u.world < 0:
       return
-    local = wp.tid()
-    nray = q.dirs.shape[0]
-    if local >= cnt_samples * nray:
+    sq.accum_hdr[i] = wp.vec3(0.0)
+    if env.gi.active[u.probe] == 0:
       return
-    sample_local = local // nray
-    r = local - sample_local * nray
-    sample_idx = first_sample + sample_local
-    cs = q.ncell * q.nsample
-    row = sample_idx // cs
-    rem = sample_idx - row * cs
-    c = rem // q.nsample
-    s = rem - c * q.nsample
-    w = _relight_world(q, row)
-    if w < 0:
-      return
-    sq.accum_hdr[local] = wp.vec3(0.0)
-    vol = env.gi
-    probe = q.samples[c, s]
-    if vol.active[probe] == 0:
-      return
-    origin = probe_position(vol, probe)
-    d = q.dirs[r]
-    b = rem * nray + r
-    p = env.params
-    hit = decode_vis_hit(geo, mats, cb.vis, 0, b, origin, d)
+    origin = probe_position(env.gi, u.probe)
+    d = q.dirs[u.base % q.dirs.shape[0]]
+    hit = decode_vis_hit(geo, mats, cb.vis, 0, u.base, origin, d)
     if hit.instance_id == -1:
-      amb = env.ambient_radiance[table_row(w, env.ambient_radiance.shape[0])]
-      if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (p.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-        amb = amb + env_radiance(env, p, w, d, q.spread)
-      sq.accum_hdr[local] = amb
+      sq.accum_hdr[i] = _sky(env, u.world, d, q.spread)
       return
     if gi_kernels.back_face(geo, hit, d):
       return
-    point = origin + d * hit.dist
-    surf, normal = eval_surface(geo, mats, w, hit, point, d, q.spread * hit.dist)
-    if panel_light(mats, lit, w, hit.instance_id):
+    h = RayPoint()
+    h.world = u.world
+    h.point = origin + d * hit.dist
+    h.direction = d
+    h.share = wp.vec3(1.0)
+    h.stream = u.base
+    h.slot = u.base * lit.nlight if wp.static(shared_shadows) else i
+    surf, normal = eval_surface(geo, mats, u.world, hit, h.point, d, q.spread * hit.dist)
+    h.normal = normal
+    if panel_light(mats, lit, u.world, hit.instance_id):
       surf.emissive = wp.vec3(0.0)
-    view = -d
-    nov = wp.max(wp.dot(normal, view), 1.0e-4)
-    lobes = shading_lobes(env.dfg_lut, surf, nov)
-    bounce = lobes.diffuse_color * (surf.occlusion * wp.static(probe_lib.BOUNCE_ENERGY)) * (1.0 - lobes.coat_albedo)
-    rel = relative_emission(p.relative_emission, surf)
-    emitted = emission_radiance(surf.emissive, exposure_at(env.exposure, w), rel)
-    ctx = ctx_fn(lit, lobes, normal, view, nov)
-    shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
-    direct_sum = wp.vec3(0.0)
-    nlight = lit.nlight
-    slots, first_li, last_li, rest = cam_begin(geo, lit, w, point, normal, surf.instance_id)  # pyrefly: ignore[bad-argument-count]
-    for j in range(first_li, last_li):
-      li = cam_light_of(lit, slots, j)
-      light = punctual.fetch(lit, w, li)
-      c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
-      if wp.length_sq(c_lit) > 0.0:
-        if shadowed and caster:
-          direct_sum += wp.cw_mul(c_lit, sq.accum_direct[b * nlight + li])
-        else:
-          direct_sum += c_lit
-    direct_sum += cam_rem(rest, lobes)
-    e = gi_lib.irradiance(vol, w, point, surf.ambient_normal, surf.outward)
-    sq.accum_hdr[local] = direct_sum + emitted + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]))
+    light, albedo, irradiance = light_hit(geo, lit, env, h, surf, sq)
+    sq.accum_hdr[i] = light + wp.cw_mul(albedo, irradiance)
 
-  return relight_shade_shared_ray
+  return relight_shade
 
 
 @functools.cache
-def make_relight_shade_from_base() -> wp.Kernel:  # noqa: C901, PLR0915 (inline Warp relight kernel)
-  """Shades one chunk of opaque relight rays from shared world-0 hits `cb` and queues shadows."""
-  f = WAVEFRONT_GI_FEATURES
-  eval_surface = make_eval_surface(f)
-  shading_lobes = material.lobes_of(f)
-  relative_emission = material.make_relative_emission(f)
-  area_eval, cam_source = make_gi_light_evaluators()
-  ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
-  cam_begin = cam_source.begin_for or cam_source.begin
-  cam_light_of, cam_rem = cam_source.light_of, cam_source.remainder
-  gi_est = sources._make_estimate(has_spot=True, bound=f.bound)
-  gi_ies_est = sources._make_ies_estimate(has_spot=True, bound=f.bound)
+def make_relight_finish() -> wp.Kernel:
+  """Sums the light of each sample's rays over the 6 directions of its probe."""
 
-  @wp.kernel(**wf_kernel_options(max_registers=96))
-  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def relight_shade_from_base(  # noqa: C901, PLR0915 (inline Warp relight kernel with LightBVH RIS)
+  @wp.kernel(**wf_kernel_options(max_registers=64))
+  def relight_finish(
     # Model:
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    lit: Lights,
     env: EnvironmentArrays,
     # In:
     q: gi_kernels.RelightLaunch,
-    cb: ClosestBatch,
-    first_sample: int,
-    cnt_samples: int,
-    # Out:
     sq: ShadowBatch,
+    first: int,
   ):
-    """Reads shared base hit `cb.vis[b]`, shades world `w`, and queues per-world shadows in `sq`."""
-    if q.any_active.shape[0] > 0 and q.any_active[0] == 0 and q.any_active[1] == 0:
-      return
-    local = wp.tid()
+    """Writes the 6 sums of the sample whose first ray is `first + tid * nray`."""
     nray = q.dirs.shape[0]
-    if local >= cnt_samples * nray:
+    first_ray = wp.tid() * nray
+    u = _relight_ray(q, first + first_ray)
+    if u.world < 0:
       return
-    sample_local = local // nray
-    r = local - sample_local * nray
-    sample_idx = first_sample + sample_local
-    cs = q.ncell * q.nsample
-    row = sample_idx // cs
-    rem = sample_idx - row * cs
-    c = rem // q.nsample
-    s = rem - c * q.nsample
-    w = _relight_world(q, row)
-    if w < 0:
-      return
-    sq.accum_hdr[local] = wp.vec3(0.0)
-    vol = env.gi
-    probe = q.samples[c, s]
-    if vol.active[probe] == 0:
-      return
-    origin = probe_position(vol, probe)
-    d = q.dirs[r]
-    b = rem * nray + r
-    p = env.params
-    hit = decode_vis_hit(geo, mats, cb.vis, 0, b, origin, d)
-    if hit.instance_id == -1:
-      amb = env.ambient_radiance[table_row(w, env.ambient_radiance.shape[0])]
-      if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (p.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-        amb = amb + env_radiance(env, p, w, d, q.spread)
-      sq.accum_hdr[local] = amb
-      return
-    if gi_kernels.back_face(geo, hit, d):
-      return
-    point = origin + d * hit.dist
-    surf, normal = eval_surface(geo, mats, w, hit, point, d, q.spread * hit.dist)
-    if panel_light(mats, lit, w, hit.instance_id):
-      surf.emissive = wp.vec3(0.0)
-    view = -d
-    nov = wp.max(wp.dot(normal, view), 1.0e-4)
-    lobes = shading_lobes(env.dfg_lut, surf, nov)
-    bounce = lobes.diffuse_color * (surf.occlusion * wp.static(probe_lib.BOUNCE_ENERGY)) * (1.0 - lobes.coat_albedo)
-    rel = relative_emission(p.relative_emission, surf)
-    emitted = emission_radiance(surf.emissive, exposure_at(env.exposure, w), rel)
-    ctx = ctx_fn(lit, lobes, normal, view, nov)
-    shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
-    direct_imm = wp.vec3(0.0)
-    use_bvh_ris = (
-      shadowed
-      and lit.extras.shape[0] > 0
-      and lit.extras[0].bvh_active != 0
-      and lit.nlight > wp.static(bvh_lib.LIGHT_BVH_MIN_LIGHTS)
-    )
-    if use_bvh_ris:
-      extras = lit.extras[0]
-      profiled = (lit.bits & wp.static(toggles.CLASS_IES)) != 0
-      for di in range(extras.bvh_ndir):
-        li = extras.bvh_dir_lights[di]
-        light = punctual.fetch(lit, w, li)
-        c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
-        if caster and wp.length_sq(c_lit) > 0.0:
-          sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-          _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
-        else:
-          direct_imm += c_lit
-      if extras.bvh_nnode > 0:
-        rng = wp.rand_init(0x517CC1B7, b)
-        inv_s = wp.static(1.0 / float(GI_BVH_RIS_SAMPLES))
-        inv_m = wp.static(1.0 / float(GI_BVH_RIS_CANDIDATES))
-        for _s_idx in range(wp.static(GI_BVH_RIS_SAMPLES)):
-          res = bvh_lib.reservoir_empty()
-          for m_idx in range(wp.static(GI_BVH_RIS_CANDIDATES)):
-            u_draw = (float(m_idx) + wp.randf(rng)) * inv_m
-            cand_li, pmf = bvh_lib.sample_bvh_light(extras, point, normal, u_draw)
-            u_sel = wp.randf(rng)
-            if cand_li >= 0 and pmf > 0.0 and bvh_lib.light_linked(extras, cand_li, surf.instance_id):
-              if profiled:
-                _rk, est_e = gi_ies_est(lit, w, cand_li, point, normal)
-              else:
-                _rk, est_e = gi_est(lit, w, cand_li, point, normal)
-              target_hat = grading_color.luminance(est_e)
-              w_ris = target_hat / pmf if target_hat > 0.0 else 0.0
-              res = bvh_lib.reservoir_update(res, cand_li, target_hat, est_e, w_ris, u_sel)
-            else:
-              res = bvh_lib.reservoir_update(res, -1, 0.0, wp.vec3(0.0), 0.0, u_sel)
-          win_li = res.light
-          win_w = bvh_lib.reservoir_weight(res) * inv_s
-          if win_li >= 0 and win_w > 0.0:
-            light = punctual.fetch(lit, w, win_li)
-            c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
-            c_lit = c_lit * win_w
-            if caster and wp.length_sq(c_lit) > 0.0:
-              sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-              _emit_light_shadows(geo, lit, sq, w, light, win_li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
-            else:
-              direct_imm += c_lit
-    else:
-      slots, first_li, last_li, rest = cam_begin(geo, lit, w, point, normal, surf.instance_id)  # pyrefly: ignore[bad-argument-count]
-      for j in range(first_li, last_li):
-        li = cam_light_of(lit, slots, j)
-        light = punctual.fetch(lit, w, li)
-        c_lit, caster = unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
-        if shadowed and caster and wp.length_sq(c_lit) > 0.0:
-          sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-          _emit_light_shadows(geo, lit, sq, w, light, li, point, sh_n, sh_org, 0, b, c_lit, local, 0)
-        else:
-          direct_imm += c_lit
-      direct_imm += cam_rem(rest, lobes)
-    e = gi_lib.irradiance(vol, w, point, surf.ambient_normal, surf.outward)
-    sq.accum_hdr[local] = direct_imm + emitted + wp.cw_mul(bounce, wp.vec3(e[0], e[1], e[2]))
+    sums = wp.matrix(0.0, shape=(6, 3), dtype=float)
+    if env.gi.active[u.probe] != 0:
+      for r in range(nray):
+        light = sq.accum_hdr[first_ray + r]
+        if not wp.isfinite(light):
+          continue
+        for f in range(6):
+          sums[f] += light * wp.max(wp.dot(q.dirs[r], face_axis(f)), 0.0)
+    for f in range(6):
+      q.sums[u.row, u.cell, u.sample * 6 + f] = sums[f]
 
-  return relight_shade_from_base
+  return relight_finish
 
 
-# ---------------------------------------------------------------------------
-# Wavefront Linear Light-Group Basis GI (`BasisVolume.bake` via `ThinTracer`)
-# ---------------------------------------------------------------------------
+def grid_kernels() -> list[wp.Kernel]:
+  """The kernels of the light grid's visibility."""
+  return [make_grid_emit(), make_grid_finish()]
 
 
-@wp.struct
-class BasisChunkState:
-  """Per-ray state across glass pass-through for one chunk of `BasisTraceLaunch` rays."""
-
-  origin: wp.array1d[wp.vec3]
-  travelled: wp.array1d[wp.float32]
-  glass_tint: wp.array1d[wp.vec3]
-  flags: wp.array1d[wp.int32]  # bit 0: active
+def probe_kernels() -> list[wp.Kernel]:
+  """The kernels of an update's probe rays."""
+  return [make_emit(), make_probe_start(), make_shade_layer(), make_probe_finish()]
 
 
-@functools.cache
-def make_basis_init() -> wp.Kernel:
-  """Initializes one chunk of `BasisTraceLaunch` rays into `BasisChunkState` + `ShadowBatch`."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def basis_init(
-    # Model:
-    env: EnvironmentArrays,
-    # In:
-    q: gi_basis.BasisTraceLaunch,
-    first_unit: int,
-    count: int,
-    # Out:
-    st: BasisChunkState,
-    sq: ShadowBatch,
-  ):
-    """Clears basis outputs and seeds active probe origins for chunk slot `tid`."""
-    local = wp.tid()
-    if local >= count:
-      return
-    unit = first_unit + local
-    r = unit // q.nprobe
-    probe = q.first + (unit - r * q.nprobe)
-    vol = env.gi
-    for k in range(q.nbasis):
-      q.basis_fixed[k, probe, r] = wp.vec3(0.0)
-      sq.accum_hdr[local * q.nbasis + k] = wp.vec3(0.0)
-    q.ray_sky[probe, r] = 0.0
-    q.ray_dist[probe, r] = wp.static(MISS_DISTANCE)
-    q.hits.at[probe, r] = -1.0
-    q.hits.fixed[probe, r] = wp.vec3(0.0)
-    q.hits.weight[probe, r] = wp.vec3h(wp.float16(0.0), wp.float16(0.0), wp.float16(0.0))
-    q.hits.normals[probe, r] = wp.vec2ui(wp.uint32(0), wp.uint32(0))
-    st.travelled[local] = 0.0
-    st.glass_tint[local] = wp.vec3(1.0)
-    if vol.active[probe] == 0:
-      st.flags[local] = 0
-      return
-    st.origin[local] = probe_position(vol, probe)
-    st.flags[local] = 1
-
-  return basis_init
-
-
-@functools.cache
-def make_basis_emit() -> wp.Kernel:
-  """Emits active `BasisChunkState` rays into `ClosestBatch` (world 0, unculled)."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def basis_emit(
-    # In:
-    q: gi_basis.BasisTraceLaunch,
-    st: BasisChunkState,
-    first_unit: int,
-    count: int,
-    # Out:
-    cb: ClosestBatch,
-  ):
-    """Writes active basis probe rays to `cb` (inactive slots get `max_dist = -1.0`)."""
-    local = wp.tid()
-    if local >= count:
-      return
-    if (st.flags[local] & 1) == 0:
-      cb.ray0[local] = wp.vec4(0.0, 0.0, 0.0, -1.0)
-      return
-    unit = first_unit + local
-    r = unit // q.nprobe
-    _push_closest_ray(cb, local, st.origin[local], q.dirs[r], float(MJ_MAXVAL), _pack_wf(0, wp.static(CL_FLAG_UNCULLED)), -1)
-
-  return basis_emit
-
-
-@functools.cache
-def make_basis_shade_step() -> wp.Kernel:  # noqa: C901, PLR0915
-  """Scene-free Wavefront shading kernel matching `probe.basis_trace_kernel`."""
-  f = WAVEFRONT_GI_FEATURES
-  eval_surface = make_eval_surface(f)
-  shading_lobes = material.lobes_of(f)
-  relative_emission = material.make_relative_emission(f)
-  area_eval, _ = make_gi_light_evaluators()
-  ctx_fn, unshadowed_fn = area_eval.context, area_eval.unshadowed
-
-  @wp.func
-  def _basis_eval_surface(
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    worldid: int,
-    hit: Hit,
-    point: wp.vec3,
-    direction: wp.vec3,
-    footprint: float,
-  ) -> tuple[material.Surface, wp.vec3]:
-    return eval_surface(geo, mats, worldid, hit, point, direction, footprint)
-
-  @wp.func
-  def _basis_unshadowed(
-    lit: Lights,
-    light: punctual.Light,
-    lobes: material.Lobes,
-    ctx: ltc.Frame,
-    point: wp.vec3,
-    normal: wp.vec3,
-    view: wp.vec3,
-    nov: float,
-  ) -> tuple[wp.vec3, bool]:
-    return unshadowed_fn(lit, light, lobes, ctx, point, normal, view, nov)
-
-  @wp.kernel(**wf_kernel_options(max_registers=96))
-  @concrete(geo=WavefrontGeo, mats=LayeredMaterials)
-  def basis_shade_step(  # noqa: C901, PLR0915
-    # Model:
-    geo: WavefrontGeo,
-    mats: LayeredMaterials,
-    lit: Lights,
-    env: EnvironmentArrays,
-    # In:
-    q: gi_basis.BasisTraceLaunch,
-    cb: ClosestBatch,
-    first_unit: int,
-    count: int,
-    final_step: int,
-    # Out:
-    st: BasisChunkState,
-    sq: ShadowBatch,
-  ):
-    """Steps active basis rays past glass or shades hits and queues per-group shadows in `sq`."""
-    local = wp.tid()
-    if local >= count:
-      return
-    if (st.flags[local] & 1) == 0:
-      return
-    unit = first_unit + local
-    r = unit // q.nprobe
-    probe = q.first + (unit - r * q.nprobe)
-    org = st.origin[local]
-    direction = q.dirs[r]
-    glass_tint = st.glass_tint[local]
-    hit = decode_vis_hit(geo, mats, cb.vis, 0, local, org, direction)
-
-    if (
-      final_step == 0
-      and hit.instance_id >= 0
-      and hit.instance_id < geo.instance_shadow_transmit.shape[0]
-    ):
-      tr = geo.instance_shadow_transmit[hit.instance_id]
-      if tr[0] > 0.0 or tr[1] > 0.0 or tr[2] > 0.0:
-        if wp.dot(hit.normal, direction) <= 0.0:
-          st.glass_tint[local] = wp.cw_mul(glass_tint, tr)
-        st.travelled[local] = st.travelled[local] + hit.dist
-        hit_p = org + direction * hit.dist
-        st.origin[local] = hit_p + direction * ray_offset(hit_p, offset_floor(geo, hit.instance_id))
-        return
-
-    st.flags[local] = 0
-    if hit.instance_id == -1:
-      amb = env.ambient_radiance[table_row(0, env.ambient_radiance.shape[0])]
-      emissive_g = q.sky_group + 1
-      if emissive_g < q.nbasis:
-        q.basis_fixed[emissive_g, probe, r] = wp.cw_mul(amb, glass_tint)
-      else:
-        q.basis_fixed[q.sky_group, probe, r] = wp.cw_mul(amb, glass_tint)
-      sky_col = wp.vec3(0.0)
-      if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (env.params.rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-        sky_col = env_radiance(env, env.params, 0, direction, q.spread)
-      if emissive_g < q.nbasis:
-        q.basis_fixed[q.sky_group, probe, r] = wp.cw_mul(sky_col, glass_tint)
-      else:
-        q.basis_fixed[q.sky_group, probe, r] = q.basis_fixed[q.sky_group, probe, r] + wp.cw_mul(sky_col, glass_tint)
-      q.ray_sky[probe, r] = (glass_tint[0] + glass_tint[1] + glass_tint[2]) * wp.static(1.0 / 3.0)
-      return
-
-    total_t = st.travelled[local] + hit.dist
-    if gi_kernels.back_face(geo, hit, direction):
-      q.ray_dist[probe, r] = total_t * wp.static(gi_kernels.BACKFACE_DISTANCE)
-      return
-
-    q.ray_dist[probe, r] = total_t
-    view = -direction
-    point = org + direction * hit.dist
-    footprint = total_t * q.spread
-    surf, normal = _basis_eval_surface(geo, mats, 0, hit, point, direction, footprint)
-    if wp.dot(normal, view) < 0.0:
-      normal = -normal
-    nov = wp.max(wp.dot(normal, view), 1.0e-4)
-    lobes = shading_lobes(env.dfg_lut, surf, nov)
-    bounce = wp.cw_mul(lobes.diffuse_color, glass_tint) * (surf.occlusion * wp.static(probe_lib.BOUNCE_ENERGY))
-    bounce = bounce * (1.0 - lobes.coat_albedo)
-    q.hits.at[probe, r] = total_t
-    q.hits.weight[probe, r] = wp.vec3h(wp.float16(bounce[0]), wp.float16(bounce[1]), wp.float16(bounce[2]))
-    q.hits.normals[probe, r] = wp.vec2ui(pack_unit(surf.ambient_normal), pack_unit(surf.outward))
-    if panel_light(mats, lit, 0, hit.instance_id):
-      surf.emissive = wp.vec3(0.0)
-    relative = relative_emission(env.params.relative_emission, surf)
-    emis = wp.cw_mul(emission_radiance(surf.emissive, exposure_at(env.exposure, 0), relative), glass_tint)
-    emissive_g = q.sky_group + 1
-    if emissive_g < q.nbasis:
-      q.basis_fixed[emissive_g, probe, r] = emis
-    else:
-      q.basis_fixed[q.sky_group, probe, r] = emis
-
-    ctx = ctx_fn(lit, lobes, normal, view, nov)
-    shadowed = (geo.rt.flags & wp.static(toggles.SHADOWS)) != 0 and (geo.bits2 & wp.static(toggles.SHADOWS)) != 0
-    nlight = lit.nlight
-    seed = probe * q.nray + r
-    for li in range(nlight):
-      if li >= q.group_of.shape[0]:
-        break
-      g = q.group_of[li]
-      if g < 0 or g >= q.nbasis:
-        continue
-      light = punctual.fetch(lit, 0, li)
-      if q.group_is_unit[g] != 0:
-        light.active = True
-        light.color = wp.vec3(1.0, 1.0, 1.0)
-        light.intensity = 1.0
-        light.color_intensity = wp.vec3(1.0, 1.0, 1.0)
-        # Clear stale frame-0 auto-range so dim/dark frame-0 lights do not clip when raised later.
-        light.range = 0.0
-        light.inv_range_sq = 0.0
-        if light.shape != wp.static(area_lights.SHAPE_NONE):
-          light.radiance = light_pack.area_radiance(light.shape, light.radius, light.half, wp.vec3(1.0, 1.0, 1.0), 1.0)
-      elif not light.active:
-        continue
-      c, caster = _basis_unshadowed(lit, light, lobes, ctx, point, normal, view, nov)
-      w_c = wp.cw_mul(c, glass_tint)
-      if wp.length_sq(w_c) <= 0.0:
-        continue
-      if shadowed and caster:
-        sh_org, sh_n = _thin_shadow_origin_normal(lit, light, lobes, point, normal, surf.origin)
-        _emit_light_shadows(
-          geo, lit, sq, 0, light, li, point, sh_n, sh_org, seed, li, w_c, local * q.nbasis + g, 0
-        )
-      else:
-        q.basis_fixed[g, probe, r] = q.basis_fixed[g, probe, r] + w_c
-
-  return basis_shade_step
-
-
-@functools.cache
-def make_basis_scatter() -> wp.Kernel:
-  """Adds shadowed basis radiances from `sq.accum_hdr` into `q.basis_fixed`."""
-
-  @wp.kernel(**wf_kernel_options(max_registers=64))
-  def basis_scatter(
-    # In:
-    q: gi_basis.BasisTraceLaunch,
-    sq: ShadowBatch,
-    first_unit: int,
-    count: int,
-  ):
-    """Accumulates `sq.accum_hdr[local * q.nbasis + k]` into `q.basis_fixed[k, probe, r]`."""
-    local = wp.tid()
-    if local >= count:
-      return
-    unit = first_unit + local
-    r = unit // q.nprobe
-    probe = q.first + (unit - r * q.nprobe)
-    base = local * q.nbasis
-    for k in range(q.nbasis):
-      val = sq.accum_hdr[base + k]
-      if wp.length_sq(val) > 0.0:
-        q.basis_fixed[k, probe, r] = q.basis_fixed[k, probe, r] + val
-
-  return basis_scatter
-
-
+def bake_kernels(*, relight: bool) -> list[wp.Kernel]:
+  """The kernels of a bake (`relight`: and of each world's own light), for the setup to compile."""
+  bake = [
+    *probe_kernels(),
+    make_survey_emit(),
+    make_survey_finish(),
+    make_free_step(),
+    make_static_start(),
+    make_static_finish(),
+    make_walls_start(),
+    make_walls_finish(),
+    make_ao_start(),
+    make_ao_finish(),
+  ]
+  if relight:
+    bake += [
+      make_relight_start(),
+      make_relight_base_emit(),
+      make_relight_base_shadows(),
+      make_relight_shade(shared_shadows=False),
+      make_relight_shade(shared_shadows=True),
+      make_relight_finish(),
+    ]
+  return bake

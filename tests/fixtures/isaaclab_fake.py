@@ -18,6 +18,7 @@ from __future__ import annotations
 import dataclasses
 import math
 from collections.abc import Mapping, MutableMapping, Sequence
+from typing import Literal
 
 import newton
 import numpy as np
@@ -101,6 +102,7 @@ class Config:
   settings: Mapping[str, object] = dataclasses.field(default_factory=dict)
   lighting: Lighting | None = None
   load_textures: bool = True
+  missing_files: Literal["raise", "report"] = "raise"
   depth_clipping_behavior: str = "none"
   use_cuda_graph: bool = True
 

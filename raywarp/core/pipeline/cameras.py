@@ -12,9 +12,10 @@ view, intrinsics and lens coefficients are per-world fields ("camera.fovy", "cam
 
 from __future__ import annotations
 
+import dataclasses
 import math
 import weakref
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, Any, Final, final
 
 import numpy as np
@@ -77,9 +78,7 @@ def _pose_cameras(
 _ORDER_BLOCK: Final = 128
 # Weak registry mapping ray-bundle `CameraRig` lens tables -> their owning `CameraRig`, so
 # downstream passes receiving only `(proxies, lens)` (e.g. Contact AO) can unproject bundle rays.
-_BUNDLE_LENS_RIGS: weakref.WeakKeyDictionary[wp.array[kernel_structs.Lens, [int]], CameraRig[Any]] = (
-  weakref.WeakKeyDictionary()
-)
+_BUNDLE_LENS_RIGS: weakref.WeakKeyDictionary[wp.array[kernel_structs.Lens, [int]], CameraRig[Any]] = weakref.WeakKeyDictionary()
 
 
 def bundle_rays_for_lens(
@@ -222,10 +221,12 @@ def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field g
   *,
   device: wp.Device,
   scale: int = 1,
+  footprint: float = 1.0,
   optics: tuple[float, float, float] = (0.0, 1.0, 0.0),
 ) -> wp.array[kernel_structs.Lens, [NCam]]:
   """The (ncam,) `kernel_structs.Lens` table of the cameras of image `sizes` on `device` (`wants`:
   each camera's `Lens.wants`; `scale`: the rendered image's scale over `sizes`, `Lens.scale`;
+  `footprint`: `Lens.footprint`;
   `optics`: (aperture_radius, focus_distance, rolling_shutter))."""
   aperture_radius, focus_distance, rolling_shutter = optics
   lenses = []
@@ -238,6 +239,7 @@ def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field g
     lens.adr = a
     lens.wants = want
     lens.scale = scale
+    lens.footprint = footprint
     lens.aperture_radius = float(aperture_radius)
     lens.focus_distance = float(focus_distance)
     lens.rolling_shutter = float(rolling_shutter)
@@ -308,8 +310,8 @@ class CameraRig[NWorld: IntVar]:
   Attributes:
     device: the device of every table (the scene's).
     specs: the CameraSpecs, one per camera; `ncam` their count.
-    sizes: (width, height) of each camera; `uniform` whether they are all equal; `adr` each
-      camera's first flat pixel index in the output buffers; `nray` every camera's pixels.
+    sizes: (width, height) of each camera; `adr` each camera's first flat pixel index in the output
+      buffers; `nray` every camera's pixels.
     clips: (znear, zfar) of each camera (zfar 0: unbounded; `set_clip`).
     distortion: some camera has a lens model, a fisheye or lens distortion (`rays.DISTORTION`;
       also for a per-world "camera.distortion", `resolve.camera_model`).
@@ -340,7 +342,6 @@ class CameraRig[NWorld: IntVar]:
     self.specs = specs
     self.ncam = len(specs)
     self.sizes = _sizes(specs, width, height)
-    self.uniform = len(set(self.sizes)) == 1
     npix = [w * h for w, h in self.sizes]
     self.adr = [sum(npix[:c]) for c in range(len(npix))]
     self.nray = sum(npix)
@@ -351,6 +352,7 @@ class CameraRig[NWorld: IntVar]:
     self.distortion = any(_has_lens_model(s) for s in specs)
     self.wants = [_ALL_WANTS] * self.ncam
     self._optics: tuple[float, float, float] = (0.0, 1.0, 0.0)
+    self._footprint = 1.0  # `Lens.footprint`
     self.lens: wp.array[kernel_structs.Lens, [int]] = _lens_table(
       specs, self.sizes, self.clips, self.adr, self.wants, device=device, optics=self._optics
     )
@@ -379,6 +381,42 @@ class CameraRig[NWorld: IntVar]:
       width, height = self.sizes[0]
       self.rays = bundle.load_camera_rays(images, width=width, height=height, device=device, invalid=self.invalid_rays)
       _BUNDLE_LENS_RIGS[self.lens] = self
+
+  def check_declared(self, fields: Collection[str]) -> None:
+    """A per-world view field that no camera reads is refused.
+
+    Raises:
+      ValueError: for "camera.intrinsics" without a camera given by intrinsics, or "camera.fovy"
+        when every camera is given by intrinsics or rays.
+    """
+    pinned = [conformed(s, size)[1][1] != 0.0 for s, size in zip(self.specs, self.sizes, strict=True)]
+    if "camera.intrinsics" in fields and not any(pinned):
+      raise ValueError(
+        'per-world "camera.intrinsics": no camera has CameraSpec.intrinsics (with sensor_size), their view is '
+        'their fovy: give a camera intrinsics or declare "camera.fovy"'
+      )
+    if "camera.fovy" in fields and all(p or s.rays is not None for p, s in zip(pinned, self.specs, strict=True)):
+      raise ValueError(
+        'per-world "camera.fovy": no camera reads it, they have CameraSpec.intrinsics (declare "camera.intrinsics") or rays'
+      )
+
+  def scaled(self, scene: GpuScene, scale: float) -> CameraRig[int]:
+    """These cameras with images of `scale` times the size: it reads this rig's poses and
+    thread-to-pixel order (`pose` of this rig serves both).
+
+    Raises:
+      ValueError: for ray-bundle cameras: their rays are given per pixel.
+    """
+    if self.rays is not None:
+      raise ValueError("aa.scale < 1.0 is not supported with ray-bundle cameras")
+    sizes = [(max(1, round(w * scale)), max(1, round(h * scale))) for w, h in self.sizes]
+    specs = [dataclasses.replace(spec, resolution=size) for spec, size in zip(self.specs, sizes, strict=True)]
+    rig = CameraRig(scene, specs, nworld=self.pos.shape[0], width=sizes[0][0], height=sizes[0][1])
+    rig.free_pose, rig.pos, rig.rot, rig.order = self.free_pose, self.pos, self.rot, self.order
+    rig.clips = list(self.clips)
+    rig._footprint = scale  # noqa: SLF001  # the same class
+    rig._write_lens()  # noqa: SLF001  # the same class
+    return rig
 
   def _tables(self, scene: GpuScene, specs: list[CameraSpec]) -> None:
     """The per-camera device tables: default fovy / intrinsics / lens coefficients, resolutions,
@@ -440,11 +478,7 @@ class CameraRig[NWorld: IntVar]:
     # Mounted cameras fed by a 1-row scene pose and 1-row projection tables are identical across
     # all worlds by construction: write MIXED once and skip both fill_ and _camera_order per frame.
     if (
-      self._all_mounted
-      and uniform_scene_poses
-      and fovy.shape[0] == 1
-      and intrinsics.shape[0] == 1
-      and distortion.shape[0] == 1
+      self._all_mounted and uniform_scene_poses and fovy.shape[0] == 1 and intrinsics.shape[0] == 1 and distortion.shape[0] == 1
     ):
       target = (RenderOrder.MIXED, rows)
       if self._order_state != target:
@@ -494,7 +528,17 @@ class CameraRig[NWorld: IntVar]:
   def _table(self, n: int) -> wp.array[kernel_structs.Lens, [int]]:
     """The lens table of the cameras rendered at n x their resolution (buffer addresses x n²)."""
     adr = [a * n * n for a in self.adr]
-    return _lens_table(self.specs, self.sizes, self.clips, adr, self.wants, device=self.device, scale=n, optics=self._optics)
+    return _lens_table(
+      self.specs,
+      self.sizes,
+      self.clips,
+      adr,
+      self.wants,
+      device=self.device,
+      scale=n,
+      footprint=self._footprint,
+      optics=self._optics,
+    )
 
   def set_lens_optics(self, *, aperture_radius: float, focus_distance: float, rolling_shutter: float) -> None:
     """Sets thin-lens DoF aperture radius / focus distance and ray rolling shutter in place."""
@@ -503,16 +547,16 @@ class CameraRig[NWorld: IntVar]:
       self._optics = optics
       self._write_lens()
 
-  def set_outputs(self, outputs: Outputs, *, depth_with_rgb: bool, seg_with_rgb: bool = False) -> None:
+  def set_outputs(self, outputs: Outputs, *, depth_with_rgb: bool) -> None:
     """Sets the outputs each camera writes (`CameraSpec.outputs`) for the Renderer's requested
-    `outputs`, in place (no recompile: `Lens.wants`); `depth_with_rgb` / `seg_with_rgb`: every
-    camera writing RGB writes its depth / segmentation too (contact AO, SVGF, TAA).
+    `outputs`, in place (no recompile: `Lens.wants`); `depth_with_rgb`: every
+    camera writing RGB writes its depth too (contact AO, TAA).
 
     Raises:
       ValueError: for camera outputs the Renderer does not request, or that a camera cannot
         select (`camera_checks.camera_outputs`).
     """
-    extra = (kernel_structs.WANT_DEPTH if depth_with_rgb else 0) | (kernel_structs.WANT_SEG if seg_with_rgb else 0)
+    extra = kernel_structs.WANT_DEPTH if depth_with_rgb else 0
     wants = [w | (extra if w & kernel_structs.WANT_RGB else 0) for w in (_wants(s, outputs) for s in self.specs)]
     if wants != self.wants:
       self.wants = wants

@@ -1,4 +1,6 @@
-"""UDIM texture sets (`<UDIM>` in a texture's file path): the tiles of a set, found once.
+"""The image file a texture node names, and UDIM texture sets (`<UDIM>` in its path).
+
+The tiles of a set are found once per stage read.
 
 The set becomes one atlas image (`raywarp.scene.images.decode.UdimSet`: tile 1001 + u + 10 v at
 column u, row v from the bottom; one UV scale, no per-tile lookup in the kernels), decoded at build
@@ -15,13 +17,15 @@ from __future__ import annotations
 
 import os
 import re
-from typing import Final
+from typing import Final, NamedTuple, final
 
 from pxr import Sdf, Usd, UsdShade
 
 from raywarp.formats.usd import util
+from raywarp.formats.usd.materials.context import ShadeContext, UvMatrix, compose_uv, uv_matrix
 from raywarp.scene.images import files
 from raywarp.scene.images.decode import UdimSet
+from raywarp.scene.model.report import LoadReport
 
 # Tiles per UDIM row (1001..1010 on v = 0); valid USD UDIM range (1001..1100); the UDIM token.
 _ROW: Final = 10
@@ -30,9 +34,72 @@ _LAST: Final = 1100
 _TOKEN: Final = "<UDIM>"
 
 
+@final
+class ImageFile(NamedTuple):
+  """The image a texture node reads.
+
+  Attributes:
+    path: the resolved file, or the resolved template of a UDIM set; "" when there is none.
+    tiles: the UDIM set, read as one atlas.
+    attribute: the attribute that authors the file (its color space metadata).
+  """
+
+  path: str = ""
+  tiles: UdimSet | None = None
+  attribute: Usd.Attribute | None = None
+
+  def place(self, uv: UvMatrix) -> UvMatrix:
+    """`uv` in the image: scaled to the atlas of a UDIM set."""
+    return uv if self.tiles is None else place(self.tiles, uv)
+
+
+def place(tiles: UdimSet, uv: UvMatrix) -> UvMatrix:
+  """`uv` scaled to the atlas of `tiles`."""
+  columns, rows = tiles.grid
+  return compose_uv(uv_matrix((1.0 / columns, 1.0 / rows)), uv)
+
+
+def image_file(
+  ctx: ShadeContext, node: UsdShade.Shader, fill: tuple[float, float, float, float], report: LoadReport, name: str
+) -> ImageFile:
+  """The image of `node`'s `file` input; one that does not resolve is reported under `name`.
+  `fill`: the empty atlas cells of a UDIM set (of the first node that reads the set)."""
+  file = node.GetInput("file")
+  if not file:
+    return ImageFile()
+  value, attr = util.producing(file)
+  path = util.asset_path(value)
+  if not isinstance(value, Sdf.AssetPath) or attr is None or not is_template(value.path):
+    util.report_unresolved(value, node.GetPrim(), report)
+    return ImageFile(path, None, attr)
+  tiles = find(ctx.udims, value.path, attr, fill)
+  if tiles is None:
+    report.missing_file(value.path, node.GetPrim())
+    return ImageFile("", None, attr)
+  report.count(f"{name}.udim")
+  return ImageFile(tiles.template, tiles, attr)
+
+
 def is_template(path: str) -> bool:
   """Whether an authored file path is a UDIM set's template."""
   return bool(UsdShade.UdimUtils.IsUdimIdentifier(path))
+
+
+def find(
+  found: dict[tuple[str, str], UdimSet | None],
+  template: str,
+  attr: Usd.Attribute,
+  fill: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 1.0),
+) -> UdimSet | None:
+  """The tiles of the UDIM set `template` authored at `attr` (`tile_set`), kept in `found`
+  (`ShadeContext.udims`)."""
+  layer = template_layer(attr)
+  if layer is None:
+    return None
+  key = (layer.identifier, template)
+  if key not in found:
+    found[key] = tile_set(template, layer, fill)
+  return found[key]
 
 
 def template_layer(attr: Usd.Attribute, time: util.Time | None = None) -> Sdf.Layer | None:
@@ -71,7 +138,5 @@ def _listed(resolved: str) -> list[tuple[str, int]]:
   except OSError:
     return []
   return [
-    (os.path.join(folder, n), t)
-    for n in names
-    if (m := pattern.fullmatch(n)) and _FIRST <= (t := int(m.group(1))) <= _LAST
+    (os.path.join(folder, n), t) for n in names if (m := pattern.fullmatch(n)) and _FIRST <= (t := int(m.group(1))) <= _LAST
   ]

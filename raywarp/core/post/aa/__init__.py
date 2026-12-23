@@ -1,1 +1,1 @@
-"""Temporal anti-aliasing and super-resolution (`taa.py`, `tsr.py`, `tsr_neural.py`)."""
+"""Temporal anti-aliasing and upscaling (`taa.py`)."""

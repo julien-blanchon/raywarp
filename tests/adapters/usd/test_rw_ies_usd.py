@@ -17,8 +17,9 @@ from pxr import Sdf, UsdLux
 
 import raywarp as rw
 import raywarp.formats.usd
-from raywarp.core.pipeline.upload.lights import derive_lights, ies_lights
+from raywarp.core.pipeline.upload.lights import ies_lights
 from raywarp.scene.lighting import ies_profile, photometry
+from raywarp.scene.lighting.derive import derive_lights
 
 IES = DATA / "ies"
 
@@ -73,10 +74,10 @@ def test_ies_errors_and_distant_lights_are_reported(tmp_path):
   sun = UsdLux.DistantLight.Define(stage, "/Sun")
   UsdLux.ShapingAPI.Apply(sun.GetPrim()).CreateShapingIesFileAttr(Sdf.AssetPath(str(IES / "downlight_1995.ies")))
   stage.Save()
-  s = rw.formats.usd.read(stage).build()
+  s = rw.formats.usd.read(stage, options=rw.SceneOptions(missing_files="report")).build()
   assert s.nlight == 3 and not any(s.lights.ies.tolist())
   dropped = s.report.dropped
-  assert dropped["ShapingAPI.ies.unresolved"] == 1 and dropped["ShapingAPI.ies.invalid"] == 1
+  assert s.report.missing == {"./nope.ies": "/Missing"} and dropped["ShapingAPI.ies.invalid"] == 1
   assert dropped["DistantLight.ies(no angular profile)"] == 1
 
 
@@ -224,4 +225,4 @@ def test_usdz_packaged_ies_profile_loads(tmp_path):
   s = builder.build()
   assert s.nlight == 1 and bool(s.lights.ies[0])
   assert "ShapingAPI.ies.invalid" not in s.report.dropped
-  assert "ShapingAPI.ies.unresolved" not in s.report.dropped
+  assert not s.report.missing

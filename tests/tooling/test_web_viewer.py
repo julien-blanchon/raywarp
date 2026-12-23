@@ -52,7 +52,7 @@ SIZE = (32, 18)
 
 
 def test_schema_covers_every_field_with_its_change_kind():
-  settings = recipe("default")
+  settings = recipe("balanced")
   rows = {row["path"]: row for row in schema(settings)}
   assert rows["gi.enabled"]["type"] == "boolean" and rows["post.tone_mapper"]["type"] == "enum"
   assert rows["exposure.ev100"]["change"] == "runtime" and rows["gi.spacing"]["change"] == "rebake"
@@ -65,7 +65,7 @@ def test_schema_covers_every_field_with_its_change_kind():
 
 
 def test_patch_validates_atomically():
-  settings = recipe("default")
+  settings = recipe("balanced")
   updated = patch_settings(settings, {"gi.enabled": False, "aa.spp": 2})
   assert not updated.gi.enabled and updated.aa.spp == 2 and settings.gi.enabled
   assert changed(settings, updated).keys() == {"gi.enabled", "aa.spp"}
@@ -104,13 +104,13 @@ def test_camera_pose_convention():
 
 
 def test_with_outputs_reads_exactly_the_view():
-  s = dsp.with_outputs(recipe("default"), ["rgb"])
+  s = dsp.with_outputs(recipe("balanced"), ["rgb"])
   assert s.outputs.rgb is not None and s.outputs.rgb.channels == 3 and s.outputs.hdr is None
   d = dsp.with_outputs(rw.RenderSettings(outputs=rw.Outputs.of("depth", "seg")), ["albedo"])
   assert dsp.written(d) == ["rgb", "albedo"]
-  assert dsp.written(dsp.with_outputs(recipe("default"), ["ev"])) == ["rgb", "hdr"]
+  assert dsp.written(dsp.with_outputs(recipe("balanced"), ["ev"])) == ["rgb", "hdr"]
   with pytest.raises(ValueError):
-    dsp.with_outputs(recipe("default"), ["bogus"])
+    dsp.with_outputs(recipe("balanced"), ["bogus"])
 
 
 def test_catalogue_files_and_directories(tmp_path):
@@ -256,7 +256,7 @@ def test_frames_settings_views_and_errors(server):
   info, jpeg = frame(server, state["camera"])
   image = jpeg_image(jpeg)
   assert image.shape == (SIZE[1], SIZE[0], 3) and image.mean() > 5 and info["seq"] == 1
-  assert "wavefront" in field(info, "kernels", str) and set(field(info, "compiles", dict)) == {
+  assert set(field(info, "compiles", dict)) == {
     "kernel",
     "ptx",
     "optix_module",
@@ -327,11 +327,10 @@ def test_watch_owner_tells_renderer_modules_from_others():
 
 
 def test_gltf_file_opens_and_renders(tmp_path, monkeypatch):
-  pytest.importorskip("pygltflib", reason="the glTF adapter needs pygltflib (the gltf extra)")
-  pytest.importorskip("pxr", reason="the glTF adapter reads its USD conversion (usd extra)")
+  pytest.importorskip("pygltflib", reason="the glTF adapter needs pygltflib")
   from fixtures.gltf import quad_glb
 
-  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path / "cache"))  # the conversion's cache
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path / "cache"))
   path = tmp_path / "quad.glb"
   quad_glb(path)
   scenes = catalogue([path], [])
@@ -495,7 +494,9 @@ def test_watch_times_an_optix_creation_and_shows_it_running(monkeypatch):
 # Security and WebSocket hardening ----------------------------------------------------------------
 
 
-def _raw_ws_handshake(base: str, path: str = "/api/stream", extra_headers: dict[str, str] | None = None) -> tuple[socket.socket, str, dict[str, str]]:
+def _raw_ws_handshake(
+  base: str, path: str = "/api/stream", extra_headers: dict[str, str] | None = None
+) -> tuple[socket.socket, str, dict[str, str]]:
   """Opens a raw TCP socket to `base` and performs a WebSocket upgrade handshake."""
   host, port_s = base.removeprefix("http://").split(":")
   sock = socket.create_connection((host, int(port_s)), timeout=10)
@@ -565,16 +566,12 @@ def test_origin_validation_blocks_cswsh_and_cross_origin_post(server):
   assert status == 200
 
   # Cross-origin WebSocket upgrade (CSWSH) is rejected even with valid token.
-  sock, status_line, _ = _raw_ws_handshake(
-    server, "/api/stream", {TOKEN_HEADER: TOKEN, "Origin": "http://evil.example"}
-  )
+  sock, status_line, _ = _raw_ws_handshake(server, "/api/stream", {TOKEN_HEADER: TOKEN, "Origin": "http://evil.example"})
   sock.close()
   assert " 403 " in status_line
 
   # Same-origin WebSocket upgrade succeeds.
-  sock, status_line, _ = _raw_ws_handshake(
-    server, "/api/stream", {TOKEN_HEADER: TOKEN, "Origin": server}
-  )
+  sock, status_line, _ = _raw_ws_handshake(server, "/api/stream", {TOKEN_HEADER: TOKEN, "Origin": server})
   sock.close()
   assert " 101 " in status_line
 
@@ -713,9 +710,7 @@ def test_ws_handshake_never_echoes_secret_token_subprotocol(server):
   """P0 security fix: WebSocket upgrade authenticated via `Sec-WebSocket-Protocol:
   raywarp-token.<SECRET>` must NEVER echo the secret token in the 101 response header."""
   # Token-only subprotocol list: 101 without echoing Sec-WebSocket-Protocol.
-  sock, status_line, headers = _raw_ws_handshake(
-    server, "/api/stream", {"Sec-WebSocket-Protocol": f"raywarp-token.{TOKEN}"}
-  )
+  sock, status_line, headers = _raw_ws_handshake(server, "/api/stream", {"Sec-WebSocket-Protocol": f"raywarp-token.{TOKEN}"})
   try:
     assert " 101 " in status_line
     proto = headers.get("sec-websocket-protocol", "")

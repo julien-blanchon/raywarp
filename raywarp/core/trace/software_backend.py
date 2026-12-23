@@ -30,7 +30,6 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.warmup import FirstFrame, Warmup
   from raywarp.core.pipeline.worlds.sharing import Layout
   from raywarp.core.shade.gi.volume import GiRays
-  from raywarp.core.shade.shadows.area import AreaLaunch
   from raywarp.core.trace.backend import GridTracer
   from raywarp.core.trace.context import FrameContext
   from raywarp.core.trace.frame_structs import Inputs
@@ -57,8 +56,9 @@ class SoftwareBackend:
     self.warmed: Features | None = None
     self.warm: Warmup | None = None
     self._wavefront: WavefrontRenderer | None = None
-    self._shared_mesh_frames_for: int | None = None
-    self._static_bvh_refit_for: int | None = None
+    self._geometry: WavefrontRenderer | None = None  # the pixel-centre geometry's, made when first traced
+    self._shared_mesh_frames_for: wp.array[wp.mat33, [int, int]] | None = None
+    self._static_bvh_refit_for: SceneBvh | None = None
 
   @staticmethod
   def device_reason(caps: DeviceCaps) -> str | None:  # noqa: ARG004 (TraceBackend)
@@ -96,19 +96,19 @@ class SoftwareBackend:
     default: list[wp.Kernel] = [warmup.kernel(bounds.instance_bounds)]
     if f.mesh_frames:
       default.append(warmup.kernel(trace.mesh_trace_frames))
-    default.append(thin_software._make_primary_kernel(f.alpha_cutout, f.world_optics))  # noqa: SLF001
+    default.append(thin_software._make_primary_kernel(f.alpha_cutout))  # noqa: SLF001
     if f.any_rgb:
       if f.glossy > 0 or f.transparency or f.gi:
-        default.append(thin_software._make_closest_kernel(f.alpha_cutout, f.world_optics))  # noqa: SLF001
+        default.append(thin_software._make_closest_kernel(f.alpha_cutout))  # noqa: SLF001
       if f.shadows or f.culling or f.gi:
         default.append(
-          thin_software._make_shadow_kernel(f.alpha_cutout, f.translucent_shadows, f.world_optics)  # noqa: SLF001
+          thin_software._make_shadow_kernel(f.alpha_cutout, f.translucent_shadows)  # noqa: SLF001
         )
     return warmup.FirstFrame(default=tuple(default))
 
   @staticmethod
   def hardware_probes(f: Features) -> bool:
-    """Routes GI placement, probe, Basis, and Relight rays through `WavefrontRenderer` +
+    """Routes GI placement, probe, and Relight rays through `WavefrontRenderer` +
     `SoftwareThinTracer` with zero per-scene legacy compiles."""
     return f.gi
 
@@ -157,13 +157,13 @@ class SoftwareBackend:
     sw = ctx.software
     if sw.bvh is None:
       raise RuntimeError("SoftwareBackend.refit before configure (no scene BVH)")
-    if not (ctx.static_poses and self._static_bvh_refit_for == id(sw.bvh)):
+    if not (ctx.static_poses and self._static_bvh_refit_for is sw.bvh):
       sw.bvh.refit(frame, ctx.settings.performance.rebuild_every)
-      self._static_bvh_refit_for = id(sw.bvh) if ctx.static_poses else None
+      self._static_bvh_refit_for = sw.bvh if ctx.static_poses else None
     if sw.rot_trace is not None and sw.mesh_frame is not None and sw.mesh_columns is not None:
       n_total = sw.mesh_columns.shape[0]
       n_own = sw.mesh_per_world
-      if n_total > n_own and self._shared_mesh_frames_for != id(sw.rot_trace):
+      if n_total > n_own and self._shared_mesh_frames_for is not sw.rot_trace:
         wp.launch(
           trace.mesh_trace_frames,
           dim=(1, n_total),
@@ -171,7 +171,7 @@ class SoftwareBackend:
           outputs=[sw.rot_trace],
           device=ctx.scene.device,
         )
-        self._shared_mesh_frames_for = id(sw.rot_trace)
+        self._shared_mesh_frames_for = sw.rot_trace
       if n_own > 0:
         wp.launch(
           trace.mesh_trace_frames,
@@ -183,12 +183,17 @@ class SoftwareBackend:
 
   def _get_wavefront(self, device: wp.Device) -> WavefrontRenderer:
     """Returns (creating lazily if needed) the software `WavefrontRenderer` on `device`."""
+    if self._wavefront is None or self._wavefront.device != device:
+      self._wavefront = self._new_wavefront(device)
+    return self._wavefront
+
+  @staticmethod
+  def _new_wavefront(device: wp.Device) -> WavefrontRenderer:
+    """A software `WavefrontRenderer` on `device` with its own launch structs and work buffers."""
     from raywarp.core.trace.optix.thin_software import SoftwareThinTracer  # noqa: PLC0415
     from raywarp.core.trace.optix.wavefront import WavefrontRenderer  # noqa: PLC0415
 
-    if self._wavefront is None or self._wavefront.device != device:
-      self._wavefront = WavefrontRenderer(device, SoftwareThinTracer(device))
-    return self._wavefront
+    return WavefrontRenderer(device, SoftwareThinTracer(device))
 
   def software_bvh(self, ctx: FrameContext, frame: Frame) -> None:
     """Nothing: the scene BVH is this backend's, refit every frame."""
@@ -201,7 +206,7 @@ class SoftwareBackend:
     return self._get_wavefront(ctx.scene.device).grid_tracer(ctx, frame)
 
   def gi_tracer(self, ctx: FrameContext, frame: Frame) -> GiRays | None:
-    """Wavefront GI tracer (placement, probe, Basis, Relight) over the software BVH."""
+    """Wavefront GI tracer (placement, probe, Relight) over the software BVH."""
     return self._get_wavefront(ctx.scene.device).gi_tracer(ctx, frame)
 
   def launch(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> Inputs | None:
@@ -209,9 +214,12 @@ class SoftwareBackend:
     self._get_wavefront(ctx.scene.device).render(ctx, frame, seed)
     return None
 
-  def area_shadows(self, ctx: FrameContext, frame: Frame, launch: AreaLaunch) -> None:
-    """Traces the soft area-shadow pass through `WavefrontRenderer`."""
-    self._get_wavefront(ctx.scene.device).area_shadows(ctx, frame, launch)
+  def launch_geometry(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
+    """Traces the pixel-centre geometry. Its renderer is not the image's: both keep their launch
+    structs from frame to frame."""
+    if self._geometry is None:
+      self._geometry = self._new_wavefront(ctx.scene.device)
+    self._geometry.render(ctx, frame, seed)
 
   def wavefront_renderer(self, ctx: FrameContext, frame: Frame) -> WavefrontRenderer:  # noqa: ARG002 (TraceBackend)
     """Returns the software `WavefrontRenderer` ready to trace against `frame`."""
@@ -232,3 +240,6 @@ class SoftwareBackend:
         wp.synchronize_device(self._wavefront.device)
       self._wavefront.close()
       self._wavefront = None
+    if self._geometry is not None:
+      self._geometry.close()
+      self._geometry = None

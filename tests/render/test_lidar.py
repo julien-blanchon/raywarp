@@ -2,9 +2,14 @@
 
 from __future__ import annotations
 
+import mujoco
+import mujoco_warp as mjw
 import numpy as np
+import pytest
+import warp as wp
 
 import raywarp as rw
+import raywarp.integrations.mujoco
 from raywarp.core.sensors import LidarConfig, LidarNoise, LidarPattern, LidarSensor
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.model.material import Material
@@ -47,8 +52,8 @@ def test_lidar_sensor_ranges_points_intensity_and_geometry_only() -> None:
   cfg = LidarConfig(pattern=pat, min_range=0.2, max_range=20.0, intensity=True, world_points=True, segmentation=True)
 
   with LidarSensor(gpu, cfg, nworld=2) as sensor:
-    # Underlying renderer MUST be geometry-only (no shading compiled)
-    assert not sensor.renderer.features.any_rgb
+    # The underlying renderer evaluates surfaces, never lights.
+    assert not sensor.renderer.settings.outputs.lit
     # World 0 at origin, World 1 shifted 0.5 m closer to wall (x = +0.5)
     poses = np.array(
       [
@@ -177,3 +182,58 @@ def test_lidar_min_range_zero_sky_miss_active_worlds_and_mounted_rolling_shutter
     r_m = out_m.ranges.numpy()[0, 0]
     np.testing.assert_allclose(r_m[0], 1.5, atol=0.05)
     np.testing.assert_allclose(r_m[-1], 1.5, atol=0.05)
+
+
+_CARDS = """
+<mujoco>
+  <asset>
+    <texture name="dark" type="2d" builtin="flat" rgb1="0.1 0.1 0.1" width="8" height="8"/>
+    <material name="white"/>
+    <material name="textured" texture="dark"/>
+  </asset>
+  <worldbody>
+    <geom type="box" pos="2 0 0" size="0.1 0.3 1" {0}/>
+  </worldbody>
+</mujoco>
+"""
+
+
+def _card_intensity(look: str) -> float:
+  """The intensity of the centre beam on a card of MuJoCo attributes `look`, 1.9 m away."""
+  mjm = mujoco.MjModel.from_xml_string(_CARDS.format(look))
+  with wp.ScopedDevice("cpu"):
+    m, d = mjw.put_model(mjm), mjw.make_data(mjm)
+    mjw.forward(m, d)
+    scene = rw.integrations.mujoco.scene(mjm, m)
+    with LidarSensor(scene, LidarConfig(pattern=LidarPattern.grid(1, 1, h_fov_deg=1.0, v_fov_deg=(0.0, 0.0)))) as sensor:
+      sensor.pose.fill_(wp.transform_identity())
+      out = sensor.scan(d)
+      assert out.intensity is not None and out.hit_mask.numpy().all()
+      return float(out.intensity.numpy()[0, 0, 0])
+
+
+def test_intensity_reads_the_instance_color_and_the_texture() -> None:
+  """A dark geom returns less than a white one, whatever makes it dark: rgba, material, texture."""
+  white = _card_intensity('rgba="1 1 1 1"')
+  assert _card_intensity('material="white"') == pytest.approx(white, rel=0.3)
+  for dark in ('rgba="0.02 0.02 0.02 1"', 'material="white" rgba="0.02 0.02 0.02 1"', 'material="textured"'):
+    assert _card_intensity(dark) < 0.2 * white, dark
+
+
+@pytest.mark.parametrize(
+  ("rolling_shutter", "scan_dt", "use_end_pose", "message"),
+  [
+    (False, 0.1, False, "distort nothing without"),
+    (False, 0.0, True, "distort nothing without"),
+    (True, 0.0, False, "needs the motion of the scan"),
+    (True, 0.1, True, "not both"),
+    (True, -0.1, False, "finite and >= 0"),
+  ],
+)
+def test_an_incomplete_motion_distortion_raises(
+  rolling_shutter: bool, scan_dt: float, use_end_pose: bool, message: str
+) -> None:
+  """A distortion that would not happen, or not as asked, is refused."""
+  cfg = LidarConfig(pattern=LidarPattern.grid(4, 2), rolling_shutter=rolling_shutter, intensity=False)
+  with LidarSensor(_box_room_scene(), cfg) as sensor, pytest.raises(ValueError, match=message):
+    sensor.scan(scan_dt=scan_dt, use_end_pose=use_end_pose)

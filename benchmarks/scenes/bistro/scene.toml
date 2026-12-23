@@ -1,0 +1,21 @@
+title = "Bistro: a Paris street with 97 lamps, by day under a cloudy sky"
+licence = "CC-BY-4.0 (Amazon Lumberyard, NVIDIA ORCA); sky CC0-1.0 (Poly Haven)"
+source = "https://github.com/zeux/niagara_bistro"
+data = "hf://buckets/blanchon/mujoco-warp-pbr/assets"
+parts = ["showcase/bistro/*", "hdri/kloofendal_48d_partly_cloudy_puresky_1k.hdr"]
+original = "usd"
+ev100 = 7.4
+
+[files]
+usd = "showcase/bistro/bistro.usda"
+
+[camera]
+eye = [-26.43, -11.17, 3.16]
+target = [-23.56, -12.03, 3.06]
+fovy = 36.0
+
+[motion]  # in the temporal check: the scooter
+usd = ["*/node787_Vespa/*"]
+pivot = [-15.9, -12.5, 0.0]
+turn = 0.0
+move = [-1.5, 0.4, 0.0]

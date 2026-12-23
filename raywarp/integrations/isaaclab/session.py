@@ -318,7 +318,7 @@ class CameraSession:
       device=r.device,
     )
     if self.intrinsics_set and changed.size:
-      r.reset_history(changed)
+      r.reset_worlds(changed)
     self.intrinsics_set = True
 
   def _camera_array(self, name: str, array: AnyDeviceArray, dtype: type) -> None:
@@ -326,15 +326,13 @@ class CameraSession:
     if array.shape != (self.config.nworld,) or array.dtype != dtype:
       raise ValueError(f"{name} must have shape ({self.config.nworld},) and dtype {dtype}, got {array.shape} {array.dtype}")
 
-  def reset(
-    self, env_ids: Sequence[int] | wp.array[wp.int32, [int]] | wp.array[wp.int64, [int]] | None = None
-  ) -> None:
+  def reset(self, env_ids: Sequence[int] | wp.array[wp.int32, [int]] | wp.array[wp.int64, [int]] | None = None) -> None:
     """Reset the selected environments' histories (of every camera of the group: an environment
     resets as a whole). Device ids are Isaac-validated, out-of-range ids skipped, never
     downloaded; host sequences are bounds-checked."""
     r = self.renderer
     if env_ids is None:
-      r.reset_history()
+      r.reset_worlds()
       return
     selected = self.group.history_mask()
     if isinstance(env_ids, wp.array):
@@ -350,7 +348,7 @@ class CameraSession:
       mask = np.zeros(self.config.nworld, dtype=bool)
       mask[ids] = True
       selected.assign(mask)
-      r.reset_history(selected)
+      r.reset_worlds(selected)
 
   def finish(self) -> None:
     """Writes the outputs the renderer does not write itself into Isaac's arrays (in place): the
@@ -491,7 +489,7 @@ class CameraGroup:
       session.prepare()
 
   def history_mask(self) -> wp.array[bool, [int]]:
-    """Reusable `(nworld,)` reset mask for all temporal/stateful passes (motion, TAA, SVGF,
+    """Reusable `(nworld,)` reset mask for all temporal/stateful passes (motion, TAA,
     auto-exposure, sensor noise, and GI relight)."""
     if self._reset_mask is None:
       self._reset_mask = wp.empty(self.config.nworld, dtype=bool, device=self.renderer.device)
@@ -501,7 +499,7 @@ class CameraGroup:
     """Restarts the history of the (nworld,) `mask`'s worlds (nothing before the renderer is
     built: a new renderer starts without history)."""
     if self._renderer is not None:
-      self._renderer.reset_history(mask)
+      self._renderer.reset_worlds(mask)
 
   def render(self, state: NewtonState, sessions: Sequence[CameraSession]) -> None:
     """Renders every camera from `state`'s body poses (one frame), then writes the outputs of

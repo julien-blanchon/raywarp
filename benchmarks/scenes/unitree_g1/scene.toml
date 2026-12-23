@@ -1,0 +1,17 @@
+title = "Unitree G1 humanoid on a checker floor"
+licence = "BSD-3-Clause (MuJoCo Menagerie, unitree_g1)"
+source = "https://github.com/google-deepmind/mujoco_menagerie"
+data = "hf://buckets/blanchon/mujoco-warp-pbr/assets/menagerie/unitree_g1"
+original = "mjcf"
+ev100 = 15.0  # any value gives the same image: MuJoCo lights are relative to the exposure
+
+[files]
+mjcf = "scene.xml"
+
+[camera]
+eye = [2.0, -1.4, 1.1]
+target = [0.0, 0.0, 0.7]
+fovy = 45.0
+
+[motion]  # in the temporal check
+joints = { waist_yaw_joint = 30.0, left_shoulder_pitch_joint = -60.0, right_elbow_joint = 40.0, left_knee_joint = 25.0 }

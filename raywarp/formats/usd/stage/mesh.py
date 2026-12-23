@@ -1,6 +1,6 @@
 """UsdGeom.Mesh -> triangles with corner-indexed normals, UVs and colors (vectorised numpy).
 
-Polygons are fan-triangulated; faceVarying and indexed primvars keep their own pools and are
+Polygons are triangulated; faceVarying and indexed primvars keep their own pools and are
 indexed per triangle corner, so positions are never unwelded. GeomSubsets of the materialBind
 family split the faces into parts (one mesh per part, sharing the vertex data).
 
@@ -74,7 +74,6 @@ type PrimvarValues = np.ndarray[[int, int], np.dtype[np.float64]]  # (values, co
 # A UV primvar's components, and the face sizes the triangulation reports.
 UV_DIMS: Final = 2
 TRIANGLE: Final = 3
-QUAD: Final = 4
 
 
 @final
@@ -275,12 +274,10 @@ def _topology(mesh: UsdGeom.Mesh, time: Time, prim: Usd.Prim, report: LoadReport
     report.approx("Mesh.time_samples(one time read)", prim)
   holes = mesh.GetHoleIndicesAttr().Get(time)
   left = mesh.GetOrientationAttr().Get() == UsdGeom.Tokens.leftHanded
-  tris, corners, tri_face = geometry.triangulate(c, idx, None if not holes else np.asarray(holes), left_handed=left)
+  tris, corners, tri_face = geometry.triangulate(p, c, idx, None if not holes else np.asarray(holes), left_handed=left)
   if len(tris) == 0:
     report.drop("Mesh.no_triangles", prim)
     return None
-  if np.any(c > QUAD):
-    report.approx("Mesh.ngon_fan_triangulation", prim)
   if np.any(c < TRIANGLE):
     report.drop("Mesh.degenerate_faces", prim, len(np.flatnonzero(c < TRIANGLE)))
   return p, Topology(tris, corners, tri_face), len(c)

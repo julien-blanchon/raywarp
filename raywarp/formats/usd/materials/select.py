@@ -9,10 +9,13 @@ asset and a stale `info:id = "UsdPreviewSurface"` on the same shader).
 from __future__ import annotations
 
 import dataclasses
+import importlib.metadata
+from types import ModuleType
 from typing import Final
 
 from pxr import UsdShade
 
+from raywarp.formats.usd import util
 from raywarp.formats.usd.materials import mtlx_direct
 from raywarp.formats.usd.materials.context import (
   DISPLAY_EMISSION_ATTR,
@@ -42,34 +45,47 @@ def _is_mdl(shader: UsdShade.Shader) -> bool:
   return asset is not None and asset.path.lower().endswith(".mdl")
 
 
-def _materialx_mode(shader: UsdShade.Shader) -> str:
-  """MaterialX handling for `shader`: `'direct'` (supported OpenPBR / Standard Surface / Unlit
-  graph converted directly by `mtlx_direct`, preserving native OpenPBR 1.1 coat / normal semantics
-  without MDL distillation loss), `'sdk'` (custom/procedural MaterialX graph compiled via the
-  MaterialX package + MDL SDK), or `'none'`.
+def is_materialx(shader: UsdShade.Shader) -> bool:
+  """Whether `shader` is a MaterialX surface shader: one `mtlx_direct` reads, or another of the
+  MaterialX library.
 
   Raises:
-    ImportError: when `shader` is a MaterialX (`ND_*`) shader not handled by `mtlx_direct` and the
-      `MaterialX` package is not installed.
+    ImportError: for the latter without the `MaterialX` package.
   """
-  node_id = str(shader.GetShaderId() or "")
-  if not node_id.startswith("ND_"):
-    return "none"
-  if mtlx_direct.can_convert(shader):
-    return "direct"
+  node = str(shader.GetShaderId() or "")
+  return node.startswith("ND_") and (mtlx_direct.is_surface(shader) or library(node).is_surface(shader))
+
+
+def library(node: str) -> ModuleType:
+  """The module of the MaterialX library, for a network of surface `node` (`materialx.py`).
+
+  Raises:
+    ImportError: without the `MaterialX` package.
+  """
   try:
-    from raywarp.formats.usd.materials.materialx import is_surface  # noqa: PLC0415  # MaterialX only for MaterialX networks
+    from raywarp.formats.usd.materials import materialx  # noqa: PLC0415  # only for the networks that need it
   except ModuleNotFoundError as exc:
     if exc.name is None or exc.name.split(".")[0] != "MaterialX":
       raise
-    raise ImportError(f"MaterialX shader {node_id} requires 'materialx' (install raywarp[usd])") from exc
-  return "sdk" if is_surface(shader) else "none"
+    raise _missing(node) from exc
+  return materialx
 
 
-def is_materialx(shader: UsdShade.Shader) -> bool:
-  """Whether `shader` is a MaterialX surface shader (`mtlx_direct.can_convert`, else
-  `materialx.is_surface`; `MaterialX` is imported only for `ND_` ids not handled directly)."""
-  return _materialx_mode(shader) != "none"
+def library_version(node: str) -> str:
+  """The version of the MaterialX library, which is not loaded (`library`).
+
+  Raises:
+    ImportError: without the `MaterialX` package.
+  """
+  try:
+    return importlib.metadata.version("materialx")
+  except importlib.metadata.PackageNotFoundError as exc:
+    raise _missing(node) from exc
+
+
+def _missing(node: str) -> ImportError:
+  """The error of a network of surface `node` without the `MaterialX` package."""
+  return ImportError(f"MaterialX shader {node} requires 'materialx' (install raywarp[usd])")
 
 
 def _maps(shader: UsdShade.Shader, context: str, contexts: tuple[str, ...]) -> bool:
@@ -140,21 +156,8 @@ def _convert_shader(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Materia
   """Converts a single surface shader."""
   if shader.GetShaderId() == "UsdPreviewSurface":
     return preview_surface(ctx, shader)
-  mtlx_mode = _materialx_mode(shader)
-  if mtlx_mode == "direct":
-    direct = mtlx_direct.convert(ctx, shader)
-    if direct is not None:
-      return mtlx_direct.extensions(ctx, shader, direct[0]), direct[1]
-    ctx.report.drop("mtlx.direct_failed", shader.GetPrim())
-    return Material(base_color=(1.0, 0.0, 1.0), name=_MDL_ERROR_NAME), MeshNeeds()
-  if mtlx_mode == "sdk":
-    mat, needs = ctx.baker.convert(ctx, shader)
-    if mat.name != _MDL_ERROR_NAME:
-      mat = mtlx_direct.extensions(ctx, shader, mat)
-      if str(shader.GetShaderId() or "").startswith(MTLX_UNLIT):
-        # Unlit: the distilled emission is its color, nothing else shows (no base to light).
-        mat = with_flags(dataclasses.replace(mat, base_color=(0.0, 0.0, 0.0)), MaterialFlags.UNLIT)
-    return mat, needs
+  if is_materialx(shader):
+    return mtlx_direct.convert(ctx, shader) or _convert_library(ctx, shader)
   if "mdl" in ctx.contexts and _is_mdl(shader):
     return ctx.baker.convert(ctx, shader)
   kind = shader.GetShaderId() or "/".join(shader.GetSourceTypes()) or "?"
@@ -162,13 +165,27 @@ def _convert_shader(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Materia
   return FALLBACK, MeshNeeds()
 
 
+def _convert_library(ctx: ShadeContext, shader: UsdShade.Shader) -> tuple[Material, MeshNeeds]:
+  """Converts a MaterialX surface through the MaterialX library and the MDL baker."""
+  node = str(shader.GetShaderId() or "")
+  mat, needs = ctx.baker.convert(ctx, shader)
+  if mat.name != _MDL_ERROR_NAME:
+    mat = mtlx_direct.extensions(util.shader_inputs(shader.GetPrim()), mat)
+    if node.startswith(MTLX_UNLIT):
+      # Unlit: the distilled emission is its color, nothing else shows (no base to light).
+      mat = with_flags(dataclasses.replace(mat, base_color=(0.0, 0.0, 0.0)), MaterialFlags.UNLIT)
+  return mat, needs
+
+
 def baked_surface(ctx: ShadeContext, material: UsdShade.Material) -> UsdShade.Shader | None:
-  """The shader `_convert` hands the MDL baker for `material`: a MaterialX surface shader (when
-  compiled through the MaterialX/MDL pipeline) or an MDL shader (None: another surface wins)."""
+  """The shader `_convert` hands the MDL baker for `material`: an MDL shader, or a MaterialX one
+  `mtlx_direct` does not cover (None: another surface wins)."""
   shader = _pick(ctx, material)
   if shader is None or shader.GetShaderId() == "UsdPreviewSurface":
     return None
-  return shader if _materialx_mode(shader) == "sdk" or ("mdl" in ctx.contexts and _is_mdl(shader)) else None
+  if is_materialx(shader):
+    return shader if mtlx_direct.read(ctx, shader) is None else None
+  return shader if "mdl" in ctx.contexts and _is_mdl(shader) else None
 
 
 def _convert(ctx: ShadeContext, material: UsdShade.Material) -> tuple[Material, MeshNeeds]:

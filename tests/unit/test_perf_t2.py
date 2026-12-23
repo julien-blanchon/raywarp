@@ -3,7 +3,7 @@
 2. Tighter per-world & shared caster-only shadow bounds, shared clipping, caster-ceiling early-out,
    and single-launch fused per-world setup parity.
 3. OptiX 9.0 SER (`optixReorder`) intrinsic, 10-bit coherence hint, and device property detection.
-4. BC1 / BC4 / BC5 / BC7 block-compressed texture encoders, BC5 XY->Z reconstruction, cache v4,
+4. BC4 / BC5 / BC7 block-compressed texture encoders, BC5 XY->Z reconstruction, cache v4,
    and compressed VRAM byte accounting.
 5. Small-workload launch-floor optimizations: static-pose skip, unchanged LaunchParams store skip,
    locked auto-exposure inline display bypass, zero-alloc FrameGraphs fast path, and
@@ -12,7 +12,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import ctypes
 import gc
 import math
@@ -34,7 +33,7 @@ from raywarp._base.types import TEX_LAYOUT_BC5_NORMAL, ShapeType
 from raywarp._base.warp_structs import warp_struct
 from raywarp.core.build.variants.resolve import RenderCaps, resolve_features
 from raywarp.core.kernels.abi.toggles import OPTIX_SER
-from raywarp.core.pipeline import graph, profiler
+from raywarp.core.pipeline import graph
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import DeviceCaps, OptixSupport, host_copy
 from raywarp.core.pipeline.textures import cache as tex_cache
@@ -338,9 +337,26 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
     ops.world_bounds,
     dim=(nworld,),
     inputs=[
-      instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
-      mask, mesh_lower, mesh_upper, mesh_frame_t, hfield_half,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, reach.default_limits(),
+      instance_type,
+      instance_mesh,
+      0,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      mask,
+      mesh_lower,
+      mesh_upper,
+      mesh_frame_t,
+      hfield_half,
+      instance_pos,
+      instance_rot,
+      instance_visible,
+      visible_slot,
+      True,
+      ids,
+      cols,
+      reach.default_limits(),
     ],
     outputs=[bounds],
     block_dim=ops.BOUNDS_BLOCK,
@@ -356,12 +372,33 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
   wp.launch(ops.update_cell, dim=nworld, inputs=[bounds, grid], outputs=[cell_ref], device="cpu")
   inst_ref = wp.zeros(nworld * ninst, dtype=ops.OptixInstance, device="cpu")
   wp.launch(
-    ops.write_instances(shared=False, world_optics=False),
+    ops.write_instances(shared=False),
     dim=(nworld, ninst),
     inputs=[
-      instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
-      mesh_handle, mesh_frame_t, wp.uint64(42), hfield_handle, flags, inst_handle, mask,
-      instance_pos, instance_rot, shared_pos, shared_rot, instance_visible, visible_slot, True, ids, cols, cell_ref,
+      instance_type,
+      instance_mesh,
+      0,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      mesh_handle,
+      mesh_frame_t,
+      wp.uint64(42),
+      hfield_handle,
+      flags,
+      inst_handle,
+      mask,
+      instance_pos,
+      instance_rot,
+      shared_pos,
+      shared_rot,
+      instance_visible,
+      visible_slot,
+      True,
+      ids,
+      cols,
+      cell_ref,
       reach.default_limits(),
     ],
     outputs=[inst_ref],
@@ -372,13 +409,35 @@ def test_world_bounds_skips_no_shadow_and_fused_matches_unfused() -> None:
   cell_fused = wp.zeros(nworld * rt_trace.CELL_SIZE + rt_trace.SHARED_BOX, dtype=wp.vec3, device="cpu")
   inst_fused = wp.zeros(nworld * ninst, dtype=ops.OptixInstance, device="cpu")
   wp.launch_tiled(
-    ops.write_world_fused(world_optics=False),
+    ops.write_world_fused(),
     dim=(nworld,),
     inputs=[
-      instance_type, instance_mesh, 0, instance_material, instance_size, instance_color, material_base_color,
-      mesh_handle, mesh_lower, mesh_upper, mesh_frame_t, wp.uint64(42), hfield_handle, hfield_half,
-      flags, inst_handle, mask,
-      instance_pos, instance_rot, instance_visible, visible_slot, True, ids, cols, grid, reach.default_limits(),
+      instance_type,
+      instance_mesh,
+      0,
+      instance_material,
+      instance_size,
+      instance_color,
+      material_base_color,
+      mesh_handle,
+      mesh_lower,
+      mesh_upper,
+      mesh_frame_t,
+      wp.uint64(42),
+      hfield_handle,
+      hfield_half,
+      flags,
+      inst_handle,
+      mask,
+      instance_pos,
+      instance_rot,
+      instance_visible,
+      visible_slot,
+      True,
+      ids,
+      cols,
+      grid,
+      reach.default_limits(),
     ],
     outputs=[cell_fused, inst_fused],
     block_dim=ops.BOUNDS_BLOCK,
@@ -485,7 +544,7 @@ def test_optix_reorder_emits_device_intrinsic() -> None:
   """OptiX device codegen defines RAYWARP_OPTIX_DEVICE and emits `optixReorder(hint, num_bits);`."""
   mod = _ser_codegen_probe.module
   opts: dict[str, object] = dict(mod.options)
-  opts["extra_cuda_preamble"] = intrinsics._PREAMBLE  # noqa: SLF001
+  opts["extra_cuda_preamble"] = intrinsics.PREAMBLE
   src = ModuleBuilder(mod, opts).codegen("cuda")
 
   def_pos = src.find("#define RAYWARP_OPTIX_DEVICE 1")
@@ -501,7 +560,7 @@ def test_optix_reorder_emits_device_intrinsic() -> None:
   assert "#define RAYWARP_OPTIX_DEVICE" not in sw_src
 
 
-# --- 4. BC1 / BC4 / BC5 / BC7 block compression --------------------------------------------------
+# --- 4. BC4 / BC5 / BC7 block compression --------------------------------------------------
 
 
 def _psnr(ref: np.ndarray, test: np.ndarray) -> float:
@@ -509,58 +568,8 @@ def _psnr(ref: np.ndarray, test: np.ndarray) -> float:
   return 99.0 if mse <= 1e-12 else 10.0 * math.log10((255.0 * 255.0) / mse)
 
 
-def test_bc1_bc4_bc5_bc7_roundtrip_accuracy() -> None:
-  """Block encoders hit PSNR / angular-error targets and expected compression ratios."""
-  h, w = 64, 64
-  yy, xx = np.mgrid[0:h, 0:w].astype(np.float32) / 63.0
-  # Smooth color gradient with mild frequency content.
-  rgb = np.stack(
-    [
-      0.5 + 0.45 * np.sin(2.0 * np.pi * xx),
-      0.5 + 0.45 * np.cos(2.0 * np.pi * yy),
-      0.2 + 0.7 * (0.5 * xx + 0.5 * yy),
-    ],
-    axis=-1,
-  )
-  rgba = np.concatenate([rgb, (0.3 + 0.6 * xx)[..., None]], axis=-1)
-  rgba_u8 = np.clip(np.round(rgba * 255.0), 0, 255).astype(np.uint8)
-
-  # BC1 (RGB, 8 B/block = 0.5 B/texel -> 6x vs RGB8, 8x vs RGBA8)
-  bc1 = bc.encode_bc1(rgba_u8[..., :3])
-  assert bc1.size == (h // 4) * (w // 4) * 8
-  dec1 = bc_decode.decode_bc1(bc1, w, h)[..., :3]
-  assert _psnr(rgba_u8[..., :3], dec1) > 34.0
-
-  # BC4 (single channel, 8 B/block = 0.5 B/texel -> 2x vs R8)
-  gray = rgba_u8[..., 0]
-  bc4 = bc.encode_bc4(gray)
-  assert bc4.size == (h // 4) * (w // 4) * 8
-  dec4 = bc_decode.decode_bc4(bc4, w, h)
-  assert _psnr(gray, dec4) > 40.0
-
-  # BC5 (tangent-space normal XY, 16 B/block = 1 B/texel -> 4x vs RGBA8)
-  nx = 0.6 * np.sin(2.0 * np.pi * xx)
-  ny = 0.6 * np.cos(2.0 * np.pi * yy)
-  nz = np.sqrt(np.maximum(1.0 - nx * nx - ny * ny, 0.0))
-  norm_ref = np.stack([nx, ny, nz], axis=-1)
-  norm_u8 = np.clip(np.round((norm_ref * 0.5 + 0.5) * 255.0), 0, 255).astype(np.uint8)
-  bc5 = bc.encode_bc5(norm_u8[..., :2])
-  assert bc5.size == (h // 4) * (w // 4) * 16
-  dec_xy = bc_decode.decode_bc5(bc5, w, h)
-  dec_n = bc_decode.reconstruct_bc5_normal(dec_xy)
-  dots = np.clip(np.sum(norm_ref * dec_n, axis=-1), -1.0, 1.0)
-  mean_deg = float(np.degrees(np.arccos(dots)).mean())
-  assert mean_deg < 1.0
-
-  # BC7 Mode 6 (RGBA, 16 B/block = 1 B/texel -> 4x vs RGBA8)
-  bc7 = bc.encode_bc7(rgba_u8)
-  assert bc7.size == (h // 4) * (w // 4) * 16
-  dec7 = bc_decode.decode_bc7(bc7, w, h)
-  assert _psnr(rgba_u8, dec7) > 35.0
-  # Correlated RGBA gradient reaches > 40 dB in BC7 Mode 6.
-  corr = np.stack([xx, 0.8 * xx + 0.1, 0.5 * xx + 0.2, 0.2 + 0.7 * xx], axis=-1)
-  corr_u8 = np.clip(np.round(corr * 255.0), 0, 255).astype(np.uint8)
-  assert _psnr(corr_u8, bc_decode.decode_bc7(bc.encode_bc7(corr_u8), w, h)) > 40.0
+def _block_bytes(blocks: bc.BcDeviceBlocks) -> bc.BcBytes:
+  return blocks.numpy().view(np.uint8).reshape(-1)
 
 
 @wp.kernel
@@ -588,10 +597,8 @@ def test_bc5_device_normal_reconstruction() -> None:
   np.testing.assert_allclose(got[:, 2], expected_z, atol=1e-5)
 
 
-def test_bc_cache_v4_roundtrip_and_settings_and_profiler_bytes(tmp_path: Path) -> None:
-  """Disk cache persists BC mip chains; TextureStorage.compression disables on CPU;
-  profiler._texture_bytes accounts compressed byte size."""
-  assert tex_cache.TEXEL_FORMAT == 1
+def test_bc_cache_v4_roundtrip_and_settings(tmp_path: Path) -> None:
+  """Disk cache persists BC mip chains; TextureStorage.compression disables on CPU."""
   ts = TextureStorage(compression="auto")
   assert ts.compression == "auto"
   # CPU transparently uncompressed (srgb8=False).
@@ -601,12 +608,12 @@ def test_bc_cache_v4_roundtrip_and_settings_and_profiler_bytes(tmp_path: Path) -
     TextureStorage(compression="invalid")  # type: ignore[arg-type]
 
   # Disk cache v4 round-trip for BC5 16x16 mip chain (3 levels >= 4x4: 16, 8, 4).
-  assert bc.bc_level_shapes(16, 16) == [(16, 16, 1), (8, 8, 1), (4, 4, 1)]
-  assert bc.bc_level_shapes(24, 24) == [(24, 24, 1), (12, 12, 1)]
-  assert bc.bc_level_shapes(64, 16) == [(64, 16, 1), (32, 8, 1), (16, 4, 1)]
+  assert tex_cache.bc_level_shapes(16, 16) == [(16, 16, 1), (8, 8, 1), (4, 4, 1)]
+  assert tex_cache.bc_level_shapes(24, 24) == [(24, 24, 1), (12, 12, 1)]
+  assert tex_cache.bc_level_shapes(64, 16) == [(64, 16, 1), (32, 8, 1), (16, 4, 1)]
   rng = np.random.default_rng(3)
   levels_rgba = [rng.integers(0, 256, size=(s, s, 4), dtype=np.uint8) for s in (16, 8, 4)]
-  bc_levels = bc.encode_chain(levels_rgba, "bc5")
+  bc_levels = [_block_bytes(b) for b in bc.encode_chain_gpu(levels_rgba, "bc5", device="cpu")]
   texels = tex_cache.TexelFile(
     digest="0123456789abcdef",
     shape=(16, 16, 2),
@@ -628,20 +635,6 @@ def test_bc_cache_v4_roundtrip_and_settings_and_profiler_bytes(tmp_path: Path) -
   assert len(loaded) == len(bc_levels)
   for a, b in zip(bc_levels, loaded, strict=True):
     np.testing.assert_array_equal(a, b)
-
-  # Profiler compressed byte accounting (subclass of wp.Texture2D exposing compressed_bytes).
-  class _FakeCompressed(wp.Texture2D):
-    width = 1024
-    height = 1024
-    num_channels = 4
-    dtype = wp.uint8
-    num_levels = 1
-
-    def __init__(self, nbytes: int) -> None:
-      self.compressed_bytes = nbytes
-
-  fake = _FakeCompressed(nbytes=524_288)  # 0.5 MiB BC1 vs 4 MiB RGBA8
-  assert profiler._texture_bytes(fake) == 524_288  # noqa: SLF001
 
 
 def test_bc_alignment_guard_chunked_bc7_and_cuda_resource_view_abi(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -671,12 +664,12 @@ def test_bc_alignment_guard_chunked_bc7_and_cuda_resource_view_abi(monkeypatch: 
     ht = tex_uploader.host_texture(img, srgb=True, storage=storage, device=dev)
     assert ht.texels.compression == "none", f"{w}x{h} should skip BC compression"
 
-  # 4-aligned >= 4x4 texture compresses under explicit BC1 (16, 8, 4 -> 3 levels).
+  # 4-aligned >= 4x4 texture compresses under explicit BC7 (16, 8, 4 -> 3 levels).
   rng = np.random.default_rng(13)
   img16 = rng.integers(0, 256, size=(16, 16, 4), dtype=np.uint8)
   img16[..., 3] = 255
-  ht16 = tex_uploader.host_texture(img16, srgb=True, storage=TextureStorage(compression="bc1"), device=dev)
-  assert ht16.texels.compression == "bc1"
+  ht16 = tex_uploader.host_texture(img16, srgb=True, storage=TextureStorage(compression="bc7"), device=dev)
+  assert ht16.texels.compression == "bc7"
   assert len(ht16.levels) == 3
 
   # Under `"auto"`, < 128x128 textures stay uncompressed; >= 128x128 PoT opaque sRGB uses BC7.
@@ -694,83 +687,9 @@ def test_bc_alignment_guard_chunked_bc7_and_cuda_resource_view_abi(monkeypatch: 
   xx /= cw - 1
   yy /= ch - 1
   big = np.clip(np.round(np.stack([xx, yy, 0.5 * (xx + yy), 0.25 + 0.75 * xx], axis=-1) * 255.0), 0, 255).astype(np.uint8)
-  bc7_big = bc.encode_bc7(big)
+  bc7_big = _block_bytes(bc.encode_level_gpu(big, "bc7", device="cpu"))
   assert bc7_big.size == (ch // 4) * (cw // 4) * 16
   assert _psnr(big, bc_decode.decode_bc7(bc7_big, ch, cw)) > 36.0
-
-  # Verify exact x86_64 LP64 CUDA 13 `cuda.h` ctypes.Structure sizes and field offsets.
-  assert ctypes.sizeof(bc._Array3DDesc) == 40  # noqa: SLF001
-  assert bc._Array3DDesc.Format.offset == 24 and bc._Array3DDesc.NumChannels.offset == 28  # noqa: SLF001
-  assert ctypes.sizeof(bc._Memcpy2D) == 128  # noqa: SLF001
-  assert bc._Memcpy2D.srcHost.offset == 24 and bc._Memcpy2D.dstHost.offset == 80  # noqa: SLF001
-  assert bc._Memcpy2D.WidthInBytes.offset == 112 and bc._Memcpy2D.Height.offset == 120  # noqa: SLF001
-  assert ctypes.sizeof(bc._ResourceDesc) == 144  # noqa: SLF001
-  assert bc._ResourceDesc.handle.offset == 8 and bc._ResourceDesc.flags.offset == 136  # noqa: SLF001
-  assert ctypes.sizeof(bc._TextureDesc) == 104  # noqa: SLF001
-  assert ctypes.sizeof(bc._ResourceViewDesc) == 112  # noqa: SLF001
-  assert bc._ResourceViewDesc.format.offset == 0  # noqa: SLF001
-  assert bc._ResourceViewDesc.width.offset == 8  # noqa: SLF001
-  assert bc._ResourceViewDesc.height.offset == 16  # noqa: SLF001
-  assert bc._ResourceViewDesc.depth.offset == 24  # noqa: SLF001
-  assert bc._ResourceViewDesc.firstMipmapLevel.offset == 32  # noqa: SLF001
-  assert bc._ResourceViewDesc.lastMipmapLevel.offset == 36  # noqa: SLF001
-  assert bc._ResourceViewDesc.firstLayer.offset == 40  # noqa: SLF001
-  assert bc._ResourceViewDesc.lastLayer.offset == 44  # noqa: SLF001
-  assert bc._ResourceViewDesc.reserved.offset == 48  # noqa: SLF001
-
-  # Verify CompressedTexture2D passes block-array + CUDA_RESOURCE_VIEW_DESC + CU_TRSF_SRGB to CUDA.
-  recorded: dict[str, object] = {}
-
-  class _MockDriver:
-    def cuMipmappedArrayCreate(self, out_ptr: object, desc_ptr: object, nlevels: int) -> int:
-      d = desc_ptr._obj  # type: ignore[attr-defined]  # noqa: SLF001
-      recorded["array"] = (d.Width, d.Height, d.Depth, d.Format, d.NumChannels, d.Flags, nlevels)
-      out_ptr._obj.value = 0x1000  # type: ignore[attr-defined]  # noqa: SLF001
-      return 0
-
-    def cuMipmappedArrayGetLevel(self, out_ptr: object, _arr: object, lv: int) -> int:
-      out_ptr._obj.value = 0x2000 + lv  # type: ignore[attr-defined]  # noqa: SLF001
-      return 0
-
-    def cuMemcpy2DAsync_v2(self, cp_ptr: object, _stream: object) -> int:
-      c = cp_ptr._obj  # type: ignore[attr-defined]  # noqa: SLF001
-      recorded.setdefault("copies", []).append((c.WidthInBytes, c.Height))  # type: ignore[attr-defined]
-      return 0
-
-    def cuTexObjectCreate(self, out_ptr: object, _res_ptr: object, tex_ptr: object, view_ptr: object) -> int:
-      t = tex_ptr._obj  # type: ignore[attr-defined]  # noqa: SLF001
-      v = view_ptr._obj  # type: ignore[attr-defined]  # noqa: SLF001
-      recorded["tex_flags"] = t.flags
-      recorded["view"] = (v.format, v.width, v.height, v.depth, v.firstMipmapLevel, v.lastMipmapLevel)
-      out_ptr._obj.value = 0x9000  # type: ignore[attr-defined]  # noqa: SLF001
-      return 0
-
-    def cuTexObjectDestroy(self, _h: int) -> int:
-      return 0
-
-    def cuMipmappedArrayDestroy(self, _h: object) -> int:
-      return 0
-
-  mock_drv = _MockDriver()
-  monkeypatch.setattr(bc, "_cuda_driver", lambda: mock_drv)
-  monkeypatch.setattr(wp, "get_stream", lambda _d: SimpleNamespace(cuda_stream=0))
-  fake_dev = SimpleNamespace(is_cuda=True, context_guard=contextlib.nullcontext())
-
-  tex = bc.CompressedTexture2D(
-    ht16.levels,
-    width=16,
-    height=16,
-    fmt="bc1",
-    address=(wp.TextureAddressMode.WRAP, wp.TextureAddressMode.WRAP),
-    device=fake_dev,  # type: ignore[arg-type]
-    srgb=True,
-  )
-  assert recorded["array"] == (4, 4, 0, bc.CU_AD_FORMAT_UNSIGNED_INT32, 2, 0, 3)
-  assert recorded["copies"] == [(32, 4), (16, 2), (8, 1)]
-  assert recorded["tex_flags"] == (bc._CU_TRSF_NORMALIZED_COORDINATES | bc._CU_TRSF_SRGB)  # noqa: SLF001
-  assert recorded["view"] == (bc.CU_RES_VIEW_FORMAT_UNSIGNED_BC1, 16, 16, 0, 0, 2)
-  assert tex.compressed_bytes == 32 * 4 + 16 * 2 + 8 * 1
-  del tex
 
   # Fused world setup gating covers 64-512 parallel RL worlds with <= 256 per-world tri instances.
   assert ops.FUSED_SETUP_MAX_WORLD_INSTANCES == 256
@@ -783,7 +702,6 @@ def test_bc_alignment_guard_chunked_bc7_and_cuda_resource_view_abi(monkeypatch: 
 def test_optix_scene_static_pose_skip() -> None:
   """OptixScene.write + build skip per-world writes/builds on static frames with unchanged poses."""
   sc = object.__new__(accel.OptixScene)
-  sc.optics = None
   sc.deformables = None
   sc.stale = False
   sc.rebuild_every = 0
@@ -925,7 +843,7 @@ def test_pipeline_store_skips_unchanged_launch_params(monkeypatch: pytest.Monkey
 
 def test_locked_auto_exposure_locks_on_device_and_resets_cleanly() -> None:
   """Locked auto-exposure meters on frame 1 (`AutoExposure.valid == 1`), holds locked EV across
-  subsequent frames with matching pixels, and clears `valid` cleanly on `reset_history()`."""
+  subsequent frames with matching pixels, and clears `valid` cleanly on `reset_worlds()`."""
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.6, 0.35, 0.25), specular_roughness=0.5))
   b.add_instance("plane", material=mat, size=(10.0, 10.0, 1.0), xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
@@ -942,8 +860,8 @@ def test_locked_auto_exposure_locks_on_device_and_resets_cleanly() -> None:
     outputs=Outputs(rgb=ColorOutput(), hdr=FloatOutput()),
   )
   with rw.Renderer(gpu, nworld=1, resolution=(64, 64), settings=settings) as r:
-    assert r._imaging is not None and r._imaging.auto is not None  # noqa: SLF001
-    auto = r._imaging.auto  # noqa: SLF001
+    assert r._display.imaging is not None and r._display.imaging.auto is not None  # noqa: SLF001
+    auto = r._display.imaging.auto  # noqa: SLF001
 
     # Frame 1: meters and locks on-device (`valid == 1`).
     rgb1 = r.render().rgb
@@ -959,8 +877,8 @@ def test_locked_auto_exposure_locks_on_device_and_resets_cleanly() -> None:
     assert float(auto.ev.numpy()[0, 0]) == pytest.approx(ev1)
     assert int(np.max(np.abs(img1.astype(np.int32) - img2.astype(np.int32)))) <= 1
 
-    # `reset_history()` clears lock so the next render re-meters and re-locks identically.
-    r.reset_history()
+    # `reset_worlds()` clears lock so the next render re-meters and re-locks identically.
+    r.reset_worlds()
     assert int(auto.valid.numpy()[0, 0]) == 0
     rgb3 = r.render().rgb
     assert rgb3 is not None
@@ -1064,12 +982,8 @@ def test_small_workload_software_auto_routing() -> None:
     blackwell_rtx=False,
   )
   fake_rtx.__dict__["optix"] = OptixSupport(available=True, reason=None)
-  small_caps = RenderCaps(
-    scene=gpu, layout=layout, ncam=1, bundle=False, distortion=False, uniform=True, nworld=1, npix=128 * 128
-  )
-  large_caps = RenderCaps(
-    scene=gpu, layout=layout, ncam=1, bundle=False, distortion=False, uniform=True, nworld=16, npix=256 * 256
-  )
+  small_caps = RenderCaps(scene=gpu, layout=layout, ncam=1, bundle=False, distortion=False, nworld=1, npix=128 * 128)
+  large_caps = RenderCaps(scene=gpu, layout=layout, ncam=1, bundle=False, distortion=False, nworld=16, npix=256 * 256)
   s = RenderSettings()
 
   # Default (0): OptiX selected on RT-core GPU.

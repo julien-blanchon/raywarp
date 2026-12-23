@@ -1,9 +1,7 @@
 """The GPU / CPU kernels of the GI probes: placement (the relocation survey and move, the ambient
 cube's walls, compact solids and contact occlusion), the static bake, ray directions and lobe
 lists, probe rays, the bake's bounces and probe filter, map blends, the cube's resample, and the
-update counter. The ray bodies (`make_probe_ray`, `make_static_ray`, `make_survey_ray`,
-`make_walls_texel`, `make_ao_texel`) are shared by the software kernels and the OptiX programs
-(`rays.optix.device.programs`).
+update counter. The kernels around the traced rays are in `kernels/wf_gi.py`.
 
 Every update kernel reads the volume's device state only (`volume.ProbeVolume`: the update
 counter, which picks the ray rotation and the random seed, a gate flag, and the groups'
@@ -33,6 +31,7 @@ from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.gi.cube import (
   COMPACT_BIT,
   FACES,
+  FILLED_BIT,
   INSIDE_BIT,
   MAP_MAX,
   SOLID_SHIFT,
@@ -47,8 +46,8 @@ from raywarp.core.shade.gi.groups import group_used
 from raywarp.core.shade.gi.probes import (
   DIST_TEXELS,
   DISTANCE_EXPONENT,
-  IRR_TEXELS,
   Volume,
+  face_axis,
   fibonacci_direction,
   grid_position,
   irradiance,
@@ -98,11 +97,6 @@ BACK_REACH: Final = 20.0
 LOBE_MIN: Final = 1.0e-4
 # Distance of a back-face hit relative to its hit distance (DDGI's negative distance: inside).
 BACKFACE_DISTANCE: Final = -0.2
-# Per-ray firefly clamp (`blend_irradiance`): a single outlier ray (e.g., candle flame micro-emitter
-# or close bulb hotspot) is hue-preservingly clamped at `FIREFLY_RATIO` times the lobe's top-1
-# trimmed mean radiance. Scale-invariant (homogeneous): leaves uniform white-furnace and normal
-# rooms 100% unchanged while eliminating sparse single-ray probe blotches.
-FIREFLY_RATIO: Final = 12.0
 # A texel centre is inside a closed solid when at least this many of its six axis rays first meet
 # a back face (all six inside a lone convex solid; five tolerates one ray escaping through a seam;
 # four also classified the overlap texels at a room's creases, whose fill then came from outdoors:
@@ -268,17 +262,17 @@ def lobe_rays(
   irradiance: LobeRays,
   distance: LobeRays,
 ):
-  """The rays of texel t's lobe: cosine (irradiance texels: every ray in front of the texel's
-  direction), power-50 cosine (distance texels: weights above LOBE_MIN, a cone of ~32 degrees, 7 %
+  """The rays of texel t's lobe: cosine (irradiance texels, the six axes: every ray in front of
+  the axis), power-50 cosine (distance texels: weights above LOBE_MIN, a cone of ~32 degrees, 7 %
   of the rays: 0.01 % of the lobe's weight dropped). One thread per texel, rays in order (the
   sums keep a fixed order: bit-reproducible bakes)."""
   t = wp.tid()
   if gate[0] == 0:
     return
-  nirr = wp.static(IRR_TEXELS * IRR_TEXELS)
+  nirr = wp.static(FACES)
   n = int(0)
   if t < nirr:
-    d = texel_direction(t, wp.static(IRR_TEXELS))
+    d = face_axis(t)
     for r in range(nray):
       w = wp.dot(d, dirs[r])
       if w > 0.0:
@@ -370,8 +364,109 @@ def filter_irradiance(
   target[row + probe, texel] = wp.vec4h(total / wsum)
 
 
+@wp.func(inline=True)
+def _probe_ray_dir(
+  # Model:
+  portals: portals_lib.PortalTable,
+  # In:
+  origin: wp.vec3,
+  base_dir: wp.vec3,
+  update_seed: int,
+  stream: int,
+) -> tuple[wp.vec3, float]:
+  """Direction and MIS weight for a probe ray (25% portal / 75% sphere MIS with portals, else
+  `(base_dir, 1.0)`)."""
+  if portals.nportal <= 0:
+    return base_dir, 1.0
+  u_pick = ray_seeds.hash_float(update_seed, stream * 3 + 1)
+  u1 = ray_seeds.hash_float(update_seed, stream * 3 + 2)
+  u2 = ray_seeds.hash_float(update_seed, stream * 3 + 3)
+  return portals_lib.sample_sphere_mis(portals, origin, base_dir, u_pick, u1, u2)
+
+
+@wp.func(inline=True)
+def _lobe_size(lobes: LobeRays, portals: portals_lib.PortalTable, nray: int, texel: int) -> int:
+  """The rays to visit for irradiance texel `texel`: its lobe's, or all of them with portals (whose
+  sampling moves the directions per probe)."""
+  return nray if portals.nportal > 0 else lobes.count[texel]
+
+
+@wp.func
+def _lobe_ray(
+  # Model:
+  vol: Volume,
+  # Data in:
+  ray_radiance: wp.array2d[wp.vec4],
+  ray_sky: wp.array2d[float],
+  lobes: LobeRays,
+  portals: portals_lib.PortalTable,
+  dirs: wp.array1d[wp.vec3],
+  # In:
+  update_seed: int,
+  nray: int,
+  ray_row: int,
+  probe: int,
+  texel: int,
+  k: int,
+) -> tuple[float, wp.vec4, float]:
+  """Ray `k` of texel `texel`'s lobe: its weight (0: outside the lobe, a back face or not finite),
+  its light (rgb) and sky weight, its hit distance."""
+  r = k
+  w = float(0.0)
+  if portals.nportal > 0:
+    d, mis_w = _probe_ray_dir(portals, probe_position(vol, probe), dirs[r], update_seed, probe * nray + r)
+    w = wp.max(wp.dot(face_axis(texel), d), 0.0) * mis_w
+  else:
+    r = lobes.ray[texel, k]
+    w = lobes.weight[texel, k]
+  ray = ray_radiance[ray_row, r]
+  sample = wp.vec4(ray[0] * vol.scale, ray[1] * vol.scale, ray[2] * vol.scale, ray_sky[ray_row, r])
+  if ray[3] < 0.0 or not wp.isfinite(sample):
+    return 0.0, wp.vec4(0.0), 0.0
+  return w, sample, ray[3]
+
+
+@wp.func
+def _lobe_cap(
+  # Model:
+  vol: Volume,
+  # Data in:
+  ray_radiance: wp.array2d[wp.vec4],
+  ray_sky: wp.array2d[float],
+  lobes: LobeRays,
+  portals: portals_lib.PortalTable,
+  dirs: wp.array1d[wp.vec3],
+  # In:
+  update_seed: int,
+  nray: int,
+  ray_row: int,
+  probe: int,
+  texel: int,
+) -> float:
+  """The most light a ray of the lobe may carry: its second brightest ray's. Light that a single
+  ray meets (a candle flame) is noise, a blotch at one probe and nothing at the next; a window or a
+  sunlit patch, met by two or more, keeps all of its light."""
+  first = float(0.0)
+  second = float(0.0)
+  for k in range(_lobe_size(lobes, portals, nray, texel)):
+    w, sample, _dist = _lobe_ray(vol, ray_radiance, ray_sky, lobes, portals, dirs, update_seed, nray, ray_row, probe, texel, k)
+    if w > 0.0:
+      peak = wp.max(sample[0], wp.max(sample[1], sample[2]))
+      second = wp.max(second, wp.min(peak, first))
+      first = wp.max(first, peak)
+  return second
+
+
+@wp.func(inline=True)
+def _capped(sample: wp.vec4, cap: float) -> wp.vec4:
+  """`sample` with its light scaled down to at most `cap`, its hue and sky weight kept."""
+  peak = wp.max(sample[0], wp.max(sample[1], sample[2]))
+  s = wp.where(peak > cap, cap / wp.max(peak, 1.0e-30), 1.0)
+  return wp.vec4(sample[0] * s, sample[1] * s, sample[2] * s, sample[3])
+
+
 @wp.kernel
-def blend_irradiance_cascade(  # noqa: PLR0915 (2-cascade near/far distance-split bake blend)
+def blend_irradiance_cascade(
   # Model:
   vol: Volume,
   # Data in:
@@ -405,69 +500,23 @@ def blend_irradiance_cascade(  # noqa: PLR0915 (2-cascade near/far distance-spli
   t_split = 0.75 * wp.max(vol.spacing[0], wp.max(vol.spacing[1], vol.spacing[2]))
 
   wsum = float(0.0)
-  lsum = float(0.0)
-  max_l = float(0.0)
-  max_w = float(0.0)
-  max_wl = float(0.0)
-  use_portals = portals.nportal > 0
-  td = texel_direction(texel, wp.static(IRR_TEXELS))
-  origin = probe_position(vol, probe)
-  update_seed = wp.static(SEED_STRIDE) * updates[0]
-  n_iter = nray if use_portals else lobes.count[texel]
-  for k in range(n_iter):
-    r = k if use_portals else lobes.ray[texel, k]
-    ray = ray_radiance[ray_row, r]
-    if ray[3] < 0.0:
-      continue
-    w = float(0.0)
-    if use_portals:
-      d, mis_w = _probe_ray_dir(portals, origin, dirs[r], update_seed, probe * nray + r)
-      cos_w = wp.dot(td, d)
-      if cos_w <= 0.0:
-        continue
-      w = cos_w * mis_w
-    else:
-      w = lobes.weight[texel, k]
-    sample = wp.vec4(ray[0] * vol.scale, ray[1] * vol.scale, ray[2] * vol.scale, ray_sky[ray_row, r])
-    if not wp.isfinite(sample):
-      continue
-    peak = wp.max(wp.max(sample[0], sample[1]), wp.max(sample[2], 0.0))
-    wsum += w
-    lsum += w * peak
-    if peak > max_l:
-      max_l = peak
-      max_w = w
-      max_wl = w * peak
-
-  cap = _firefly_cap(wsum, lsum, max_w, max_wl)
   j0_sum = wp.vec3(0.0)
   e1_sum = wp.vec3(0.0)
   sky_sum = float(0.0)
   w_far = float(0.0)
-  for k in range(n_iter):
-    r = k if use_portals else lobes.ray[texel, k]
-    ray = ray_radiance[ray_row, r]
-    if ray[3] < 0.0:
+  seed = wp.static(SEED_STRIDE) * updates[0]
+  cap = _lobe_cap(vol, ray_radiance, ray_sky, lobes, portals, dirs, seed, nray, ray_row, probe, texel)
+  for k in range(_lobe_size(lobes, portals, nray, texel)):
+    w, sample, dist = _lobe_ray(vol, ray_radiance, ray_sky, lobes, portals, dirs, seed, nray, ray_row, probe, texel, k)
+    if w <= 0.0:
       continue
-    w = float(0.0)
-    if use_portals:
-      d, mis_w = _probe_ray_dir(portals, origin, dirs[r], update_seed, probe * nray + r)
-      cos_w = wp.dot(td, d)
-      if cos_w <= 0.0:
-        continue
-      w = cos_w * mis_w
+    light = _capped(sample, cap) * w
+    wsum += w
+    sky_sum += light[3]
+    if dist < t_split:
+      j0_sum += wp.vec3(light[0], light[1], light[2])
     else:
-      w = lobes.weight[texel, k]
-    sample = wp.vec4(ray[0] * vol.scale, ray[1] * vol.scale, ray[2] * vol.scale, ray_sky[ray_row, r])
-    if not wp.isfinite(sample):
-      continue
-    cl = _clamp_sample(sample, cap)
-    rgb = wp.vec3(cl[0], cl[1], cl[2])
-    sky_sum += cl[3] * w
-    if ray[3] < t_split:
-      j0_sum += rgb * w
-    else:
-      e1_sum += rgb * w
+      e1_sum += wp.vec3(light[0], light[1], light[2])
       w_far += w
 
   inv_tot = 1.0 / wp.max(wsum, 1.0e-9)
@@ -617,58 +666,7 @@ def filter_irradiance_cascade(
     return
   row = g * vol.nprobe
   old = wp.vec4(target[row + probe, texel])
-  target[row + probe, texel] = _filter_irradiance_cascade_texel(
-    vol, near_buf, far_buf, row, probe, texel, old, hysteresis
-  )
-
-
-@wp.kernel
-def filter_irradiance_cascade_dev(
-  # Model:
-  vol: Volume,
-  # Data in:
-  near_buf: wp.array2d[wp.vec4h],
-  far_buf: wp.array2d[wp.vec4h],
-  gate: wp.array1d[int],
-  rep: wp.array1d[wp.int32],
-  hysteresis_buf: wp.array1d[float],
-  # In:
-  nworld: int,
-  first_group: int,
-  # Out:
-  target: wp.array2d[wp.vec4h],
-):
-  """Device-hysteresis variant of `filter_irradiance_cascade`: reads adaptive hysteresis from
-  `hysteresis_buf[0]` with zero host syncs (CUDA-graph capturable)."""
-  i, probe, texel = wp.tid()
-  g = first_group + i
-  if not group_used(gate, rep, nworld, g) or vol.active[probe] == 0:
-    return
-  row = g * vol.nprobe
-  old = wp.vec4(target[row + probe, texel])
-  target[row + probe, texel] = _filter_irradiance_cascade_texel(
-    vol, near_buf, far_buf, row, probe, texel, old, hysteresis_buf[0]
-  )
-
-
-@wp.func(inline=True)
-def _probe_ray_dir(
-  # Model:
-  portals: portals_lib.PortalTable,
-  # In:
-  origin: wp.vec3,
-  base_dir: wp.vec3,
-  update_seed: int,
-  stream: int,
-) -> tuple[wp.vec3, float]:
-  """Direction and MIS weight for a probe ray (25% portal / 75% sphere MIS with portals, else
-  `(base_dir, 1.0)`)."""
-  if portals.nportal <= 0:
-    return base_dir, 1.0
-  u_pick = ray_seeds.hash_float(update_seed, stream * 3 + 1)
-  u1 = ray_seeds.hash_float(update_seed, stream * 3 + 2)
-  u2 = ray_seeds.hash_float(update_seed, stream * 3 + 3)
-  return portals_lib.sample_sphere_mis(portals, origin, base_dir, u_pick, u1, u2)
+  target[row + probe, texel] = _filter_irradiance_cascade_texel(vol, near_buf, far_buf, row, probe, texel, old, hysteresis)
 
 
 @wp.kernel
@@ -710,129 +708,6 @@ def bounce_hits(
   ray_radiance[row, r] = wp.vec4(light[0], light[1], light[2], ray_radiance[row, r][3])
 
 
-@wp.func(inline=True)
-def _firefly_cap(wsum: float, lsum: float, max_w: float, max_wl: float) -> float:
-  """Scale-invariant per-ray radiance cap (`FIREFLY_RATIO` x top-1 trimmed lobe mean)."""
-  mean_all = lsum / wp.max(wsum, 1.0e-9)
-  rem_w = wsum - max_w
-  trimmed = wp.where(rem_w > 1.0e-9, wp.max(lsum - max_wl, 0.0) / wp.max(rem_w, 1.0e-9), mean_all)
-  base_lum = wp.where(trimmed > 1.0e-6 * mean_all, trimmed, mean_all)
-  return wp.min(base_lum * wp.static(FIREFLY_RATIO), wp.static(MAP_MAX))
-
-
-@wp.func(inline=True)
-def _clamp_sample(sample: wp.vec4, cap: float) -> wp.vec4:
-  """Hue-preserving per-ray firefly clamp on RGB channels (leaves sky visibility untouched)."""
-  peak = wp.max(wp.max(sample[0], sample[1]), wp.max(sample[2], 0.0))
-  if peak > cap and cap > 0.0:
-    s = cap / peak
-    return wp.vec4(sample[0] * s, sample[1] * s, sample[2] * s, sample[3])
-  return sample
-
-
-@wp.func
-def _blend_lobe_rays(
-  ray_radiance: wp.array2d[wp.vec4],
-  ray_sky: wp.array2d[float],
-  lobes: LobeRays,
-  vol_scale: float,
-  ray_row: int,
-  texel: int,
-) -> tuple[wp.vec4, float]:
-  """Two-pass firefly-clamped cosine-lobe accumulation without portals."""
-  total = wp.vec4(0.0)
-  wsum = float(0.0)
-  lsum = float(0.0)
-  max_l = float(0.0)
-  max_w = float(0.0)
-  max_wl = float(0.0)
-  cnt = lobes.count[texel]
-  for k in range(cnt):
-    r = lobes.ray[texel, k]
-    ray = ray_radiance[ray_row, r]
-    if ray[3] < 0.0:
-      continue
-    sample = wp.vec4(ray[0] * vol_scale, ray[1] * vol_scale, ray[2] * vol_scale, ray_sky[ray_row, r])
-    if not wp.isfinite(sample):
-      continue
-    w = lobes.weight[texel, k]
-    peak = wp.max(wp.max(sample[0], sample[1]), wp.max(sample[2], 0.0))
-    wsum += w
-    lsum += w * peak
-    if peak > max_l:
-      max_l = peak
-      max_w = w
-      max_wl = w * peak
-  cap = _firefly_cap(wsum, lsum, max_w, max_wl)
-  for k in range(cnt):
-    r = lobes.ray[texel, k]
-    ray = ray_radiance[ray_row, r]
-    if ray[3] < 0.0:
-      continue
-    sample = wp.vec4(ray[0] * vol_scale, ray[1] * vol_scale, ray[2] * vol_scale, ray_sky[ray_row, r])
-    if not wp.isfinite(sample):
-      continue
-    total += _clamp_sample(sample, cap) * lobes.weight[texel, k]
-  return total, wsum
-
-
-@wp.func
-def _blend_portal_rays(
-  vol: Volume,
-  ray_radiance: wp.array2d[wp.vec4],
-  ray_sky: wp.array2d[float],
-  portals: portals_lib.PortalTable,
-  dirs: wp.array1d[wp.vec3],
-  update_seed: int,
-  ray_row: int,
-  probe: int,
-  texel: int,
-  nray: int,
-) -> tuple[wp.vec4, float]:
-  """Two-pass firefly-clamped MIS portal accumulation."""
-  td = texel_direction(texel, wp.static(IRR_TEXELS))
-  origin = probe_position(vol, probe)
-  total = wp.vec4(0.0)
-  wsum = float(0.0)
-  lsum = float(0.0)
-  max_l = float(0.0)
-  max_w = float(0.0)
-  max_wl = float(0.0)
-  for r in range(nray):
-    ray = ray_radiance[ray_row, r]
-    if ray[3] < 0.0:
-      continue
-    d, mis_w = _probe_ray_dir(portals, origin, dirs[r], update_seed, probe * nray + r)
-    cos_w = wp.dot(td, d)
-    if cos_w <= 0.0:
-      continue
-    sample = wp.vec4(ray[0] * vol.scale, ray[1] * vol.scale, ray[2] * vol.scale, ray_sky[ray_row, r])
-    if not wp.isfinite(sample):
-      continue
-    w = cos_w * mis_w
-    peak = wp.max(wp.max(sample[0], sample[1]), wp.max(sample[2], 0.0))
-    wsum += w
-    lsum += w * peak
-    if peak > max_l:
-      max_l = peak
-      max_w = w
-      max_wl = w * peak
-  cap = _firefly_cap(wsum, lsum, max_w, max_wl)
-  for r in range(nray):
-    ray = ray_radiance[ray_row, r]
-    if ray[3] < 0.0:
-      continue
-    d, mis_w = _probe_ray_dir(portals, origin, dirs[r], update_seed, probe * nray + r)
-    cos_w = wp.dot(td, d)
-    if cos_w <= 0.0:
-      continue
-    sample = wp.vec4(ray[0] * vol.scale, ray[1] * vol.scale, ray[2] * vol.scale, ray_sky[ray_row, r])
-    if not wp.isfinite(sample):
-      continue
-    total += _clamp_sample(sample, cap) * (cos_w * mis_w)
-  return total, wsum
-
-
 @wp.kernel
 def blend_irradiance(
   # Model:
@@ -865,16 +740,18 @@ def blend_irradiance(
   h = hysteresis
   ray_row = i * vol.nprobe + probe
   row = g * vol.nprobe + probe
-  if portals.nportal <= 0:
-    total, wsum = _blend_lobe_rays(ray_radiance, ray_sky, lobes, vol.scale, ray_row, texel)
-  else:
-    update_seed = wp.static(SEED_STRIDE) * updates[0]
-    total, wsum = _blend_portal_rays(vol, ray_radiance, ray_sky, portals, dirs, update_seed, ray_row, probe, texel, nray)
+  seed = wp.static(SEED_STRIDE) * updates[0]
+  cap = _lobe_cap(vol, ray_radiance, ray_sky, lobes, portals, dirs, seed, nray, ray_row, probe, texel)
+  total = wp.vec4(0.0)
+  wsum = float(0.0)
+  for k in range(_lobe_size(lobes, portals, nray, texel)):
+    w, sample, _dist = _lobe_ray(vol, ray_radiance, ray_sky, lobes, portals, dirs, seed, nray, ray_row, probe, texel, k)
+    if w > 0.0:
+      total += _capped(sample, cap) * w
+      wsum += w
   result = total / wp.max(wsum, 1.0e-9)
   old = wp.vec4(target[row, texel])
-  target[row, texel] = wp.vec4h(
-    _adaptive_ddgi_blend(old, wp.vec3(result[0], result[1], result[2]), result[3], h)
-  )
+  target[row, texel] = wp.vec4h(_adaptive_ddgi_blend(old, wp.vec3(result[0], result[1], result[2]), result[3], h))
 
 
 @wp.kernel
@@ -937,17 +814,6 @@ def texel_centre(
 
 
 @wp.func
-def _face_axis(
-  # In:
-  face: int,
-) -> wp.vec3:
-  """Unit axis of cube face `face` (2 a: +axis a, 2 a + 1: -axis a)."""
-  axis = wp.vec3(0.0)
-  axis[face // 2] = wp.where(face % 2 == 0, 1.0, -1.0)
-  return axis
-
-
-@wp.func
 def contact_open(
   # Data in:
   ao: wp.array4d[wp.uint8],
@@ -990,9 +856,9 @@ def resample_cube(
   row = g * vol.nprobe
   nfaces = int(FACES)
   for face in range(nfaces):
-    axis = _face_axis(face)
+    axis = face_axis(face)
     p_back = p - axis * cube.bias
-    v, seen = lookup(vol, row, p_back, p, p, axis, sight)
+    v, seen = lookup(vol, row, p_back, p, p, face, sight)
     c_open = contact_open(ao, i, j, k, face)
     v = wp.vec4(v[0] * c_open, v[1] * c_open, v[2] * c_open, v[3])
     write_texel(cube, g * wp.static(FACES) + face, k, j, i, store_texel(v, seen >= wp.static(VISIBLE_MIN), 3), texels)
@@ -1165,35 +1031,6 @@ class WallsLaunch:
 
 
 @wp.func
-def _run(
-  # Data in:
-  walls: wp.array4d[wp.uint16],
-  # In:
-  start: wp.vec3i,
-  a: int,
-  step: int,
-) -> int:
-  """Inside texels from `start` (inside a solid) along axis `a` (`step` +-1) before the solid ends
-  (an outside texel, the box's end, or a surface into another solid), at most COMPACT_TEXELS + 1."""
-  at = wp.vec3i(start[0], start[1], start[2])
-  n = walls.shape[2 - a]
-  count = int(0)
-  nsteps = int(COMPACT_TEXELS + 1)
-  for _t in range(nsteps):
-    if at[a] + step < 0 or at[a] + step >= n:
-      return count
-    if free_distance(int(walls[at[2], at[1], at[0], a]), step > 0) < 1.0:
-      # A surface before the next texel: this solid ends (the next one is outside or another
-      # solid's interior).
-      return count
-    at[a] = at[a] + step
-    if (int(walls[at[2], at[1], at[0], 3]) >> wp.static(INSIDE_BIT)) & 1 == 0:
-      return count
-    count += 1
-  return count
-
-
-@wp.func
 def _run_dir(
   # Data in:
   walls: wp.array4d[wp.uint16],
@@ -1203,33 +1040,19 @@ def _run_dir(
   dy: int,
   dz: int,
 ) -> int:
-  """Inside texels from `start` along cardinal or face-diagonal step `(dx, dy, dz)` before the
-  solid ends, at most COMPACT_TEXELS + 1."""
+  """Filled texels (`cube.FILLED_BIT`) from `start` along `(dx, dy, dz)`, at most
+  COMPACT_TEXELS + 1. Solids that touch or overlap count as one: a wall built of several pieces is
+  as long as a wall of one, and which of two touching faces a ray reported changes nothing."""
   at = wp.vec3i(start[0], start[1], start[2])
-  nx = walls.shape[2]
-  ny = walls.shape[1]
-  nz = walls.shape[0]
+  step = wp.vec3i(dx, dy, dz)
   count = int(0)
   nsteps = int(COMPACT_TEXELS + 1)
   for _t in range(nsteps):
-    nx_i = at[0] + dx
-    ny_j = at[1] + dy
-    nz_k = at[2] + dz
-    if nx_i < 0 or nx_i >= nx or ny_j < 0 or ny_j >= ny or nz_k < 0 or nz_k >= nz:
-      return count
-    # Cardinal steps check the exact wall distance; diagonal steps check that the destination
-    # texel is still inside a solid (catches 45-degree sloped walls and roofs!).
-    if dx != 0 and dy == 0 and dz == 0:
-      if free_distance(int(walls[at[2], at[1], at[0], 0]), dx > 0) < 1.0:
+    at = at + step
+    for a in range(3):
+      if at[a] < 0 or at[a] >= walls.shape[2 - a]:
         return count
-    elif dy != 0 and dx == 0 and dz == 0:
-      if free_distance(int(walls[at[2], at[1], at[0], 1]), dy > 0) < 1.0:
-        return count
-    elif dz != 0 and dx == 0 and dy == 0:
-      if free_distance(int(walls[at[2], at[1], at[0], 2]), dz > 0) < 1.0:
-        return count
-    at = wp.vec3i(nx_i, ny_j, nz_k)
-    if (int(walls[at[2], at[1], at[0], 3]) >> wp.static(INSIDE_BIT)) & 1 == 0:
+    if (int(walls[at[2], at[1], at[0], 3]) >> wp.static(FILLED_BIT)) & 1 == 0:
       return count
     count += 1
   return count
@@ -1285,8 +1108,9 @@ def compact_neighbours(
   d (2 a: +a, 2 a + 1: -a) is inside a compact solid (`compact_solids`): a footprint may reach it
   without a leak."""
   k, j, i = wp.tid()
-  bits = int(walls[k, j, i, 3])
+  bits = int(walls[k, j, i, 3]) & ~wp.static(1 << FILLED_BIT)
   if (bits >> wp.static(INSIDE_BIT)) & 1 != 0:
+    walls[k, j, i, 3] = wp.uint16(bits)
     return
   n = wp.vec3i(walls.shape[2], walls.shape[1], walls.shape[0])
   ndirs = int(6)

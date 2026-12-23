@@ -17,7 +17,6 @@ import gc
 import inspect
 import logging
 import re
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Final, cast
 
@@ -48,6 +47,7 @@ from raywarp.core.trace.optix.context import DeviceContext, OptixObject
 from raywarp.core.trace.optix.device import hits, params, thin_programs, trace
 from raywarp.core.trace.optix.device import intrinsics as optix_device
 from raywarp.core.trace.optix.device import trace as rt_trace
+from raywarp.core.trace.optix.device.program_module import HIT_PROGRAMS
 from raywarp.core.trace.optix.omm import bake as omm_bake
 from raywarp.core.trace.optix.omm import kernels as omm_kernels
 from raywarp.core.trace.optix.omm import micromaps as omm
@@ -269,6 +269,7 @@ def _bare_thin_pipeline() -> thin_optix.OptixThinPipeline:
   pipe._stored = {}
   pipe._eager_slot = None
   pipe._raygen_records = {}
+  pipe._hit_programs = {}
   prog = thin_programs.THIN_CLOSEST_BATCH
   pipe.pipelines = {prog: optix_fake.pipeline_object()}
   pipe.sbts = {prog: api.ShaderBindingTable()}
@@ -439,7 +440,7 @@ def test_no_launch_without_indices(monkeypatch, count):
 @pytest.mark.usefixtures("_cpu_device")
 @pytest.mark.parametrize(("curves", "custom"), [(False, False), (True, False), (False, True), (True, True)])
 def test_primitive_type_flags_list_only_present_types(curves, custom):
-  pco = pipeline.compile_options(has_curves=curves, has_custom=custom, max_registers=0, opacity_micromaps=False).pipeline
+  pco = pipeline.compile_options(has_curves=curves, has_custom=custom, max_registers=0).pipeline
   expected = api.PRIMITIVE_TYPE_FLAGS_TRIANGLE
   expected |= api.PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR if curves else 0
   expected |= api.PRIMITIVE_TYPE_FLAGS_CUSTOM if custom else 0
@@ -474,7 +475,6 @@ def test_payload_semantics_match_the_trace_layout():
     has_curves=False,
     has_custom=False,
     max_registers=0,
-    opacity_micromaps=False,
   )
   mco, pco = options.module, options.pipeline
   assert pco.numPayloadValues == 0  # typed payloads: the module's types
@@ -581,89 +581,6 @@ def test_store_words_copies_thin_launch_params(device):
     np.testing.assert_array_equal(row, expected)
 
 
-def test_cached_ptx_skips_defining_the_programs(tmp_path, monkeypatch):
-  """`PtxCompile`: a build whose PTX is in raywarp's cache (`programs.ptx_key`, stored with its
-  kernel-code entry by `compile_once`) reads it and never defines its programs; another key
-  compiles. Only the NVRTC step is stubbed."""
-  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
-  compiled: list[int] = []
-
-  def nvrtc() -> bytes:
-    compiled.append(1)
-    return b"// ptx\n}\n"
-
-  def compile_ptx(_module, _arch, path, code):
-    return pipeline.compile_once(path, nvrtc, code_version=code)
-
-  monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(compile_ptx))
-  built: list[int] = []
-
-  def build():
-    built.append(1)
-    return wp.Module("ptx_cache_test", None)
-
-  first = pipeline.PtxCompile(build, 89, "k")
-  assert first.result() == b"// ptx\n}\n" and built == [1] and compiled == [1]
-  again = pipeline.PtxCompile(build, 89, "k")
-  assert again.module is None and again.result() == b"// ptx\n}\n" and built == [1] and compiled == [1]
-  other = pipeline.PtxCompile(build, 89, "k2")
-  assert other.result() == b"// ptx\n}\n" and built == [1, 1]
-
-
-def test_failed_ptx_compile_raises_at_result_not_at_join(tmp_path, monkeypatch):
-  """A programs' build error is raised where the programs are needed (`result`: the render); a
-  release (`join`: `OptixRenderer.close`) waits for the compile and raises the error only if no
-  render did (never silently dropped, never raised twice)."""
-  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
-
-  def fail(_module, _arch, _path, _code):
-    raise RuntimeError("Error while parsing function write_guides")
-
-  monkeypatch.setattr(pipeline.PtxCompile, "_compile", staticmethod(fail))
-  compile_ = pipeline.PtxCompile(lambda: wp.Module("ptx_fail_test", None), 89, "bad")
-  with pytest.raises(RuntimeError, match="write_guides"):
-    compile_.result()
-  compile_.join()  # raised by `result` already
-  unused = pipeline.PtxCompile(lambda: wp.Module("ptx_fail_test2", None), 89, "bad2")
-  with pytest.raises(RuntimeError, match="write_guides"):
-    unused.join()  # never needed by a render: the release raises it
-
-
-def test_thin_ptx_key_depends_on_arch(_headers):
-  """The thin PTX key is deterministic for a given arch and changes across target architectures."""
-  assert thin_programs.thin_ptx_key(89) == thin_programs.thin_ptx_key(89)
-  assert thin_programs.thin_ptx_key(89) != thin_programs.thin_ptx_key(86)
-
-
-def test_thin_ptx_key_holds_on_any_install_location(tmp_path, monkeypatch):
-  """The PTX key names the OptiX headers by version, not by path: prebuilt PTX (built elsewhere)
-  is found on any install."""
-  keys = []
-  for where in ("a", "b"):
-    (tmp_path / where).mkdir()
-    (tmp_path / where / "optix_device.h").write_text("")
-    (tmp_path / where / "optix.h").write_text("#define OPTIX_VERSION 90000\n")
-    monkeypatch.setattr(optix_device, "INCLUDE_DIR", tmp_path / where)
-    keys.append(thin_programs.thin_ptx_key(89))
-  assert keys[0] == keys[1]
-
-
-def test_thin_ptx_key_holds_whatever_mujoco_warp_is_installed(tmp_path, monkeypatch):
-  """The PTX key does not depend on the MuJoCo Warp release (its kernels are vendored): a bundle
-  filled with the `mujoco` extra serves a Newton or Isaac Lab install without it, and another
-  MuJoCo Warp release."""
-  from raywarp.scene.model.rayw import installed_versions
-
-  key = thin_programs.thin_ptx_key(89)
-  (tmp_path / "mujoco_warp-0.0.1.dist-info").mkdir()
-  monkeypatch.syspath_prepend(str(tmp_path))
-  installed_versions.cache_clear()  # read once per process
-  try:
-    assert thin_programs.thin_ptx_key(89) == key
-  finally:
-    installed_versions.cache_clear()
-
-
 def _bound_value(entry: api.ModuleCompileBoundValueEntry) -> tuple[int, bytes]:
   """(offset, bytes) of a `ModuleCompileBoundValueEntry`."""
   assert entry.boundValuePtr is not None
@@ -672,9 +589,7 @@ def _bound_value(entry: api.ModuleCompileBoundValueEntry) -> tuple[int, bytes]:
 
 def test_compile_options_bind_the_given_words():
   bound = ((16, b"\x07\x00\x00\x00"), (40, b"\x02\x00\x00\x00"))
-  mco = pipeline.compile_options(
-    has_curves=False, has_custom=False, max_registers=0, opacity_micromaps=False, bound=bound
-  ).module
+  mco = pipeline.compile_options(has_curves=False, has_custom=False, max_registers=0, bound=bound).module
   gc.collect()  # the values' buffers live as long as the options
   assert [_bound_value(mco.boundValues[i]) for i in range(mco.numBoundValues)] == list(bound)
 
@@ -742,7 +657,7 @@ def test_thin_pipeline_destroy_releases_once_in_reverse_order():
 def test_context_cache_uses_cuda_context_not_physical_ordinal(monkeypatch):
   calls: list[int] = []
 
-  def create(identity: int, _arch: int) -> object:
+  def create(identity: int) -> object:
     calls.append(identity)
     return SimpleNamespace(
       set_cache_location=lambda location: None, set_cache_enabled=lambda enabled: None, set_cache_sizes=lambda low, high: None
@@ -770,7 +685,7 @@ def test_context_cache_uses_cuda_context_not_physical_ordinal(monkeypatch):
 def test_optix_module_cache_lives_in_the_raywarp_cache_dir(monkeypatch, tmp_path, optix_env, cache_env, expected):
   """OptiX's module disk cache is `<RAYWARP_CACHE_DIR>/optix` (one directory holds every warm-start
   cache), off with caching off, OPTIX_CACHE_PATH's directory when it names one (set through the
-  API: `reload_cache` moves it); its size bound holds a module pack either way."""
+  API); its size is bounded either way."""
   calls: list[tuple[str, object]] = []
   ctx = SimpleNamespace(
     set_cache_location=lambda location: calls.append(("location", location)),
@@ -819,11 +734,11 @@ def _function_body(source: str, prefix: str) -> str:
 
 @pytest.mark.usefixtures("_headers")
 def test_thin_programs_generate_cuda_source():
-  """The ONE fixed thin OptiX module generates valid CUDA source with all raygens, hit/miss/anyhit
+  """The thin programs' modules generate valid CUDA source with all raygens, hit/miss/anyhit
   programs, custom primitive intersections, and cached cell offsets (no `world_offset_`)."""
-  module = thin_programs.build_thin()
-  source = cuda_source(module)
-  names = {k.key for k in module._get_live_kernels()}
+  modules = [thin_programs.build_thin(name) for name in (*thin_programs.THIN_RAYGENS, HIT_PROGRAMS)]
+  source = "\n".join(cuda_source(module) for module in modules)
+  names = {name for module in modules for name in module.kernels}
   required_names = {
     *thin_programs.THIN_RAYGENS,
     "__miss__render",
@@ -1127,7 +1042,7 @@ def _sequence(rig, name: str) -> list[tuple[np.ndarray, np.ndarray]]:
 
 
 @_GPU
-@pytest.mark.parametrize("recipe_name", ["default", "fast"])
+@pytest.mark.parametrize("recipe_name", ["balanced", "fast"])
 @pytest.mark.parametrize("name", ["glass", "cutouts"])
 def test_micromaps_render_identical_pixels(name, recipe_name):
   """Leaves, a tiled fence, soft-edged decals (OptiX): the cut-outs get micromaps (`has_omm`) and
@@ -1150,7 +1065,7 @@ def test_micromaps_render_identical_pixels(name, recipe_name):
 def test_per_world_cutoff_has_no_micromaps():
   """A per-world alpha cutoff (and so a per-world alpha test) builds no micromap: world 1's leaves
   turn opaque (cutoff 0) while world 0's stay cut out."""
-  rig = _renderer("cutouts", "default", per_world=rw.PerWorld(material=["alpha_cutoff"]))
+  rig = _renderer("cutouts", "balanced", per_world=rw.PerWorld(material=["alpha_cutoff"]))
   rig.render()
   assert not rig.r._backend.optix.scene.has_omm
   cut = rig.r.per_world["material.alpha_cutoff"]
@@ -1169,7 +1084,7 @@ def test_micromaps_match_software():
   agree; the backends differ only by float rounding)."""
   out = {}
   for traversal in ("software", "optix"):
-    rig = _renderer("cutouts", "default", per_world=None, **{"performance.traversal": traversal})
+    rig = _renderer("cutouts", "balanced", per_world=None, **{"performance.traversal": traversal})
     rig.render()
     out[traversal] = rig.hdr()[0].reshape(-1, 3)
     if traversal == "optix":
@@ -1555,7 +1470,6 @@ def test_custom_primitive_hits_preserve_scene_units(gtype: ShapeType, scale: flo
   cells = np.zeros((trace.CELL_SIZE, 3), np.float32)
   cells[trace.CELL_SCALE] = scale
   geo.rt_cell = wp.array(cells, dtype=wp.vec3, device="cpu")
-  geo.rt_grid = wp.vec3i(1, 1, 1)
   out = wp.empty(3, dtype=wp.vec4, device="cpu")
   wp.launch(query, dim=3, inputs=[geo], outputs=[out], device="cpu")
   observed = out.numpy()
@@ -1782,97 +1696,21 @@ def test_instances_casting_no_shadow_take_the_shadow_free_mask_bit() -> None:
   assert (255 & ~rt_trace.RAY_MASK_CULL) & rt_trace.NO_SHADOW_BITS  # closest-hit rays see the instances
 
 
-def test_optix_cache_path_concurrent_create_and_reload_is_serialized(
-  monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-  """Concurrent `device_context` creation and `DeviceContext.reload_cache` never race on
-  `OPTIX_CACHE_PATH`: OptiX calls always see it unset, `_set_cache` always receives the original
-  value, and the variable is restored afterwards."""
-  import os
-  import threading
-  import time
-
-  custom = str(tmp_path / "optix_custom")
-  monkeypatch.setenv("OPTIX_CACHE_PATH", custom)
-  monkeypatch.setattr(context, "_contexts", {})
-  errors: list[str] = []
-  seen_locations: list[str] = []
-
-  class _FakeCtx:
-    def __init__(self, _identity: int, _arch: int) -> None:
-      if "OPTIX_CACHE_PATH" in os.environ:
-        errors.append("OPTIX_CACHE_PATH leaked during DeviceContext.__init__")
-      time.sleep(0.01)
-      self.location: str | None = None
-      self._reload = threading.Lock()
-
-    def set_cache_location(self, location: str) -> None:
-      if "OPTIX_CACHE_PATH" in os.environ:
-        errors.append(f"OPTIX_CACHE_PATH leaked during set_cache_location({location})")
-      seen_locations.append(location)
-      time.sleep(0.005)
-      self.location = location
-
-    def set_cache_enabled(self, _enabled: bool) -> None:
-      pass
-
-    def set_cache_sizes(self, _low: int, _high: int) -> None:
-      pass
-
-    reload_cache = context.DeviceContext.reload_cache
-
-  monkeypatch.setattr(context, "DeviceContext", _FakeCtx)
-  existing = object.__new__(_FakeCtx)
-  existing.location = custom
-  existing._reload = threading.Lock()
-  barrier = threading.Barrier(4)
-
-  def run_create(ctx_id: int) -> None:
-    barrier.wait()
-    dev = cast("wp.Device", SimpleNamespace(context=ctx_id, ordinal=0, arch=120))
-    ctx = context.device_context(dev)
-    if ctx.location != custom:
-      errors.append(f"device_context({ctx_id}) got location={ctx.location!r}, expected {custom!r}")
-
-  def run_reload() -> None:
-    barrier.wait()
-    for _ in range(3):
-      context.DeviceContext.reload_cache(cast("context.DeviceContext", existing))
-
-  threads = [
-    threading.Thread(target=run_create, args=(10,)),
-    threading.Thread(target=run_create, args=(11,)),
-    threading.Thread(target=run_reload),
-    threading.Thread(target=run_reload),
-  ]
-  for t in threads:
-    t.start()
-  for t in threads:
-    t.join()
-  assert not errors, errors
-  assert os.environ.get("OPTIX_CACHE_PATH") == custom
-  assert custom in seen_locations
-
-  # When OPTIX_CACHE_PATH is unset, _own_location does not mutate os.environ.
-  monkeypatch.delenv("OPTIX_CACHE_PATH")
-  with context._own_location() as saved:  # noqa: SLF001
-    assert saved is None
-    assert "OPTIX_CACHE_PATH" not in os.environ
-  assert "OPTIX_CACHE_PATH" not in os.environ
-
-
 def test_optix_renderer_close_releases_wavefront_and_scene(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """`OptixRenderer.close()` closes its `WavefrontRenderer` once, clears `wavefront` and `scene`,
-  and releases references so no VRAM stays alive."""
+  """`OptixRenderer.close()` closes both its `WavefrontRenderer`s (the image's and the pixel
+  centres') once, clears them and `scene`, and releases references so no VRAM stays alive."""
   import weakref
 
-  closed_wf: list[int] = []
+  closed_wf: list[str] = []
 
   class _FakeWavefront:
+    def __init__(self, name: str) -> None:
+      self.name = name
+
     def close(self) -> None:
-      closed_wf.append(1)
+      closed_wf.append(self.name)
 
   class _Hold:
     pass
@@ -1880,11 +1718,12 @@ def test_optix_renderer_close_releases_wavefront_and_scene(
   r = object.__new__(launch.OptixRenderer)
   r.closed = False
   r.device = CPU
-  scene_obj, wf_obj = _Hold(), _FakeWavefront()
-  w_scene, w_wf = weakref.ref(scene_obj), weakref.ref(wf_obj)
+  scene_obj, wf_obj, geometry_obj = _Hold(), _FakeWavefront("image"), _FakeWavefront("geometry")
+  w_scene, w_wf, w_geometry = weakref.ref(scene_obj), weakref.ref(wf_obj), weakref.ref(geometry_obj)
   r.scene = cast("accel.OptixScene", scene_obj)
   r.wavefront = cast("launch.WavefrontRenderer", wf_obj)
-  del scene_obj, wf_obj
+  r._geometry = cast("launch.WavefrontRenderer", geometry_obj)
+  del scene_obj, wf_obj, geometry_obj
 
   monkeypatch.setattr(wp, "synchronize_device", lambda _d: None)
   r.close()
@@ -1892,9 +1731,9 @@ def test_optix_renderer_close_releases_wavefront_and_scene(
   gc.collect()
 
   assert r.closed
-  assert closed_wf == [1]
-  assert r.scene is None and r.wavefront is None
-  assert w_scene() is None and w_wf() is None
+  assert closed_wf == ["image", "geometry"]
+  assert r.scene is None and r.wavefront is None and r._geometry is None
+  assert w_scene() is None and w_wf() is None and w_geometry() is None
 
 
 @pytest.mark.usefixtures("_cpu_device")

@@ -11,6 +11,11 @@ import warp as wp
 
 # A 2D affine map (2 x 3): texture coordinates of a mesh instance's UVs, uv' = M (u, v, 1).
 uv_xform = wp.types.matrix(shape=(2, 3), dtype=wp.float32)
+# A camera's per-world lens coefficients (`Cameras.camera_distortion`, the per-world
+# "camera.distortion" field): OpenCV's (k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4) of a
+# perspective camera (`camera.distort`: radial, rational, tangential and thin prism terms), the
+# Kannala-Brandt (k1, k2, k3, k4, then zeros) of a fisheye camera; ignored by orthographic cameras.
+lens_coefficients = wp.types.vector(length=12, dtype=wp.float32)
 
 
 @wp.struct

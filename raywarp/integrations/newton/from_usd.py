@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import dataclasses
 import os
-import time
 from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, cast
 
@@ -35,6 +34,7 @@ from raywarp.integrations.newton.build import (
 )
 from raywarp.integrations.newton.deformables import report_particles
 from raywarp.integrations.newton.types import DEFAULT_OPTIONS, Options
+from raywarp.scene.build import cached
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.lighting.rig import Lighting
 from raywarp.scene.model import rayw, xform
@@ -464,25 +464,14 @@ def _load_stage(
   cache_key: rayw.CacheKey | None,
 ) -> Scene:
   """Loads `stage` through the `.rayw` cache (file paths via `usd.load`, open stages with an
-  explicit `cache_key` via `Scene.load_fresh` + `usd.read`)."""
+  explicit `cache_key` via `scene.build.cached.load`)."""
   if isinstance(stage, str | os.PathLike) or cache_key is None:
     return usd_api.load(stage, options=options, adapter=usd, cache=cache)
   loc = cache_paths.location(cache)
   if loc is None:
     return usd_api.load(stage, options=options, adapter=usd, cache=None)
-  start = time.perf_counter()
-  path = rayw.cache_file(cache_key, loc)
-  cache_paths.remove_stale(path)
-  found = Scene.load_fresh(path, cache_key)
-  if found is not None:
-    found.report.timings["warm_load"] = time.perf_counter() - start
-    return found
-  started = time.time_ns()
-  builder = usd_api.read(stage, options=options, adapter=usd, mdl_cache=path.parent)
-  rayw.record(builder.meta, cache_key, builder.dependencies, known=builder.read_states(), since_ns=started)
-  host = builder.build(path)
-  host.report.timings["total"] = time.perf_counter() - start
-  return host
+  mdl_cache = rayw.cache_file(cache_key, loc).parent
+  return cached.load(cache_key, loc, lambda: usd_api.read(stage, options=options, adapter=usd, mdl_cache=mdl_cache))
 
 
 def _apply_import_to_stage_env_and_cameras(  # noqa: C901, PLR0913  # stage counts and import placements
@@ -624,7 +613,7 @@ def load_usd(  # noqa: PLR0913  # the model, its stage and keyword-only options
   nusd_cam = host.ncamera
   tinted: list[int] = []
   if rows.shape[1] > 0:
-    extra_builder = SceneBuilder()
+    extra_builder = SceneBuilder(missing_files=options.missing_files)
     tint = varying_colors(model, rows) if adapter.world_colors else None
     tinted = model_shapes(model, rows, extra_builder, adapter=adapter, max_texture_size=options.max_texture_size, tint=tint)
     extra = extra_builder.build(mips=bool(host.meta.get("mips", False)))
@@ -638,13 +627,9 @@ def load_usd(  # noqa: PLR0913  # the model, its stage and keyword-only options
   homes = _homes(world_local_roots, world_homes, max(model.world_count, 1))
   bodies = host.instances.bodies.tolist()
   matches = _matches(model, bodies, body_paths)
-  stage_pose, import_tf = _import_transforms(
-    model, stage, bodies, matches, host.report if world_local_roots is None else None
-  )
+  stage_pose, import_tf = _import_transforms(model, stage, bodies, matches, host.report if world_local_roots is None else None)
   placements = _placements(model, stage, import_tf, world_local_roots, homes)
-  host = _apply_import_to_stage_env_and_cameras(
-    host, nusd_env, nusd_cam, placements, world_local_roots, nusd_light=nusd_light
-  )
+  host = _apply_import_to_stage_env_and_cameras(host, nusd_env, nusd_cam, placements, world_local_roots, nusd_light=nusd_light)
   tables = usd_tables(
     model,
     host,

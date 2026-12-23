@@ -12,8 +12,7 @@ OptiX keeps the modules it compiled in a disk cache: raywarp's cache directory's
 (`cache.paths.cache_dir()`, `$RAYWARP_CACHE_DIR`; next to the bakes and textures, so that one
 directory holds every cache a warm start reads). OptiX's own `OPTIX_CACHE_PATH`, when set, takes
 precedence (that directory is used); an empty `RAYWARP_CACHE_DIR` (caching off) turns the module
-cache off. A location OptiX cannot use warns and keeps OptiX's default one. The module pack's rows
-are merged into that cache just before their module is created (`trace/optix/modules.create`).
+cache off. A location OptiX cannot use warns and keeps OptiX's default one.
 """
 
 from __future__ import annotations
@@ -22,6 +21,7 @@ import collections
 import concurrent.futures
 import contextlib
 import ctypes
+import functools
 import logging
 import os
 import sys
@@ -29,30 +29,25 @@ import threading
 import warnings
 from collections.abc import Generator
 from ctypes import byref
-from pathlib import Path
 from typing import ClassVar, Final, final
 
 import numpy as np
 import warp as wp
 
 from raywarp.cache.paths import cache_dir
-from raywarp.core.build.kernel_cache import local_cache
 from raywarp.core.pipeline.platform.device import process_cores
 from raywarp.core.trace.optix import api
 
 # Bytes of the log buffer handed to compile / link calls (OptiX truncates longer logs).
 _LOG_BYTES: Final = 8192
-# The newest PTX target the programs are compiled for (`ptx_arch`).
-MAX_PTX_ARCH: Final = 89
 # OptiX's disk-cache size bounds (garbage collection past the high mark, down to the low one):
-# above a module cache (1-3 GB per driver) and the modules
-# created beside it. OptiX's own variable OPTIX_CACHE_MAXSIZE, when set, takes precedence.
+# above a module cache (1-3 GB per driver). OptiX's own variable OPTIX_CACHE_MAXSIZE, when set,
+# takes precedence.
 CACHE_LOW: Final = 6 << 30
 CACHE_HIGH: Final = 8 << 30
-# The directory inside OptiX's cache directory `DeviceContext.reload_cache` moves the cache to and
-# back from (an empty database there).
-RELOAD_DIR: Final = "reload"
 _CACHE_SIZE_ENV: Final = "OPTIX_CACHE_MAXSIZE"
+# OptiX's own variable naming its module cache directory.
+_CACHE_PATH_ENV: Final = "OPTIX_CACHE_PATH"
 
 
 # OptiX modules of this process by outcome (`DeviceContext.module`): "compiled" (OptiX ran compile
@@ -134,21 +129,25 @@ def _execute(task: int, room: int) -> list[int]:
   return [int(more[i]) for i in range(n.value)]
 
 
-def _run_tasks(first: int, stop: threading.Event | None) -> int:
-  """Executes the task tree rooted at `first` on a thread pool (`process_cores` threads), until
-  none is left, or until `stop` is set (the running tasks end; the module stays incomplete); the
-  tasks executed."""
-  workers = process_cores()  # the process's, not the calling thread's affinity
+@functools.cache
+def _task_pool() -> concurrent.futures.ThreadPoolExecutor:
+  """The threads that run OptiX's compile tasks, shared by the modules created at the same time."""
+  return concurrent.futures.ThreadPoolExecutor(process_cores(), thread_name_prefix="rw_optix_task")
+
+
+def _run_tasks(first: int) -> int:
+  """Executes the task tree rooted at `first` on `_task_pool` until none is left; the tasks
+  executed."""
+  room = process_cores()
+  pool = _task_pool()
   executed = 0
-  with concurrent.futures.ThreadPoolExecutor(workers, thread_name_prefix="rw_optix_task") as pool:
-    pending = {pool.submit(_execute, first, workers)}
-    while pending:
-      done, pending = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
-      for f in done:
-        more = f.result()
-        executed += 1
-        if stop is None or not stop.is_set():
-          pending |= {pool.submit(_execute, t, workers) for t in more}
+  pending = {pool.submit(_execute, first, room)}
+  while pending:
+    done, pending = concurrent.futures.wait(pending, return_when=concurrent.futures.FIRST_COMPLETED)
+    for f in done:
+      more = f.result()
+      executed += 1
+      pending |= {pool.submit(_execute, t, room) for t in more}
   return executed
 
 
@@ -159,12 +158,10 @@ class DeviceContext:
 
   Attributes:
     handle: the native OptixDeviceContext.
-    arch: the SM version of its device (the module pack it reads: `trace/optix/modules.create`).
   """
 
-  def __init__(self, cuda_context: int, arch: int) -> None:
-    """Creates the context on CUDA context `cuda_context` of a device of SM version `arch`, its
-    log going to `_Logger`."""
+  def __init__(self, cuda_context: int) -> None:
+    """Creates the context on CUDA context `cuda_context`, its log going to `_Logger`."""
     self._logger = _Logger()
     # Kept alive with the context: OptiX calls it until the context is destroyed.
     self._callback = api.LogCallback(self._logger.native)
@@ -172,10 +169,8 @@ class DeviceContext:
     handle = api.Handle()
     api.check(api.table().optixDeviceContextCreate(cuda_context, byref(options), byref(handle)), "optixDeviceContextCreate")
     self.handle = handle.value or 0
-    self.arch = arch
-    # OptiX's disk cache: its directory (None: OptiX's default, or off) and the lock of its reloads.
+    # OptiX's disk cache: its directory (None: OptiX's default, or off).
     self.location: str | None = None
-    self._reload = threading.Lock()
     self._ser_supported: bool | None = None
 
   def ser_supported(self) -> bool:
@@ -191,13 +186,6 @@ class DeviceContext:
       self._ser_supported = result == 0 and bool(flags.value & api.DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING_FLAG_STANDARD)
     return self._ser_supported
 
-  def close(self) -> None:
-    """Destroys the context (once; its objects must be released first). A context of its own (the
-    module pack builder's, one per module), never `device_context`'s shared one."""
-    handle, self.handle = self.handle, 0
-    if handle:
-      api.check(api.table().optixDeviceContextDestroy(handle), "optixDeviceContextDestroy")
-
   def set_cache_enabled(self, enabled: bool) -> None:  # noqa: FBT001  # OptiX's switch
     """Turns OptiX's module disk cache on or off."""
     api.check(api.table().optixDeviceContextSetCacheEnabled(self.handle, int(enabled)), "optixDeviceContextSetCacheEnabled")
@@ -208,24 +196,6 @@ class DeviceContext:
       api.table().optixDeviceContextSetCacheLocation(self.handle, location.encode()), "optixDeviceContextSetCacheLocation"
     )
     self.location = location
-
-  @property
-  def cache_db(self) -> Path | None:
-    """OptiX's disk-cache database (None: no location set, the cache off or OptiX's default)."""
-    return None if self.location is None else Path(self.location) / local_cache.OPTIX_DB
-
-  def reload_cache(self) -> None:
-    """Makes OptiX read its disk cache again: rows merged into it from outside after OptiX served a
-    module from it are otherwise not seen (OptiX keeps its view of the database where that hit left
-    it; setting the same location again or turning the cache off and on does not refresh it,
-    moving it to another directory and back does: RTX PRO 6000, driver 580). Modules created
-    meanwhile on other threads are unaffected (their rows land)."""
-    location = self.location
-    if location is None:
-      return
-    with self._reload, _own_location():
-      self.set_cache_location(str(Path(location) / RELOAD_DIR))
-      self.set_cache_location(location)
 
   def set_cache_sizes(self, low: int, high: int) -> None:
     """OptiX's disk-cache garbage collection: past `high` bytes it evicts down to `low`."""
@@ -296,11 +266,8 @@ class DeviceContext:
     api.check(api.table().optixAccelCompact(self.handle, stream, handle, out, size, byref(new)), "optixAccelCompact")
     return new.value
 
-  def module(
-    self, mco: api.ModuleCompileOptions, pco: api.PipelineCompileOptions, ptx: bytes, stop: threading.Event | None = None
-  ) -> OptixObject:
-    """The OptiX module of `ptx`, compiled by parallel tasks (`optixModuleCreateWithTasks`); a set
-    `stop` abandons the compile between tasks (the module is destroyed: RuntimeError).
+  def module(self, mco: api.ModuleCompileOptions, pco: api.PipelineCompileOptions, ptx: bytes) -> OptixObject:
+    """The OptiX module of `ptx`, compiled by parallel tasks (`optixModuleCreateWithTasks`).
 
     Raises:
       api.OptixError: when OptiX rejects the module or a compile task fails (OptiX's error messages
@@ -317,10 +284,10 @@ class DeviceContext:
     api.check(result, "optixModuleCreateWithTasks", log)
     obj = OptixObject(module.value or 0, "optixModuleDestroy")
     # The errors logged from here on: another thread's module compile (a build's modules created
-    # together, `modules.Ahead`) may log meanwhile, so none is cleared.
+    # together, `modules.load`) may log meanwhile, so none is cleared.
     since = self._logger.logged
     try:
-      tasks = _run_tasks(first.value, stop) if first.value else 0
+      tasks = _run_tasks(first.value) if first.value else 0
       state = ctypes.c_int(0)
       api.check(t.optixModuleGetCompilationState(obj.handle, byref(state)), "optixModuleGetCompilationState")
       if state.value != api.MODULE_COMPILE_STATE_COMPLETED:
@@ -392,8 +359,6 @@ class DeviceContext:
 
 _log: Final = logging.getLogger("raywarp.optix")
 _lock: Final = threading.Lock()
-# Guards temporary OPTIX_CACHE_PATH removal across `device_context` and `reload_cache`.
-_env_lock: Final = threading.Lock()
 # Guards every `_Logger`'s state (OptiX logs from its own threads).
 _log_lock: Final = threading.Lock()
 # Distinct repeated messages remembered at most (beyond: logged every time; bounded memory).
@@ -465,7 +430,7 @@ def device_context(device: wp.Device) -> DeviceContext:
     if ctx is None:
       # The CUDA context is passed explicitly: no device scope (rule 38).
       with _own_location() as location:
-        ctx = DeviceContext(identity, int(device.arch))
+        ctx = DeviceContext(identity)
         _set_cache(ctx, location)
       _contexts[identity] = ctx
     return ctx
@@ -474,28 +439,20 @@ def device_context(device: wp.Device) -> DeviceContext:
 @contextlib.contextmanager
 def _own_location() -> Generator[str | None]:
   """Yields the saved OPTIX_CACHE_PATH value with that variable removed from `os.environ` for the
-  block, serialised under `_env_lock` across every context creation and cache reload.
-
-  OptiX's C API (`optixDeviceContextSetCacheLocation`, `optix_host.h`) lets OPTIX_CACHE_PATH
-  override any location passed through the API, which breaks `DeviceContext.reload_cache` moving
-  the cache to `RELOAD_DIR` and back. Guarding the temporary removal under one global lock prevents
-  races between `device_context` and `reload_cache`, and skips mutating `os.environ` when the
-  variable is unset."""
-  with _env_lock:
-    saved = os.environ.pop(local_cache.OPTIX_CACHE_ENV, None) if local_cache.OPTIX_CACHE_ENV in os.environ else None
-    try:
-      yield saved
-    finally:
-      if saved is not None:
-        os.environ[local_cache.OPTIX_CACHE_ENV] = saved
+  block: OptiX lets it override the location set through its API (`optix_host.h`)."""
+  saved = os.environ.pop(_CACHE_PATH_ENV, None)
+  try:
+    yield saved
+  finally:
+    if saved is not None:
+      os.environ[_CACHE_PATH_ENV] = saved
 
 
 def _set_cache(ctx: DeviceContext, own: str | None) -> None:
   """Points OptiX's module disk cache at OPTIX_CACHE_PATH's directory `own`, else at
-  `<cache dir>/optix` (`local_cache.optix_cache_dir`), and bounds it at `CACHE_HIGH` unless
-  OPTIX_CACHE_MAXSIZE is set."""
+  `<cache dir>/optix`, and bounds it at `CACHE_HIGH` unless OPTIX_CACHE_MAXSIZE is set."""
   root = cache_dir()
-  location = own or (None if root is None else str(local_cache.optix_cache_dir(root)))
+  location = own or (None if root is None else str(root / "optix"))
   try:
     if location is None:
       ctx.set_cache_enabled(False)
@@ -509,15 +466,3 @@ def _set_cache(ctx: DeviceContext, own: str | None) -> None:
       RuntimeWarning,
       stacklevel=3,
     )
-
-
-def ptx_arch(device: wp.Device) -> int:
-  """The PTX target of the programs: the device's architecture, at most sm_89.
-
-  CUDA 13 NVVM for sm_100+ keeps floats in untyped .b32 registers, which OptiX 9.0 (driver 580)
-  rejects as arguments of its intrinsics ("Argument[0] to function call
-  _optix_report_intersection_4 is the incorrect type"), and an OptiX runtime older than the PTX
-  target rejects it outright. sm_89 PTX is typed, accepted by every OptiX 9 runtime and compiled by
-  OptiX for the device itself, so newer devices get it directly: one NVRTC compile per build.
-  """
-  return min(int(device.arch), MAX_PTX_ARCH)

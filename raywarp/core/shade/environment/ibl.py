@@ -135,9 +135,9 @@ def piecewise_linear_hemisphere_avg(row: np.ndarray[[int], np.dtype[np.float64]]
   return float(np.sum(h * (i * h * (a + b) + h * (a + 2.0 * b) / 3.0)))
 
 
-def _alpha1_dfg_row(nov_grid: np.ndarray[[int], np.dtype[np.float64]]) -> tuple[
-  np.ndarray[[int], np.dtype[np.float64]], np.ndarray[[int], np.dtype[np.float64]]
-]:
+def _alpha1_dfg_row(
+  nov_grid: np.ndarray[[int], np.dtype[np.float64]],
+) -> tuple[np.ndarray[[int], np.dtype[np.float64]], np.ndarray[[int], np.dtype[np.float64]]]:
   """Exact `(dfg_x, dfg_y)` at `perceptual_roughness = 1.0` (`alpha = 1.0`) over `nov_grid`:
   at `alpha = 1`, `D = 1/pi` and `V_Smith = 0.5 / (nov + nol)`, giving closed-form
   `y(nov) = 1 - nov * ln(1 + 1/nov)` and high-accuracy quadrature for `x = int V * (1 - VoH)^5`."""

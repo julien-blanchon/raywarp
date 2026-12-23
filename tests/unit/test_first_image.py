@@ -3,7 +3,9 @@ warn once per camera, in every color layout; `Renderer.render` runs it once, nev
 
 from __future__ import annotations
 
+import tomllib
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -77,3 +79,13 @@ def test_renderer_checks_its_first_frame_only(scene: MakeScene, monkeypatch: pyt
   s = scene(XML, cam_res=(8, 8), nworld=2)
   s.render().render().render()
   assert calls == [2]
+
+
+def test_the_warning_links_to_a_section_of_the_docs() -> None:
+  """It named a file of the repository, which an installed package does not have."""
+  root = Path(__file__).parents[2]
+  urls = tomllib.loads((root / "pyproject.toml").read_text())["project"]["urls"]
+  page, _, anchor = first_image._HELP.partition("#")
+  repository, _, path = page.partition("/blob/main/")
+  assert repository == urls["Repository"]
+  assert f"## {anchor.replace('-', ' ').capitalize()}\n" in (root / path).read_text()

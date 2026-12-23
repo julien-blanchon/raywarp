@@ -437,15 +437,15 @@ def test_live_texture_id_out_of_range_is_reported_and_clamped():
     _images(r, d)
 
 
-def test_reset_history_rejects_a_wrong_mask_without_temporal_state():
-  """A reset mask that is not a bool (nworld,) array raises, also when the renderer keeps no
+def test_reset_worlds_rejects_a_wrong_mask_without_temporal_state():
+  """A reset mask of another length or dtype raises, also when the renderer keeps no
   temporal state (it was checked only inside the history)."""
   mjm, m, _d = _mj()
   with _renderer(rw.integrations.mujoco.scene(mjm, m)) as r:
-    r.reset_history(wp.ones(NWORLD, dtype=wp.bool, device=r.device))
-    for bad in (wp.ones(NWORLD + 1, dtype=wp.bool, device=r.device), wp.ones(NWORLD, dtype=wp.int32, device=r.device)):
-      with pytest.raises(ValueError, match="reset_history"):
-        r.reset_history(bad)  # pyrefly: ignore[bad-argument-type]  # under test: wrong shape, wrong dtype
+    r.reset_worlds(wp.ones(NWORLD, dtype=wp.bool, device=r.device))
+    for bad in (wp.ones(NWORLD + 1, dtype=wp.bool, device=r.device), wp.ones(NWORLD, dtype=wp.float32, device=r.device)):
+      with pytest.raises(ValueError, match="reset_worlds"):
+        r.reset_worlds(bad)  # pyrefly: ignore[bad-argument-type]  # under test: wrong shape, wrong dtype
 
 
 def test_render_after_close_raises():
@@ -455,7 +455,7 @@ def test_render_after_close_raises():
   r = _renderer(rw.integrations.mujoco.scene(mjm, m))
   r.render(d)
   r.close()
-  for call in (lambda: r.render(d), lambda: r.update_settings(**{"shadows.samples": 2}), r.update_gi, r.reset_history):
+  for call in (lambda: r.render(d), lambda: r.update_settings(**{"shadows.samples": 2}), r.update_gi, r.reset_worlds):
     with pytest.raises(RuntimeError, match="after close"):
       call()
   r.close()

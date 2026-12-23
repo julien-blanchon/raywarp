@@ -17,8 +17,7 @@ from raywarp.core.kernels import native
 from raywarp.core.kernels.abi.structs import Lens, OutputArrays
 from raywarp.core.kernels.abi.tables import in_table
 from raywarp.core.outputs import bboxes, ground_truth
-from raywarp.core.pipeline.textures.compressed import _prepare_u8_device_flat, encode_bc4_gpu, encode_bc7_gpu
-from raywarp.core.pipeline.worlds import optics
+from raywarp.core.pipeline.textures.compressed import _prepare_u8_device_flat, encode_level_gpu
 from raywarp.core.pipeline.worlds import tables as world_tables
 from raywarp.core.post.decals import Decal, DecalPass
 from raywarp.core.post.sensor import effects as sensor_effects
@@ -26,10 +25,8 @@ from raywarp.core.trace.accel import meshes as accel_meshes
 from raywarp.core.trace.accel import nodes as accel_nodes
 from raywarp.core.trace.rays import camera
 from raywarp.formats.usd.materials.mdl import bake as mdl_bake
-from raywarp.formats.usd.materials.mdl import baker as mdl_baker
 from raywarp.formats.usd.materials.mdl import dag as mdl_dag
 from raywarp.formats.usd.materials.mdl import load as mdl_load
-from raywarp.formats.usd.materials.mdl import sdk as mdl_sdk
 from raywarp.integrations.isaaclab import session as isaac_session
 from raywarp.integrations.newton.binding import BindingTables, NewtonBinding, StateView, WorldColors
 from raywarp.integrations.newton.deformables import ParticleMeshes, ParticleRows
@@ -73,14 +70,14 @@ def test_p0_1_compressed_prepare_u8_device_flat_pins_lifetime() -> None:
   np.testing.assert_array_equal(flat.numpy(), np.full(32, 42, dtype=np.uint8))
 
   # End-to-end encode on non-contiguous views produces valid packed blocks.
-  bc4 = encode_bc4_gpu(sliced[:, :, 0], device="cpu")
-  bc7 = encode_bc7_gpu(sliced, device="cpu")
+  bc4 = encode_level_gpu(sliced[:, :, 0], "bc4", device="cpu")
+  bc7 = encode_level_gpu(sliced, "bc7", device="cpu")
   assert bc4.shape == (1, 2)
   assert bc7.shape == (1, 4)
 
 
 # ---------------------------------------------------------------------------
-# P0-2: sensor/effects.py vec2h + vec2f motion support (TAA/SVGF + Sensor)
+# P0-2: sensor/effects.py vec2h + vec2f motion support (TAA + Sensor)
 # ---------------------------------------------------------------------------
 
 
@@ -98,14 +95,18 @@ def test_p0_2_taa_plus_sensor_with_vec2h_motion(sensor_cfg: rw.settings.Sensor, 
   """TAA (internal `vec2h` motion when user omits `outputs.motion`, `vec2f` when requested) + any
   Sensor pixel/motion effect renders cleanly without dtype mismatch crashes."""
   gpu = _simple_scene()
-  cfg = rw.RenderSettings.balanced().replace(
-    {
-      "outputs": outs,
-      "aa.mode": "taa",
-      "sensor": sensor_cfg,
-      "performance.traversal": "software",
-      "gi.enabled": False,
-    }
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      {
+        "outputs": outs,
+        "aa.mode": "taa",
+        "sensor": sensor_cfg,
+        "performance.traversal": "software",
+        "gi.enabled": False,
+      }
+    )
   )
   with rw.Renderer(gpu, nworld=1, cameras=["cam0"], resolution=(16, 16), settings=cfg) as r:
     assert r._buffers.motion is not None  # noqa: SLF001
@@ -123,21 +124,27 @@ def test_p0_2_sensor_motion_blur_accepts_vec2h_motion_directly() -> None:
   """`Sensor.run` with `reads_motion=True` (`motion_blur > 0`) handles FP16 `wp.vec2h` motion
   buffers directly without dtype errors."""
   gpu = _simple_scene()
-  cfg = rw.RenderSettings.balanced().replace(
-    {
-      "outputs": Outputs.of("rgb"),
-      "aa.mode": "taa",
-      "performance.traversal": "software",
-      "gi.enabled": False,
-    }
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      {
+        "outputs": Outputs.of("rgb"),
+        "aa.mode": "taa",
+        "performance.traversal": "software",
+        "gi.enabled": False,
+      }
+    )
   )
   with rw.Renderer(gpu, nworld=1, cameras=["cam0"], resolution=(16, 16), settings=cfg) as r:
     r.render()
     motion_h = r._buffers.motion  # noqa: SLF001
     assert motion_h is not None and wp.types.types_equal(motion_h.dtype, wp.vec2h)
     sn = sensor_effects.Sensor(CPU, nworld=1, sizes=[(16, 16)])
-    mb_cfg = rw.RenderSettings.balanced().replace(
-      {"outputs": Outputs.of("rgb", "motion"), "sensor": rw.settings.Sensor(motion_blur=0.5)}
+    mb_cfg = (
+      rw.RenderSettings()
+      .replace(rw.BALANCED)
+      .replace({"outputs": Outputs.of("rgb", "motion"), "sensor": rw.settings.Sensor(motion_blur=0.5)})
     )
     sn.configure(mb_cfg, per_world=False)
     ctx = r.context(full_res=True)
@@ -152,27 +159,10 @@ def test_p0_2_sensor_motion_blur_accepts_vec2h_motion_directly() -> None:
     )
 
 
-def test_p0_2_svgf_plus_sensor_noise() -> None:
-  """SVGF (internal `vec2h` motion) + `Sensor(noise=True)` renders cleanly."""
-  gpu = _simple_scene()
-  cfg = rw.RenderSettings.balanced().replace(
-    {
-      "outputs": Outputs.of("rgb"),
-      "post.denoiser": "svgf",
-      "sensor": rw.settings.Sensor(noise=True),
-      "performance.traversal": "software",
-      "gi.enabled": False,
-    }
-  )
-  with rw.Renderer(gpu, nworld=1, cameras=["cam0"], resolution=(16, 16), settings=cfg) as r:
-    out = r.render()
-    assert out.rgb is not None
-
-
 def test_p0_2_sensor_reads_motion_requires_motion_buffer() -> None:
   """`Sensor.run(..., motion=None)` raises `ValueError` when motion effects are enabled."""
   sn = sensor_effects.Sensor(CPU, nworld=1, sizes=[(8, 8)])
-  cfg = rw.RenderSettings.balanced().replace({"sensor": rw.settings.Sensor(motion_blur=0.5)})
+  cfg = rw.RenderSettings().replace(rw.BALANCED).replace({"sensor": rw.settings.Sensor(motion_blur=0.5)})
   sn.configure(cfg, per_world=False)
   assert sn.reads_motion is True
   with pytest.raises(ValueError, match="motion buffer"):
@@ -311,59 +301,6 @@ def test_p1_8_decals_empty_and_bounds_validation() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0-4: optics.py 0-material NULL deref guard
-# ---------------------------------------------------------------------------
-
-
-def test_p0_4_optics_zero_material_scene_no_null_deref() -> None:
-  """`compose_optics` on a 0-material scene (`specular_ior`/`material_base_color` shape `(1, 0)`,
-  `ptr=None`) with `instance_material = 0` must not dereference NULL."""
-  medium = wp.zeros(1, dtype=wp.vec4, device=CPU)
-  volume = wp.zeros(1, dtype=wp.int32, device=CPU)
-  see_alpha = wp.full(1, -1.0, dtype=float, device=CPU)
-  transmissive = wp.zeros(1, dtype=wp.int32, device=CPU)
-  doubled = wp.zeros(2, dtype=wp.int32, device=CPU)
-  closed = wp.zeros(2, dtype=wp.int32, device=CPU)
-  chord = wp.zeros(2, dtype=float, device=CPU)
-  no_shadow = wp.zeros(2, dtype=wp.int32, device=CPU)
-
-  inst_mat = wp.array([[0, -1]], dtype=int, device=CPU)
-  inst_col = wp.full((1, 2), wp.vec4(0.5, 0.5, 0.5, 1.0), dtype=wp.vec4, device=CPU)
-  base_col = wp.zeros((1, 0), dtype=wp.vec4, device=CPU)
-  spec_ior = wp.zeros((1, 0), dtype=float, device=CPU)
-  assert base_col.ptr is None and spec_ior.ptr is None
-
-  shadow_out = wp.zeros(2, dtype=wp.vec3, device=CPU)
-  optics_out = wp.zeros((2, 3), dtype=wp.vec4, device=CPU)
-  twosided_out = wp.zeros(2, dtype=int, device=CPU)
-
-  wp.launch(
-    optics.compose_optics,
-    dim=(1, 2),
-    inputs=[
-      medium,
-      volume,
-      see_alpha,
-      transmissive,
-      doubled,
-      closed,
-      chord,
-      no_shadow,
-      inst_mat,
-      inst_col,
-      base_col,
-      spec_ior,
-      0,
-      0,
-      1,
-    ],
-    outputs=[shadow_out, optics_out, twosided_out],
-    device=CPU,
-  )
-  np.testing.assert_allclose(shadow_out.numpy(), 0.0)
-
-
-# ---------------------------------------------------------------------------
 # P0-5: in_table edge cases & mesh_get(0) / mesh_query_ray(0) guards
 # ---------------------------------------------------------------------------
 
@@ -414,9 +351,7 @@ def test_p0_5_in_table_and_null_mesh_handle_guards() -> None:
     out_f[1] = q.t
     out_i[5] = (
       1
-      if native.mesh_any(
-        wp.uint64(0), wp.uint64(0), wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.0, 0.0, -1.0), 10.0, -1, wp.uint64(0)
-      )
+      if native.mesh_any(wp.uint64(0), wp.uint64(0), wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.0, 0.0, -1.0), 10.0, -1, wp.uint64(0))
       else 0
     )
 
@@ -498,7 +433,7 @@ def test_p0_6_renderer_close_syncs_cuda_before_destroying_resources(monkeypatch:
   """`Renderer.close()` calls `wp.synchronize_device(self.device)` BEFORE destroying CUDA graphs
   and backend buffers when `device.is_cuda` is True."""
   gpu = _simple_scene()
-  cfg = rw.RenderSettings.balanced().replace({"performance.traversal": "software", "gi.enabled": False})
+  cfg = rw.RenderSettings().replace(rw.BALANCED).replace({"performance.traversal": "software", "gi.enabled": False})
   r = rw.Renderer(gpu, nworld=1, cameras=["cam0"], resolution=(8, 8), settings=cfg)
 
   events: list[str] = []
@@ -529,7 +464,7 @@ def test_p0_6_renderer_close_syncs_cuda_before_destroying_resources(monkeypatch:
 
 
 # ---------------------------------------------------------------------------
-# P0-7 & P0-8: MDL NULL SWIG handle guards & sdk.LOCK in SdkBaker.__exit__
+# P0-7: MDL NULL SWIG handle guards
 # ---------------------------------------------------------------------------
 
 
@@ -624,31 +559,6 @@ def test_p0_7_mdl_null_swig_handle_guards() -> None:
   )
   err_inst = mdl_load.compile_material(session_null_inst, fn, None, 1.0)  # pyrefly: ignore[bad-argument-type]
   assert isinstance(err_inst, str) and "IMaterial_instance" in err_inst
-
-
-def test_p0_8_sdk_baker_exit_releases_handles_under_sdk_lock(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`SdkBaker.__exit__` clears `conversions` and `bakes.jobs` strictly inside `sdk.LOCK`."""
-  held = [False]
-  clear_states: list[bool] = []
-
-  class _SpyLock:
-    def __enter__(self) -> None:
-      held[0] = True
-
-    def __exit__(self, *_a: object) -> None:
-      held[0] = False
-
-  class _SpyDict(dict):
-    def clear(self) -> None:
-      clear_states.append(held[0])
-      super().clear()
-
-  monkeypatch.setattr(mdl_sdk, "LOCK", _SpyLock())
-  baker = mdl_baker.SdkBaker()
-  baker.conversions = _SpyDict({("k",): object()})
-  baker.bakes.jobs = _SpyDict({("j",): object()})
-  baker.__exit__(None, None, None)
-  assert clear_states == [True, True]
 
 
 # ---------------------------------------------------------------------------
@@ -763,6 +673,7 @@ wp.launch(
   device=dev,
 )
 hist = wp.zeros((nworld, ncam, contact._SCORE_BUCKETS), dtype=wp.int32, device=dev)
+bucket = wp.zeros((nworld, ncam, ninst), dtype=wp.int32, device=dev)
 wp.launch(
   contact.score_proxies_kernel,
   dim=(nworld, ncam, ninst),
@@ -771,105 +682,32 @@ wp.launch(
     vis_slot, mesh_c, mesh_h, mesh_r, inst_vis, inst_pos, inst_rot, cam_pos, cam_rot,
     0, ids, cols, ref, reach_lim,
   ],
-  outputs=[hist],
+  outputs=[hist, bucket],
   device=dev,
 )
-cutoff = wp.zeros((nworld, ncam), dtype=wp.vec2i, device=dev)
-write_idx = wp.zeros((nworld, ncam), dtype=wp.int32, device=dev)
+cutoff = wp.zeros((nworld, ncam), dtype=wp.vec3i, device=dev)
+flags = wp.zeros((2, nworld, ncam, ninst), dtype=wp.int32, device=dev)
+rank = wp.zeros_like(flags)
+wp.launch(contact.select_cutoff_kernel, dim=(nworld, ncam), inputs=[hist, ninst], outputs=[cutoff], device=dev)
+wp.launch(contact.flag_kernel, dim=(nworld, ncam, ninst), inputs=[bucket, cutoff], outputs=[flags], device=dev)
+wp.utils.array_scan(flags.flatten(), rank.flatten(), inclusive=False)
+half.zero_()
 wp.launch(
   contact.gather_compact_kernel,
   dim=(nworld, ncam, ninst),
   inputs=[
-    int(ColorRule.TINT), inst_type, inst_mesh, inst_size, inst_mat, inst_col, mat_base,
-    vis_slot, mesh_c, mesh_h, mesh_r, kinds, inst_vis, inst_pos, inst_rot, cam_pos, cam_rot,
-    0, ids, cols, ninst, cutoff, ref, reach_lim,
+    inst_type, inst_mesh, inst_size, mesh_c, mesh_h, mesh_r, kinds, inst_pos, inst_rot, cam_pos, cam_rot,
+    ids, cols, ninst, bucket, cutoff, rank,
   ],
-  outputs=[write_idx, centre, cr2, axes, half, er, kind_out],
+  outputs=[centre, cr2, axes, half, er, kind_out],
   device=dev,
 )
-assert int(write_idx.numpy().min()) == ninst
+assert (np.linalg.norm(half.numpy(), axis=-1) > 0.0).all()
 print("CONTACT_AO_DEBUG_OK")
 """
   res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
   assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
   assert "CONTACT_AO_DEBUG_OK" in res.stdout
-
-
-# ---------------------------------------------------------------------------
-# P1-7: tsr.py dynamic_mask broadcast axis-0 OOB
-# ---------------------------------------------------------------------------
-
-
-def test_p1_7_tsr_dynamic_mask_broadcast_warp_debug() -> None:
-  """`tsr_analysis_lr` with `nworld=3` and a `(1, 1)` placeholder `tmp.dynamic_mask` must not
-  OOB on axis 0 under `wp.config.mode='debug'`."""
-  code = r"""
-import warp as wp
-wp.config.mode = "debug"
-wp.init()
-from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR
-from raywarp.core.kernels.abi.structs import WANT_RGB, Lens, OutputArrays
-from raywarp.core.post.aa import tsr
-from raywarp.core.post.temporal.state import Temporal
-
-dev = wp.get_device("cpu")
-nworld, rw, rh = 3, 4, 4
-npix = rw * rh
-
-hdr = wp.zeros((nworld, npix), dtype=wp.vec3, device=dev)
-depth = wp.ones((nworld, npix), dtype=float, device=dev)
-flow_st = wp.zeros((nworld, npix), dtype=wp.uint8, device=dev)
-
-lr_out = OutputArrays()
-tbl = lr_out.table
-tbl.world_skip = wp.zeros(1, dtype=bool, device=dev)
-tbl.hdr = wp.uint64(hdr.ptr or 0)
-tbl.depth = wp.uint64(depth.ptr or 0)
-tbl.flow_status = wp.uint64(flow_st.ptr or 0)
-lr_out.table = tbl
-lr_out.bits = OUT_HDR | OUT_DEPTH
-lr_out.rows = nworld
-lr_out.row = npix
-
-ln = Lens()
-ln.adr = 0
-ln.wants = WANT_RGB
-ln.exposure = 1.0
-lens = wp.array([ln], dtype=Lens, device=dev)
-worlds = wp.zeros(0, dtype=int, device=dev)
-exp = wp.ones(1, dtype=float, device=dev)
-auto_scale = wp.ones((1, 1), dtype=float, device=dev)
-
-tmp = Temporal()
-tmp.frame = wp.zeros(nworld, dtype=int, device=dev)
-tmp.count = wp.zeros((nworld, 1), dtype=int, device=dev)
-tmp.gz = wp.zeros((1, 1, 1), dtype=wp.float16, device=dev)
-tmp.motion = wp.zeros((nworld, npix), dtype=wp.vec2, device=dev)
-tmp.motion16 = wp.zeros((1, 1), dtype=wp.vec2h, device=dev)
-tmp.reset_history = wp.zeros(nworld, dtype=wp.uint8, device=dev)
-tmp.dynamic_mask = wp.ones((1, 1), dtype=wp.uint8, device=dev)  # (1, 1) placeholder!
-tmp.flags = 0
-
-lr_instab = wp.zeros((nworld, 2, npix), dtype=wp.vec4h, device=dev)
-lr_mu = wp.zeros((nworld, npix), dtype=wp.vec3h, device=dev)
-lr_sigma = wp.zeros((nworld, npix), dtype=wp.vec3h, device=dev)
-lr_mv_dil = wp.zeros((nworld, npix), dtype=wp.vec2h, device=dev)
-lr_struct = wp.zeros((nworld, npix), dtype=wp.vec4h, device=dev)
-lr_flags = wp.zeros((nworld, npix), dtype=wp.vec4h, device=dev)
-
-wp.launch(
-  tsr.tsr_analysis_lr,
-  dim=(nworld, npix),
-  inputs=[lr_out, tmp, exp, auto_scale, lens, worlds, 0, 0, 0, rw, rh],
-  outputs=[lr_instab, lr_mu, lr_sigma, lr_mv_dil, lr_struct, lr_flags],
-  device=dev,
-)
-assert float(lr_flags.numpy()[2, 0, 3]) > 0.5  # world 2 read dynamic_mask[2 % 1, 0] == 1 cleanly!
-print("TSR_DYNMASK_DEBUG_OK")
-"""
-  res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
-  assert res.returncode == 0, f"stdout={res.stdout}\nstderr={res.stderr}"
-  assert "TSR_DYNMASK_DEBUG_OK" in res.stdout
 
 
 # ---------------------------------------------------------------------------

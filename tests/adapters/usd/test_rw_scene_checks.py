@@ -1,4 +1,4 @@
-"""SceneBuilder boundary checks, decode thread / memory bounds, int64 blob offsets."""
+"""SceneBuilder boundary checks, decode thread / memory bounds."""
 
 from __future__ import annotations
 
@@ -6,15 +6,12 @@ import dataclasses
 import math
 import subprocess
 import sys
-import threading
-import time
-import tracemalloc
 
 import numpy as np
 import pytest
 
 import raywarp as rw
-from raywarp.scene.images import blob, mips
+from raywarp.scene.images import blob
 from raywarp.scene.images import decode as imaging
 from raywarp.scene.model import checks
 from raywarp.scene.model.material import Material, OpenPbrExtras, RaywarpExt
@@ -24,7 +21,6 @@ from raywarp.scene.model.types import (
   ImageId,
   MaterialFlags,
   MaterialId,
-  PixelType,
   Slot,
   TextureId,
   TextureRef,
@@ -54,66 +50,32 @@ def test_threads_none_is_the_cpu_count():
   assert blob.worker_count(3) == 3
 
 
-# Byte budget ---------------------------------------------------------------------------------
+# Decode memory -------------------------------------------------------------------------------
 
 
-def test_byte_budget_bounds_concurrent_holders():
-  """Holders never hold more than the budget at once; an oversized request runs alone."""
-  budget = blob.ByteBudget(100)
-  held = [0]
-  most = [0]
-  lock = threading.Lock()
+def test_decodes_in_flight_stay_within_the_budget(monkeypatch):
+  """Images come in order, and the ones decoding or waiting to be stored never hold more than
+  `DECODE_BYTES`; an image larger than that decodes alone."""
+  sizes = [64, 32, 128, 16, 64, 8, 8, 8]
+  arrays = [np.full((n, n, 4), i, np.uint8) for i, n in enumerate(sizes)]
+  images = [(source, imaging.probe(source), False) for source in (imaging.ImageSource(array=a) for a in arrays)]
+  need = {id(source): blob.decode_bytes(info, 1) for source, info, _ in images}
+  budget = 2 * blob.decode_bytes(images[0][1], 1)  # the 128 x 128 image needs twice as much
+  monkeypatch.setattr(blob, "DECODE_BYTES", budget)
+  held: list[int] = []
+  decode = blob._decode
 
-  def work(n: int) -> None:
-    with budget.hold(n):
-      with lock:
-        held[0] += min(n, 100)
-        most[0] = max(most[0], held[0])
-      time.sleep(0.002)
-      with lock:
-        held[0] -= min(n, 100)
+  def tracked(source, info, *, mips, fold):
+    """`_decode`, with the bytes the image reserves."""
+    held.append(need[id(source)])
+    assert sum(held) <= max(budget, need[id(source)])
+    return decode(source, info, mips=mips, fold=fold)
 
-  threads = [threading.Thread(target=work, args=(n,)) for n in [30, 40, 50, 60, 250, 10] * 4]
-  for t in threads:
-    t.start()
-  for t in threads:
-    t.join()
-  assert most[0] <= 100 and budget.peak <= 100
-  assert not budget.try_acquire(101) and budget.try_acquire(100)
-
-
-def test_byte_budget_rejects_an_empty_budget():
-  """A budget of 0 bytes could never run anything."""
-  with pytest.raises(ValueError, match="at least 1 byte"):
-    blob.ByteBudget(0)
-
-
-def _mip_decode_peak(nbytes: int | None, threads: int) -> int:
-  """Peak traced memory [bytes] of decoding 16 512 x 512 RGBA8 arrays with mips into a no-op sink
-  under a `nbytes` budget (None: the default, large)."""
-  rng = np.random.default_rng(0)
-  arrays = [rng.integers(0, 255, (512, 512, 4), dtype=np.uint8) for _ in range(16)]
-  sources = [imaging.ImageSource(array=a) for a in arrays]
-  probed = [blob.Probed(info=imaging.probe(s)) for s in sources]
-  levels = [mips.mip_count(512, 512)] * len(sources)
-  budget = None if nbytes is None else blob.ByteBudget(nbytes)
-  tracemalloc.start()
-  tracemalloc.reset_peak()
-  base = tracemalloc.get_traced_memory()[0]
-  blob.decode_all(sources, probed, levels, sink=lambda _i, _levels: None, threads=threads, budget=budget)
-  peak = tracemalloc.get_traced_memory()[1] - base
-  tracemalloc.stop()
-  return peak
-
-
-def test_decode_memory_is_bounded_by_the_budget():
-  """Workers building mip chains hold at most about the budget (the estimate covers them):
-  without a budget 8 workers hold several images' working sets at once."""
-  one = blob.decode_bytes(imaging.probe(imaging.ImageSource(array=np.zeros((512, 512, 4), np.uint8))), 10)
-  bounded = _mip_decode_peak(one, threads=8)
-  unbounded = _mip_decode_peak(None, threads=8)
-  assert bounded <= one, (bounded, one)
-  assert unbounded > 2 * one, (unbounded, one)
+  monkeypatch.setattr(blob, "_decode", tracked)
+  for i, image in enumerate(blob.decode_all(images, mips=False, threads=1)):
+    assert image.levels[0].shape[0] == sizes[i] and int(image.levels[0][0, 0, 0]) == i
+    held.remove(need[id(images[i][0])])
+  assert held == []
 
 
 # Peak RSS above the baseline while one image decodes, sampled every millisecond (ru_maxrss would
@@ -136,7 +98,7 @@ def sample():
     time.sleep(0.001)
 thread = threading.Thread(target=sample)
 thread.start()
-blob.decode_all([source], [blob.Probed(info=info)], [1], sink=lambda _i, _l: None, threads=1)
+list(blob.decode_all([(source, info, False)], mips=False, threads=1))
 done.set()
 thread.join()
 print(peak[0] - base, blob.decode_bytes(info, 1))
@@ -160,41 +122,6 @@ def test_decode_budget_covers_downscaled_images(tmp_path):
   stored = 128 * 128 * 4
   assert estimate > 100 * stored  # from the 2048^2 source, not the 128^2 result
   assert peak <= estimate, (peak, estimate)
-
-
-def test_ahead_budget_covers_decodes_in_flight(tmp_path, monkeypatch):
-  """`Ahead` reserves a decode's working memory, not only the retained top level: with room for
-  one decode only, at most one image is decoded ahead, the rest at build (same pixels)."""
-  from rw_helpers import write_png
-
-  files = [write_png(tmp_path / f"{i}.png", np.full((32, 32, 3), 10 * i, np.uint8)) for i in range(6)]
-  info = imaging.probe(imaging.ImageSource(path=str(files[0])))
-  monkeypatch.setattr(blob, "AHEAD_BYTES", blob.decode_bytes(info, 1))
-  b = rw.SceneBuilder()
-  for f in files:
-    b.add_texture(f)
-  results = b._images._ahead.results()
-  assert sum(p.base is not None for p in results) <= 1
-  assert b._images._ahead.budget.peak <= blob.decode_bytes(info, 1)
-  scene = b.build()
-  assert b._images._ahead.budget.held == 0  # the kept top levels left the budget with them
-  for i in range(6):
-    assert int(scene.images.level(i)[0, 0, 0]) == 10 * i
-
-
-# int64 offsets -------------------------------------------------------------------------------
-
-
-def test_blob_offsets_beyond_2gib_are_exact():
-  """Image offsets past 2^31 bytes are stored exactly (int64), not wrapped."""
-  big = imaging.ImageInfo(width=16384, height=16384, channels=4, pixel=PixelType.F32)  # 4 GiB
-  small = imaging.ImageInfo(width=4, height=4, channels=4, pixel=PixelType.U8)
-  layout = blob.BlobLayout.of([big, small, small], mips=False)
-  table = layout.table([big, small, small], ["big", "a", "b"])
-  assert table.offset.dtype == np.int64
-  assert int(table.offset[1]) == 16384 * 16384 * 16 > 2**31
-  assert int(table.offset[2]) == int(table.offset[1]) + 256
-  assert layout.total == int(table.offset[2]) + 256
 
 
 def test_mesh_pools_beyond_int32_addresses_fail(monkeypatch):
@@ -236,7 +163,6 @@ def test_bad_lights_fail_at_add_light():
     ({"shaping": rw.scene.Shaping(cone_softness=1.5)}, "cone_softness"),
     ({"xform": np.full((3, 4), math.inf)}, "xform"),
     ({"xform": np.c_[2.0 * np.eye(3), np.zeros(3)]}, "orthonormal"),
-    ({"texture": 0}, "texture 0 is not one of the 0"),
     ({"meters_per_unit": 0.0}, "meters_per_unit"),
     ({"ext": rw.scene.LightExt(range=0.0)}, "ext.range"),
   ]
@@ -283,9 +209,9 @@ def test_bad_materials_fail_at_add_material():
     (Material(geometry_opacity=0.5), "BLEND or MASK"),
     (Material(coat_weight=0.5, ext=RaywarpExt(flags=MaterialFlags.COAT_GLTF)), "coat_ior 1.5"),
     (Material(extras=OpenPbrExtras(fuzz_weight=2.0)), "fuzz_weight"),
-    (Material(extras=OpenPbrExtras(subsurface_scatter_anisotropy=-1.5)), "subsurface_scatter_anisotropy"),
+    (Material(extras=OpenPbrExtras(transmission_scatter_anisotropy=-1.5)), "transmission_scatter_anisotropy"),
     (Material(extras=OpenPbrExtras(thin_film_ior=0.0)), "thin_film_ior"),
-    (Material(extras=OpenPbrExtras(subsurface_radius_scale=(1.0, -1.0, 1.0))), "subsurface_radius_scale"),
+    (Material(extras=OpenPbrExtras(transmission_scatter=(1.0, -1.0, 1.0))), "transmission_scatter"),
     (Material(extras=OpenPbrExtras(textures=(("base_color", TextureRef(TextureId(0))),))), "without a Slot"),
     (Material(extras=OpenPbrExtras(textures=(("nope", TextureRef(TextureId(0))),))), "without a Slot"),
     (Material().with_texture(Slot.BASE_COLOR, TextureRef(TextureId(3))), "texture 3"),
@@ -438,24 +364,16 @@ def test_lighting_rejects_bad_lights_when_made(kwargs, message):
   assert shaping is not None and shaping.cone_angle == 30.0
 
 
-@pytest.mark.parametrize("name", ["transmission_scatter_anisotropy", "subsurface_scatter_anisotropy"])
-def test_scatter_anisotropies_take_openpbr_s_signed_range(name):
-  """OpenPBR 1.1.1 (spec §subsurface / §transmission tables, the reference nodedef's uimin /
+def test_scatter_anisotropy_takes_openpbr_s_signed_range():
+  """OpenPBR 1.1.1 (spec §transmission table, the reference nodedef's uimin /
   uimax): a Henyey-Greenstein g in [-1, 1], back scattering included; the roughness
   anisotropies stay in [0, 1]."""
   b = rw.SceneBuilder()
-
-  def extras(g: float) -> OpenPbrExtras:
-    """The extras with anisotropy `name` at g."""
-    if name == "transmission_scatter_anisotropy":
-      return OpenPbrExtras(transmission_scatter_anisotropy=g)
-    return OpenPbrExtras(subsurface_scatter_anisotropy=g)
-
   for g in (-1.0, -0.5, 1.0):
-    b.add_material(Material(extras=extras(g)))
+    b.add_material(Material(extras=OpenPbrExtras(transmission_scatter_anisotropy=g)))
   for g in (-1.01, 1.01):
-    with pytest.raises(ValueError, match=name):
-      b.add_material(Material(extras=extras(g)))
+    with pytest.raises(ValueError, match="transmission_scatter_anisotropy"):
+      b.add_material(Material(extras=OpenPbrExtras(transmission_scatter_anisotropy=g)))
   with pytest.raises(ValueError, match="specular_roughness_anisotropy"):
     b.add_material(Material(extras=OpenPbrExtras(specular_roughness_anisotropy=-0.5)))
 

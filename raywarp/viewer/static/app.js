@@ -218,14 +218,14 @@ function applyState(next) {
   fillSettings();
   $('fov').value = camera.fov;
   $('fov-value').textContent = `${Math.round(camera.fov)}°`;
-  showCompiles(next.compiles, next.kernels);
+  showCompiles(next.compiles);
 }
 
 function compileWarning() {
   return state && state.compiles && state.compiles.kernel + state.compiles.ptx > 0;
 }
 
-function showCompiles(counts, kernels) {
+function showCompiles(counts) {
   if (!counts) return;
   const el = $('compiles');
   const bad = counts.kernel + counts.ptx;
@@ -233,10 +233,6 @@ function showCompiles(counts, kernels) {
   el.textContent =
     `compiles: ${counts.kernel} kernel · ${counts.ptx} PTX · ${counts.optix_module} OptiX module creations` +
     (counts.other ? ` · ${counts.other} other modules (simulator)` : '');
-  if (kernels !== undefined) {
-    $('kernels').textContent = kernels ? `kernels: ${kernels}` : '';
-    $('kernels').className = kernels.startsWith('own') ? 'bad' : 'muted';
-  }
   if (state) state.compiles = counts;
 }
 
@@ -372,7 +368,7 @@ function shown(info) {
     ` · ${info.size[0]}×${info.size[1]} · camera→frame ${latency.toFixed(0)} ms` +
     ` · window ${info.inflight}/${info.window} rtt ${info.rtt_ms.toFixed(0)} ms` +
     (info.pending ? ` · ${info.pending} modules loading` : '');
-  showCompiles(info.compiles, info.kernels);
+  showCompiles(info.compiles);
   if (Object.values(info.compiles).reduce((a, b) => a + b, 0) > lastEvent) pollEvents();
   window.viewerFrames = (window.viewerFrames || 0) + 1; // read by the screenshot script
 }

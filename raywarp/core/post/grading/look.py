@@ -10,16 +10,15 @@ import warp as wp
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
 
-# The look's per-world fields (`PerWorld(env=[...])`): name -> dtype; (kelvin, tint), saturation,
-# lift, gamma, gain, chromatic aberration strength.
-LOOK_FIELDS: Final = {
-  "grading.white_balance": wp.vec2,
-  "grading.saturation": float,
-  "grading.lift": wp.vec3,
-  "grading.gamma": wp.vec3,
-  "grading.gain": wp.vec3,
-  "sensor.aberration": float,
-}
+# The per-world fields a look is prepared from, in the order `grading.Grading.prepare` reads them.
+LOOK_FIELDS: Final = (
+  "grading.white_balance",
+  "grading.saturation",
+  "grading.lift",
+  "grading.gamma",
+  "grading.gain",
+  "sensor.aberration",
+)
 
 
 @wp.struct

@@ -1,62 +1,34 @@
 """The complete configuration of a render, `RenderSettings`: one frozen group per subsystem, with
-the runtime "group.field" addressing (`replace`, `flat`, `diff`, `fields_table`), and `FAST`, the
-field set for maximum training throughput.
+the runtime "group.field" addressing (`replace`, `flat`, `diff`, `fields_table`).
 
-The default (`RenderSettings()`, every group at its own defaults), measured choices:
-- LTC area lights and the light grid;
-- one fixed center shadow ray for each of the 4 strongest casters, tinted sun shadows through
-  glass;
-- glossy reflections along the GGX dominant direction;
-- 4 translucent layers, anisotropic texture filtering (8 taps at grazing angles: +2-5 % on L4);
-- light caps: the 4 strongest lights of a point shaded exactly, the others' irradiance diffusely
-  (a large interior, L4 16 x 256^2: -44 %; an open-plan interior's FLIP 0.06 vs every light
-  exact); 2 at reflection hits, unshadowed (the sun then lights every indoor wall a reflection
-  sees, e.g. steel table legs glow in a room with a sunlit window; reflections.shadows "sun"
-  removes it for +10-49 % frame time on RTX);
-- probe GI resampled into the ambient cube (0.5 m / 256 rays / 8 updates, `settings.GI`: 16 or 32
-  updates matched the references no better; vs Mitsuba at 512 px mean FLIP: window-lit room 0.70
-  -> 0.12, closed workcell 0.55 -> 0.14, sunlit tabletop 0.071 -> 0.038);
-- automatic exposure (`exposure.mode` "auto": each camera image metered, `settings.Exposure`),
-  locked after the first metered frame per world and camera (a reset world meters its next frame;
-  `exposure.adaptation="per_frame"` is strictly per frame);
-- PBR Neutral as the tone mapper (RTX's ACES approximation, "aces_rtx", turned HDRI-lit tabletops
-  milky, +0.3..+0.9 EV, FLIP 0.39-0.48);
-- the environment's sun a shadowed directional light (`SceneOptions.env_sun`, an upload option).
-Single-field opt-ins served by the prebuilt kernels (`core/build/variants/tiers.py`, no compile):
-`aa.spp=2`, `shadows.samples`, `reflections.shadows="sun"`, the light caps and the caster budget
-up to 16; `reflections.enabled=False` (run time: -29 % frame time on a
-large office interior, RTX PRO 6000 512^2 x 512 worlds).
+`RenderSettings()` is every group at its own defaults, which are the values of the preset
+`presets.BALANCED`. Why each default was chosen: docs/settings.md.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import functools
-import types
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import Final, final, get_args
 
 from raywarp._base.named import field_value, replace_named
 from raywarp.settings.atmosphere import Atmosphere
 from raywarp.settings.effects import GI, Reflections, Transparency
-from raywarp.settings.fields import Rebuild
+from raywarp.settings.fields import OutputKind, Rebuild
 from raywarp.settings.imaging import Exposure, Grading, deferred
 from raywarp.settings.lighting import Environment, Lights, Shadows
 from raywarp.settings.openpbr import OpenPBR
 from raywarp.settings.outputs import (
   ColorOutput,
   DepthOutput,
-  FloatOutput,
-  IdOutput,
-  MotionOutput,
-  NormalOutput,
   Outputs,
   internal_half_motion,
   internal_sqrt_hdr,
 )
 from raywarp.settings.performance import Performance
 from raywarp.settings.sampling import AntiAliasing
-from raywarp.settings.sensor import Sensor
+from raywarp.settings.sensor import IDENTITY_RESPONSE, Sensor
 from raywarp.settings.surfaces import Post, Surfaces
 
 type SettingsGroup = (
@@ -89,13 +61,15 @@ class FieldInfo:
 
   Attributes:
     name: "group.field".
-    runtime: R (True: never recompiles) or C (False: part of `Features`).
+    runtime: R (True: no kernel depends on it) or C (False: part of `Features`).
+    in_memory: a change is one write to GPU memory (`fields.memory_field`).
     rebuild: what a change rebuilds besides the kernels (None: nothing).
     default: the default value.
   """
 
   name: str
   runtime: bool
+  in_memory: bool
   rebuild: Rebuild | None
   default: object
 
@@ -104,8 +78,7 @@ class FieldInfo:
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class RenderSettings:
   """Feature switches of a `Renderer`, one frozen group per subsystem (see the module docstring).
-  `RenderSettings()` is the one default configuration, each group at its own defaults; `FAST` is
-  the documented field set for maximum training throughput (`RenderSettings().replace(FAST)`).
+  Every field can be changed with `replace` or, on a live renderer, `Renderer.update_settings`.
 
   Attributes:
     outputs: what is written (`Outputs`).
@@ -155,58 +128,56 @@ class RenderSettings:
       if not isinstance(value, want):
         raise TypeError(f"{f.name} must be a {want.__name__}, got {type(value).__name__}")
 
-  def check(self) -> None:
+  def check(self, declared: frozenset[str] = frozenset()) -> None:
     """Raises ValueError for groups that do not fit together: the sensor's effects and the post
-    anti-aliasing without their outputs (`Sensor.check_outputs`), the soft area shadows' needs,
-    the contact AO on a depth output that is not planar. `Renderer` runs it on construction and on
-    `update_settings`."""
+    anti-aliasing without their outputs (`Sensor.check_outputs`), the penumbra filter with more
+    samples than it filters, the contact AO on a depth output that is not planar, and values
+    that do nothing because the effect they belong to is off (`_NEEDS`). `Renderer` runs it on
+    construction and on `update_settings`, with its `declared` per-world fields."""
+    self._check_used(declared)
     self.sensor.check_outputs(self.outputs)
-    if self.aa.taa_enabled() and not self.outputs.shaded:
-      raise ValueError('aa.mode="taa" filters a shaded image: request outputs.rgb, outputs.hdr or outputs.luminance')
-    if self.aa.taa_enabled() and self.aa.spp != 1:
-      raise ValueError('aa.mode="taa" is a 1-spp temporal anti-aliasing pass and needs aa.spp=1')
-    if self.aa.tsr_enabled() and not self.aa.taa_enabled():
-      raise ValueError('aa.tsr / aa.scale < 1.0 requires aa.mode="taa" and aa.spp=1')
-    self._check_area_rays()
-    if self.lighting.contact_ao and self.outputs.depth is not None and self.outputs.depth.convention != "planar":
-      # The contact AO places points from planar depth (`shade/ao/contact.py`).
-      raise ValueError('lighting.contact_ao > 0 needs a planar depth output (outputs.depth.convention="planar")')
-    post_dof = self.post.dof_aperture > 0.0 and self.post.dof_mode == "post"
-    if self.aa.scale < 1.0:
-      unsupported = self.outputs.kinds - {"rgb", "hdr", "luminance"}
-      if unsupported:
-        raise ValueError(
-          f"aa.scale < 1.0 only supports rgb, hdr, and luminance outputs (got {sorted(unsupported)}); "
-          'use aa.scale=1.0 with aa.tsr="analytic"|"neural" for native-resolution AOVs'
-        )
-      if self.post.sss_strength > 0.0 or post_dof:
-        raise ValueError("aa.scale < 1.0 does not support screen-space SSS or post DoF (use aa.scale=1.0)")
-    if (self.post.sss_strength > 0.0 or post_dof) and self.outputs.hdr is not None:
-      if self.outputs.hdr.dtype != "float32" or self.outputs.hdr.sqrt:
-        raise ValueError("linear-HDR post effects (sss, post dof) need a float32 linear outputs.hdr")
-    if (
-      (self.post.sss_strength > 0.0 or post_dof)
-      and self.outputs.depth is not None
-      and (self.outputs.depth.convention != "planar" or self.outputs.depth.dtype != "float32")
-    ):
+    if self.taa_enabled() and self.aa.spp != 1:
+      raise ValueError('aa.spp > 1 needs aa.mode="none": temporal anti-aliasing ("taa") takes one sample per pixel')
+    self._check_penumbra_filter()
+    if self.aa.scale < 1.0 and not self.aa.taa_enabled():
+      raise ValueError('aa.scale < 1.0 requires aa.mode="taa" and aa.spp=1')
+    if self.sensor.traces_rows() and self.centred_outputs():
       raise ValueError(
-        "post.sss_strength > 0 and post DoF need a float32 planar depth output "
-        '(outputs.depth.convention="planar", outputs.depth.dtype="float32")'
+        f'sensor.ray_rolling_shutter beside {sorted(self.centred_outputs())} needs aa.mode="none": the pixel-centre '
+        "geometry of a TAA frame has one camera pose, not one per row"
+      )
+    if self.contact_ao() and self.outputs.depth is not None and self.outputs.depth.convention != "planar":
+      # The contact AO places points from planar depth (`shade/ao/contact.py`).
+      raise ValueError('lighting.contact_ao > 0 needs a planar depth output (outputs.depth.convention="planar"); set it to 0')
+    if self.aa.scale < 1.0:
+      unsupported = self.outputs.kinds & {"direct", "indirect", "shadow", "motion"}
+      if unsupported:
+        raise ValueError(f"outputs {sorted(unsupported)} have the traced image's resolution: they need aa.scale=1.0")
+      if self.sensor.motion_blur > 0.0:
+        raise ValueError("sensor.motion_blur needs the motion at the output's resolution: use aa.scale=1.0")
+
+  def _check_penumbra_filter(self) -> None:
+    """Raises ValueError for `shadows.filter="penumbra"` on shadows it does not filter
+    (`soft_shadow_filter`). Without shadows, light or a color there is nothing to filter."""
+    if self.shadows.filter == "off" or self.soft_shadow_filter():
+      return
+    if self.shadows.enabled and self.outputs.has_color and self.surfaces.shading != "unlit":
+      raise ValueError(
+        f'shadows.filter="penumbra" filters 1 or 2 shadow rays of one sample per pixel, got shadows.samples='
+        f'{self.shadows.samples} and aa.spp={self.aa.spp}: set shadows.filter="off" to keep them, or shadows.samples '
+        "to 1 or 2 and aa.spp to 1 to filter"
       )
 
-  def _check_area_rays(self) -> None:
-    """The soft area shadows' pass (`shadows.area_rays`) needs LTC area lights, one sample per
-    pixel and a float32 position output if one is requested (ValueError)."""
-    if not self.shadows.area_rays:
-      return
-    needs = {
-      'lighting.area_lights="ltc"': self.lighting.area_lights == "ltc",
-      "aa.spp=1": self.aa.spp == 1,
-      'a float32 "position" output': self.outputs.position is None or self.outputs.position.dtype == "float32",
-    }
-    missing = [name for name, ok in needs.items() if not ok]
-    if missing:
-      raise ValueError(f"shadows.area_rays > 0 needs {', '.join(missing)}")
+  def _check_used(self, declared: frozenset[str]) -> None:
+    """Raises ValueError for a value other than the default of a setting that nothing reads."""
+    for need in _NEEDS:
+      if need.on(self) or need.per_world in declared:
+        continue
+      for path in need.settings:
+        group, _, name = path.partition(".")
+        value, default = field_value(self.group(group), name), field_value(_DEFAULTS.group(group), name)
+        if value != default:
+          raise ValueError(f"{path}={value!r} does nothing without {need.text}: set that, or leave {path} at {default!r}")
 
   def replace(self, changes: Mapping[str, object] | None = None, /, **groups: object) -> RenderSettings:
     """A copy with changes, each group validated (across groups: `check`): dotted fields in a
@@ -249,73 +220,36 @@ class RenderSettings:
       whole[group] = replace_named(base, values)
     return replace_named(self, whole)
 
-  def _need_vndf_temporal(self) -> bool:
-    """Whether 1-spp VNDF reflections need temporal frame progression."""
-    return (
-      self.outputs.lit
-      and self.surfaces.shading != "unlit"
-      and self.reflections.enabled
-      and self.reflections.mode == "vndf"
-      and self.aa.spp == 1
-    )
-
-  def _temporal_aux_outputs(self, kinds: frozenset[str], *, svgf: bool, taa: bool) -> dict[str, object]:
-    """Internal G-buffer and motion outputs required by SVGF, TAA or VNDF."""
-    added: dict[str, object] = {}
-    if svgf or taa:
-      if self.outputs.motion is None:
-        added["motion"] = internal_half_motion(status=True)
-      elif not self.outputs.motion.status:
-        added["motion"] = MotionOutput(status=True)
-    elif self._need_vndf_temporal() and self.outputs.motion is None:
-      added["motion"] = internal_half_motion(status=False)
-    if svgf:
-      for name, spec in (
-        ("position", FloatOutput()),
-        ("normal", NormalOutput(frame="shading", dtype="float16")),
-        ("seg", IdOutput()),
-        ("roughness", FloatOutput(dtype="float16")),
-      ):
-        if name not in kinds:
-          added[name] = spec
-    return added
+  def centred_outputs(self) -> frozenset[OutputKind]:
+    """The outputs a TAA frame traces again at the pixel centres: those that describe the first
+    surface. The motion of a traced rolling shutter stays the image's (one pose per row)."""
+    if not self.taa_enabled():
+      return frozenset()
+    return self.outputs.geometry - (frozenset({"motion"}) if self.sensor.traces_rows() else frozenset())
 
   def written_outputs(self) -> Outputs:
     """The outputs the render writes: `outputs` plus internal buffers required by deferred display,
-    SVGF denoising, TAA, contact AO, soft area shadows, or VNDF temporal seeding."""
-    svgf, taa = self.svgf_enabled(), self.taa_enabled()
-    if not (self.deferred_display() or self._need_vndf_temporal()):
+    TAA or contact AO."""
+    if not self.deferred_display():
       return self.outputs
     kinds = self.outputs.kinds
-    added = self._temporal_aux_outputs(kinds, svgf=svgf, taa=taa)
-    post_dof = self.post.dof_aperture > 0.0 and self.post.dof_mode == "post"
-    if self.deferred_display() and "hdr" not in kinds:
-      need_f32 = self.post.sss_strength > 0.0 or post_dof or svgf
-      added["hdr"] = FloatOutput() if need_f32 else internal_sqrt_hdr()
-    if (
-      self.contact_ao() or self.post.sss_strength > 0.0 or post_dof or svgf or taa
-    ) and "depth" not in kinds:
+    added: dict[str, object] = {}
+    taa = self.taa_enabled()
+    if taa and self.outputs.motion is None:
+      added["motion"] = internal_half_motion()
+    if "hdr" not in kinds:
+      added["hdr"] = internal_sqrt_hdr()
+    if (self.contact_ao() or taa) and "depth" not in kinds:
       added["depth"] = DepthOutput()
-    if self.post.sss_strength > 0.0 and "seg" not in kinds and "seg" not in added:
-      added["seg"] = IdOutput()  # Burley SSS bilateral stop on instance segment id
-    if self.area_rays():  # the soft area shadows' inputs (`shade/shadows/area.py`)
-      if "position" not in kinds and "position" not in added:
-        added["position"] = FloatOutput()
-      if "normal" not in kinds and "normal" not in added:
-        added["normal"] = NormalOutput(frame="geometric", dtype="float16")
     return replace_named(self.outputs, added) if added else self.outputs
-
-  def svgf_enabled(self) -> bool:
-    """Whether the SVGF temporal-spatial denoiser runs (`post.denoiser == 'svgf'`)."""
-    return self.post.denoiser == "svgf" and self.outputs.has_color and self.surfaces.shading != "unlit"
 
   def taa_enabled(self) -> bool:
     """Whether the 1-spp TAA pass runs (`aa.mode == 'taa'` on color renders)."""
     return self.aa.taa_enabled() and self.outputs.has_color
 
-  def tsr_enabled(self) -> bool:
-    """Whether opt-in Temporal Super-Resolution runs (`aa.tsr != 'off'` or `aa.scale < 1.0`)."""
-    return self.aa.tsr_enabled() and self.taa_enabled()
+  def upscales(self) -> bool:
+    """Whether TAA builds the outputs from a smaller traced image (`aa.scale < 1`)."""
+    return self.aa.scale < 1.0 and self.taa_enabled()
 
   def soft_shadow_filter(self) -> bool:
     """Whether 1- or 2-ray blue-noise blocker-distance penumbra filtering runs (`penumbra` mode)."""
@@ -328,30 +262,14 @@ class RenderSettings:
       and self.surfaces.shading != "unlit"
     )
 
-  def shadow_temporal_compaction(self) -> bool:
-    """Whether `iso-native` shadow-edge temporal compaction (`AWAY / EDGE / SETTLED`) runs."""
-    return (
-      self.shadows.temporal_compaction
-      and self.shadows.enabled
-      and self.aa.spp == 1
-      and self.taa_enabled()
-      and self.outputs.has_color
-      and self.surfaces.shading != "unlit"
-    )
-
   def deferred_without_auto(self) -> bool:
     """Whether deferred display is required for a reason other than automatic exposure."""
-    post_dof = self.post.dof_aperture if self.post.dof_mode == "post" else 0.0
     return self.outputs.has_color and deferred(
       auto_exposure=False,
       aberration=self.sensor.aberration,
       grading=self.grading,
       contact_ao=self.contact_ao(),
-      area_rays=self.area_rays(),
       bloom=self.post.bloom_strength,
-      sss=self.post.sss_strength,
-      dof=post_dof,
-      denoiser=self.svgf_enabled(),
       taa=self.taa_enabled(),
       soft_filter=self.soft_shadow_filter(),
     )
@@ -359,15 +277,8 @@ class RenderSettings:
   def deferred_display(self) -> bool:
     """Whether the display is written by the deferred display pass from the frame's HDR image
     (`core/post/display/deferred.py`): automatic exposure, chromatic aberration, grading, contact
-    AO, area shadows, bloom, screen-space SSS, post linear-HDR DoF, SVGF or TAA with a
-    color output."""
+    AO, bloom or TAA with a color output."""
     return self.auto_exposure() or self.deferred_without_auto()
-
-  def area_rays(self) -> int:
-    """The soft area shadows' rays per light and pixel (`shadows.area_rays`; 0 unlit, without
-    shadows or without a color output)."""
-    lit = self.outputs.has_color and self.surfaces.shading != "unlit" and self.shadows.enabled
-    return self.shadows.area_rays if lit else 0
 
   def contact_ao(self) -> float:
     """The contact AO's strength (`lighting.contact_ao`; 0 unlit or without a color output)."""
@@ -375,20 +286,8 @@ class RenderSettings:
 
   def depth_with_rgb(self) -> bool:
     """Whether every camera writing the color writes its depth too (`CameraSpec.outputs` leaving
-    it out): the input of contact AO, screen-space SSS, post DoF, SVGF and TAA."""
-    post_dof = self.post.dof_aperture > 0.0 and self.post.dof_mode == "post"
-    return (
-      self.contact_ao() > 0.0
-      or self.post.sss_strength > 0.0
-      or post_dof
-      or self.svgf_enabled()
-      or self.taa_enabled()
-    )
-
-  def seg_with_rgb(self) -> bool:
-    """Whether every camera writing the color writes its segmentation id too (Burley SSS and SVGF
-    edge-stopping)."""
-    return self.post.sss_strength > 0.0 or self.svgf_enabled()
+    it out): the input of contact AO and TAA."""
+    return self.contact_ao() > 0.0 or self.taa_enabled()
 
   def auto_exposure(self) -> bool:
     """Whether every camera image is metered (`exposure.mode` "auto"): a color output of lit
@@ -416,6 +315,26 @@ class RenderSettings:
     mine = self.flat()
     return {k: v for k, v in other.flat().items() if mine[k] != v}
 
+  def differs_in_memory_only(self, other: RenderSettings) -> bool:
+    """Whether the frames of `other` run the same launches over the same arrays as this one's: every
+    field that differs is read from GPU memory (`fields.memory_field`) and turns nothing on or
+    off."""
+    return self.diff(other).keys() <= _memory_fields() and self._switched_on() == other._switched_on()
+
+  def _switched_on(self) -> tuple[object, ...]:
+    """What the values of memory fields turn on (they are numbers: 0 or an identity is off)."""
+    return (
+      self.written_outputs(),
+      self.deferred_without_auto(),
+      self.atmosphere.fog,
+      self.grading.on,
+      self.grading.lut is not None,
+      self.sensor.aberration > 0.0,
+      any(self.sensor.vignette),
+      self.sensor.response != IDENTITY_RESPONSE,
+      self.post.dof_aperture > 0.0,
+    )
+
   @classmethod
   def fields_table(cls) -> list[FieldInfo]:
     """Every field, walked from the groups' metadata: name, runtime, rebuild, default (the value
@@ -425,6 +344,7 @@ class RenderSettings:
       FieldInfo(
         name=f"{group}.{f.name}",
         runtime=bool(f.metadata.get("runtime")),
+        in_memory=bool(f.metadata.get("in_memory")),
         rebuild=f.metadata.get("rebuild"),
         default=field_value(defaults.group(group), f.name),
       )
@@ -437,23 +357,11 @@ class RenderSettings:
     `core/pipeline/baked.py`)."""
     return tuple(field_value(self.group(group), name) for group, name in _rebuild_fields(rebuild))
 
-  @classmethod
-  def fast(cls, **overrides: object) -> RenderSettings:
-    """Maximum-throughput RL preset (`FAST`) with optional dotted or group overrides."""
-    base = cls().replace(FAST)
-    return base.replace(**overrides) if overrides else base
 
-  @classmethod
-  def balanced(cls, **overrides: object) -> RenderSettings:
-    """Balanced default preset (`BALANCED`) with optional dotted or group overrides."""
-    base = cls().replace(BALANCED)
-    return base.replace(**overrides) if overrides else base
-
-  @classmethod
-  def quality(cls, **overrides: object) -> RenderSettings:
-    """Noise-free lookdev / synthetic-data preset (`QUALITY`) with optional overrides."""
-    base = cls().replace(QUALITY)
-    return base.replace(**overrides) if overrides else base
+@functools.cache
+def _memory_fields() -> frozenset[str]:
+  """The names of the fields the kernels read from GPU memory."""
+  return frozenset(f.name for f in RenderSettings.fields_table() if f.in_memory)
 
 
 @functools.cache
@@ -464,81 +372,91 @@ def _rebuild_fields(rebuild: Rebuild) -> tuple[tuple[str, str], ...]:
 
 
 # Group name -> its field names.
+_DEFAULTS: Final = RenderSettings()
 _GROUPS: Final = {
-  g.name: frozenset(f.name for f in dataclasses.fields(RenderSettings().group(g.name)))
-  for g in dataclasses.fields(RenderSettings)
+  g.name: frozenset(f.name for f in dataclasses.fields(_DEFAULTS.group(g.name))) for g in dataclasses.fields(RenderSettings)
 }
 
 
-# Maximum training throughput, still PBR (`RenderSettings().replace(FAST)`; the prebuilt kernels
-# hold its own build, `core/build/variants/tiers.py` "fast"): point-form lights capped at 4 exact
-# lights (matching `BALANCED`, so 1-4 light robotics scenes stay on `inline_fast` with `light_cap=0`
-# while 256-4,096+ light scenes never make `FAST` slower than `BALANCED`), shadow rays for the 2
-# strongest casters only, no reflection rays (a MuJoCo `reflectance` stays a specular F0; its ray:
-# +50 % GPU), opaque shadows, 2 translucent layers and isotropic texture filtering. Its tier's
-# OptiX register caps are lower (`core/build/variants/registers.OPTIX_REGISTERS`).
-FAST: Final[Mapping[str, object]] = types.MappingProxyType(
-  {
-    "lighting.area_lights": "point",
-    "lighting.max_exact": 4,
-    "lighting.visible_lights": False,
-    "lighting.contact_ao": 0.0,
-    "shadows.samples": 1,
-    "shadows.max_casters": 2,
-    "shadows.translucent": "off",
-    "reflections.enabled": False,
-    "reflections.max_exact": None,
-    "transparency.max_layers": 2,
-    "surfaces.anisotropy": 1,
-    "aa.spp": 1,
-    "aa.mode": "none",
-  }
-)
+@final
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _Need:
+  """Settings that only an effect reads.
 
-# Balanced preset (`RenderSettings().replace(BALANCED)`): Pareto-optimal full PBR lighting &
-# reflections (`8` shadow casters / exact lights, sun-shadowed reflections, `4`-tap anisotropy,
-# hard 1-ray shadows without the dead 1-spp penumbra pass), analytic dynamic contact AO, and 1-spp
-# temporal anti-aliasing (`aa.mode="taa"`, `aa.spp=1`) for crisp rollout / video sequences.
-BALANCED: Final[Mapping[str, object]] = types.MappingProxyType(
-  {
-    "lighting.area_lights": "ltc",
-    "lighting.max_exact": 8,
-    "lighting.visible_lights": True,
-    "lighting.contact_ao": 0.35,
-    "shadows.samples": 1,
-    "shadows.filter": "off",
-    "shadows.max_casters": 8,
-    "shadows.translucent": "transmittance",
-    "reflections.enabled": True,
-    "reflections.shadows": "sun",
-    "reflections.max_exact": 2,
-    "transparency.max_layers": 4,
-    "surfaces.anisotropy": 4,
-    "aa.spp": 1,
-    "aa.mode": "taa",
-    "post.tone_mapper": "pbr_neutral",
-    "post.bloom_strength": 0.0,
-  }
-)
+  Attributes:
+    settings: their "group.field" names.
+    on: whether the settings turn the effect on.
+    text: how to turn it on.
+    per_world: the per-world field that turns it on too ("": none).
+  """
 
-# Noise-free lookdev / synthetic-data preset (`RenderSettings().replace(QUALITY)`): AgX tone
-# mapping, 1-spp TAA, 2-ray blue-noise blocker-distance penumbra soft shadows, sun-shadowed
-# reflections, 8 shadow casters / exact lights, 4-tap anisotropy, analytic contact AO and subtle
-# balanced HDR bloom (`0.03`).
-QUALITY: Final[Mapping[str, object]] = types.MappingProxyType(
-  {
-    "post.tone_mapper": "agx",
-    "aa.spp": 1,
-    "aa.mode": "taa",
-    "reflections.shadows": "sun",
-    "shadows.samples": 2,
-    "shadows.filter": "penumbra",
-    "shadows.max_casters": 8,
-    "lighting.max_exact": 8,
-    "lighting.contact_ao": 0.5,
-    "surfaces.anisotropy": 4,
-    "post.bloom_strength": 0.03,
-  }
+  settings: tuple[str, ...]
+  on: Callable[[RenderSettings], bool]
+  text: str
+  per_world: str = ""
+
+
+# The settings `RenderSettings.check` refuses while their effect is off. Not those of an effect with
+# a switch of its own (`shadows.enabled`, `gi.enabled`, `surfaces.shading`, ...) or that the scene
+# turns on, nor the color of a fog or fill whose strength is 0: `Renderer.explain` lists them as
+# unused.
+_NEEDS: Final = (
+  _Need(settings=("exposure.ev100",), on=lambda s: s.exposure.mode == "manual", text='exposure.mode="manual"'),
+  _Need(
+    settings=tuple(f"exposure.{name}" for name in ("metering", "key", "compensation", "min_ev", "max_ev", "adaptation")),
+    on=lambda s: s.exposure.mode == "auto",
+    text='exposure.mode="auto"',
+  ),
+  _Need(
+    settings=("exposure.frame_time",),
+    on=lambda s: s.exposure.mode == "auto" and s.exposure.adaptation == "continuous",
+    text='exposure.mode="auto" and exposure.adaptation="continuous"',
+  ),
+  _Need(settings=("post.dof_focus_distance",), on=lambda s: s.post.dof_aperture > 0.0, text="post.dof_aperture > 0"),
+  _Need(
+    settings=("post.bloom_threshold", "post.bloom_knee"),
+    on=lambda s: s.post.bloom_strength > 0.0,
+    text="post.bloom_strength > 0",
+  ),
+  _Need(
+    settings=("sensor.full_well", "sensor.read_noise"),
+    on=lambda s: s.sensor.noise,
+    text="sensor.noise=True",
+    per_world="sensor.noise",
+  ),
+  _Need(
+    settings=("sensor.ray_rolling_shutter",),
+    on=lambda s: s.sensor.rolling_shutter > 0.0,
+    text="sensor.rolling_shutter > 0",
+  ),
+  _Need(
+    settings=("sensor.baseline", "sensor.disparity_noise", "sensor.disparity_step"),
+    on=lambda s: s.sensor.depth == "stereo",
+    text='sensor.depth="stereo"',
+  ),
+  _Need(settings=("sensor.range_noise",), on=lambda s: s.sensor.depth == "range", text='sensor.depth="range"'),
+  _Need(
+    settings=tuple(f"sensor.{name}" for name in ("min_depth", "max_depth", "dropout", "edge_dropout", "edge_threshold")),
+    on=lambda s: s.sensor.depth != "off",
+    text='sensor.depth="stereo" or "range"',
+  ),
+  _Need(
+    settings=("sensor.edge_threshold",),
+    on=lambda s: s.sensor.edge_dropout > 0.0,
+    text="sensor.edge_dropout > 0",
+  ),
+  _Need(
+    settings=("atmosphere.start", "atmosphere.end"),
+    on=lambda s: s.atmosphere.end > s.atmosphere.start,
+    text="atmosphere.end > atmosphere.start",
+    per_world="fog.range",
+  ),
+  _Need(
+    settings=("atmosphere.height_falloff", "atmosphere.base_height"),
+    on=lambda s: s.atmosphere.haze > 0.0,
+    text="atmosphere.haze > 0",
+    per_world="fog.range",
+  ),
 )
 
 

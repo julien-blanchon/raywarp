@@ -3,8 +3,8 @@ fixture) or a host scene on the CPU (`render_host`), and the closed forms the te
 against.
 
 `pytest --warp-debug` compiles every Warp module in debug mode (`wp.config.mode = "debug"`):
-array accesses are bounds-checked and an out-of-range index aborts the process (code-quality
-rule 42 in docs/DEVELOPMENT.md). `--warp-verify-fp` adds Warp's
+array accesses are bounds-checked and an out-of-range index aborts the process.
+`--warp-verify-fp` adds Warp's
 floating-point verification (`wp.config.verify_fp = True`): a float division by zero or a
 non-finite value stored to an array aborts too. It is opt-in while the renderer divides by zero
 on purpose (`trace.accel.nodes.reciprocal`: inf components for the slab test of axis-aligned rays).
@@ -42,6 +42,7 @@ import pytest
 import warp as wp
 
 import raywarp as rw
+from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.pipeline.worlds.tables import InstanceColumns
 from raywarp.core.trace.optix.launch import OptixRenderer
 from raywarp.core.trace.optix_backend import OptixBackend
@@ -52,14 +53,33 @@ if TYPE_CHECKING:
   import mujoco
   import mujoco_warp as mjw
 
+
+def _running(pid: int) -> bool:
+  """Whether process `pid` exists."""
+  try:
+    os.kill(pid, 0)
+  except ProcessLookupError:
+    return False
+  except PermissionError:
+    return True
+  return True
+
+
+def _new_bake_cache() -> str:
+  """An empty bake cache directory named after this process. Those of processes that are gone are
+  removed: a run that was killed (`timeout`, a crashed worker) could not remove its own."""
+  for left in Path(tempfile.gettempdir()).glob("rw_bakes_*_*"):
+    pid = left.name.split("_")[2]
+    if pid.isdigit() and not _running(int(pid)):
+      shutil.rmtree(left, ignore_errors=True)
+  return tempfile.mkdtemp(prefix=f"rw_bakes_{os.getpid()}_")
+
+
 # Hermetic bake caches (`raywarp.core.pipeline.platform.bake_cache`): each test process starts with
-# an empty one, removed on exit so pytest workers do not leak temp dirs in /tmp.
-_BAKE_CACHE_DIR: Final = tempfile.mkdtemp(prefix="rw_bakes_")
+# an empty one, removed on exit.
+_BAKE_CACHE_DIR: Final = _new_bake_cache()
 os.environ["RAYWARP_CACHE_DIR"] = _BAKE_CACHE_DIR
 atexit.register(shutil.rmtree, _BAKE_CACHE_DIR, ignore_errors=True)
-# Hermetic kernels: no download from the kernel store (`kernel_cache/remote.py`), every test
-# compiles what it needs.
-os.environ["RAYWARP_KERNEL_STORE"] = ""
 
 # Property tests check values, not time: Hypothesis' default 200 ms deadline per example turns one
 # stall of a busy xdist worker (a full collection of its heap, a loaded host) into a FlakyFailure.
@@ -89,13 +109,15 @@ def pytest_addoption(parser: pytest.Parser) -> None:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-  """Registers test markers and applies Warp debug options before any test runs, so before any
-  Warp module compiles (modules build on their first launch; mode and verify_fp are part of a
-  module's hash, so release and debug binaries live side by side in the kernel cache)."""
+  """Registers test markers, applies `TEST_DEFAULTS` before any test module is imported, and the
+  Warp debug options before any Warp module compiles (modules build on their first launch; mode
+  and verify_fp are part of a module's hash, so release and debug binaries live side by side in
+  the kernel cache)."""
   config.addinivalue_line(
     "markers",
-    "library_defaults: run with real raywarp GI defaults instead of the test-speed GI-off override",
+    "library_defaults: run with the library's default settings instead of the test session's (TEST_DEFAULTS)",
   )
+  _apply_defaults(pytest.MonkeyPatch(), _SESSION_DEFAULT)
   verify_fp = bool(config.getoption(WARP_VERIFY_FP_OPTION))
   if verify_fp or config.getoption(WARP_DEBUG_OPTION):
     wp.config.mode = "debug"
@@ -246,41 +268,35 @@ def split_kwargs(kw: dict[str, object]) -> tuple[dict[str, object], dict[str, ob
 # GI off (sky occlusion sized by the default gi grid fields).
 NO_GI: Final = rw.settings.GI(enabled=False)
 
-# Capture the library's real GI defaults untouched at import time. Pytest applies the test-speed
-# GI-off override via scoped autouse fixtures below rather than mutating `raywarp` at import time,
-# so importing `conftest` outside pytest never silently alters the library's defaults.
-# Probe GI is on by default in the library, but a GI bake compiles a probe kernel per scene's
-# Features (tens of seconds each on the CPU) and bakes on the CPU, which tests of other features
-# do not need (the suite went from 6.5 to more than 43 minutes). GI tests set `gi.enabled` /
-# `GI(enabled=True)` explicitly (baking a coarse 1 m / 64-ray grid: ~30x cheaper on CPU than the
-# library's 0.5 m / 256-ray grid); `recipe` keeps the library's GI.
-_GI_DEFAULTS = required(rw.settings.GI.__init__.__kwdefaults__)
-_SETTINGS_DEFAULTS = required(rw.RenderSettings.__init__.__kwdefaults__)
-assert "gi" in _SETTINGS_DEFAULTS
-LIBRARY_DEFAULTS: Final = (dict(_GI_DEFAULTS), _SETTINGS_DEFAULTS["gi"])
-# The library's GI (`RenderSettings().gi` outside the test session).
-LIBRARY_GI: Final = LIBRARY_DEFAULTS[1]
-_TEST_GI_OVERRIDES: Final[dict[str, object]] = {"enabled": False, "spacing": 1.0, "rays": 64}
-_TEST_GI: Final = rw.settings.GI(enabled=False, spacing=1.0, rays=64)
+# The defaults of the test session, over the library's: probe GI off (a bake compiles a kernel and
+# takes tens of seconds on the CPU; GI tests turn it on, on this coarse grid) and every frame on its
+# own (no temporal anti-aliasing, no contact AO), so that a test can compare single frames.
+# `pytest_configure` applies them before the test modules are imported (their module-level settings
+# have them too): importing `conftest` never changes the library.
+TEST_DEFAULTS: Final[dict[str, dict[str, object]]] = {
+  "gi": {"enabled": False, "spacing": 1.0, "rays": 64},
+  "aa": {"mode": "none"},
+  "lighting": {"contact_ao": 0.0},
+}
+# The library's default settings, whatever the session's.
+LIBRARY_DEFAULT: Final = rw.RenderSettings()
+LIBRARY_GI: Final = LIBRARY_DEFAULT.gi
+_SESSION_DEFAULT: Final = LIBRARY_DEFAULT.replace(TEST_DEFAULTS)
 
 # Unlit and opaque on the fast field set, without shadows, reflections, light grid or GI: the
 # cheapest lit-free configuration (the unlit tier's own settings, opaque).
-UNLIT_FAST: Final = (
-  rw.RenderSettings(gi=LIBRARY_GI)
-  .replace(rw.FAST)
-  .replace(
-    {
-      "surfaces.shading": "unlit",
-      "shadows.enabled": False,
-      "reflections.enabled": False,
-      "transparency.enabled": False,
-      "lighting.light_grid": False,
-      "gi.enabled": False,
-    }
-  )
+UNLIT_FAST: Final = LIBRARY_DEFAULT.replace(rw.FAST).replace(
+  {
+    "surfaces.shading": "unlit",
+    "shadows.enabled": False,
+    "reflections.enabled": False,
+    "transparency.enabled": False,
+    "lighting.light_grid": False,
+    "gi.enabled": False,
+  }
 )
 # `UNLIT_FAST` as dotted changes of the library's default (a foreign config's overrides).
-UNLIT_FAST_CHANGES: Final = rw.RenderSettings(gi=LIBRARY_GI).diff(UNLIT_FAST)
+UNLIT_FAST_CHANGES: Final = LIBRARY_DEFAULT.diff(UNLIT_FAST)
 
 
 # Every name `recipe` takes: the tooling's recipes and `UNLIT_FAST`.
@@ -288,55 +304,36 @@ RECIPE_NAMES: Final = (*recipes.RECIPES, "unlit_fast")
 
 
 def recipe(name: str) -> rw.RenderSettings:
-  """The settings of recipe `name` (`tools/recipes.py`: "default", "fast", "unlit", "quality",
-  "reference", "rtx_look"; or "unlit_fast", `UNLIT_FAST`) with the library's GI, not the session's
-  (GI off: see above)."""
-  if name == "unlit_fast":
-    return UNLIT_FAST
-  changes = rw.RenderSettings().diff(recipes.settings(name))  # over the active default
-  return rw.RenderSettings(gi=LIBRARY_GI).replace(changes)
+  """The settings of recipe `name` (`tools/recipes.py`: "fast", "balanced", "quality", "unlit",
+  "reference", "rtx_look"; or "unlit_fast", `UNLIT_FAST`) over the library's defaults, not the
+  session's."""
+  return UNLIT_FAST if name == "unlit_fast" else LIBRARY_DEFAULT.replace(recipes.RECIPES[name])
 
 
-def _apply_gi_defaults(
-  monkeypatch: pytest.MonkeyPatch, gi_defaults: Mapping[str, object], settings_gi: object
-) -> None:
-  """Applies `gi_defaults` and `settings_gi` to `GI` and `RenderSettings` via `monkeypatch`."""
-  for name, value in gi_defaults.items():
-    monkeypatch.setitem(_GI_DEFAULTS, name, value)
-  monkeypatch.setitem(_SETTINGS_DEFAULTS, "gi", settings_gi)
+def _apply_defaults(monkeypatch: pytest.MonkeyPatch, settings: rw.RenderSettings) -> None:
+  """Makes the groups of `TEST_DEFAULTS` default to their values in `settings`."""
+  for group in TEST_DEFAULTS:
+    value = settings.group(group)
+    monkeypatch.setitem(required(rw.RenderSettings.__init__.__kwdefaults__), group, value)
+    for f in dataclasses.fields(value):
+      monkeypatch.setitem(required(type(value).__init__.__kwdefaults__), f.name, getattr(value, f.name))
 
 
 def library_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
-  """The library's own GI defaults for the rest of a test (the docs state them)."""
-  gi_defaults, settings_gi = LIBRARY_DEFAULTS
-  _apply_gi_defaults(monkeypatch, gi_defaults, settings_gi)
-
-
-@pytest.fixture(scope="session", autouse=True)
-def _session_gi_defaults() -> Generator[None]:
-  """Applies the test-speed GI-off override for the pytest session (including module-scoped
-  fixtures) and restores exact library defaults when the session finishes."""
-  mp = pytest.MonkeyPatch()
-  _apply_gi_defaults(mp, _TEST_GI_OVERRIDES, _TEST_GI)
-  try:
-    yield
-  finally:
-    mp.undo()
+  """The library's own defaults for the rest of a test (the docs state them)."""
+  _apply_defaults(monkeypatch, LIBRARY_DEFAULT)
 
 
 @pytest.fixture
 def use_library_defaults() -> None:
-  """Opt-in fixture: run this test under real library GI defaults."""
+  """Opt-in fixture: run this test under the library's own defaults."""
 
 
 @pytest.fixture(autouse=True)
-def _test_gi_defaults(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-  """Restores real library GI defaults for tests marked `@pytest.mark.library_defaults` or
+def _test_defaults(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+  """Restores the library's defaults for tests marked `@pytest.mark.library_defaults` or
   requesting `use_library_defaults`, restoring the session override after each test."""
-  if (
-    request.node.get_closest_marker("library_defaults") is not None
-    or "use_library_defaults" in request.fixturenames
-  ):
+  if request.node.get_closest_marker("library_defaults") is not None or "use_library_defaults" in request.fixturenames:
     library_defaults(monkeypatch)
 
 
@@ -454,6 +451,15 @@ def render_host(  # noqa: PLR0913  # keyword-only after the camera pose
   r.camera_pose.assign(np.array([[[*eye, *quat]]], np.float32))
   r.render(seed=seed)
   return r
+
+
+def traversal_device(traversal: Literal["software", "optix"]) -> str:
+  """Where `traversal` runs, a GPU if there is one; skips the test when it cannot."""
+  if traversal == "software":
+    return "cuda:0" if wp.is_cuda_available() else "cpu"
+  if not wp.is_cuda_available() or OptixBackend.device_reason(device_caps("cuda:0")) is not None:
+    pytest.skip("OptiX is not available")
+  return "cuda:0"
 
 
 @final

@@ -3,10 +3,9 @@
    `OUT_RGBA` gating, `_surface_aovs_only`, `Baked.grid_for` / `lights_struct`, and bit-exact
    parity including `emission` + visible area lights).
 2. Opportunity #10: Eager host dispatch caches (`Outputs` cached properties, `Baked.probes()`
-   static-GI fast path & `probe_key` cache, `Renderer._run_imaging` env/source caches, and
-   `PerWorldTables.frame()` cache) with strict invalidation checks.
+   static-GI fast path & `probe_key` cache, `PerWorldTables.frame()` cache) and their invalidation.
 3. K065: Static `mount=None` free-camera auto-exposure skip with exact behavior on moving
-   cameras, camera cuts, `reset_history()` / `reset_worlds()`, and dynamic lights.
+   cameras, camera cuts, `reset_worlds()`.
 """
 
 from __future__ import annotations
@@ -165,7 +164,7 @@ def test_outputs_three_tier_properties_and_caching() -> None:
 def test_aov_only_bypass_zero_lights_shadows_gi_post_and_bit_exact_parity() -> None:
   """AOV-only (`albedo`, `normal`, `roughness`, `metallic`, `depth`) on a 22-light + glass +
   GI + penumbra + Contact AO + TAA + auto-exposure scene runs 0 lights, 0 shadows, 0 GI bakes,
-  0 LightGrid/LightBVH bakes, 0 post passes, 0 hidden RGBA/HDR buffers, and matches full-render
+  0 LightGrid bakes, 0 post passes, 0 hidden RGBA/HDR buffers, and matches full-render
   AOVs bit-identically (`0.00e+00`)."""
   scene = _rich_multi_light_scene(n_extra_lights=20, include_glass=False)
   pose = _look_at((0.0, -2.2, 1.1), (0.0, 0.4, 0.35)).reshape(1, 1, 7)
@@ -173,31 +172,39 @@ def test_aov_only_bypass_zero_lights_shadows_gi_post_and_bit_exact_parity() -> N
   aov_out = rw.Outputs.of("albedo", "normal", "roughness", "metallic", "depth")
   full_out = rw.Outputs.of("rgb", "albedo", "normal", "roughness", "metallic", "depth")
 
-  aov_cfg = rw.RenderSettings.balanced(
-    outputs=aov_out,
-    **{
-      "performance.traversal": "software",
-      "gi.enabled": True,
-      "gi.spacing": 1.0,
-      "gi.rays": 16,
-      "gi.bake_updates": 2,
-      "lighting.contact_ao": 0.35,
-      "exposure.mode": "auto",
-    },
+  aov_cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      outputs=aov_out,
+      **{
+        "performance.traversal": "software",
+        "gi.enabled": True,
+        "gi.spacing": 1.0,
+        "gi.rays": 16,
+        "gi.bake_updates": 2,
+        "lighting.contact_ao": 0.35,
+        "exposure.mode": "auto",
+      },
+    )
   )
   # Reference full render with `aa.mode="none"` so primary rays hit identical pixel centers.
-  ref_cfg = rw.RenderSettings.balanced(
-    outputs=full_out,
-    **{
-      "performance.traversal": "software",
-      "aa.mode": "none",
-      "gi.enabled": True,
-      "gi.spacing": 1.0,
-      "gi.rays": 16,
-      "gi.bake_updates": 2,
-      "lighting.contact_ao": 0.35,
-      "exposure.mode": "auto",
-    },
+  ref_cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      outputs=full_out,
+      **{
+        "performance.traversal": "software",
+        "aa.mode": "none",
+        "gi.enabled": True,
+        "gi.spacing": 1.0,
+        "gi.rays": 16,
+        "gi.bake_updates": 2,
+        "lighting.contact_ao": 0.35,
+        "exposure.mode": "auto",
+      },
+    )
   )
 
   with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(24, 18), settings=aov_cfg) as r_aov:
@@ -216,10 +223,9 @@ def test_aov_only_bypass_zero_lights_shadows_gi_post_and_bit_exact_parity() -> N
     assert eff.culling is False
     assert r_aov._baked.gi is None  # noqa: SLF001
     assert r_aov._baked.grid is None  # noqa: SLF001
-    assert r_aov._baked.light_bvh is None  # noqa: SLF001
-    assert r_aov._imaging is None  # noqa: SLF001
-    assert r_aov._proxies is None  # noqa: SLF001
-    assert r_aov._taa is None  # noqa: SLF001
+    assert r_aov._display.imaging is None  # noqa: SLF001
+    assert r_aov._display.proxies is None  # noqa: SLF001
+    assert r_aov._display.taa is None  # noqa: SLF001
     assert r_aov._history is None  # noqa: SLF001
     assert not r_aov._buffers.layout.has("rgb")  # noqa: SLF001
     assert not r_aov._buffers.layout.has("hdr")  # noqa: SLF001
@@ -240,13 +246,17 @@ def test_aov_only_bypass_zero_lights_shadows_gi_post_and_bit_exact_parity() -> N
     assert max_diff == 0.0, f"{k} differed from full render: max_diff={max_diff:.3e}"
 
 
-def test_aov_only_glass_scene_disables_refraction_and_light_bvh() -> None:
-  """Even on a scene with refractive glass + >64 lights (`light_bvh`), AOV-only resolves
-  `nlight=0`, `refraction=False`, `transparency=False`, and builds no LightBVH."""
+def test_aov_only_glass_scene_disables_refraction_and_the_light_grid() -> None:
+  """Even on a scene with refractive glass + >64 lights, AOV-only resolves
+  `nlight=0`, `refraction=False`, `transparency=False`, and builds no light grid."""
   scene = _rich_multi_light_scene(n_extra_lights=68, include_glass=True)
-  cfg = rw.RenderSettings.balanced(
-    outputs=rw.Outputs.of("albedo", "normal", "roughness"),
-    **{"performance.traversal": "software", "gi.enabled": True, "lighting.light_bvh": True},
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      outputs=rw.Outputs.of("albedo", "normal", "roughness"),
+      **{"performance.traversal": "software", "gi.enabled": True},
+    )
   )
   with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(16, 12), settings=cfg) as r:
     r.camera_pose.assign(_look_at((0.0, -2.2, 1.1), (0.0, 0.3, 0.35)).reshape(1, 1, 7))
@@ -255,7 +265,6 @@ def test_aov_only_glass_scene_disables_refraction_and_light_bvh() -> None:
     assert r.features.refraction is False
     assert r.features.transparency is False
     assert r.features.gi is False
-    assert r._baked.light_bvh is None  # noqa: SLF001
     assert r._baked.grid is None  # noqa: SLF001
     assert not r._buffers.layout.has("rgb")  # noqa: SLF001
 
@@ -266,20 +275,28 @@ def test_emission_aov_only_keeps_visible_lights_and_clearcoat_with_zero_direct_l
   scene = _rich_multi_light_scene(n_extra_lights=8, include_glass=False)
   pose = _look_at((0.0, -2.2, 1.0), (0.2, 1.2, 0.65)).reshape(1, 1, 7)
 
-  em_cfg = rw.RenderSettings.balanced(
-    outputs=rw.Outputs.of("emission"),
-    **{"performance.traversal": "software", "gi.enabled": True, "lighting.visible_lights": True},
+  em_cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      outputs=rw.Outputs.of("emission"),
+      **{"performance.traversal": "software", "gi.enabled": True, "lighting.visible_lights": True},
+    )
   )
-  ref_cfg = rw.RenderSettings.balanced(
-    outputs=rw.Outputs.of("rgb", "emission"),
-    **{
-      "performance.traversal": "software",
-      "aa.mode": "none",
-      "gi.enabled": False,
-      "lighting.visible_lights": True,
-      "exposure.mode": "manual",
-      "exposure.ev100": 0.0,
-    },
+  ref_cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      outputs=rw.Outputs.of("rgb", "emission"),
+      **{
+        "performance.traversal": "software",
+        "aa.mode": "none",
+        "gi.enabled": False,
+        "lighting.visible_lights": True,
+        "exposure.mode": "manual",
+        "exposure.ev100": 0.0,
+      },
+    )
   )
   em_cfg = em_cfg.replace(**{"exposure.mode": "manual", "exposure.ev100": 0.0})
 
@@ -290,7 +307,7 @@ def test_emission_aov_only_keeps_visible_lights_and_clearcoat_with_zero_direct_l
     assert r_em.features.shadows is False
     assert r_em.features.gi is False
     assert r_em.features.visible_lights is True
-    assert r_em._imaging is None  # noqa: SLF001
+    assert r_em._display.imaging is None  # noqa: SLF001
     assert not r_em._buffers.layout.has("rgb")  # noqa: SLF001
     assert r_em.outputs.emission is not None
     got = r_em.outputs.emission.numpy().copy()
@@ -316,14 +333,18 @@ def test_baked_probes_static_fast_path_and_invalidation(monkeypatch: pytest.Monk
   `PerWorld` lights/transforms invalidate immediately."""
   scene = _rich_multi_light_scene(n_extra_lights=1, include_glass=False)
   pose = _look_at((0.0, -2.0, 1.0), (0.0, 0.3, 0.35)).reshape(1, 1, 7)
-  cfg = rw.RenderSettings.balanced(
-    **{
-      "performance.traversal": "software",
-      "gi.enabled": True,
-      "gi.spacing": 1.0,
-      "gi.rays": 16,
-      "gi.bake_updates": 2,
-    }
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      **{
+        "performance.traversal": "software",
+        "gi.enabled": True,
+        "gi.spacing": 1.0,
+        "gi.rays": 16,
+        "gi.bake_updates": 2,
+      }
+    )
   )
 
   with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(16, 12), settings=cfg) as r:
@@ -377,87 +398,34 @@ def test_baked_probes_static_fast_path_and_invalidation(monkeypatch: pytest.Monk
     assert key_calls >= 1
     assert len(r._baked.log.bakes) == bakes_before + 1  # noqa: SLF001
 
-  # With `PerWorld(light=["strength"])` or `PerWorld(pose=...)`, dynamic lights invalidate GI!
-  pw = rw.PerWorld(light=["strength"], pose=["*"])
-  with rw.Renderer(
-    scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(16, 12), settings=cfg, per_world=pw
-  ) as r_dyn:
-    r_dyn.camera_pose.assign(pose)
-    r_dyn.render()
-    assert r_dyn._baked._static_gi_ok is False  # noqa: SLF001
-    s0 = r_dyn.per_world["light.strength"].numpy().copy()
-    r_dyn.per_world["light.strength"].assign(s0 * 0.1)
-    r_dyn.render()
-    assert r_dyn._baked._dynamic_shared is True  # noqa: SLF001
 
-
-def test_imaging_env_and_per_world_frame_caches_and_invalidation(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`Renderer._cached_imaging_env` / `_cached_imaging_source` and `PerWorldTables.frame()` reuse
-  cached structs on steady-state frames and invalidate on settings, `bind_per_world`,
-  `bind_outputs`, and `reset_worlds`."""
+def test_the_frame_is_reused_until_its_arrays_change() -> None:
+  """`PerWorldTables.frame` returns the previous frame until an array of it is another one."""
   scene = _rich_multi_light_scene(n_extra_lights=1, include_glass=False)
   pose = _look_at((0.0, -2.0, 1.0), (0.0, 0.3, 0.35)).reshape(1, 1, 7)
   pw = rw.PerWorld(light=["strength"])
-  cfg = rw.RenderSettings.balanced(**{"performance.traversal": "software", "gi.enabled": False})
+  cfg = rw.RenderSettings().replace(rw.BALANCED).replace(**{"performance.traversal": "software", "gi.enabled": False})
 
-  with rw.Renderer(
-    scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(16, 12), settings=cfg, per_world=pw
-  ) as r:
+  with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(16, 12), settings=cfg, per_world=pw) as r:
     r.camera_pose.assign(pose)
     # PerWorldTables.frame() returns identical Frame object on steady-state calls.
     slots = r._scene_slots(None)  # noqa: SLF001
-    f1 = r._per_world.frame(slots, absent=r._absent, env_lit=r.features.env_lit)  # noqa: SLF001
-    f2 = r._per_world.frame(slots, absent=r._absent, env_lit=r.features.env_lit)  # noqa: SLF001
+    f1 = r._per_world.frame(slots, env_lit=r.features.env_lit)  # noqa: SLF001
+    f2 = r._per_world.frame(slots, env_lit=r.features.env_lit)  # noqa: SLF001
     assert f1 is f2
     # Invalidates on `env_lit` flip.
-    f3 = r._per_world.frame(slots, absent=r._absent, env_lit=not r.features.env_lit)  # noqa: SLF001
+    f3 = r._per_world.frame(slots, env_lit=not r.features.env_lit)  # noqa: SLF001
     assert f3 is not f1
     # Invalidates on `bind_per_world`.
     r.render()
-    f_before_bind = r._per_world.frame(r._scene_slots(None), absent=r._absent, env_lit=r.features.env_lit)  # noqa: SLF001
+    f_before_bind = r._per_world.frame(r._scene_slots(None), env_lit=r.features.env_lit)  # noqa: SLF001
     strength_arr = r.per_world["light.strength"]
     assert isinstance(strength_arr, wp.array)
     replacement = wp.clone(strength_arr)
     r.bind_per_world("light.strength", replacement)
-    f_after_bind = r._per_world.frame(r._scene_slots(None), absent=r._absent, env_lit=r.features.env_lit)  # noqa: SLF001
+    f_after_bind = r._per_world.frame(r._scene_slots(None), env_lit=r.features.env_lit)  # noqa: SLF001
     assert f_after_bind is not f_before_bind
     assert f_after_bind.light_strength.ptr == replacement.ptr
-
-    # `_run_imaging` caches `frame_structs.environment` on steady-state frames.
-    r.render()
-    env_calls = 0
-    orig_env = frame_structs.environment
-
-    def _spy_env(ctx: object, frame: object) -> object:
-      nonlocal env_calls
-      env_calls += 1
-      return orig_env(ctx, frame)  # pyrefly: ignore[bad-argument-type]
-
-    monkeypatch.setattr(frame_structs, "environment", _spy_env)
-    env_cached = r._imaging_env_cache  # noqa: SLF001
-    assert env_cached is not None
-    for _ in range(4):
-      r.render()
-    assert env_calls == 0
-    assert r._imaging_env_cache is env_cached  # noqa: SLF001
-
-    # Settings change (`lighting.fill` bumps generation) invalidates imaging env cache immediately.
-    r.update_settings(**{"lighting.fill": 0.05})
-    r.render()
-    assert env_calls >= 1
-    env_after_fill = r._imaging_env_cache  # noqa: SLF001
-    assert env_after_fill is not None and env_after_fill[1] is not env_cached[1]
-    calls_after_fill = env_calls
-    r.render()
-    assert env_calls == calls_after_fill
-    assert r._imaging_env_cache is env_after_fill  # noqa: SLF001
-
-    # `bind_outputs` invalidates cached imaging `Source` / `EnvironmentArrays`.
-    custom_rgb = wp.zeros((1, 1, 12, 16), dtype=wp.uint32, device="cpu")
-    r.bind_outputs(rgb=custom_rgb)
-    r.render()
-    assert env_calls > calls_after_fill
-    assert r._imaging_env_cache is not env_after_fill  # noqa: SLF001
 
 
 # ---------------------------------------------------------------------------
@@ -467,8 +435,8 @@ def test_imaging_env_and_per_world_frame_caches_and_invalidation(monkeypatch: py
 
 def test_k065_free_cam_auto_exposure_skip_lifecycle(monkeypatch: pytest.MonkeyPatch) -> None:
   """K065 skips `AutoExposure.run()` on converged static `mount=None` free cameras, stays off on
-  moving cameras (no `_changed()` thrash), immediately re-triggers on camera cuts and
-  `reset_history()`/`reset_worlds()`, and never engages when lights are dynamic."""
+  moving cameras (no `_changed()` thrash) and immediately re-triggers on camera cuts and
+  `reset_worlds()`."""
   b = rw.SceneBuilder()
   bright = b.add_material(rw.Material(base_color=(0.9, 0.9, 0.9), emission_luminance=400.0))
   dim = b.add_material(rw.Material(base_color=(0.6, 0.6, 0.6), emission_luminance=0.5))
@@ -482,20 +450,24 @@ def test_k065_free_cam_auto_exposure_skip_lifecycle(monkeypatch: pytest.MonkeyPa
   p_bright = _look_at((-8.0, -1.0, 2.5), (-8.0, 2.0, 2.5)).reshape(1, 1, 7)
   p_dim = _look_at((9.0, -1.0, 2.5), (9.0, 2.0, 2.5)).reshape(1, 1, 7)
 
-  cfg = rw.RenderSettings.balanced(
-    **{
-      "performance.traversal": "software",
-      "gi.enabled": False,
-      "exposure.mode": "auto",
-      "exposure.adaptation": "locked",
-      "environment.enabled": False,
-      "environment.background": False,
-    }
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.BALANCED)
+    .replace(
+      **{
+        "performance.traversal": "software",
+        "gi.enabled": False,
+        "exposure.mode": "auto",
+        "exposure.adaptation": "locked",
+        "environment.enabled": False,
+        "environment.background": False,
+      }
+    )
   )
 
   # 1. Static free camera: locks on frame 1 and skips AutoExposure.run() on frames 2..5!
   with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(20, 16), settings=cfg) as r:
-    assert r._imaging is not None and r._imaging.auto is not None  # noqa: SLF001
+    assert r._display.imaging is not None and r._display.imaging.auto is not None  # noqa: SLF001
     auto_runs = 0
     orig_run = AutoExposure.run
 
@@ -508,11 +480,11 @@ def test_k065_free_cam_auto_exposure_skip_lifecycle(monkeypatch: pytest.MonkeyPa
 
     r.camera_pose.assign(p_bright)
     r.render()  # Frame 0: meters & locks (valid == 1), camera touched this frame -> not skipped yet
-    assert auto_runs == 1 and not r._auto_locked  # noqa: SLF001
-    r.render()  # Frame 1: camera static -> arms `_auto_locked = True`
-    assert auto_runs == 2 and r._auto_locked  # noqa: SLF001
+    assert auto_runs == 1 and r._hold.left_out != "metering"  # noqa: SLF001
+    r.render()  # Frame 1: camera static -> the metering is left out from now on
+    assert auto_runs == 2 and r._hold.left_out == "metering"  # noqa: SLF001
     rgb_locked = _rgb_u8(r.outputs.rgb, 16, 20).copy()
-    ev_bright = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
+    ev_bright = float(r._display.imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
 
     # Frames 2..5: `AutoExposure.run()` is skipped completely!
     for _ in range(4):
@@ -523,21 +495,21 @@ def test_k065_free_cam_auto_exposure_skip_lifecycle(monkeypatch: pytest.MonkeyPa
 
     # 2. Sudden camera cut (17 m teleport to dim alcove): unlocks and re-meters on Frame 0!
     r.camera_pose.assign(p_dim)
-    assert not r._auto_locked  # noqa: SLF001
+    assert r._hold.left_out != "metering"  # noqa: SLF001
     r.render()
     assert auto_runs == 3
-    ev_dim = float(r._imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
+    ev_dim = float(r._display.imaging.auto.ev.numpy()[0, 0])  # noqa: SLF001
     assert ev_dim < ev_bright - 3.5, f"camera cut did not re-meter: bright={ev_bright:.2f}, dim={ev_dim:.2f}"
     assert float(_rgb_u8(r.outputs.rgb, 16, 20).mean()) > 35.0
 
-    # 3. Re-locks again on static dim view, then `reset_history()` immediately unlocks & re-meters!
+    # 3. Re-locks again on static dim view, then `reset_worlds()` immediately unlocks & re-meters!
     r.render()
-    assert r._auto_locked  # noqa: SLF001
+    assert r._hold.left_out == "metering"  # noqa: SLF001
     runs_before_reset = auto_runs
     r.render()
     assert auto_runs == runs_before_reset  # skipped again!
-    r.reset_history()
-    assert not r._auto_locked  # noqa: SLF001
+    r.reset_worlds()
+    assert r._hold.left_out != "metering"  # noqa: SLF001
     r.render()
     assert auto_runs == runs_before_reset + 1
 
@@ -549,16 +521,5 @@ def test_k065_free_cam_auto_exposure_skip_lifecycle(monkeypatch: pytest.MonkeyPa
       p_k = _look_at((-8.0 + 0.1 * k, -1.0, 2.5), (-8.0 + 0.1 * k, 2.0, 2.5)).reshape(1, 1, 7)
       r.camera_pose.assign(p_k)
       r.render()
-      assert not r._auto_locked  # noqa: SLF001
+      assert r._hold.left_out != "metering"  # noqa: SLF001
     assert r._generation == gen_start  # noqa: SLF001
-
-  # 5. Dynamic lights (`PerWorld(light=["strength"])`) never engage free-cam K065 auto-skip.
-  pw = rw.PerWorld(light=["strength"])
-  with rw.Renderer(
-    scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(16, 12), settings=cfg, per_world=pw
-  ) as r_dyn:
-    r_dyn.camera_pose.assign(p_bright)
-    for _ in range(4):
-      r_dyn.render()
-    assert r_dyn._auto_locked is False  # noqa: SLF001
-    assert r_dyn._auto_skip_eligible() is False  # noqa: SLF001

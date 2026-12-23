@@ -30,7 +30,6 @@ def test_quad_and_ngon_triangulation(tmp_path):
   m = s.meshes.get(0)
   np.testing.assert_array_equal(m.tris, [[0, 1, 2], [0, 2, 3]])
   assert len(s.meshes.get(1).tris) == 3
-  assert s.report.approximated["Mesh.ngon_fan_triangulation"] == 1
   assert s.report.approximated["Mesh.subdivisionScheme.catmullClark(cage)"] == 1  # Pent: default scheme
   assert s.meshes.normal_num[1] == 5  # smooth normals computed for the subdivision cage
 

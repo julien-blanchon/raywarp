@@ -15,6 +15,8 @@ from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
 
+from raywarp.formats.usd.materials import udim
+from raywarp.formats.usd.materials.context import uv_rows
 from raywarp.formats.usd.materials.mdl import ops, sdk
 from raywarp.formats.usd.materials.mdl.values import (
   WORLD_SET,
@@ -22,6 +24,7 @@ from raywarp.formats.usd.materials.mdl.values import (
   TexDecl,
   TexTerm,
   UnsupportedError,
+  UvMap,
   UvTerm,
   Value,
   binop,
@@ -91,6 +94,29 @@ class _VaryingError(UnsupportedError):
   walked again)."""
 
 
+def _stores_unit_normals(path: str) -> bool:
+  """Whether the blue channel of the image at `path` is the positive Z of unit normals whose X and
+  Y are its red and green (decodes the whole image: ask once per file)."""
+  src = imaging.ImageSource(path=path, max_size=64, transfer="linear")
+  info = imaging.probe(src)
+  if info.error or info.width <= 0 or info.height <= 0:
+    return False
+  pixels, err = imaging.decode_base(src, info)
+  if err or pixels.ndim != 3 or pixels.shape[2] < 3 or pixels.size == 0:
+    return False
+  rgb = pixels[..., :3]
+  if np.issubdtype(rgb.dtype, np.integer):
+    f = rgb.astype(np.float32) * (1.0 / float(np.iinfo(rgb.dtype).max))
+  else:
+    f = rgb.astype(np.float32)
+  nx = f[..., 0] * 2.0 - 1.0
+  ny = f[..., 1] * 2.0 - 1.0
+  nz = f[..., 2] * 2.0 - 1.0
+  z_rec = np.sqrt(np.maximum(1.0 - nx * nx - ny * ny, 0.0))
+  diff = np.abs(nz - z_rec)
+  return float(np.mean(nz > -0.02)) >= 0.99 and float(np.mean(diff)) <= 0.06 and float(np.quantile(diff, 0.99)) <= 0.2
+
+
 @final
 class Dag:
   """The expressions of one distilled material."""
@@ -101,13 +127,17 @@ class Dag:
     transaction: st.ITransaction,
     material: st.ICompiled_material,
     inputs: Mapping[sdk.DbName, tuple[str, ColorSpace | None]],
+    unit_normals: dict[str, bool],
     *,
+    udims: Mapping[str, imaging.UdimSet],
     lane: int = 0,
     modules: frozenset[str] = frozenset(),
   ) -> None:
     """A reader of `material` (resources through `transaction`, of lane `lane`; `inputs`: the
     file and authored color space of the textures made for inputs, by DB name; else the image's
-    file and the texture's effective gamma; `modules`: the files of its module and the modules
+    file and the texture's effective gamma; `unit_normals`: the session's answers of
+    `_stores_unit_normals` by file, added to; `udims`: the UDIM sets the textures of inputs name,
+    by template; `modules`: the files of its module and the modules
     it imports, which its non-inlined functions' bodies come from)."""
     self.api = api
     self.transaction = transaction
@@ -115,10 +145,11 @@ class Dag:
     self.inputs = inputs
     self.lane = lane
     self.modules = modules
+    self.udims = udims
     self._textures: dict[str, tuple[TexDecl, int]] = {}
     self._tiles: dict[str, tuple[str, ...]] = {}  # each texture's files (UDIM: every tile)
     self._pixel_types: dict[TexDecl, str] = {}  # SDK pixel type per declared texture
-    self._unit_z_ok: dict[TexDecl, bool] = {}  # cached positive-Z normal verification per texture
+    self.unit_normals = unit_normals
     self.floats: set[TexDecl] = set()  # textures of float pixels (not bounded by [0, 1])
     self.notes: set[str] = set()  # approximations of a read, reported by the writer
     self._memo: dict[tuple[int, bool], Value] = {}
@@ -274,9 +305,11 @@ class Dag:
         self._pixel_types[decl] = ptype
         if ptype not in _BYTE_PIXELS:
           self.floats.add(decl)
-        side = max(image.resolution_x(0, 0, 0), image.resolution_y(0, 0, 0))
-        # Preserve resolved UDIM tile paths so bake disk-cache `stat()` checks actual files rather
-        # than the `<UDIM>` template string.
+        udim_set = self.udims.get(authored)
+        columns, rows = (1, 1) if udim_set is None else udim_set.grid
+        side = max(columns * image.resolution_x(0, 0, 0), rows * image.resolution_y(0, 0, 0))
+        if udim_set is not None:  # in the set's order (the SDK's is the directory's)
+          tiles = tuple(file for _, file in udim_set.tiles)
         valid_tiles = tuple(t for t in tiles if t)
         self._textures[name], self._tiles[name] = (
           (decl, side),
@@ -287,35 +320,14 @@ class Dag:
   def _has_unit_z(self, decl: TexDecl) -> bool:
     """Whether `decl` is a >=3-channel image whose blue channel stores positive-Z unit normals
     (rejects 2-channel RG/BC5 maps and packed normal+roughness maps where B holds roughness)."""
-    cached = self._unit_z_ok.get(decl)
-    if cached is not None:
-      return cached
     ptype = self._pixel_types.get(decl, "")
     if (ptype and ptype not in _RGB_PIXEL_TYPES) or not decl.path:
-      self._unit_z_ok[decl] = False
       return False
-    src = imaging.ImageSource(path=decl.path, max_size=64, transfer="linear")
-    info = imaging.probe(src)
-    if info.error or info.width <= 0 or info.height <= 0:
-      self._unit_z_ok[decl] = False
-      return False
-    pixels, err = imaging.decode_base(src, info)
-    if err or pixels.ndim != 3 or pixels.shape[2] < 3 or pixels.size == 0:
-      self._unit_z_ok[decl] = False
-      return False
-    rgb = pixels[..., :3]
-    if np.issubdtype(rgb.dtype, np.integer):
-      f = rgb.astype(np.float32) * (1.0 / float(np.iinfo(rgb.dtype).max))
-    else:
-      f = rgb.astype(np.float32)
-    nx = f[..., 0] * 2.0 - 1.0
-    ny = f[..., 1] * 2.0 - 1.0
-    nz = f[..., 2] * 2.0 - 1.0
-    z_rec = np.sqrt(np.maximum(1.0 - nx * nx - ny * ny, 0.0))
-    diff = np.abs(nz - z_rec)
-    ok = float(np.mean(nz > -0.02)) >= 0.99 and float(np.mean(diff)) <= 0.06 and float(np.quantile(diff, 0.99)) <= 0.2
-    self._unit_z_ok[decl] = ok
-    return ok
+    tiles = self.udims.get(decl.path)
+    path = decl.path if tiles is None else tiles.tiles[0][1]
+    if path not in self.unit_normals:
+      self.unit_normals[path] = _stores_unit_normals(path)
+    return self.unit_normals[path]
 
   def tiles(self, name: str) -> tuple[str, ...]:
     """The files of texture DB element `name` (UDIM: every tile; read by `declaration`)."""
@@ -472,7 +484,17 @@ class Dag:
     if any(not all(is_const(x) for x in c) or [const_value(x) for x in c] != [0.0, 1.0] for c in crops):
       raise UnsupportedError("cropped lookup")
     wrap = (int(_WRAPS[str(wraps[0])]), int(_WRAPS[str(wraps[1])]))
-    return pack([Lin({TexTerm(tex, k, ops.coord_map(coord), wrap): 1.0}) for k in range(n)])
+    uv = self.lookup_map(tex, coord)
+    return pack([Lin({TexTerm(tex, k, uv, wrap): 1.0}) for k in range(n)])
+
+  def lookup_map(self, tex: Value | TexDecl | str, coord: Value) -> UvMap:
+    """The coordinate map of a lookup of `tex` at `coord`, in its image: a UDIM set's atlas."""
+    uv = ops.coord_map(coord)
+    tiles = self.udims.get(tex.path) if isinstance(tex, TexDecl) else None
+    if tiles is None:
+      return uv
+    (a, b, c), (d, e, f) = uv_rows(udim.place(tiles, np.array(uv.xform())))
+    return UvMap(uv.uv_set, (a, b, c, d, e, f))
 
   def _varies(self, e: st.IExpression, path: str = "") -> bool:
     """Whether `e` calls a varying state function or a lookup of a valid texture (or is too

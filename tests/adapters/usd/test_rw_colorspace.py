@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 
 import raywarp as rw
 from raywarp.core.outputs.render_outputs import OUTPUT_COLOR_SPACES, VIEWS, RenderOutputs
+from raywarp.core.pipeline.platform.kept import Kept
 from raywarp.core.pipeline.textures.pool import ONE, Channel, TexturePool, converted_view
 from raywarp.scene.images import colorspace
 from raywarp.scene.images.colorspace import ALIASES, COLOR_SPACES, ColorSpace, auto_colorspace
@@ -200,7 +201,7 @@ def test_pool_converts_color_textures_like_their_srgb_equivalent():
   raw = b.add_texture(texels, colorspace="raw")
   report = LoadReport()
   with wp.ScopedDevice("cpu"):
-    pool = TexturePool(b.build(), report, device=wp.get_device("cpu"))
+    pool = TexturePool(b.build(), report, kept=Kept(), device=wp.get_device("cpu"))
     a, s = pool.get(_rgb_recipe(aces), color=True), pool.get(_rgb_recipe(srgb), color=True)
     data_aces, data_raw = pool.get(_rgb_recipe(aces), color=False), pool.get(_rgb_recipe(raw), color=False)
     pool.finish()
@@ -219,7 +220,7 @@ def test_pool_shares_linear_and_data_sources():
   lin, data = b.add_texture(img, colorspace="linear"), b.add_texture(img, colorspace="raw")
   assert lin != data
   with wp.ScopedDevice("cpu"):
-    pool = TexturePool(b.build(), LoadReport(), device=wp.get_device("cpu"))
+    pool = TexturePool(b.build(), LoadReport(), kept=Kept(), device=wp.get_device("cpu"))
     assert pool.get(_rgb_recipe(lin), color=False) == pool.get(_rgb_recipe(data), color=False)
     assert pool.get(_rgb_recipe(lin), color=True) == pool.get(_rgb_recipe(data), color=True)
 
@@ -229,7 +230,7 @@ def test_stored_as_is_textures_are_not_converted():
   b.add_texture(np.full((4, 4, 4), 200, np.uint8), colorspace="srgb")
   report = LoadReport()
   with wp.ScopedDevice("cpu"):
-    pool = TexturePool(b.build(), report, device=wp.get_device("cpu"))
+    pool = TexturePool(b.build(), report, kept=Kept(), device=wp.get_device("cpu"))
     pool.get(_rgb_recipe(TextureId(0)), color=True)
     pool.finish()
   assert not any("colorspace" in k for k in report.approximated)
@@ -372,7 +373,7 @@ def test_wide_gamut_above_one_clipped_for_color_kept_for_emission():
   srgb = b.add_texture(red, colorspace="srgb")
   report = LoadReport()
   with wp.ScopedDevice("cpu"):
-    pool = TexturePool(b.build(), report, device=wp.get_device("cpu"))
+    pool = TexturePool(b.build(), report, kept=Kept(), device=wp.get_device("cpu"))
     base = pool.get(_rgb_recipe(aces), color=True)
     emission = pool.get(_rgb_recipe(aces), color=True, hdr=True)
     assert base != emission
@@ -405,7 +406,7 @@ def test_stored_output_space_code_is_rejected():
   scene = b.build()
   scene.textures.colorspace[0] = colorspace.code(ColorSpace.SRGB_REC709_DISPLAY)
   with pytest.raises(ValueError, match="outputs only"):
-    TexturePool(scene, LoadReport(), device=wp.get_device("cpu"))
+    TexturePool(scene, LoadReport(), kept=Kept(), device=wp.get_device("cpu"))
 
 
 def test_environment_and_emissive_decode_converted_spaces():

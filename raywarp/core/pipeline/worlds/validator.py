@@ -46,6 +46,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, final
 import numpy as np
 import warp as wp
 
+from raywarp._base.identity import Same
 from raywarp.core.pipeline.gpu_scene.binding import RowsSource, TransformSource
 from raywarp.core.pipeline.platform import cadence
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
@@ -78,6 +79,7 @@ class Flags(NamedTuple):
   casters: bool
   camera: bool
   world_ids: bool
+  material_optics: bool
 
   def any(self) -> bool:
     """Whether any flag is set."""
@@ -162,6 +164,8 @@ class Watched:
     env_ids: the env-id table is a per-world declaration (checked against `nenv`).
     mesh_ids: the instance-mesh table is a per-world declaration or a binding's (checked).
     material_ids: the instance-material table is a binding's (checked against `nmaterial`).
+    material_optics: (nmaterial,) the materials' optics groups (`GpuScene.material_optics`).
+    instance_optics: (ninstance,) the instances' groups, which a material choice must keep.
     texture_ids: the material-texture table is a binding's (checked against `ntexture`).
     exposure: the exposure table is a per-world declaration (checked: finite and > 0).
     colors: a color table is a per-world declaration or a binding's (checked: finite).
@@ -173,6 +177,8 @@ class Watched:
   env_ids: bool
   mesh_ids: bool
   material_ids: bool
+  material_optics: Ids[int]
+  instance_optics: Ids[int]
   texture_ids: bool
   exposure: bool
   colors: bool
@@ -201,6 +207,12 @@ class Validator:
     self.watched = watched
     self.checks = checks
     self.device = wp.get_device(device)
+    # The optics groups, on the device (empty without glass: nothing to compare).
+    glass = bool(np.any(watched.material_optics))
+    self._material_optics, self._instance_optics = (
+      wp.array(groups if glass else groups[:0], dtype=int, device=self.device)
+      for groups in (watched.material_optics, watched.instance_optics)
+    )
     self.snapshot: Snapshot | None = None
     self.epoch = 0
     self._epoch = wp.zeros(1, dtype=wp.int32, device=self.device)
@@ -352,7 +364,7 @@ class Validator:
     # is most of the check's host cost).
     width = self._width(frame, snap, npose)
     use_block = nworld * width <= checks.VALIDATE_BLOCK_MAX_ITEMS
-    key = (use_block, nworld, width, *(id(a) if isinstance(a, wp.array) else a for a in inputs))
+    key = (use_block, nworld, width, *(Same(a) if isinstance(a, wp.array) else a for a in inputs))
     launch = self._recorded(key, (nworld, width), inputs, use_block=use_block)
     if not use_block:
       self.flags.zero_()
@@ -439,6 +451,8 @@ class Validator:
       "instance_material": frame.instance_material,
       "check_material": w.material_ids,
       "nmaterial": w.nmaterial,
+      "material_optics": self._material_optics,
+      "instance_optics": self._instance_optics,
       "material_texture": frame.material_texture,
       "check_texture": w.texture_ids,
       "ntexture": w.ntexture,
@@ -460,9 +474,7 @@ class Validator:
       "epoch": self._epoch,
     }
 
-  def _recorded(
-    self, key: tuple[object, ...], dim: tuple[int, int], inputs: Sequence[object], *, use_block: bool
-  ) -> wp.Launch:
+  def _recorded(self, key: tuple[object, ...], dim: tuple[int, int], inputs: Sequence[object], *, use_block: bool) -> wp.Launch:
     """The recorded launch of the validation kernel for `inputs` (reused while `key` holds)."""
     if self._launch is not None and self._launch[0] == key:
       return self._launch[1]

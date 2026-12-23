@@ -846,6 +846,7 @@ def test_light_grid_keeps_the_sun_through_a_slit():
 def test_environment_upload_is_cached(tmp_path, monkeypatch):
   """The processed environment maps and their suns come from the disk cache on a second upload
   (same content: identical maps, suns and report); another map content misses."""
+  from raywarp.core.pipeline.platform.kept import Kept
   from raywarp.core.pipeline.upload import environment as env_upload
   from raywarp.scene.model.report import LoadReport
 
@@ -865,8 +866,8 @@ def test_environment_upload_is_cached(tmp_path, monkeypatch):
   runs = []
   for peak in (5.0e4, 5.0e4, 4.0e4):
     report = LoadReport()
-    env = env_upload.environment(host(peak), report, env_sun=True, device=dev)
-    runs.append((env.maps.sh.numpy(), env.suns.direction, dict(report.approximated)))
+    env = env_upload.environment(host(peak), report, env_sun=True, max_size=0, kept=Kept(), device=dev)
+    runs.append((np.stack([m.sh for m in env.maps.maps]), env.suns.direction, dict(report.approximated)))
   assert len(calls) == 2  # the second upload hit the cache
   np.testing.assert_array_equal(runs[0][0], runs[1][0])
   np.testing.assert_array_equal(runs[0][1], runs[1][1])
@@ -934,6 +935,17 @@ def test_far_field_holds_the_weak_distant_lights():
   np.testing.assert_allclose(pos[0], [0.5 / 16.0, 0.0, 0.0], rtol=1e-5)
   np.testing.assert_allclose(neg[0], 0.0, atol=1e-9)
   np.testing.assert_array_equal(light_grid._strongest_first(pairs, ~drop), [0, 2, 3])
+
+
+def test_the_sun_moves_no_lamp_to_the_far_field():
+  """Every cell lists the sun, also in a closed room: its lux do not make the lamps negligible."""
+  lit = _point_lights([(4.5, 0.5, 0.5, 90.0), (-3.5, 0.5, 0.5, 100.0), (0.0, 0.0, 0.0, 26000.0)])
+  rows = lit.lights.numpy()
+  record_field(rows, "type")[0, 2] = lights.LIGHT_DIRECTIONAL
+  lit.lights.assign(rows)
+  pairs = light_grid._pairs(np.ones((1, 3), bool), lit, lo=np.zeros(3), cell=1.0, dims=[1, 1, 1])
+  np.testing.assert_array_equal(pairs.farable, [True, True, False])
+  assert not light_grid._far_drop(pairs, 1).any()
 
 
 def test_far_field_keeps_a_many_light_row_close_to_every_light_exact():

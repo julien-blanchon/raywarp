@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, Protocol
 import numpy as np
 import warp as wp
 
+from raywarp.scene.build.builder import MissingFiles
 from raywarp.scene.lighting.rig import Lighting
 
 if TYPE_CHECKING:
@@ -78,6 +79,7 @@ class Config(Protocol):
   settings: Mapping[str, object]
   lighting: Lighting | None
   load_textures: bool
+  missing_files: MissingFiles
   depth_clipping_behavior: str
   use_cuda_graph: bool
 

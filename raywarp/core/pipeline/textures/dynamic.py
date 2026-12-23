@@ -1,11 +1,9 @@
 """Runtime GPU-tensor textures: in-place, CUDA-graph-capturable updates to live `wp.Texture2D`
 objects from `wp.array` or zero-copy `torch.Tensor` sources, with GPU linear mipmap generation.
 
-Each `DynamicTexture` allocates its `wp.Texture2D` (and per-mip staging buffers) once, caches each
-mip level's `CUarray` handle (or CPU host pointer) once, and updates all mip levels in place via
-`cuMemcpy2DAsync` (`wp_texture_copy_device(..., MemoryType.DEVICE, ...)`) without recreating the
-texture or changing its `CUtexObject` handle (`_tex_handle`). Repeated `update()` calls perform
-zero host synchronisation and zero device allocations, making them safe inside CUDA graph capture.
+Each `DynamicTexture` allocates its texture (and per-mip staging buffers) once and copies every mip
+level in place (`MipTexture2D.write_level`), so its texture object never changes. `update()` waits
+for nothing and allocates nothing: a CUDA graph may record it.
 
 `DynamicTextureBank` manages a scene's dynamic textures and records their texture slot indices so
 static OptiX opacity micromap baking (`trace/omm_sources.py`) excludes them automatically.
@@ -13,19 +11,16 @@ static OptiX opacity micromap baking (`trace/omm_sources.py`) excludes them auto
 
 from __future__ import annotations
 
-import ctypes
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Final, Literal, Protocol, cast, final
+from typing import TYPE_CHECKING, Final, Literal, final
 
 import numpy as np
 import warp as wp
-from warp._src.texture import MemoryType
 
 from raywarp._base.types import TEX_LAYOUT_IDENTITY
-from raywarp._warp_compat import warp_runtime
-from raywarp.core.pipeline.platform.device import device_caps, host_copy, stream_handle
+from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.pipeline.textures.formats import level_shapes
-from raywarp.core.pipeline.textures.uploader import Address, MipTexture2D, _srgb_object
+from raywarp.core.pipeline.textures.mip_texture import Address, MipTexture2D
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -51,39 +46,6 @@ _VEC_SCALAR: Final[dict[object, tuple[type, int]]] = {
   wp.vec3: (wp.float32, 3),
   wp.vec4: (wp.float32, 4),
 }
-
-
-class _TextureRuntime(Protocol):
-  """The Warp runtime methods read by `DynamicTexture` (`warp._src.context.runtime`)."""
-
-  core: _TextureCore
-
-  def get_error_string(self) -> str: ...
-
-
-class _TextureCore(Protocol):
-  """The native texture copy / handle functions fenced in `test_warp_private.py`."""
-
-  def wp_texture_get_mip_level_array_device(self, context: object, array_handle: int, level: int) -> int: ...
-
-  def wp_texture_copy_device(
-    self,
-    context: object,
-    width_bytes: int,
-    height: int,
-    depth: int,
-    dst_type: MemoryType,
-    dst_handle: int,
-    dst_pitch: int,
-    dst_height: int,
-    src_type: MemoryType,
-    src_ptr: int,
-    src_pitch: int,
-    src_height: int,
-    stream: object,
-  ) -> bool: ...
-
-  def wp_texture_object_destroy_device(self, context: object, tex_handle: int) -> None: ...
 
 
 @wp.func
@@ -352,73 +314,6 @@ def _source_layout(
   raise ValueError(f"source shape {shape} does not match ({height}, {width}) HWC or CHW with 1, 3 or 4 channels")
 
 
-def _allocate_texture(
-  width: int,
-  height: int,
-  *,
-  stored: DynamicDtype,
-  srgb8: bool,
-  mipmaps: bool,
-  address: Address,
-  device: wp.Device,
-) -> wp.Texture2D:
-  """Allocates the live 4-channel `wp.Texture2D` once (with optional CUDA sRGB8 decode)."""
-  shapes = level_shapes(width, height) if mipmaps else [(width, height, 1)]
-  if mipmaps and stored == "uint8":
-    levels_u8 = [np.zeros((h, w, 4), dtype=np.uint8) for w, h, _ in shapes]
-    return MipTexture2D(levels_u8, address=address, device=device, srgb8=srgb8)
-  if mipmaps and stored == "float16":
-    return MipTexture2D(
-      [np.zeros((h, w, 4), dtype=np.float16) for w, h, _ in shapes], address=address, device=device, srgb8=False
-    )
-
-  np_dtype = np.uint8 if stored == "uint8" else (np.float16 if stored == "float16" else np.float32)
-  base = np.zeros((height, width, 4), dtype=np_dtype)
-  linear = wp.TextureFilterMode.LINEAR
-  tex = wp.Texture2D(
-    base,
-    filter_mode=linear,
-    address_mode_u=address[0],
-    address_mode_v=address[1],
-    num_mip_levels=0 if mipmaps else 1,
-    mip_filter_mode=linear,
-    device=device,
-  )
-  if srgb8:
-    runtime = cast(_TextureRuntime, warp_runtime(init=True))
-    addr = (int(address[0]), int(address[1]))
-    with device.context_guard:
-      handle = _srgb_object(
-        int(tex._array_handle),  # noqa: SLF001  # Warp's allocated CUDA array
-        mipmapped=tex._is_mipmapped,  # noqa: SLF001
-        address=addr,
-        nlevel=tex._num_mip_levels,  # noqa: SLF001
-      )
-      old = int(tex._tex_handle)  # noqa: SLF001
-      tex._tex_handle = handle  # noqa: SLF001
-      runtime.core.wp_texture_object_destroy_device(device.context, old)
-  return tex
-
-
-def _cache_mip_handles(texture: wp.Texture2D) -> tuple[int, ...]:
-  """Caches every mip level's CUDA `CUarray` handle (or CPU host pointer) once."""
-  nlevels = texture._num_mip_levels  # noqa: SLF001
-  if not texture.device.is_cuda:
-    return tuple(texture._mip_host_ptrs[:nlevels])  # noqa: SLF001
-  if not texture._is_mipmapped:  # noqa: SLF001
-    return (int(texture._array_handle),)  # noqa: SLF001
-  runtime = cast(_TextureRuntime, warp_runtime(init=True))
-  context = texture.device.context
-  array_handle = int(texture._array_handle)  # noqa: SLF001
-  handles: list[int] = []
-  for level in range(nlevels):
-    handle = runtime.core.wp_texture_get_mip_level_array_device(context, array_handle, level)
-    if not handle:
-      raise RuntimeError(f"Failed to get mip level {level} CUDA array: {runtime.get_error_string()}")
-    handles.append(handle)
-  return tuple(handles)
-
-
 @final
 class DynamicTexture:
   """A live 4-channel `wp.Texture2D` updated in place from GPU/CPU tensors without changing its
@@ -468,26 +363,18 @@ class DynamicTexture:
     self.stored_dtype: DynamicDtype = stored
     self._srgb8: bool = srgb8
     self.layout: int = TEX_LAYOUT_IDENTITY
-    self.texture: wp.Texture2D = _allocate_texture(
-      self.width, self.height, stored=stored, srgb8=srgb8, mipmaps=mipmaps, address=address, device=dev
-    )
-    self._mip_shapes: tuple[tuple[int, int, int], ...] = tuple(
-      (int(s[0]), int(s[1]), int(s[2]))
-      for s in self.texture._mip_shapes  # noqa: SLF001
-    )
-    self._mip_handles: tuple[int, ...] = _cache_mip_handles(self.texture)
+    self._mip_shapes = level_shapes(width, height) if mipmaps else [(width, height, 1)]
+    zeros = [np.zeros((h, w, 4), dtype=stored) for w, h, _ in self._mip_shapes]
+    self.texture = MipTexture2D(zeros, address=address, device=dev, srgb8=srgb8)
     self._linear: list[wp.array[wp.vec4, [int, int]]] = [
       wp.empty((h, w), dtype=wp.vec4, device=dev) for w, h, _ in self._mip_shapes
     ]
     if stored == "float32":
       self._staging: list[AnyDeviceArray] = list(self._linear)
-      self._item_bytes: int = 16
     elif stored == "float16":
       self._staging = [wp.empty((h, w), dtype=wp.vec4h, device=dev) for w, h, _ in self._mip_shapes]
-      self._item_bytes = 8
     else:
       self._staging = [wp.empty((h, w), dtype=wp.vec4ub, device=dev) for w, h, _ in self._mip_shapes]
-      self._item_bytes = 4
 
   @property
   def size(self) -> tuple[float, float]:
@@ -498,11 +385,6 @@ class DynamicTexture:
   def num_mip_levels(self) -> int:
     """Number of mip levels owned by the texture."""
     return len(self._mip_shapes)
-
-  @property
-  def mip_handles(self) -> tuple[int, ...]:
-    """Cached per-mip `CUarray` handles (CUDA) or host pointers (CPU)."""
-    return self._mip_handles
 
   @property
   def tex_handle(self) -> int:
@@ -535,9 +417,7 @@ class DynamicTexture:
         uint8 sources, False for float sources).
     """
     arr = _as_warp_array(source, self.device)
-    scalar, nch, row_stride, col_stride, ch_stride = _source_layout(
-      arr, height=self.height, width=self.width, layout=layout
-    )
+    scalar, nch, row_stride, col_stride, ch_stride = _source_layout(arr, height=self.height, width=self.width, layout=layout)
     decode = int(self.srgb if scalar is wp.uint8 else False) if srgb_input is None else int(srgb_input)
     flat = wp.array(ptr=arr.ptr, dtype=scalar, shape=(self.height * self.width * nch,), device=self.device, copy=False)
     kernel = _unpack_u8 if scalar is wp.uint8 else (_unpack_f16 if scalar is wp.float16 else _unpack_f32)
@@ -567,38 +447,8 @@ class DynamicTexture:
         wp.launch(_pack_u8, dim=(h, w), inputs=[self._linear[lv], encode], outputs=[self._staging[lv]], device=self.device)
       elif self.stored_dtype == "float16":
         wp.launch(_pack_f16, dim=(h, w), inputs=[self._linear[lv]], outputs=[self._staging[lv]], device=self.device)
-    if self.device.is_cuda:
-      runtime = cast(_TextureRuntime, warp_runtime(init=True))
-      core, context = runtime.core, self.device.context
-      stream = stream_handle(wp.get_stream(self.device))
-      for lv, (w, h, d) in enumerate(self._mip_shapes):
-        src_ptr = self._staging[lv].ptr
-        if src_ptr is None:
-          raise RuntimeError(f"DynamicTexture staging buffer {lv} has null pointer")
-        width_bytes = w * self._item_bytes
-        ok = core.wp_texture_copy_device(
-          context,
-          width_bytes,
-          h,
-          d,
-          MemoryType.ARRAY,
-          self._mip_handles[lv],
-          0,
-          0,
-          MemoryType.DEVICE,
-          int(src_ptr),
-          width_bytes,
-          h,
-          stream,
-        )
-        if not ok:
-          raise RuntimeError(f"DynamicTexture copy failed for mip level {lv}: {runtime.get_error_string()}")
-    else:
-      for lv, (w, h, _) in enumerate(self._mip_shapes):
-        src_ptr = self._staging[lv].ptr
-        if src_ptr is None:
-          raise RuntimeError(f"DynamicTexture staging buffer {lv} has null pointer")
-        ctypes.memmove(self._mip_handles[lv], int(src_ptr), w * h * self._item_bytes)
+    for level, staging in enumerate(self._staging):
+      self.texture.write_level(level, staging)
 
 
 @final

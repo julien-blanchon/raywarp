@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import dataclasses
 import io
-import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,14 +15,12 @@ from PIL import Image
 
 import raywarp as rw
 import raywarp.formats.gltf
+from raywarp.core.pipeline.platform.kept import Kept
 from raywarp.core.pipeline.textures import dynamic, pool
 from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.formats.gltf.reader import Gltf, convert_pil_image, decode_pil_array
-from raywarp.integrations.airsim import Pose, Quaternionr, RaywarpAirSimClient, Vector3r
-from raywarp.integrations.mujoco import cpu as mj_cpu
 from raywarp.integrations.mujoco import from_gltf as mj_from_gltf
 from raywarp.integrations.mujoco import hfield as mj_hfield
-from raywarp.integrations.openfly import RaywarpOpenFlyBridge
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.images import decode as img_decode
 from raywarp.scene.images import exr, hdr
@@ -125,14 +122,14 @@ def test_texture_pool_preserves_float16_for_float_data_and_signed_normal_maps() 
   tex_id = sb.add_texture(signed_nrm, colorspace=ColorSpace.LIN_REC709)
   scene = sb.build()
 
-  tp = pool.TexturePool(scene, LoadReport(), device=wp.get_device("cpu"))
+  tp = pool.TexturePool(scene, LoadReport(), kept=Kept(), device=wp.get_device("cpu"))
   recipe = (
     pool.Channel(tex_id, 0),
     pool.Channel(tex_id, 1, invert=True),
     pool.Channel(tex_id, 2),
     pool.ONE,
   )
-  req = pool._Request(recipe=recipe, color=False, red_range=False, normal=True)
+  req = pool._Request(recipe=recipe, color=False, red_range=False, normal="length")
   texels, srgb, _ = tp._texels(req)
 
   assert srgb is False
@@ -143,7 +140,7 @@ def test_texture_pool_preserves_float16_for_float_data_and_signed_normal_maps() 
   np.testing.assert_allclose(texels[0, 0, 0], 0.1234, atol=2e-3)
 
   # Full pool build/finish succeeds on CPU with float16 normal map.
-  core_id = tp.get(recipe, color=False, normal=True)
+  core_id = tp.get(recipe, color=False, normal="length")
   tp.finish()
   assert core_id >= 1 and len(tp.textures) > core_id
 
@@ -166,10 +163,9 @@ def test_png_l_and_rgb_trns_transparency_and_wide_grey_modes(tmp_path: Path) -> 
   l_path = tmp_path / "l_trns.png"
   Image.fromarray(np.array([[10, 200], [50, 10]], dtype=np.uint8), mode="L").save(l_path, format="PNG", transparency=10)
   src_l = img_decode.ImageSource(path=str(l_path), transfer="linear")
-  data_l, _ = img_decode.read_file(src_l)
-  info_l = img_decode.probe(src_l, data_l)
+  info_l = img_decode.probe(src_l)
   assert info_l.channels == 2 and info_l.error == ""
-  px_l, err_l = img_decode.decode_base(src_l, info_l, data_l)
+  px_l, err_l = img_decode.decode_base(src_l, info_l)
   assert err_l == "" and px_l.shape == (2, 2, 2)
   np.testing.assert_array_equal(px_l[..., 1], [[0, 255], [255, 0]])
 
@@ -178,10 +174,9 @@ def test_png_l_and_rgb_trns_transparency_and_wide_grey_modes(tmp_path: Path) -> 
   rgb = np.array([[[10, 20, 30], [40, 50, 60]], [[70, 80, 90], [10, 20, 30]]], dtype=np.uint8)
   Image.fromarray(rgb, mode="RGB").save(rgb_path, format="PNG", transparency=(10, 20, 30))
   src_rgb = img_decode.ImageSource(path=str(rgb_path), transfer="srgb")
-  data_rgb, _ = img_decode.read_file(src_rgb)
-  info_rgb = img_decode.probe(src_rgb, data_rgb)
+  info_rgb = img_decode.probe(src_rgb)
   assert info_rgb.channels == 4 and info_rgb.error == ""
-  px_rgb, err_rgb = img_decode.decode_base(src_rgb, info_rgb, data_rgb)
+  px_rgb, err_rgb = img_decode.decode_base(src_rgb, info_rgb)
   assert err_rgb == "" and px_rgb.shape == (2, 2, 4)
   np.testing.assert_array_equal(px_rgb[..., 3], [[0, 255], [255, 0]])
 
@@ -198,15 +193,7 @@ def test_hdr_trailing_format_whitespace_exposure_blank_lines_and_flat_0202(tmp_p
   flat_scanline = np.zeros((1, 8, 4), dtype=np.uint8)
   flat_scanline[0, 0] = [2, 2, 10, 128]
   flat_scanline[0, 1:] = [128, 64, 32, 129]  # scale = 2^(129-136) = 2^-7
-  header = (
-    b"#?RADIANCE\r\n"
-    b"FORMAT=32-bit_rle_rgbe   \r\n"
-    b"EXPOSURE=2.0\r\n"
-    b"EXPOSURE= 0.25 \r\n"
-    b"\r\n"
-    b"\r\n"
-    b"-Y   1   +X   8  \r\n"
-  )
+  header = b"#?RADIANCE\r\nFORMAT=32-bit_rle_rgbe   \r\nEXPOSURE=2.0\r\nEXPOSURE= 0.25 \r\n\r\n\r\n-Y   1   +X   8  \r\n"
   p = tmp_path / "quirky.hdr"
   p.write_bytes(header + flat_scanline.tobytes())
 
@@ -471,66 +458,6 @@ def test_dynamic_pack_f16_clamps_hdr_values() -> None:
   out = dst.numpy()[0, 0]
   assert np.all(np.isfinite(out))
   np.testing.assert_allclose(out, [65504.0, -65504.0, 12.5, 1.0], rtol=1e-3)
-
-
-def test_airsim_normalizes_and_validates_poses() -> None:
-  """AirSim normalizes unnormalized/zero quaternions and rejects non-finite poses."""
-  gpu = _minimal_gpu_scene()
-  with RaywarpAirSimClient(gpu, vehicles=("d0", "d1"), resolution=(16, 16)) as client:
-    # Zero quaternion -> identity (0, 0, 0, 1)
-    client.simSetVehiclePose(Pose(Vector3r(1.0, 2.0, 3.0), Quaternionr(0.0, 0.0, 0.0, 0.0)), vehicle_name="d0")
-    got = client.simGetVehiclePose("d0")
-    np.testing.assert_allclose(
-      [got.orientation.x_val, got.orientation.y_val, got.orientation.z_val, got.orientation.w_val],
-      [0.0, 0.0, 0.0, 1.0],
-    )
-    # Unnormalized quaternion -> unit length
-    client.simSetVehiclePoses([[0, 0, 0, 0, 3, 0, 4], [1, 0, 0, 0, 0, 0, 0]])
-    p0 = client.simGetVehiclePose("d0").orientation
-    p1 = client.simGetVehiclePose("d1").orientation
-    np.testing.assert_allclose([p0.x_val, p0.y_val, p0.z_val, p0.w_val], [0.0, 0.6, 0.0, 0.8], atol=1e-6)
-    np.testing.assert_allclose([p1.x_val, p1.y_val, p1.z_val, p1.w_val], [0.0, 0.0, 0.0, 1.0], atol=1e-6)
-    # Camera pose normalization + non-finite rejection
-    client.simSetCameraPose("0", Pose(Vector3r(0, 0, 0), Quaternionr(0, 0, 0, 0)), vehicle_name="d0")
-    with pytest.raises(ValueError, match="non-finite"):
-      client.simSetVehiclePose(Pose(Vector3r(math.nan, 0.0, 0.0), Quaternionr()), vehicle_name="d0")
-    with pytest.raises(ValueError, match="non-finite"):
-      client.simSetVehiclePoses([[0, 0, 0, 0, 0, 0, math.inf]])
-    with pytest.raises(ValueError, match="non-finite"):
-      client.simSetCameraPose("0", Pose(Vector3r(0, 0, 0), Quaternionr(math.nan, 0, 0, 1)), vehicle_name="d0")
-
-
-def test_openfly_rejects_negative_world_and_non_finite_poses() -> None:
-  """OpenFly rejects negative/out-of-range world indices and non-finite poses."""
-  gpu = _minimal_gpu_scene()
-  with RaywarpOpenFlyBridge(gpu, resolution=(16, 16), nworld=2) as bridge:
-    with pytest.raises(ValueError, match="world index"):
-      bridge.set_camera_pose(0.0, 0.0, 0.0, 0.0, 0.0, world=-1)
-    with pytest.raises(ValueError, match="world index"):
-      bridge.set_camera_pose(0.0, 0.0, 0.0, 0.0, 0.0, world=2)
-    with pytest.raises(ValueError, match="non-finite"):
-      bridge.set_camera_pose(math.nan, 0.0, 0.0, 0.0, 0.0, world=0)
-    with pytest.raises(ValueError, match="world index"):
-      bridge.get_camera_data("color", world=-1)
-    with pytest.raises(ValueError, match="non-finite"):
-      bridge.render_batch([[0, 0, 0, math.inf, 0, 0]])
-
-
-def test_mujoco_cpu_feed_mjdata_unwraps_and_rejects_non_finite() -> None:
-  """feed_mjdata unwraps dm_control (.ptr) and robosuite (._data) and rejects non-finite arrays."""
-  target = SimpleNamespace(
-    geom_xpos=np.zeros((2, 1, 3), dtype=np.float32),
-    geom_xmat=np.zeros((2, 1, 3, 3), dtype=np.float32),
-  )
-  raw0 = SimpleNamespace(geom_xpos=np.array([[1.0, 2.0, 3.0]]), geom_xmat=np.eye(3).reshape(1, 9))
-  raw1 = SimpleNamespace(geom_xpos=np.array([[4.0, 5.0, 6.0]]), geom_xmat=np.eye(3).reshape(1, 9))
-  mj_cpu.feed_mjdata(target, [SimpleNamespace(ptr=raw0), SimpleNamespace(_data=raw1)])
-  np.testing.assert_allclose(target.geom_xpos[0, 0], [1.0, 2.0, 3.0])
-  np.testing.assert_allclose(target.geom_xpos[1, 0], [4.0, 5.0, 6.0])
-
-  bad = SimpleNamespace(geom_xpos=np.array([[math.nan, 0.0, 0.0]]), geom_xmat=np.eye(3).reshape(1, 9))
-  with pytest.raises(ValueError, match="non-finite"):
-    mj_cpu.feed_mjdata(target, [raw0, bad])
 
 
 def test_mujoco_hfield_rejects_nrow_or_ncol_below_2() -> None:

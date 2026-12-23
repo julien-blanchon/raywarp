@@ -24,6 +24,7 @@ generates code under its codegen lock and compiles in per-thread build directori
 from __future__ import annotations
 
 import dataclasses
+import gc
 import threading
 import time
 from collections.abc import Callable, Iterable
@@ -37,12 +38,10 @@ from raywarp.core.pipeline import baked, cameras
 from raywarp.core.pipeline.derive import fields
 from raywarp.core.pipeline.platform import cadence
 from raywarp.core.pipeline.platform.device import device_caps, process_cores
-from raywarp.core.pipeline.worlds import optics, validator_kernels
+from raywarp.core.pipeline.worlds import carried_lights, validator_kernels
 from raywarp.core.pipeline.worlds import tables as per_world
 from raywarp.core.post import decals as decals_lib
 from raywarp.core.post.aa import taa as taa_lib
-from raywarp.core.post.aa import tsr as tsr_lib
-from raywarp.core.post.denoise import svgf as svgf_lib
 from raywarp.core.post.display import deferred
 from raywarp.core.post.sensor import effects
 from raywarp.core.post.temporal import history
@@ -55,7 +54,6 @@ from raywarp.core.shade.gi import relight as gi_relight
 from raywarp.core.shade.gi import slots as gi_slots
 from raywarp.core.shade.lights import flood
 from raywarp.core.shade.lights import pack as light_pack
-from raywarp.core.shade.shadows import area as area_shadows
 from raywarp.core.trace.accel import deformable_bvh, lbvh
 
 if TYPE_CHECKING:
@@ -158,6 +156,8 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
   default = [*module_kernels(cameras), *own.default]
   if ctx.scene.nlight:
     default.append(kernel(light_pack.pack))
+  if ctx.carried_lights:
+    default.append(kernel(carried_lights.place))
   if _validates(ctx):
     default.append(kernel(validator_kernels.validate))
   # What the frames can bake and build: both OptiX and Software run Wavefront, routing GI,
@@ -203,23 +203,15 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
       shininess=fields.reads_shininess(ctx.scene, ctx.per_world_fields),
     )
   )
-  if f.world_optics:
-    default.append(kernel(optics.compose_optics))  # the per-world instance optics
   return FirstFrame(default=tuple(default), render=own.render)
 
 
 def _post_kernels(ctx: FrameContext) -> list[wp.Kernel]:
-  """Deferred display, area shadow, SVGF, TAA, TSR, and decal kernels."""
+  """Deferred display, area shadow, TAA, and decal kernels."""
   s = ctx.settings
   out = list(deferred.first_frame_kernels(s)) if s.deferred_display() else []
-  if s.area_rays():
-    out.append(kernel(area_shadows.apply_kernel))
-  if s.svgf_enabled():
-    out.extend(module_kernels(svgf_lib))
   if s.taa_enabled():
     out.extend(module_kernels(taa_lib))
-  if s.tsr_enabled():
-    out.extend(tsr_lib.TSR_KERNELS)
   if ctx.buffers.layout.has("hdr") and ctx.buffers.layout.has("position") and ctx.buffers.layout.has("normal"):
     out.extend(module_kernels(decals_lib))
   return out
@@ -228,8 +220,6 @@ def _post_kernels(ctx: FrameContext) -> list[wp.Kernel]:
 def _relights(ctx: FrameContext) -> bool:
   """Whether the worlds' GI radiance inputs can differ (`baked.gi_tracked`, from the declarations
   and the binding's tables: no frame yet), so that a bake can be relit."""
-  if ctx.nworld <= 1:
-    return False
   if any(gi_groups.gi_slot(name) for name in ctx.per_world_fields):
     return True
   slots = {**ctx.scene.tables, **ctx.scene.binding.slots(None)}
@@ -294,6 +284,12 @@ def _feature_kernels(
   return out
 
 
+# The modules whose kernels this process has created. `wp.func` (Warp 1.18) keeps its own frame in a
+# local variable: a reference cycle that holds the locals of every caller, here a Renderer and its
+# scene with their device memory, until a garbage collection. New kernels are followed by one.
+_KNOWN_MODULES: Final[set[str]] = set()
+
+
 @final
 class Warmup:
   """`first_frame`'s modules compiling on background threads (one per block size).
@@ -312,6 +308,10 @@ class Warmup:
     """
     default, render = first_frame(ctx, backend).modules()
     self.modules = default + render
+    new = {m.name for m in self.modules} - _KNOWN_MODULES
+    if new:
+      _KNOWN_MODULES.update(new)
+      gc.collect()  # see `_KNOWN_MODULES`
     self._after = after
     self._errors: list[Exception] = []
     self.started = time.perf_counter()

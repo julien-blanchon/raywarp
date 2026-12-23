@@ -1,5 +1,5 @@
 """Targeted hardening tests for outputs (`bboxes`, `ground_truth`, `render_outputs`) and sensors
-(`lidar`, `radar`, `ultrasonic`, `core.sensors` exports)."""
+(`lidar`)."""
 
 from __future__ import annotations
 
@@ -10,21 +10,13 @@ import pytest
 import warp as wp
 
 import raywarp as rw
-import raywarp.core.sensors as sensors_pkg
 from raywarp.core.outputs import bboxes as bboxes_lib
 from raywarp.core.outputs.render_outputs import Buffers, shadow_light
 from raywarp.core.sensors import (
   LidarConfig,
   LidarPattern,
   LidarSensor,
-  RadarConfig,
-  RadarOutputs,
-  RadarSensor,
-  UltrasonicConfig,
-  UltrasonicOutputs,
-  UltrasonicSensor,
 )
-from raywarp.core.sensors import radar as radar_mod
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.model.material import Material
 from raywarp.scene.model.types import Camera, InstanceKind
@@ -321,7 +313,7 @@ def test_lidar_rolling_shutter_active_updates_once_and_per_world_material_dr(mon
     bc_np[1, 0, :3] = [0.15, 0.15, 0.15]
     bc.assign(bc_np)
 
-    out_all = sensor.scan()
+    out_all = sensor.scan(scan_dt=0.1)
     assert calls == 0  # no active array passed
     assert out_all.intensity is not None
     i0 = float(out_all.intensity.numpy()[0, 0, 2])
@@ -330,147 +322,12 @@ def test_lidar_rolling_shutter_active_updates_once_and_per_world_material_dr(mon
 
     # Active subset [0]: `_active.update` must be called ONCE.
     active0 = wp.array([0], dtype=wp.int32, device="cpu")
-    sensor.scan(active=active0)
+    sensor.scan(scan_dt=0.1, active=active0)
     assert calls == 1
 
     # Resume world 1 in active [0, 1]: `_active.update` called ONCE and `resumed[1]` stays True!
     active01 = wp.array([0, 1], dtype=wp.int32, device="cpu")
-    sensor.scan(active=active01)
+    sensor.scan(scan_dt=0.1, active=active01)
     assert calls == 2
     assert bool(sensor.renderer._active.resumed.numpy()[1])
     assert not bool(sensor.renderer._active.resumed.numpy()[0])
-
-
-# ---------------------------------------------------------------------------
-# radar.py & ultrasonic.py & exports (P0 #13, P1 #9, P1 #10, P2 #1, P2 #2, P2 #3)
-# ---------------------------------------------------------------------------
-
-
-def test_sensors_package_exports() -> None:
-  for name in (
-    "LidarSensor",
-    "LidarConfig",
-    "LidarNoise",
-    "LidarOutputs",
-    "LidarPattern",
-    "RadarSensor",
-    "RadarConfig",
-    "RadarOutputs",
-    "UltrasonicSensor",
-    "UltrasonicConfig",
-    "UltrasonicOutputs",
-  ):
-    assert hasattr(sensors_pkg, name), f"raywarp.core.sensors missing {name}"
-  assert RadarOutputs is sensors_pkg.RadarOutputs
-  assert UltrasonicOutputs is sensors_pkg.UltrasonicOutputs
-
-
-def test_radar_detections_single_world_copy(monkeypatch: pytest.MonkeyPatch) -> None:
-  gpu = _wall_scene(front_x=4.0, metalness=1.0, roughness=0.1)
-  cfg = RadarConfig(h_fov_deg=20.0, v_fov_deg=10.0, n_azimuth=5, n_elevation=3, range_noise_std=0.0, doppler_noise_std=0.0)
-  with RadarSensor(gpu, cfg, nworld=4) as sensor:
-    out = sensor.scan(seed=0)
-    copied_shapes: list[tuple[int, ...]] = []
-    orig_host_copy = radar_mod.host_copy
-
-    def spy_host_copy(arr: wp.array) -> np.ndarray:
-      copied_shapes.append(tuple(arr.shape))
-      return orig_host_copy(arr)
-
-    monkeypatch.setattr(radar_mod, "host_copy", spy_host_copy)
-    det = out.detections(world=2)
-    assert det.shape[0] > 0
-    # Every D2H transfer must slice ONLY world 2 -> shape (H, W) = (3, 5), NEVER (4, 3, 5)!
-    assert copied_shapes and all(s == (3, 5) for s in copied_shapes)
-
-    with pytest.raises(IndexError):
-      out.detections(world=-1)
-    with pytest.raises(IndexError):
-      out.detections(world=4)
-    with pytest.raises(IndexError):
-      out.detections(world=True)
-
-
-def test_radar_lever_arm_ang_vel_empty_scene_per_world_dr_and_stereo_safety() -> None:
-  # 1) Mounted lever-arm angular velocity Doppler shift:
-  # Wall at +X (x=5), radar on rig_cam at origin with local_pos=(0, 1.0, 0).
-  # Yaw omega=(0, 0, +2) -> v_sensor = omega x r = (-2, 0, 0), so Doppler vr = +2.0 m/s.
-  gpu = _wall_scene(front_x=5.0, metalness=1.0, roughness=0.1, with_camera=True)
-  cfg = RadarConfig(
-    h_fov_deg=10.0,
-    v_fov_deg=6.0,
-    n_azimuth=5,
-    n_elevation=3,
-    range_noise_std=0.0,
-    doppler_noise_std=0.0,
-    mount="rig_cam",
-    local=(np.array([0.0, 1.0, 0.0], dtype=np.float32), np.eye(3, dtype=np.float32)),
-  )
-  bad_settings = RenderSettings(sensor=Sensor(depth="stereo"))
-  with RadarSensor(
-    gpu,
-    cfg,
-    nworld=2,
-    per_world=rw.PerWorld(material=["base_metalness", "specular_roughness"]),
-    settings=bad_settings,
-  ) as sensor:
-    assert sensor.renderer.settings.sensor == Sensor()
-    # Per-world DR: world 0 metalness=1.0, world 1 metalness=0.0.
-    metal = sensor.renderer.per_world["material.base_metalness"]
-    m_np = metal.numpy().copy()
-    m_np[0, 0] = 1.0
-    m_np[1, 0] = 0.0
-    metal.assign(m_np)
-
-    out = sensor.scan(seed=0, sensor_ang_vel=(0.0, 0.0, 2.0))
-    np.testing.assert_allclose(out.doppler_vr.numpy()[0, 1, 2], 2.0, atol=1e-4)
-    # World 0 (metal) has much higher RCS than World 1 (dielectric).
-    assert float(out.rcs_dbsm.numpy()[0, 1, 2]) - float(out.rcs_dbsm.numpy()[1, 1, 2]) > 8.0
-
-    # Velocity wp.array validation checks.
-    with pytest.raises(ValueError, match="shape"):
-      sensor.scan(seed=0, sensor_vel=wp.zeros(3, dtype=wp.vec3, device="cpu"))
-    with pytest.raises(ValueError, match="dtype"):
-      sensor.scan(seed=0, sensor_vel=wp.zeros(2, dtype=wp.float32, device="cpu"))  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="shape"):
-      sensor.scan(seed=0, target_vel=wp.zeros((3, 1), dtype=wp.vec3, device="cpu"))
-
-  # 2) Auto-incrementing default seed vs deterministic explicit seed.
-  cfg_noisy = RadarConfig(h_fov_deg=10.0, v_fov_deg=6.0, n_azimuth=5, n_elevation=3, range_noise_std=0.2, doppler_noise_std=0.2)
-  with RadarSensor(gpu, cfg_noisy, nworld=1) as sensor_n:
-    r_a = sensor_n.scan().ranges.numpy().copy()
-    r_b = sensor_n.scan().ranges.numpy().copy()
-    assert not np.array_equal(r_a, r_b)
-    r_det1 = sensor_n.scan(seed=123).ranges.numpy().copy()
-    r_det2 = sensor_n.scan(seed=123).ranges.numpy().copy()
-    np.testing.assert_array_equal(r_det1, r_det2)
-
-  # 3) Empty scene (`scene.ninstance == 0`) handles host & device empty target_vel cleanly!
-  empty_gpu = rw.upload(SceneBuilder().build(), device="cpu")
-  assert empty_gpu.ninstance == 0
-  cfg_empty = RadarConfig(h_fov_deg=20.0, v_fov_deg=10.0, n_azimuth=4, n_elevation=2)
-  with RadarSensor(empty_gpu, cfg_empty, nworld=2) as sensor_e:
-    out_e1 = sensor_e.scan(target_vel=np.zeros((2, 0, 3), dtype=np.float32))
-    assert not bool(out_e1.hit_mask.numpy().any())
-    out_e2 = sensor_e.scan(target_vel=np.zeros((0, 3), dtype=np.float32))
-    assert not bool(out_e2.hit_mask.numpy().any())
-    out_e3 = sensor_e.scan(target_vel=wp.zeros((2, 0), dtype=wp.vec3, device="cpu"))
-    assert not bool(out_e3.hit_mask.numpy().any())
-
-
-def test_ultrasonic_precomputed_beam_gain_stereo_safety_and_auto_seed() -> None:
-  gpu = _wall_scene(front_x=1.5)
-  cfg = UltrasonicConfig(fov_deg=30.0, nrays=64, max_range=4.5, range_noise_std=0.05)
-  with UltrasonicSensor(gpu, cfg, nworld=1, settings=RenderSettings(sensor=Sensor(depth="stereo"))) as sensor:
-    assert sensor.renderer.settings.sensor == Sensor()
-    assert sensor._beam_gain.shape == (64,)
-    bg = sensor._beam_gain.numpy()
-    np.testing.assert_allclose(bg[0], 1.0, atol=1e-5)  # boresight ray has gain 1.0
-    assert float(bg.min()) >= 0.0 and float(bg.max()) <= 1.0
-
-    r_a = float(sensor.scan().range_m.numpy()[0])
-    r_b = float(sensor.scan().range_m.numpy()[0])
-    assert not math.isclose(r_a, r_b, abs_tol=1e-7)
-    r_d1 = float(sensor.scan(seed=7).range_m.numpy()[0])
-    r_d2 = float(sensor.scan(seed=7).range_m.numpy()[0])
-    assert r_d1 == r_d2

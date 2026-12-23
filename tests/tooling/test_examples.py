@@ -13,6 +13,7 @@ EXAMPLES = REPO / "examples"
 # script -> (the modules it needs beyond raywarp[mujoco], its tiny-size arguments).
 CASES: dict[str, tuple[tuple[str, ...], dict[str, object]]] = {
   "mujoco_render.py": ((), {"nworld": 2, "size": 24}),
+  "mujoco_cpu.py": ((), {"nworld": 2, "size": 24}),
   "outputs.py": ((), {"nworld": 2, "size": 24}),
   "domain_randomisation.py": ((), {"nworld": 3, "size": 24, "steps": 2}),
   "usd_scene.py": (("pxr",), {"size": 24, "stage": None}),

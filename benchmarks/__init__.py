@@ -1,1 +1,1 @@
-"""The public benchmark: `python -m benchmarks.run` (README.md)."""
+"""The renderer benchmark: `python -m benchmarks` (README.md)."""

@@ -1,0 +1,21 @@
+title = "Morning kitchen: a family kitchen in the sun of a garden door, a Franka arm at the table"
+licence = "own scene; CC0 assets (Poly Haven, ambientCG) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data"
+source = "raywarp"
+data = "hf://buckets/blanchon/raywarp-build-cache/scenes/morning_kitchen"
+original = "usd"
+ev100 = 8.066
+
+[files]
+usd = "hero/morning_kitchen.usdc"
+usd_batch = "batch/morning_kitchen.usdc"
+blend = "hero/morning_kitchen.blend"
+
+[camera]  # the scene's "hero" camera; a square image is the middle of its 16:9 frame
+eye = [4.7, 0.36, 1.44]
+target = [2.5952, 2.4786, 1.1562]
+fovy = 39.43
+
+[motion]  # in the temporal check
+usd = ["*/Moving/panda_*"]
+pivot = [1.46, 3.59, 0.74]
+turn = 30.0

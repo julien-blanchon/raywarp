@@ -1,5 +1,5 @@
-"""Targeted regression tests for post-processing hardening (SVGF, TAA, AutoExposure,
-SSS, Post-DoF, Bloom, Lens, Sensor, ISP, Temporal)."""
+"""Targeted regression tests for post-processing hardening (TAA, AutoExposure,
+Bloom, Lens, Sensor, ISP, Temporal)."""
 
 from __future__ import annotations
 
@@ -13,10 +13,6 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_FLOW_STATUS,
   OUT_HDR,
   OUT_MISS_FAR,
-  OUT_NORMAL,
-  OUT_POSITION,
-  OUT_ROUGHNESS,
-  OUT_SEG,
   FlowStatus,
 )
 from raywarp.core.kernels.abi.structs import (
@@ -29,12 +25,9 @@ from raywarp.core.kernels.abi.structs import (
   OutputTable,
 )
 from raywarp.core.post.aa import taa as taa_lib
-from raywarp.core.post.denoise import svgf as svgf_lib
 from raywarp.core.post.display import bloom as bloom_lib
 from raywarp.core.post.display import deferred
-from raywarp.core.post.display import dof as dof_lib
 from raywarp.core.post.display import lens as lens_lib
-from raywarp.core.post.display import sss as sss_lib
 from raywarp.core.post.exposure import auto as exposure_lib
 from raywarp.core.post.exposure import source as exposure_source
 from raywarp.core.post.sensor import effects as sensor_effects
@@ -62,119 +55,6 @@ def _make_lens(adr: int = 0, wants: int = WANT_RGB | WANT_DEPTH, zfar: float = 1
   l.focus_distance = 1.0
   l.rolling_shutter = 0.0
   return l
-
-
-# ---------------------------------------------------------------------------
-# 1. SVGF: NaN/Inf sanitization, passes validation
-# ---------------------------------------------------------------------------
-
-
-def _make_svgf_fixtures(nworld: int, w: int, h: int, device: str = "cpu"):
-  npix = w * h
-  hdr = wp.zeros((nworld, npix), dtype=wp.vec3, device=device)
-  depth = wp.full((nworld, npix), 2.0, dtype=wp.float32, device=device)
-  normal = wp.full((nworld, npix), wp.vec3(0.0, 0.0, 1.0), dtype=wp.vec3, device=device)
-  pos = wp.zeros((nworld, npix), dtype=wp.vec3, device=device)
-  rough = wp.full((nworld, npix), 0.5, dtype=wp.float32, device=device)
-  seg = wp.ones((nworld, npix), dtype=wp.int32, device=device)
-  flow_status = wp.full((nworld, npix), int(FlowStatus.VALID), dtype=wp.uint8, device=device)
-  world_skip = wp.zeros(nworld, dtype=bool, device=device)
-
-  tbl = OutputTable()
-  tbl.wants = WANT_RGB | WANT_DEPTH
-  tbl.world_skip = world_skip
-  tbl.hdr = _ptr(hdr)
-  tbl.depth = _ptr(depth)
-  tbl.normal = _ptr(normal)
-  tbl.position = _ptr(pos)
-  tbl.roughness = _ptr(rough)
-  tbl.seg = _ptr(seg)
-  tbl.flow_status = _ptr(flow_status)
-
-  out = OutputArrays()
-  out.table = tbl
-  out.rows = nworld
-  out.row = npix
-  out.bits = OUT_HDR | OUT_DEPTH | OUT_NORMAL | OUT_POSITION | OUT_ROUGHNESS | OUT_SEG | OUT_FLOW_STATUS
-  out.half = 0
-
-  tmp = temporal_state.Temporal()
-  tmp.frame = wp.zeros(nworld, dtype=int, device=device)
-  tmp.count = wp.zeros((nworld, 1), dtype=int, device=device)
-  tmp.gz = wp.zeros((nworld, 2, npix), dtype=wp.float16, device=device)
-  tmp.motion = wp.zeros((nworld, npix), dtype=wp.vec2, device=device)
-  tmp.prev_camera = wp.zeros((nworld, 1), dtype=temporal_state.PrevCamera, device=device)
-  tmp.prev_instance_pos = wp.zeros((nworld, 1), dtype=wp.vec3, device=device)
-  tmp.prev_instance_rot = wp.zeros((nworld, 1), dtype=wp.mat33, device=device)
-  tmp.reset_history = wp.zeros(nworld, dtype=wp.uint8, device=device)
-  tmp.jitter = wp.zeros(nworld, dtype=wp.vec2, device=device)
-  tmp.diffuse_irrad = wp.full((nworld, npix), wp.vec3(1.0, 0.8, 0.6), dtype=wp.vec3, device=device)
-  tmp.specular_rad = wp.full((nworld, npix), wp.vec3(0.2, 0.2, 0.2), dtype=wp.vec3, device=device)
-  tmp.diffuse_albedo = wp.full((nworld, npix), wp.vec3h(0.5, 0.5, 0.5), dtype=wp.vec3h, device=device)
-  tmp.refl_dist = wp.zeros((nworld, npix), dtype=wp.float16, device=device)
-  tmp.flags = temporal_state.TEMPORAL_SVGF
-
-  cams = Cameras()
-  cams.lens = wp.array([_make_lens(0)], dtype=Lens, device=device)
-  cams.camera_pos = wp.zeros((nworld, 1), dtype=wp.vec3, device=device)
-  cams.camera_rot = wp.full((nworld, 1), wp.mat33(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0), dtype=wp.mat33, device=device)
-  cams.camera_fovy = wp.full((nworld, 1), 60.0, dtype=float, device=device)
-  cams.camera_res = wp.array([wp.vec2i(w, h)], dtype=wp.vec2i, device=device)
-  cams.nworld = nworld
-  cams.nrender = 1
-  cams.nray = npix
-
-  keep = (hdr, depth, normal, pos, rough, seg, flow_status, world_skip)
-  return out, tmp, cams, keep
-
-
-def test_svgf_passes_validation() -> None:
-  dev = wp.get_device("cpu")
-  den = svgf_lib.SvgfDenoiser(dev, 1, [(4, 4)], [0])
-  out, tmp, cams, _keep = _make_svgf_fixtures(1, 4, 4, "cpu")
-  with pytest.raises(ValueError, match="passes"):
-    den.run(out, tmp, cams, passes=0, alpha=0.1)
-
-
-def test_svgf_nan_inf_sanitized() -> None:
-  """SVGF sanitizes NaN/+Inf HDR, diffuse, specular, and `refl_dist` without poisoning output or
-  moments."""
-  dev = wp.get_device("cpu")
-  nworld, w, h = 2, 8, 8
-  den = svgf_lib.SvgfDenoiser(dev, nworld, [(w, h)], [0])
-  out, tmp, cams, (hdr, *_rest) = _make_svgf_fixtures(nworld, w, h, "cpu")
-
-  # Inject +Inf, -Inf, and NaN in hdr, diffuse_irrad, specular_rad, and refl_dist.
-  hdr_np = np.full((nworld, w * h, 3), 0.7, dtype=np.float32)
-  hdr_np[0, 5] = [np.inf, np.nan, -np.inf]
-  hdr.assign(hdr_np)
-
-  diff_np = np.full((nworld, w * h, 3), 1.0, dtype=np.float32)
-  diff_np[0, 5] = [np.inf, np.nan, 1e20]
-  diff_np[1, 10] = [1e30, 1e30, 1e30]
-  tmp.diffuse_irrad.assign(diff_np)
-
-  spec_np = np.full((nworld, w * h, 3), 0.2, dtype=np.float32)
-  spec_np[0, 5] = [np.nan, np.inf, -5.0]
-  spec_np[1, 10] = [1e30, 0.0, 0.0]
-  tmp.specular_rad.assign(spec_np)
-
-  refl_np = np.zeros((nworld, w * h), dtype=np.float32)
-  refl_np[0, 5] = np.inf
-  refl_np[1, 10] = np.nan
-  tmp.refl_dist.assign(refl_np.astype(np.float16))
-
-  # Run 2 frames (frame 0 cold, frame 1 temporal reprojection with virtual spec path active).
-  den.run(out, tmp, cams, passes=3, alpha=0.1)
-  tmp.count.fill_(1)
-  den.run(out, tmp, cams, passes=3, alpha=0.1)
-
-  out_hdr = hdr.numpy()
-  assert np.isfinite(out_hdr).all(), "SVGF output contains NaN/Inf"
-  assert np.isfinite(den.prev_diff.numpy()).all()
-  assert np.isfinite(den.prev_spec.numpy()).all()
-  assert np.isfinite(den.prev_m_diff.numpy()).all()
-  assert np.isfinite(den.prev_m_spec.numpy()).all()
 
 
 # ---------------------------------------------------------------------------
@@ -225,8 +105,18 @@ def _ref_catmull_rom_5tap_np(img: np.ndarray, px: float, py: float) -> np.ndarra
   sx, sy = px - 0.5, py - 0.5
   bx, by = np.floor(sx), np.floor(sy)
   fx, fy = sx - bx, sy - by
-  wx = [fx * (-0.5 + fx * (1.0 - 0.5 * fx)), 1.0 + fx * fx * (-2.5 + 1.5 * fx), fx * (0.5 + fx * (2.0 - 1.5 * fx)), fx * fx * (-0.5 + 0.5 * fx)]
-  wy = [fy * (-0.5 + fy * (1.0 - 0.5 * fy)), 1.0 + fy * fy * (-2.5 + 1.5 * fy), fy * (0.5 + fy * (2.0 - 1.5 * fy)), fy * fy * (-0.5 + 0.5 * fy)]
+  wx = [
+    fx * (-0.5 + fx * (1.0 - 0.5 * fx)),
+    1.0 + fx * fx * (-2.5 + 1.5 * fx),
+    fx * (0.5 + fx * (2.0 - 1.5 * fx)),
+    fx * fx * (-0.5 + 0.5 * fx),
+  ]
+  wy = [
+    fy * (-0.5 + fy * (1.0 - 0.5 * fy)),
+    1.0 + fy * fy * (-2.5 + 1.5 * fy),
+    fy * (0.5 + fy * (2.0 - 1.5 * fy)),
+    fy * fy * (-0.5 + 0.5 * fy),
+  ]
   wx12, wy12 = wx[1] + wx[2], wy[1] + wy[2]
   tc1_x, tc1_y = bx + 0.5, by + 0.5
   tc12_x, tc12_y = tc1_x + wx[2] / max(wx12, 1e-6), tc1_y + wy[2] / max(wy12, 1e-6)
@@ -304,11 +194,15 @@ def test_taa_sanitizes_inf_ignores_sky_depth_and_respects_active_and_wants() -> 
   tmp.count = wp.zeros((nworld, 2), dtype=int, device=dev)
   tmp.motion = wp.zeros((nworld, total), dtype=wp.vec2, device=dev)
   tmp.reset_history = wp.zeros(nworld, dtype=wp.uint8, device=dev)
+  tmp.new_light = wp.zeros(nworld, dtype=bool, device=dev)
+  tmp.jitter = wp.zeros(nworld, dtype=wp.vec2, device=dev)
   tmp.flags = temporal_state.TEMPORAL_TAA
 
   exposure = wp.ones(nworld, dtype=float, device=dev)
-  lens = wp.array([_make_lens(0, WANT_RGB | WANT_DEPTH, zfar=50.0), _make_lens(npix, WANT_DEPTH, zfar=50.0)], dtype=Lens, device=dev)
-  taa = taa_lib.Taa(dev, nworld, [(w, h), (w, h)], [0, npix])
+  lens = wp.array(
+    [_make_lens(0, WANT_RGB | WANT_DEPTH, zfar=50.0), _make_lens(npix, WANT_DEPTH, zfar=50.0)], dtype=Lens, device=dev
+  )
+  taa = taa_lib.Taa(dev, nworld, [(w, h), (w, h)], [(w, h), (w, h)])
 
   # Put sentinel on cam 1 (WANT_RGB == 0) and NaN/+Inf on cam 0 world 0.
   hdr_np = np.ones((nworld, total, 3), dtype=np.float32)
@@ -317,7 +211,7 @@ def test_taa_sanitizes_inf_ignores_sky_depth_and_respects_active_and_wants() -> 
   hdr.assign(hdr_np)
 
   # Frame 0: warm up both worlds.
-  taa.run(out, tmp, exposure, lens)
+  taa.run(out, out, tmp, exposure, lens, lens)
   assert np.isfinite(hdr.numpy()[:, :npix]).all()
   assert np.isfinite(taa.history.numpy()[:, 0, :npix]).all()
   # Cam 1 (WANT_RGB == 0) must stay untouched.
@@ -328,10 +222,9 @@ def test_taa_sanitizes_inf_ignores_sky_depth_and_respects_active_and_wants() -> 
   tmp.frame.fill_(1)
   tmp.count.fill_(1)
   hdr_np = hdr.numpy().copy()
-  # Keep a small steady-state radiance change (a 2x uniform jump intentionally decays TAA history
-  # via static-DR / moving-shadow reactivity) so `hist_len == 2` isolates sky-depth motion gating.
-  hdr_np[0, 0:npix] = 1.05
-  hdr_np[0, 14] = [np.inf, 1.05, np.nan]
+  # The same light (a change restarts the average), so 2 frames averaged mean the motion was right.
+  hdr_np[0, 0:npix] = 1.0
+  hdr_np[0, 14] = [np.inf, 1.0, np.nan]
   hdr_np[1, 0:npix] = 99.0  # skipped world 1 must remain 99.0 in out.hdr
   hdr.assign(hdr_np)
   hdr_w1_before = hdr.numpy()[1].copy()
@@ -343,12 +236,12 @@ def test_taa_sanitizes_inf_ignores_sky_depth_and_respects_active_and_wants() -> 
   tmp.motion.assign(mot_np)
 
   active_worlds = wp.array([0], dtype=wp.int32, device=dev)
-  taa.run(out, tmp, exposure, lens, worlds=active_worlds)
+  taa.run(out, out, tmp, exposure, lens, lens, worlds=active_worlds)
   res = hdr.numpy()
   assert np.isfinite(res[0, :npix]).all()
-  # Center pixel (3, 3) accumulated history (hist_len == 2), proving sky neighbor's OOB motion
+  # Center pixel (3, 3) accumulated history (2 frames), proving sky neighbor's OOB motion
   # was ignored.
-  assert int(taa.hist_len.numpy()[0, 1, 3 * w + 3]) == 2
+  assert int(taa.record.numpy()[0, 1, 3 * w + 3]) & 31 == 2
   # Skipped world 1 was untouched by `worlds=[0]`.
   np.testing.assert_array_equal(res[1], hdr_w1_before)
 
@@ -396,128 +289,23 @@ def test_auto_exposure_inf_guard_fetch_raw_and_locked_skip() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. SSS & DoF: active_worlds isolation, dilation > 16 px, smooth -0.25 CoC,
-#    kernel registration, configure pre-upload, TAA-before-Bloom/SSS/DoF order
+# 4. TAA-before-Bloom order
 # ---------------------------------------------------------------------------
 
 
-def test_sss_and_dof_active_worlds_isolation() -> None:
+def test_deferred_runs_taa_before_bloom() -> None:
   dev = wp.get_device("cpu")
-  nworld, w, h = 2, 16, 16
-  hdr_init = np.zeros((nworld, w * h, 3), dtype=np.float32)
-  hdr_init[:, : w * (h // 2)] = 4.0
-  depth_np = np.full((nworld, w * h), 1.0, dtype=np.float32)
-  fovy = wp.full((nworld, 1), 60.0, dtype=float, device=dev)
-  active = wp.array([0], dtype=wp.int32, device=dev)
-
-  # SSS active-worlds isolation.
-  hdr_sss = wp.array(hdr_init.copy(), dtype=wp.vec3, device=dev)
-  depth = wp.array(depth_np, dtype=float, device=dev)
-  sss = sss_lib.SeparableSSS(dev, nworld, w, h)
-  sss.apply_flat(hdr_sss, depth, 0, fovy_deg=fovy, cam=0, strength=1.0, width_m=0.05, worlds=active, nunit=1)
-  sss_out = hdr_sss.numpy()
-  assert not np.allclose(sss_out[0], hdr_init[0]), "world 0 should be diffused by SSS"
-  np.testing.assert_array_equal(sss_out[1], hdr_init[1])
-
-  # DoF active-worlds isolation.
-  hdr_dof = wp.array(hdr_init.copy(), dtype=wp.vec3, device=dev)
-  dof = dof_lib.TiledDoF(dev, nworld, w, h)
-  dof.apply_flat(hdr_dof, depth, fovy, 0, 0, aperture=0.2, focus_dist=5.0, max_coc=12.0, worlds=active, nunit=1)
-  dof_out = hdr_dof.numpy()
-  assert not np.allclose(dof_out[0], hdr_init[0]), "world 0 should be blurred by DoF"
-  np.testing.assert_array_equal(dof_out[1], hdr_init[1])
-
-
-def test_dof_large_coc_dilation_exceeds_single_tile() -> None:
-  """With `max_coc=28.0` (> 16 px tile), foreground near-field bokeh bleeds beyond 16 px."""
-  dev = wp.get_device("cpu")
-  w, h = 64, 32
-  # Left column (x in [0, 12)) is near foreground (z=0.3, bright 10.0); right side is far
-  # in-focus (z=5.0, dark 0.0).
-  hdr_np = np.zeros((1, h, w, 3), dtype=np.float32)
-  depth_np = np.full((1, h, w), 5.0, dtype=np.float32)
-  hdr_np[0, :, :12] = 10.0
-  depth_np[0, :, :12] = 0.3
-
-  hdr = wp.array(hdr_np, dtype=wp.vec3, device=dev)
-  depth = wp.array(depth_np, dtype=float, device=dev)
-  dof = dof_lib.TiledDoF(dev, 1, w, h)
-  dof.apply(hdr, depth, aperture=0.5, focus_dist=5.0, fovy_deg=60.0, max_coc=28.0)
-  out = hdr.numpy()[0, h // 2, :, 0]
-  # Tile 0 covers x=[0..15], tile 1 covers x=[16..31], tile 2 covers x=[32..47].
-  # At x=33 (21 px past the foreground edge at x=12, in tile 2), foreground CoC=28 still bleeds.
-  assert out[33] > 0.05, f"expected near-field bokeh bleed at x=33 (tile 2), got {out[33]}"
-
-
-def test_dof_smooth_transition_across_near_coc_threshold() -> None:
-  """Sweeping `center_coc` across `-0.25` in a near-field tile produces a smooth alpha ramp."""
-  dev = wp.get_device("cpu")
-  w, h = 32, 32
-  # Constant background color = 0.0 everywhere, except center pixel (x=16, y=16) has color 1.0
-  # and a far corner pixel (x=0, y=0) sets tile r_near = 12.0 via coc = -12.0.
-  hdr_np = np.zeros((1, h, w, 3), dtype=np.float32)
-  hdr_np[0, 16, 16] = 1.0
-  hdr = wp.array(hdr_np, dtype=wp.vec3, device=dev)
-
-  coc_vals = np.linspace(-0.20, -0.55, 15)
-  center_vals = []
-  tiles = wp.zeros((1, 2, 2), dtype=wp.vec2, device=dev)
-  tiles_np = np.zeros((1, 2, 2, 2), dtype=np.float32)
-  tiles_np[0, :, :, 0] = 12.0
-  tiles_np[0, :, :, 1] = -12.0
-  tiles.assign(tiles_np)
-  dst = wp.zeros((1, h, w), dtype=wp.vec3, device=dev)
-
-  hdr_flat = hdr.reshape((1, h * w))
-  no_worlds = wp.zeros(0, dtype=int, device=dev)
-  empty_lens = wp.zeros(1, dtype=dof_lib.Lens, device=dev)
-
-  for c in coc_vals:
-    coc_np = np.zeros((1, h, w), dtype=np.float32)
-    coc_np[0, 16, 16] = float(c)
-    # Give one nearby pixel at (18, 16) a near color=0.0 so tap_w > 0 near center.
-    coc_np[0, 16, 18] = -6.0
-    coc = wp.array(coc_np, dtype=float, device=dev)
-    wp.launch(
-      dof_lib._gather_bokeh_flat,
-      dim=(1, h, w),
-      inputs=[hdr_flat, no_worlds, empty_lens, 0, 0, w, h, coc, tiles],
-      outputs=[dst],
-      device=dev,
-    )
-    center_vals.append(float(dst.numpy()[0, 16, 16, 0]))
-
-  diffs = np.abs(np.diff(center_vals))
-  assert diffs.max() < 0.25, f"discontinuity across center_coc=-0.25: vals={center_vals}, diffs={diffs}"
-
-
-def test_deferred_configure_preuploads_sss_and_registers_kernels_and_orders_taa() -> None:
-  dev = wp.get_device("cpu")
-  s = rw.RenderSettings(
-    post=rw.settings.Post(sss_strength=0.5, sss_falloff=(0.9, 0.4, 0.2), dof_aperture=0.1, dof_mode="post", bloom_strength=0.4)
-  )
-  im = deferred.Imaging(dev, 1, [(16, 16)])
-  im.configure(s, need_exposed=False)
-  assert im._sss is not None
-  assert im._sss[0]._falloff == (0.9, 0.4, 0.2)
-
-  ff = set(deferred.first_frame_kernels(s))
-  rc = set(deferred.reachable_kernels())
-  for k in (*sss_lib.FLAT_KERNELS, *dof_lib.FLAT_KERNELS):
-    assert k in ff and k in rc
-
   # Verify TAA (`pre_display`) runs BEFORE bloom extraction (zeroing HDR leaves bloom mip 0 zero).
   s_bloom = rw.RenderSettings(
     exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
     post=rw.settings.Post(bloom_strength=0.5, bloom_threshold=1.0),
   )
-  im2 = deferred.Imaging(dev, 1, [(8, 8)])
+  im2 = deferred.Imaging(dev, 1, [(8, 8)], [(8, 8)])
   im2.configure(s_bloom, need_exposed=False)
   hdr = wp.full((1, 64), wp.vec3(50.0, 50.0, 50.0), dtype=wp.vec3, device=dev)
   rgb = wp.zeros((1, 64), dtype=wp.uint32, device=dev)
   lens = wp.array([_make_lens(0, WANT_RGB)], dtype=Lens, device=dev)
   exposure = wp.ones(1, dtype=float, device=dev)
-  fovy = wp.full((1, 1), 60.0, dtype=float, device=dev)
 
   src = exposure_source.Source()
   src.kind = exposure_source.HDR
@@ -542,7 +330,11 @@ def test_deferred_configure_preuploads_sss_and_registers_kernels_and_orders_taa(
   out.bits = OUT_HDR | 1  # OUT_RGBA=1
   out.half = 0
 
-  im2.run(src, exposure_source.HDR, env, out, fovy, None, pre_display=lambda: hdr.zero_())
+  def taa() -> exposure_source.Source:
+    hdr.zero_()
+    return src
+
+  im2.run(src, env, out, None, pre_display=taa)
   assert im2._bloom is not None
   assert float(im2._bloom[0].mips[0].numpy().max()) == 0.0
 
@@ -562,12 +354,12 @@ def test_bloom_extract_fast_path_and_want_rgb_skip() -> None:
   scale = wp.ones((1, 2), dtype=float, device=dev)
 
   b0 = bloom_lib.Bloom(dev, 1, w, h)
-  mip0 = b0.extract_source(src, scale, 0, 1, threshold=1.0, knee=0.5)
+  mip0 = b0.extract_source(src, (b0.width, b0.height), scale, 0, 1, threshold=1.0, knee=0.5)
   assert float(mip0.numpy().mean()) > 1.0
 
   # Cam 1 has WANT_RGB == 0 -> extract_source and _run_pyramid must leave all mips at 0.
   b1 = bloom_lib.Bloom(dev, 1, w, h)
-  mip1 = b1.extract_source(src, scale, 1, 1, threshold=1.0, knee=0.5)
+  mip1 = b1.extract_source(src, (b0.width, b0.height), scale, 1, 1, threshold=1.0, knee=0.5)
   assert float(np.abs(mip1.numpy()).max()) == 0.0
 
 
@@ -637,7 +429,7 @@ def test_stereo_and_range_depth_bounds_no_float16_inf() -> None:
   tbl = OutputTable()
   tbl.wants = WANT_DEPTH
   tbl.world_skip = world_skip
-  tbl.depth16 = _ptr(depth16)
+  tbl.depth = _ptr(depth16)
   out = OutputArrays()
   out.table = tbl
   out.rows = 1
@@ -678,7 +470,9 @@ def test_stereo_and_range_depth_bounds_no_float16_inf() -> None:
   # Range model with huge sigma also stays finite and within [min_depth, max_depth] (or miss=0).
   p.stereo = False
   p.range_noise = wp.vec3(50000.0, 0.0, 0.0)
-  wp.launch(sensor_effects.range_pass, dim=(1, npix), inputs=[cams, p, clean_depth, seed, frame, 0, 0], outputs=[out], device=dev)
+  wp.launch(
+    sensor_effects.range_pass, dim=(1, npix), inputs=[cams, p, clean_depth, seed, frame, 0, 0], outputs=[out], device=dev
+  )
   d_range = depth16.numpy()[0].astype(np.float32)
   assert np.isfinite(d_range).all(), "range float16 depth overflowed to Inf/NaN"
   nonzero_r = d_range[d_range > 0.0]
@@ -738,7 +532,7 @@ def test_temporal_occluded_uses_lens_adr_for_heterogeneous_cameras() -> None:
   # Total pixels = 64 (cam 0) + 16 (cam 1) = 80.
   gz_np = np.full((1, 2, 80), 10.0, dtype=np.float16)
   # Put an occluder at z=1.0 at cam 1's true address (64 + 2*4 + 2 = 74), leaving 16 + 10 at 10.0.
-  gz_np[0, 0, 64 : 80] = 1.0
+  gz_np[0, 0, 64:80] = 1.0
   tmp.gz = wp.array(gz_np, dtype=wp.float16, device=dev)
 
   lens = _make_lens(adr=64)
@@ -780,10 +574,12 @@ def test_multicam_taa_uniform_batching(monkeypatch: pytest.MonkeyPatch) -> None:
     tmp.frame = wp.zeros(2, dtype=int, device=dev)
     tmp.count = wp.zeros((2, ncam), dtype=int, device=dev)
     tmp.reset_history = wp.ones(2, dtype=wp.uint8, device=dev)
+    tmp.new_light = wp.zeros(2, dtype=bool, device=dev)
     tmp.motion = wp.zeros((2, tot_t), dtype=wp.vec2, device=dev)
+    tmp.jitter = wp.zeros(2, dtype=wp.vec2, device=dev)
     lens_arr = wp.array([_make_lens(ci * npix, WANT_RGB | WANT_DEPTH) for ci in range(ncam)], dtype=Lens, device=dev)
     exp_arr = wp.ones(2, dtype=float, device=dev)
-    taa = taa_lib.Taa(dev, 2, [(w, h)] * ncam, [ci * npix for ci in range(ncam)])
+    taa = taa_lib.Taa(dev, 2, [(w, h)] * ncam, [(w, h)] * ncam)
     return t_out, tmp, exp_arr, lens_arr, hdr, taa, (depth, status, t_tbl.world_skip)
 
   out_b, tmp_b, exp_b, lens_b, hdr_b, taa_b, _keep_tb = _make_taa_state()
@@ -806,23 +602,24 @@ def test_multicam_taa_uniform_batching(monkeypatch: pytest.MonkeyPatch) -> None:
     tmp_r.count.assign(np.full((2, ncam), f_idx, dtype=np.int32))
     taa_launches.clear()
     monkeypatch.setattr(wp, "launch", _rec_t)
-    taa_b.run(out_b, tmp_b, exp_b, lens_b)
+    taa_b.run(out_b, out_b, tmp_b, exp_b, lens_b, lens_b)
     monkeypatch.setattr(wp, "launch", orig_launch)
     assert len(taa_launches) == 2
     assert taa_launches[0][1] == (2 * ncam, npix)
     assert taa_launches[1][1] == (2 * ncam, npix)
+    size = wp.vec2i(w, h)
     for ci in range(ncam):
       wp.launch(
         taa_lib.taa_resolve,
         dim=(2, npix),
-        inputs=[out_r, tmp_r, exp_r, taa_r._ones, lens_r, ci, ci * npix, w, h, taa_r._no_worlds],
-        outputs=[taa_r.history, taa_r.hist_len],
+        inputs=[out_r, tmp_r, exp_r, taa_r._ones, lens_r, lens_r, ci, size, size, taa_r._no_worlds],
+        outputs=[taa_r.history, taa_r.record, taa_r.left],
         device=dev,
       )
       wp.launch(
         taa_lib.taa_write_back,
         dim=(2, npix),
-        inputs=[tmp_r, taa_r.history, lens_r, ci, ci * npix, taa_r._no_worlds],
+        inputs=[tmp_r, taa_r.history, lens_r, ci, taa_r._no_worlds],
         outputs=[out_r],
         device=dev,
       )

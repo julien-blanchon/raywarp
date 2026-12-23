@@ -34,7 +34,7 @@ PYTHONPATH=. python -m tools.hf --help
 python -m tools.hf run --tag fix-env-cpu --flavor cpu-upgrade --timeout 30m --wait -- \
   'python -m pytest -q -n 8 tests/render/test_envmap.py'
 python -m tools.hf run --tag fix-env-l4 --flavor l4x1 --timeout 20m --wait -- \
-  'python -m pytest -q -n 2 tests/optix_backend && python -m benchmarks.run --scene franka --png $HF_OUT/franka.png'
+  'python -m pytest -q -n 2 tests/optix_backend && python -m benchmarks run --renderer raywarp --scene franka --worlds 64 --res 512 --out $HF_OUT'
 python -m tools.hf ps [-a]            # running (all) raywarp jobs + sandboxes, minutes and $
 python -m tools.hf logs <run> [-f]    # <run> = <date>-<tag> or a job id
 python -m tools.hf status <run>       # status.json
@@ -116,7 +116,7 @@ python -m tools.hf run --tag alloy-x --flavor rtx-pro-6000 --isolated --timeout 
 | Path | Content |
 |---|---|
 | `assets/` | scene sources only (isaac51, showcase, omniverse, unreal, mjcf, menagerie, mujoco, mujoco_warp, hdri) |
-| `prepared/v<format>-c<converter>-l<libraries>/` | prepared `.rayw` scenes + sidecar JSON + `mdl/` bakes; key = `.rayw` VERSION + `raywarp.formats.usd.version.CONVERTER` + digest of the job environment's `LIBRARIES` versions |
+| `prepared/<release>/` | prepared `.rayw` scenes + sidecar JSON + `mdl/` bakes; key = `.rayw` VERSION + digest of the converter's code + the job environment's `LIBRARIES` versions |
 | `refs/<renderer>-<version>/` | immutable reference renders |
 | `wheels/` | pinned wheels only |
 | `pins/` | pinned environments (`hyperlux-office-v1`: mjlab, plugin bundle, OptiX headers, uv); `native/`: the native build hook's artifacts (`python tools/native/hook.py fetch`) |

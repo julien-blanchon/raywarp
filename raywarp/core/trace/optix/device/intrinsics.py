@@ -82,6 +82,7 @@ def ser_coherence_hint(
   low = wp.uint32(wp.where(mat_id >= 0, mat_id & 0x7F, 0))
   return (wp.uint32(1) << wp.uint32(9)) | (cls << wp.uint32(7)) | low
 
+
 @wp.func_native("""
 #if defined(__CUDACC__) && defined(RAYWARP_OPTIX_DEVICE)
 return mjpbr_optix::trace_shadow_t(handle, o, d, tmin, tmax, ray_flags, mask, world, t);
@@ -229,7 +230,7 @@ def shadow_payload_semantics() -> tuple[int, ...]:
   )
 
 
-_PREAMBLE: Final = r"""
+PREAMBLE: Final = r"""
 // Warp's NVRTC compile has no CUDA toolkit include path: include only the device API (optix.h
 // pulls optix_host.h -> <cuda.h>) and skip cooperative vectors (they include <cuda_fp16.h>).
 #define RAYWARP_OPTIX_DEVICE 1
@@ -257,7 +258,7 @@ __device__ inline int launch_index() { return int(optixGetLaunchIndex().x); }
 __device__ inline TraceResult trace_closest(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
                                             wp::uint32 ray_flags, wp::uint32 mask, int world) {
   // p3..p5 are outputs only (`payload_semantics`): read after a hit.
-  unsigned int p0 = 0u, p1 = (unsigned int)world, p2 = 0xffffffffu, p3, p4, p5;
+  unsigned int p0 = 0u, p1 = (unsigned int)world, p2 = 0xffffffffu, p3 = 0u, p4 = 0u, p5 = 0u;
   optixTrace(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
              make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask), ray_flags, 0u, 2u, 0u,
              p0, p1, p2, p3, p4, p5);
@@ -275,7 +276,7 @@ __device__ inline TraceResult trace_closest(wp::uint64 handle, wp::vec3 o, wp::v
 __device__ inline bool trace_any(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
                                  wp::uint32 mask) {
   // OptiX 9.0 `optixTraverse` runs fixed-function RT-core occlusion with zero CH/MS dispatch.
-  unsigned int p0, p1, p2, p3, p4, p5;
+  unsigned int p0 = 0u, p1 = 0u, p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u;
   optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
                 make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
                 OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
@@ -287,7 +288,7 @@ __device__ inline bool trace_any(wp::uint64 handle, wp::vec3 o, wp::vec3 d, floa
 // program (p1: the ray's world), returning hit status inline with zero CH/MS dispatch.
 __device__ inline bool trace_any_world(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
                                        wp::uint32 mask, int world) {
-  unsigned int p0, p1 = (unsigned int)world, p2, p3, p4, p5;
+  unsigned int p0 = 0u, p1 = (unsigned int)world, p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u;
   optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
                 make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
                 OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0u, 2u, 0u,
@@ -299,7 +300,7 @@ __device__ inline bool trace_any_world(wp::uint64 handle, wp::vec3 o, wp::vec3 d
 // via OptiX 9.0 `optixHitObjectGetRayTmax()` — zero CH dispatch, zero MS dispatch, zero SBT fetch.
 __device__ inline float trace_any_t(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
                                     wp::uint32 mask, int world) {
-  unsigned int p0, p1 = (unsigned int)world, p2, p3, p4, p5;
+  unsigned int p0 = 0u, p1 = (unsigned int)world, p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u;
   optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
                 make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
                 OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_DISABLE_ANYHIT,
@@ -309,7 +310,7 @@ __device__ inline float trace_any_t(wp::uint64 handle, wp::vec3 o, wp::vec3 d, f
 
 __device__ inline float trace_any_world_t(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
                                           wp::uint32 mask, int world) {
-  unsigned int p0, p1 = (unsigned int)world, p2, p3, p4, p5;
+  unsigned int p0 = 0u, p1 = (unsigned int)world, p2 = 0u, p3 = 0u, p4 = 0u, p5 = 0u;
   optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
                 make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
                 OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT, 0u, 2u, 0u,
@@ -582,5 +583,5 @@ def build_options() -> wp.ModuleBuildOptions:
     raise RuntimeError(f"the OptiX SDK headers are not installed at {INCLUDE_DIR} (reinstall raywarp: its build fetches them)")
   return wp.ModuleBuildOptions(
     extra_cuda_include_dirs=[str(inc)],
-    extra_cuda_preamble=_PREAMBLE,
+    extra_cuda_preamble=PREAMBLE,
   )

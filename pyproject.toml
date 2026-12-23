@@ -39,9 +39,6 @@ Issues = "https://github.com/julien-blanchon/raywarp/issues"
 [project.scripts]
 raywarp = "raywarp.cli:main"
 
-[project.entry-points."mjlab.rgb_renderers"]
-raywarp = "raywarp.integrations.mjlab:create_groups"
-
 [project.optional-dependencies]
 # Type-checking stubs (shape-aware Warp and NumPy, MuJoCo).
 typing = [
@@ -50,15 +47,17 @@ typing = [
     "pyrefly-warp-stubs>=0.1.3",
 ]
 # MuJoCo Warp pins its MuJoCo. 3.17 beside the `newton` extra (Newton 1.8's `[sim]` pin, the lock's
-# pair); 4.0 alone (the MuJoCo adapter's tests pass on 4.0.1).
+# pair); 3.11 beside mjlab 1.6.2; 4.0 alone. MuJoCo Warp 4.1 replaced the `geom_xmat` the adapter
+# reads by `geom_xquat`.
 mujoco = [
-    "mujoco>=3.17",
-    "mujoco-warp>=3.17",
+    "mujoco>=3.11,<4.1",
+    "mujoco-warp>=3.11,<4.1",
 ]
 # `[sim]`: Newton's SolverMuJoCo (its MuJoCo / MuJoCo Warp pin, the `mujoco` extra's pair: one lock).
-# pyglet: Newton's viewer camera (no display needed).
+# newton-usd-schemas: `ModelBuilder.add_usd` imports it. pyglet: Newton's viewer camera (no display needed).
 newton = [
     "newton[sim]>=1.8",
+    "newton-usd-schemas>=0.6",
     "pyglet>=2.1.6,<3",
 ]
 # OpenEXR decodes the EXR compressions scene/images/exr.py does not (PIZ, PXR24, B44, DWA, tiled,
@@ -69,21 +68,12 @@ usd = [
     "openexr>=3.3",
     "usd-core",
 ]
-# Direct glTF 2.0 loading uses core dependencies (extra kept for backwards compatibility;
-# `raywarp.formats.gltf.stage` also needs `raywarp[usd]`).
-gltf = []
-# Web viewer uses core dependencies (extra kept for backwards compatibility).
-viewer = []
 # NVENC recording from device memory (`raywarp.video`; without it: CPU encoding, the ffmpeg CLI).
 video = [
     "pynvvideocodec; sys_platform != 'darwin'",  # no macOS build (NVENC needs an NVIDIA GPU)
 ]
-# Optional load-time mesh simplification (`SceneOptions.mesh_lod` with `ratio < 1.0`).
-meshopt = [
-    "fast-simplification>=0.1.7",
-]
 all = [
-    "raywarp[mujoco,newton,usd,gltf,viewer,video,meshopt]",
+    "raywarp[mujoco,newton,usd,video]",
 ]
 
 [[tool.uv.index]]
@@ -145,7 +135,7 @@ indent-width = 2
 extend-exclude = ["context", "third_party", "*.ipynb", "results", "internal/results", "internal/research"]
 
 [tool.ruff.lint]
-# docs/DEVELOPMENT.md section 4: ANN401 no `Any`, ARG no unused arguments (an imposed signature is
+# ANN401 no `Any`, ARG no unused arguments (an imposed signature is
 # marked `@typing.override`, which ARG skips), D docstrings, C901 / PLR0915 function size.
 select = [
   "D", "I", "W", "E", "F", "B", "UP", "RUF", "BLE", "C4", "PLW1510",
@@ -185,6 +175,8 @@ max-complexity = 15
 max-statements = 60
 
 [tool.ruff.lint.per-file-ignores]
+# The rows of the field table: `row` returns a `dataclasses.field`.
+"raywarp/core/pipeline/frame.py" = ["RUF009"]
 # Tests, benchmarks and tools: no docstring / typing rules; fixtures and CLI callbacks take
 # arguments they do not read; imports after a sys.path setup or importorskip (E402) or deferred
 # (PLC0415); they read the private state they measure or test (SLF001).
@@ -228,8 +220,6 @@ ext-modules = [{name = "raywarp._native.mdl._pymdlsdk", sources = [], py-limited
 
 [tool.setuptools.cmdclass]
 build_ext = "tools.native.hook.BuildNative"
-# Code-digest memos of the sources (tools/release/code_memo.py): a first start parses none.
-build_py = "tools.release.code_memo.BuildPy"
 
 [tool.distutils.bdist_wheel]
 py-limited-api = "cp312"
@@ -273,7 +263,8 @@ project-includes = [
   "tools/ptx_audit.py",
   "tools/hf",
 ]
-project-excludes = ["context", "third_party", "**/.venv"]
+# benchmarks/renderers and reference.py use packages of other environments (their script headers).
+project-excludes = ["context", "third_party", "**/.venv", "benchmarks/renderers", "benchmarks/reference.py"]
 # Optional packages (extras, the bench group, OptiX / ovrtx bindings, Isaac Lab and Kit, which pin
 # another Warp, torch, JAX, mjlab): resolve to Any when not installed, checked when installed.
 ignore-missing-imports = [
@@ -281,8 +272,6 @@ ignore-missing-imports = [
   "newton.*",
   "mitsuba",
   "trimesh",
-  "fast_simplification",
-  "fast_simplification.*",
   "flip_evaluator",
   "pxr",
   "pxr.*",
@@ -305,19 +294,15 @@ ignore-missing-imports = [
   "MaterialX",
   "mjlab",
   "mjlab.*",
-  # benchmarks/compare_charts.py's alone (`uv run --with matplotlib`)
-  "matplotlib",
-  "matplotlib.*",
   # generated at install time (tools/native/hook.py)
   "raywarp._native.mdl.pymdlsdk",
 ]
 # usd-core ships incomplete stubs for its C++ bindings (pxr.Sdf / Gf / UsdGeom members are missing);
 # MaterialX's package star-imports its C++ bindings, which have no stubs (installed by the `usd` extra,
 # so without this entry the gate depends on the environment).
-replace-imports-with-any = ["pxr", "pxr.*", "MaterialX", "MaterialX.*", "fast_simplification", "fast_simplification.*"]
+replace-imports-with-any = ["pxr", "pxr.*", "MaterialX", "MaterialX.*"]
 
-# Stricter kinds over the `default` preset, each at 0 so they hold the line (docs/DEVELOPMENT.md
-# code-quality rules).
+# Stricter kinds over the `default` preset, each at 0 so they hold the line.
 [tool.pyrefly.errors]
 explicit-any = "error"
 redundant-condition = "error"
@@ -398,6 +383,8 @@ unknown-return-type = "error"
 
 [tool.setuptools.package-data]
 "*" = ["py.typed", "*.pyi", "*.npz"]
+# The compiled OptiX programs (tools/release/optix_programs.py writes them before a wheel is built).
+"raywarp.data" = ["optix/*.ptx.xz"]
 "raywarp.viewer" = ["static/*.html", "static/*.js", "static/*.css"]
 # Omniverse's MDL library (Omniverse Core Materials 2.1.4, BSD-3), read by the USD adapter.
 "raywarp.formats.usd.materials.mdl" = ["library/*.md", "library/Base/*.mdl", "library/Ue4/*.mdl", "library/mdl/*/*.mdl"]

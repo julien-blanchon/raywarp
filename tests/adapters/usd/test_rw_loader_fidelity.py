@@ -264,21 +264,50 @@ def test_specular_workflow_textures_are_baked_to_metallic(tmp_path):
   np.testing.assert_allclose(got, base, atol=0.01)
 
 
-@pytest.mark.parametrize(("mode", "approx"), [(None, True), ("transparent", True), ("presence", False)])
-def test_opacity_mode(tmp_path, mode, approx):
+@pytest.mark.parametrize("roughness", [0.3, 0.8])
+@pytest.mark.parametrize("mode", [None, "transparent", "presence"])
+def test_opacity_mode(tmp_path, mode, roughness):
+  """A constant opacity below 1 is coverage at any roughness, never solid glass; "transparent" (the
+  default) reports the specular it attenuates. Without a diffuse share it is a clear thin wall."""
   pytest.importorskip("pxr")
   from pxr import Sdf
 
   stage = new_stage(tmp_path)
-  mat, surface = preview_material(stage, "/Looks/M", opacity=0.4)
-  if mode is not None:
-    surface.CreateInput("opacityMode", Sdf.ValueTypeNames.Token).Set(mode)
-  bind(quad(stage, "/Q"), mat)
+  for name, diffuse in (("Colored", (0.9, 0.1, 0.1)), ("Clear", (0.0, 0.0, 0.0))):
+    mat, surface = preview_material(stage, f"/Looks/{name}", opacity=0.4, roughness=roughness, diffuseColor=diffuse)
+    if mode is not None:
+      surface.CreateInput("opacityMode", Sdf.ValueTypeNames.Token).Set(mode)
+    bind(quad(stage, f"/{name}"), mat)
   builder = rw.formats.usd.read(stage)
-  m = builder.materials[0]
-  assert m.ext.alpha_mode == rw.scene.AlphaMode.BLEND and m.geometry_opacity == pytest.approx(0.4)
+  colored, clear = builder.materials
+  blend, transparent = rw.scene.AlphaMode.BLEND, mode != "presence"
+  assert colored.ext.alpha_mode == blend and colored.geometry_opacity == pytest.approx(0.4)
+  assert colored.transmission_weight == 0.0
   key = "UsdPreviewSurface.opacityMode.transparent(as presence: specular attenuated too)"
-  assert (key in builder.report.approximated) == approx
+  assert (key in builder.report.approximated) == transparent
+  if transparent:
+    assert clear.transmission_weight == pytest.approx(0.6) and clear.geometry_thin_walled
+    assert clear.transmission_color == (1.0, 1.0, 1.0) and clear.geometry_opacity == 1.0
+  else:
+    assert clear.ext.alpha_mode == blend and clear.transmission_weight == 0.0
+
+
+@pytest.mark.parametrize("on_disk", [False, True])
+def test_unauthored_opacity_mode_follows_the_texels(tmp_path, on_disk):
+  """An opacity texture without a mode is a cut-out when its texels are (leaves cast a leaf's
+  shadow), else blended; also for a second file with the same bytes and for a scaled opacity."""
+  leaf = np.zeros((16, 16, 1), np.uint8)
+  leaf[:, 8:] = 255
+  ramp = np.repeat(np.linspace(0, 255, 16).astype(np.uint8)[None, :, None], 16, axis=0)
+  b = rw.SceneBuilder()
+  auto = rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.AUTO)
+  for name, pixels, factor in (("leaf", leaf, 1.0), ("copy", leaf, 1.0), ("ramp", ramp, 1.0), ("faint", leaf, 0.5)):
+    texture = b.add_texture(write_png(tmp_path / f"{name}.png", pixels), colorspace="data")
+    ref = rw.scene.TextureRef(texture, channel=0)
+    b.add_material(rw.scene.Material(geometry_opacity=factor, textures=((S.GEOMETRY_OPACITY, ref),), ext=auto))
+  scene = b.build(tmp_path / "s.rayw" if on_disk else None)
+  mode = rw.scene.AlphaMode
+  assert scene.materials.ext_alpha_mode.tolist() == [mode.MASK, mode.MASK, mode.BLEND, mode.BLEND]
 
 
 # MDL bakes --------------------------------------------------------------------------------------
@@ -378,23 +407,6 @@ def test_rayw_writer_leaves_no_temporary_file_when_rename_copies(tmp_path, monke
   rayw.read_header(path)
 
 
-def test_failed_rename_does_not_close_a_reused_file_descriptor(tmp_path, monkeypatch):
-  """The writer's descriptor is closed before the rename; when the rename fails, the cleanup must
-  not close that number again: another file opened meanwhile reuses it."""
-  reused: list[int] = []
-
-  def failing_replace(src, dst):
-    reused.append(os.open(src, os.O_RDONLY))  # the lowest free number: the writer's old one
-    raise OSError("rename failed")
-
-  monkeypatch.setattr(os, "replace", failing_replace)
-  with pytest.raises(OSError, match="rename failed"):
-    rayw.save(tmp_path / "s.rayw", {"a": np.zeros(4, np.uint8)}, dict)
-  os.fstat(reused[0])  # still open (the writer did not close it twice)
-  os.close(reused[0])
-  assert list(tmp_path.iterdir()) == []
-
-
 def test_stale_temporary_files_are_removed(tmp_path):
   path = tmp_path / "s.rayw"
   dead = tmp_path / f"s.rayw.tmp-{paths._host()}-999999999-a1"
@@ -424,11 +436,8 @@ def test_concurrent_writers_of_one_file_use_their_own_temporary_file(tmp_path):
   import concurrent.futures
 
   path = tmp_path / "s.rayw"
-  arrays = {"a": np.zeros(4, np.uint8)}
-  first, second = rayw.Writer(path, arrays), rayw.Writer(path, arrays)
-  assert first.tmp != second.tmp
-  first.abort()
-  second.abort()
+  with rayw.Writer(path) as first, rayw.Writer(path) as second:
+    assert first.tmp != second.tmp
   with concurrent.futures.ThreadPoolExecutor(4) as pool:
     scenes = list(pool.map(lambda _: _small_scene().build(path), range(8)))
   assert all(len(s.instances) == 1 for s in scenes)

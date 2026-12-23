@@ -1,0 +1,511 @@
+#usda 1.0
+(
+  defaultPrim = "World"
+  metersPerUnit = 1
+  upAxis = "Z"
+  doc = """What temporal filters find hard, in one view: a mirror, thin bars, a screen with small text, glass."""
+)
+
+def Xform "World"
+{
+  def Scope "Looks"
+  {
+    def Material "Wall"
+    {
+      token outputs:surface.connect = </World/Looks/Wall/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.72, 0.7, 0.66)
+        float inputs:roughness = 0.9
+        token outputs:surface
+      }
+    }
+
+    def Material "Floor"
+    {
+      token outputs:surface.connect = </World/Looks/Floor/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        float inputs:roughness = 0.5
+        color3f inputs:diffuseColor.connect = </World/Looks/Floor/Map.outputs:rgb>
+        token outputs:surface
+      }
+
+      def Shader "St"
+      {
+        uniform token info:id = "UsdPrimvarReader_float2"
+        string inputs:varname = "st"
+        float2 outputs:result
+      }
+
+      def Shader "Map"
+      {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @./textures/checker.png@
+        float2 inputs:st.connect = </World/Looks/Floor/St.outputs:result>
+        token inputs:wrapS = "repeat"
+        token inputs:wrapT = "repeat"
+        token inputs:sourceColorSpace = "sRGB"
+        float3 outputs:rgb
+      }
+    }
+
+    def Material "Mirror"
+    {
+      token outputs:surface.connect = </World/Looks/Mirror/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.95, 0.95, 0.95)
+        float inputs:metallic = 1
+        float inputs:roughness = 0
+        token outputs:surface
+      }
+    }
+
+    def Material "Bar"
+    {
+      token outputs:surface.connect = </World/Looks/Bar/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.03, 0.03, 0.03)
+        float inputs:roughness = 0.4
+        token outputs:surface
+      }
+    }
+
+    def Material "Frame"
+    {
+      token outputs:surface.connect = </World/Looks/Frame/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.05, 0.05, 0.06)
+        float inputs:roughness = 0.5
+        token outputs:surface
+      }
+    }
+
+    def Material "Screen"
+    {
+      token outputs:surface.connect = </World/Looks/Screen/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0, 0, 0)
+        float inputs:roughness = 0.3
+        color3f inputs:emissiveColor.connect = </World/Looks/Screen/Map.outputs:rgb>
+        token outputs:surface
+      }
+
+      def Shader "St"
+      {
+        uniform token info:id = "UsdPrimvarReader_float2"
+        string inputs:varname = "st"
+        float2 outputs:result
+      }
+
+      def Shader "Map"
+      {
+        uniform token info:id = "UsdUVTexture"
+        asset inputs:file = @./textures/screen.png@
+        float2 inputs:st.connect = </World/Looks/Screen/St.outputs:result>
+        token inputs:wrapS = "repeat"
+        token inputs:wrapT = "repeat"
+        token inputs:sourceColorSpace = "sRGB"
+        float3 outputs:rgb
+      }
+    }
+
+    def Material "Glass"
+    {
+      token outputs:surface.connect = </World/Looks/Glass/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (1, 1, 1)
+        float inputs:opacity = 0.12
+        float inputs:roughness = 0
+        float inputs:ior = 1.5
+        token outputs:surface
+      }
+    }
+
+    def Material "Red"
+    {
+      token outputs:surface.connect = </World/Looks/Red/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.7, 0.12, 0.08)
+        float inputs:roughness = 0.35
+        token outputs:surface
+      }
+    }
+
+    def Material "Blue"
+    {
+      token outputs:surface.connect = </World/Looks/Blue/Surface.outputs:surface>
+
+      def Shader "Surface"
+      {
+        uniform token info:id = "UsdPreviewSurface"
+        color3f inputs:diffuseColor = (0.08, 0.2, 0.65)
+        float inputs:roughness = 0.35
+        token outputs:surface
+      }
+    }
+  }
+
+  def Mesh "Floor" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(-4, -4, 0), (4, -4, 0), (4, 4, 0), (-4, 4, 0)]
+    texCoord2f[] primvars:st = [(0, 0), (4, 0), (4, 4), (0, 4)] (
+      interpolation = "vertex"
+    )
+    uniform token subdivisionScheme = "none"
+    rel material:binding = </World/Looks/Floor>
+    double3 xformOp:translate = (0, 0, 0)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Wall" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Wall>
+    double3 xformOp:translate = (0, 1.3, 1.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (8, 0.05, 3)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "MirrorBack" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Frame>
+    double3 xformOp:translate = (-0.92, 0.33, 0.6)
+    float xformOp:rotateZ = 18
+    float3 xformOp:scale = (0.74, 0.03, 1.04)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Mirror" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Mirror>
+    double3 xformOp:translate = (-0.914, 0.31, 0.6)
+    float xformOp:rotateZ = 18
+    float3 xformOp:scale = (0.68, 0.02, 0.98)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_00" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.45, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_01" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.39, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_02" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.33, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_03" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.27, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_04" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.21000000000000002, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_05" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.15000000000000002, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_06" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.09000000000000002, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_07" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.030000000000000027, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_08" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (0.02999999999999997, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Bar_09" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 1
+    double radius = 0.003
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (0.09000000000000002, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Rail_0" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.18, 0.2, 0.25)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (0.6, 0.006, 0.006)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Rail_1" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.18, 0.2, 0.5)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (0.6, 0.006, 0.006)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Rail_2" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.18, 0.2, 0.75)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (0.6, 0.006, 0.006)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Rail_3" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Bar>
+    double3 xformOp:translate = (-0.18, 0.2, 1.0)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (0.6, 0.006, 0.006)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "ScreenFrame" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Frame>
+    double3 xformOp:translate = (0.55, 0.33, 0.75)
+    float xformOp:rotateZ = -8
+    float3 xformOp:scale = (0.68, 0.03, 0.44)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Mesh "Screen" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    int[] faceVertexCounts = [4]
+    int[] faceVertexIndices = [0, 1, 2, 3]
+    point3f[] points = [(-0.5, 0, -0.5), (0.5, 0, -0.5), (0.5, 0, 0.5), (-0.5, 0, 0.5)]
+    texCoord2f[] primvars:st = [(0, 0), (1, 0), (1, 1), (0, 1)] (
+      interpolation = "vertex"
+    )
+    uniform token subdivisionScheme = "none"
+    rel material:binding = </World/Looks/Screen>
+    double3 xformOp:translate = (0.548, 0.313, 0.75)
+    float xformOp:rotateZ = -8
+    float3 xformOp:scale = (0.64, 1, 0.4)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "ScreenFoot" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Frame>
+    double3 xformOp:translate = (0.56, 0.36, 0.27)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (0.05, 0.05, 0.54)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Pane" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Glass>
+    double3 xformOp:translate = (1.0, -0.25, 0.4)
+    float xformOp:rotateZ = 25
+    float3 xformOp:scale = (0.55, 0.012, 0.8)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cylinder "Beaker" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double height = 0.26
+    double radius = 0.09
+    rel material:binding = </World/Looks/Glass>
+    double3 xformOp:translate = (0.55, -0.45, 0.13)
+    float xformOp:rotateZ = 0
+    float3 xformOp:scale = (1, 1, 1)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Mover" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Red>
+    double3 xformOp:translate = (-1.05, -0.55, 0.16)
+    float xformOp:rotateZ = 30
+    float3 xformOp:scale = (0.2, 0.2, 0.32)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def Cube "Lifted" (
+    prepend apiSchemas = ["MaterialBindingAPI"]
+  )
+  {
+    double size = 1
+    rel material:binding = </World/Looks/Blue>
+    double3 xformOp:translate = (0.12, -0.75, 0.08)
+    float xformOp:rotateZ = 20
+    float3 xformOp:scale = (0.16, 0.16, 0.16)
+    uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:rotateZ", "xformOp:scale"]
+  }
+
+  def SphereLight "Lamp"
+  {
+    color3f inputs:color = (1, 0.86, 0.7)
+    float inputs:intensity = 9000
+    float inputs:radius = 0.05
+    double3 xformOp:translate = (0.9, -1.1, 1.9)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+  }
+
+  def RectLight "Ceiling"
+  {
+    float inputs:intensity = 1400
+    float inputs:width = 1.6
+    float inputs:height = 0.8
+    double3 xformOp:translate = (-0.6, -0.6, 2.6)
+    uniform token[] xformOpOrder = ["xformOp:translate"]
+  }
+}

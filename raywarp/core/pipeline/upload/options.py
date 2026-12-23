@@ -1,66 +1,15 @@
-"""`SceneOptions` and `MeshLod`: the options every adapter's scene shares (`rw.SceneOptions`)."""
+"""`SceneOptions`: the options every adapter's scene shares (`rw.SceneOptions`)."""
 
 from __future__ import annotations
 
 import dataclasses
-import math
+import typing
 from typing import Final, final
 
 import numpy as np
 
 from raywarp.core.pipeline.textures.formats import DEFAULT_STORAGE, TextureStorage
-
-
-@final
-@dataclasses.dataclass(frozen=True, kw_only=True)
-class MeshLod:
-  """Optional load-time mesh simplification and spatial cache reordering (`SceneOptions.mesh_lod`).
-
-  Attributes:
-    ratio: target fraction of triangles to keep in `(0, 1]` (1.0 disables decimation and applies
-      only spatial/vertex-cache reordering when `reorder=True`).
-    max_error: optional upper bound on vertex displacement relative to each mesh's bounding-box
-      diagonal (None: no cap beyond `ratio`).
-    min_triangles: meshes with fewer triangles than this threshold skip decimation (still reordered
-      when `reorder=True`).
-    preserve_border: preserve open boundaries and UV/normal seam edges during decimation.
-    reorder: spatially reorder triangles (30-bit Morton centroid Z-order) and vertices (first-use
-      order) for BVH and L2 cache locality.
-  """
-
-  ratio: float = 1.0
-  max_error: float | None = None
-  min_triangles: int = 256
-  preserve_border: bool = True
-  reorder: bool = True
-
-  def __post_init__(self) -> None:
-    """Validates every field (TypeError / ValueError naming the field)."""
-    if isinstance(self.ratio, bool) or not isinstance(self.ratio, (int, float, np.integer, np.floating)):
-      raise TypeError(f"MeshLod.ratio must be a float in (0, 1], got {self.ratio!r}")
-    ratio = float(self.ratio)
-    if not (math.isfinite(ratio) and 0.0 < ratio <= 1.0):
-      raise ValueError(f"MeshLod.ratio must be finite in (0, 1], got {ratio}")
-    object.__setattr__(self, "ratio", ratio)
-    if self.max_error is not None:
-      if isinstance(self.max_error, bool) or not isinstance(self.max_error, (int, float, np.integer, np.floating)):
-        raise TypeError(f"MeshLod.max_error must be a positive float or None, got {self.max_error!r}")
-      err = float(self.max_error)
-      if not (math.isfinite(err) and err > 0.0):
-        raise ValueError(f"MeshLod.max_error must be finite and > 0, got {err}")
-      object.__setattr__(self, "max_error", err)
-    if isinstance(self.min_triangles, bool) or not isinstance(self.min_triangles, (int, np.integer)):
-      raise TypeError(f"MeshLod.min_triangles must be an int >= 4, got {self.min_triangles!r}")
-    min_tris = int(self.min_triangles) if isinstance(self.min_triangles, np.integer) else self.min_triangles
-    if min_tris < 4:
-      raise ValueError(f"MeshLod.min_triangles must be >= 4, got {min_tris}")
-    object.__setattr__(self, "min_triangles", min_tris)
-    for name in ("preserve_border", "reorder"):
-      val = getattr(self, name)
-      if isinstance(val, np.bool_):
-        object.__setattr__(self, name, bool(val))
-      elif not isinstance(val, bool):
-        raise TypeError(f"MeshLod.{name} must be a bool, got {val!r}")
+from raywarp.scene.build.builder import MissingFiles
 
 
 @final
@@ -73,7 +22,7 @@ class SceneOptions:
     textures: how the material textures are stored (`TextureStorage`; the default stores 8-bit
       color as 8-bit sRGB on CUDA, `EXACT_STORAGE` keeps every texel). Its `max_size` is the one
       texture size cap: adapters that decode images (USD, Newton) decode at most that side, and
-      the upload stores at most that side.
+      the upload stores at most that side. A sky map's height is held to it (its width: twice that).
     emissive_lights: fit the panel lights of emissive surfaces (`scene.lighting.emissive`; a
       renderer switches them with `lighting.emissive_lights`). None: the source format's convention
       (`fit_emissive`): fitted for host scenes (USD, Newton: an emissive surface's radiance
@@ -92,11 +41,14 @@ class SceneOptions:
       sun is no light of the light tables. False keeps the sun in the map (lit by the SH /
       prefiltered map and the GI, shadowed only by their occlusion), the upload-time switch (a
       run-time one would keep a second copy of every map, its prefiltered stack and SH).
+    missing_files: what a load does about files its source names but that cannot be found (textures,
+      skies, references, payloads, sublayers, MDL modules): "raise" (the default) lists them all in
+      one `FileNotFoundError`; "report" loads the scene without them (`LoadReport.missing`).
     env_lobes: number of dominant HDRI sun/light lobes extracted per environment map in `[1, 4]`.
-    mesh_lod: optional load-time mesh simplification & spatial cache reordering (`MeshLod`).
 
   Raises:
     TypeError: for invalid option types.
+    ValueError: for `env_lobes` outside [1, 4] or an unknown `missing_files`.
   """
 
   textures: TextureStorage = DEFAULT_STORAGE
@@ -104,16 +56,14 @@ class SceneOptions:
   env_sun: bool = True
   env_lobes: int = 1
   fold_constant_textures: bool = True
-  merge_static_meshes: bool = False
-  morton_reorder: bool = True
-  mesh_lod: MeshLod | None = None
+  missing_files: MissingFiles = "raise"
 
   def __post_init__(self) -> None:
     """Checks the field types; stores a NumPy bool as the Python bool (`fit_emissive` compares
     with `is`)."""
     if not isinstance(self.textures, TextureStorage):
       raise TypeError(f"SceneOptions.textures must be a TextureStorage, got {type(self.textures).__name__}")
-    for name in ("emissive_lights", "env_sun", "fold_constant_textures", "merge_static_meshes", "morton_reorder"):
+    for name in ("emissive_lights", "env_sun", "fold_constant_textures"):
       value = getattr(self, name)
       if isinstance(value, np.bool_):
         object.__setattr__(self, name, bool(value))
@@ -121,14 +71,14 @@ class SceneOptions:
         raise TypeError(
           f"SceneOptions.{name} must be True or False{' or None' if name == 'emissive_lights' else ''}, got {value!r}"
         )
+    if self.missing_files not in typing.get_args(MissingFiles.__value__):
+      raise ValueError(f'SceneOptions.missing_files must be "raise" or "report", got {self.missing_files!r}')
     if isinstance(self.env_lobes, bool) or not isinstance(self.env_lobes, (int, np.integer)):
       raise TypeError(f"SceneOptions.env_lobes must be an int in [1, 4], got {self.env_lobes!r}")
     lobes = int(self.env_lobes) if isinstance(self.env_lobes, np.integer) else self.env_lobes
     if not 1 <= lobes <= 4:
       raise ValueError(f"SceneOptions.env_lobes must be in [1, 4], got {lobes}")
     object.__setattr__(self, "env_lobes", lobes)
-    if self.mesh_lod is not None and not isinstance(self.mesh_lod, MeshLod):
-      raise TypeError(f"SceneOptions.mesh_lod must be a MeshLod or None, got {type(self.mesh_lod).__name__}")
 
   @property
   def fit_emissive(self) -> bool:

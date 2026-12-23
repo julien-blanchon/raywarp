@@ -1,10 +1,7 @@
-"""Bindings: how per-step simulator state reaches the kernels, and the slot vocabulary.
+"""Bindings: how per-step simulator state reaches the kernels.
 
-Vocabulary: a slot is a named array the kernels read, `<group>.<quantity>` with the groups
-`instance`, `shared`, `material`, `light`, `camera` and `flex` (`Slots`). Its kernel field (a
-`frame.Frame` field) and the struct field / kernel parameter holding it are the slot name with "."
-replaced by "_" ("instance.pos" -> `instance_pos`, "light.radius" -> `light_radius`); derived
-arrays extend that name (`prev_instance_pos`, `instance_rot_trace`). The core and its kernels use
+Vocabulary: a slot is a named array the kernels read, `<group>.<quantity>` ("instance.pos",
+"light.radius"): one row of the field table (`frame.FIELDS`). The core and its kernels use
 only this vocabulary: "instance" is a rendered shape (a MuJoCo geom, a Newton shape, a USD
 gprim), "material" its material, "flex" a deformable. Simulator names (MuJoCo Warp's `geom_xpos`,
 `mat_rgba`, ...) appear only in the adapters, each mapping them to slots in one table
@@ -40,8 +37,7 @@ from __future__ import annotations
 
 import abc
 import dataclasses
-from collections.abc import Mapping
-from typing import TYPE_CHECKING, ClassVar, Final, Protocol, TypedDict, cast, final, overload, override
+from typing import TYPE_CHECKING, ClassVar, Protocol, final, overload, override
 
 import numpy as np
 import warp as wp
@@ -53,88 +49,13 @@ from raywarp.core.pipeline.platform import bake_cache
 if TYPE_CHECKING:
   from shape_extensions import Int, IntVar
 
-  from raywarp._base.dims import AnyDeviceArray, Ids, Mask, PerWorld, Table
-  from raywarp._base.types import tex_affine, uv_xform
+  from raywarp._base.dims import AnyDeviceArray, Ids, Mask, PerWorld
   from raywarp.core.kernels.abi.features import Features
   from raywarp.core.pipeline.frame import Frame
 
-# Slot name -> array. B: batched table (1 or nworld, n) (`dims.Table`); D: per-step pose (nworld,
-# ncolumn); S: shared pose table (nshared,), Renderer-owned. Every key is optional: a scene's
-# tables, a binding's per-call arrays and a Renderer's overrides each hold some of them. The value
-# types are shaped annotations (forward references: the dimension aliases are type-only).
-Slots = TypedDict(
-  "Slots",
-  {
-    "instance.mesh": "Table[int, int, int]",  # B: mesh / height field id
-    "instance.material": "Table[int, int, int]",  # B: material id, -1 none
-    "instance.size": "Table[wp.vec3, int, int]",  # B: primitive half sizes / radii
-    "instance.color": "Table[wp.vec4, int, int]",  # B: color and alpha (alpha 0: invisible to rays)
-    "instance.shading": "Table[int, int, int]",  # B: ShadingFlag bits (optional: absent = 0)
-    "instance.pos": "PerWorld[wp.vec3, int, int]",  # D: per-world pose columns (nworld, ncolumn)
-    "instance.rot": "PerWorld[wp.mat33, int, int]",  # D: rotations R; a mesh instance's s R (uniform scale s > 0)
-    "instance.visible": "Table[int, int, int]",  # (nworld, nvisible): 0 hides (Renderer-owned, optional)
-    "shared.pos": "wp.array[wp.vec3, [int]]",  # S: the shared instances' poses by shared slot
-    "shared.rot": "wp.array[wp.mat33, [int]]",  # S
-    "material.base_color": "Table[wp.vec4, int, int]",  # B
-    "material.emission": "Table[float, int, int]",  # B: emission strength x base color
-    "material.texture": "wp.array[int, [int, int, int]]",  # B (nmat, prepared roles): texture id per TexRole, -1 none
-    "material.tex_affine": "wp.array[tex_affine, [int, int, int]]",  # B (nmat, prepared roles): texel map per TexRole
-    "material.tex_variation": "Table[wp.vec4, int, int]",  # B: texture variation (u, v offset, UV rotation, hue)
-    "material.tex_repeat": "Table[wp.vec2, int, int]",  # B
-    "material.tex_uniform": "Table[bool, int, int]",  # B
-    "material.uv_world": "Table[uv_xform, int, int]",  # B: world-projected UV map, zeros: mesh UVs (optional)
-    "material.alpha_cutoff": "Table[float, int, int]",  # B: alpha test cutoff on the opacity map, 0 none (optional)
-    "material.base_diffuse_roughness": "Table[float, int, int]",  # optional EON roughness
-    "material.base_metalness": "Table[float, int, int]",  # B
-    "material.specular_roughness": "Table[float, int, int]",  # B: perceptual roughness
-    "material.specular_weight": "Table[float, int, int]",  # optional canonical weight carrier
-    "material.reflectance": "Table[float, int, int]",  # B: dielectric reflectance, F0 = 0.16 r^2
-    "material.specular_anisotropy": "Table[wp.vec2, int, int]",  # optional: anisotropy a, rotation [rad]
-    "material.fuzz": "Table[wp.vec2, int, int]",  # optional: fuzz weight, Charlie roughness
-    "material.fuzz_color": "Table[wp.vec3, int, int]",  # optional: fuzz color
-    "material.coat_color": "Table[wp.vec3, int, int]",  # optional: OpenPBR coat color (T^2)
-    "material.coat_eta": "Table[float, int, int]",  # optional: the coat's IOR (derived from coat_ior)
-    "light.type": "Table[int, int, int]",  # B: LightType
-    "light.cast_shadow": "Table[bool, int, int]",  # B
-    "light.active": "Table[bool, int, int]",  # B
-    "light.color": "Table[wp.vec3, int, int]",  # B: linear color (normalised)
-    "light.cutoff": "Table[float, int, int]",  # B: spot outer cone [degrees]
-    "light.cone_inner": "Table[float, int, int]",  # B: inner / outer cone angle (optional: absent = 0.75)
-    "light.strength": "Table[float, int, int]",  # B: lux (directional) / candela
-    "light.range": "Table[float, int, int]",  # B: falloff window radius [m]; 0: no falloff (point / spot)
-    "light.attenuation": "Table[wp.vec3, int, int]",  # B: optional classic (constant, linear, quadratic); absent: (1, 0, 0)
-    "light.radius": "Table[float, int, int]",  # B: emitter radius (soft shadows); directional: disc angular radius [rad]
-    "light.pos": "Table[wp.vec3, int, int]",  # B
-    "light.dir": "Table[wp.vec3, int, int]",  # B: unit direction the light travels (rect / disk: normal)
-    "light.shape": "Table[int, int, int]",  # B: LightShape (lighting.area_lights="ltc"; absent: all NONE)
-    "light.axis": "Table[wp.vec3, int, int]",  # B: rect width / tube axis direction (unit)
-    "light.size": "Table[wp.vec2, int, int]",  # B: rect half extents / tube (half length, -) [m]
-    "camera.pos": "Table[wp.vec3, int, int]",  # B: scene cameras (mounts)
-    "camera.rot": "Table[wp.mat33, int, int]",  # B
-    "flex.vert": "Table[wp.vec3, int, int]",  # B: deformable vertices (nvert columns)
-  },
-  total=False,
-)
-
-# Slot name -> kernel field: the slot name with "." -> "_".
-SLOTS: Final = {slot: slot.replace(".", "_") for slot in Slots.__annotations__}
-
-# Slots that are never per-world overridable (`Renderer.per_world`). Instance poses are not listed:
-# they come from the binding and are overridable per world for pose bindings; the light poses are
-# ordinary tables, overridable like the other light fields.
-FIXED_SLOTS: Final = frozenset({"shared.pos", "shared.rot", "camera.pos", "camera.rot", "flex.vert"})
-
-
-def slot(slots: Slots, name: str) -> AnyDeviceArray | None:
-  """The array of slot `name` (a name known only at runtime) in `slots`, None when absent."""
-  return cast("dict[str, AnyDeviceArray]", slots).get(name)
-
-
-def merged(slots: Slots, arrays: Mapping[str, AnyDeviceArray]) -> Slots:
-  """A copy of `slots` updated with the entries of `arrays` named by a slot (others ignored)."""
-  out = cast("dict[str, AnyDeviceArray]", dict(slots))
-  out.update({name: a for name, a in arrays.items() if name in SLOTS})
-  return cast("Slots", out)
+# The arrays a scene, a binding or a renderer supplies, by public field name (`frame.FIELDS`): each
+# holds some of them.
+type Slots = dict[str, AnyDeviceArray]
 
 
 class StaleBinding(RuntimeError):

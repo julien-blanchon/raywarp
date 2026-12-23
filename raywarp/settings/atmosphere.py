@@ -7,7 +7,7 @@ import dataclasses
 import math
 from typing import final
 
-from raywarp.settings.fields import is_display_rgb, rgb_tuple, runtime_field, validate
+from raywarp.settings.fields import is_display_rgb, memory_field, rgb_tuple, runtime_field, validate
 
 
 @final
@@ -34,10 +34,10 @@ class Atmosphere:
     base_height: world Z altitude [m] where the exponential height haze equals `haze` (R).
   """
 
-  color: tuple[float, float, float] = runtime_field((0.5, 0.5, 0.5))
-  start: float = runtime_field(0.0, ge=0, lt=math.inf)
-  end: float = runtime_field(0.0, ge=0, lt=math.inf)
-  haze: float = runtime_field(0.0, ge=0, lt=math.inf)
+  color: tuple[float, float, float] = memory_field((0.5, 0.5, 0.5))
+  start: float = memory_field(0.0, ge=0, lt=math.inf)
+  end: float = memory_field(0.0, ge=0, lt=math.inf)
+  haze: float = memory_field(0.0, ge=0, lt=math.inf)
   height_falloff: float = runtime_field(0.0, ge=0, lt=math.inf)
   base_height: float = runtime_field(0.0, gt=-math.inf, lt=math.inf)
 

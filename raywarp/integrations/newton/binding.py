@@ -522,9 +522,7 @@ class NewtonBinding(Binding[NewtonState]):
       if body_q is None:
         raise ValueError(f"state.body_q is None, but the Newton binding references body index {max_body}")
       if body_q.shape[0] <= max_body:
-        raise ValueError(
-          f"state.body_q has {body_q.shape[0]} bodies, but the Newton binding references body index {max_body}"
-        )
+        raise ValueError(f"state.body_q has {body_q.shape[0]} bodies, but the Newton binding references body index {max_body}")
     if worlds is not None and worlds.shape[0] < poses.pos.shape[0]:
       raise ValueError(f"StateView.world_indices has {worlds.shape[0]} entries for {poses.pos.shape[0]} render worlds")
     root = view.root if view is not None and view.root is not None else wp.transform_identity()
@@ -687,9 +685,7 @@ class NewtonBinding(Binding[NewtonState]):
     shape_color = self._staging.get("shape_color", colors.shape_color) if colors.shape_color is not None else None
     if self._max_tinted_shape >= 0:
       if shape_color is None:
-        raise ValueError(
-          f"model.shape_color is None, but tinted instances reference shape index {self._max_tinted_shape}"
-        )
+        raise ValueError(f"model.shape_color is None, but tinted instances reference shape index {self._max_tinted_shape}")
       if shape_color.shape[0] <= self._max_tinted_shape:
         raise ValueError(
           f"model.shape_color has {shape_color.shape[0]} entries, "
@@ -726,9 +722,7 @@ class NewtonBinding(Binding[NewtonState]):
     tf = self._staging.get("shape_transform", self.shape_transform)
     if shared.max_shape >= 0:
       if tf is None:
-        raise ValueError(
-          f"model.shape_transform is None, but shared instances reference shape index {shared.max_shape}"
-        )
+        raise ValueError(f"model.shape_transform is None, but shared instances reference shape index {shared.max_shape}")
       if tf.shape[0] <= shared.max_shape:
         raise ValueError(
           f"model.shape_transform has {tf.shape[0]} entries, but shared instances reference shape index {shared.max_shape}"

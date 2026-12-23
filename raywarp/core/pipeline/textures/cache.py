@@ -1,9 +1,9 @@
 """The disk cache of material textures: host levels by content, entries by every input.
 
 A texture's host levels (`TexelFile`: every level of its mip chain, down to 1 x 1) are written
-once per content to `<cache>/<digest>-t<TEXEL_FORMAT>-<code>.npy` (one flat array, level after
-level; the digest of the stored texels and sampling options, the code digest of the modules making
-the levels: `uploader`, `formats`, the sRGB table). A caller's entry next to it
+once per content to `<cache>/<digest>-<code>.npy` (one flat array, level after
+level; the digest of the stored texels and sampling options, the digest of the code making and
+storing them, `CODE`). A caller's entry next to it
 (`write_entry`: the texture pool's, MuJoCo's, named by the texture's every input) holds the
 texture's layout, its `TexelFile` and the caller's fields, so a repeat upload reads the levels
 (`read_entry`, `load_levels`: one read per file) without reading, converting, packing, filtering or
@@ -13,8 +13,6 @@ damaged file warns and is rebuilt.
 
 from __future__ import annotations
 
-import functools
-import importlib
 import json
 import re
 import threading
@@ -25,15 +23,13 @@ from typing import Final, Literal, NamedTuple, cast, final
 
 import numpy as np
 
-from raywarp.cache.code_version import code_digest
+from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import write_atomic
-from raywarp.core.pipeline.textures import formats
 from raywarp.core.pipeline.textures.formats import Level, level_shapes
-from raywarp.scene.images import mips
 from raywarp.scene.model.types import Json
 
 # Stored block-compression format ("none": uncompressed).
-type StoredCompression = Literal["none", "bc1", "bc4", "bc5", "bc7"]
+type StoredCompression = Literal["none", "bc4", "bc5", "bc7"]
 # An uncompressed host image level: (h, w, channels) uint8 / float16 texels.
 type UncompressedLevel = Level[np.uint8] | Level[np.float16]
 # A block-compressed host image level: flat 1D uint8 BC blocks.
@@ -41,13 +37,14 @@ type CompressedLevel = np.ndarray[[int], np.dtype[np.uint8]]
 # A host image level: uncompressed texels or flat 1D uint8 BC blocks.
 type HostLevel = UncompressedLevel | CompressedLevel
 
-# Bumped when a texel file's layout or an entry's fields change.
-TEXEL_FORMAT: Final = 1
+# The packages that decide a texture's stored levels, their files and the entries naming them: their
+# digest is part of every key.
+CODE: Final = ("raywarp.core.pipeline.textures", "raywarp.core.post.grading", "raywarp.scene.images", "raywarp._base")
 # A content digest (hexadecimal: it names a texel file).
 _HEX: Final = re.compile(r"[0-9a-f]+")
 _DTYPES: Final = {"uint8": np.uint8, "float16": np.float16}
 _ITEMSIZE: Final = {"uint8": 1, "float16": 2}
-_COMPRESSIONS: Final = ("none", "bc1", "bc4", "bc5", "bc7")
+_COMPRESSIONS: Final = ("none", "bc4", "bc5", "bc7")
 
 
 @final
@@ -59,10 +56,10 @@ class TexelFile(NamedTuple):
       bake caches' texture digest, `bake_cache.register_texture`).
     shape: level 0's (h, w, channels).
     dtype: "uint8" or "float16".
-    srgb8: 8-bit sRGB RGBA or one-channel levels (or BC1/BC7 sRGB), decoded by the texture unit
+    srgb8: 8-bit sRGB RGBA or one-channel levels (or BC7 sRGB), decoded by the texture unit
       before filtering (CUDA).
     address: (u, v) address modes (`wp.TextureAddressMode` values).
-    compression: "none" (uncompressed) or block-compressed format ("bc1", "bc4", "bc5", "bc7").
+    compression: "none" (uncompressed) or block-compressed format ("bc4", "bc5", "bc7").
   """
 
   digest: str
@@ -82,21 +79,9 @@ class Entry(NamedTuple):
   extra: dict[str, Json]
 
 
-@functools.cache
-def _code() -> str:
-  """`code_digest` of the modules deciding a texture's host levels (`uploader` imported here:
-  it imports this module; `compressed.py` read from disk without importing Warp BC kernels)."""
-  modules = (importlib.import_module("raywarp.core.pipeline.textures.uploader"), formats, mips)
-  sources = [(f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in modules if m.__file__ is not None]
-  sources.insert(
-    1, ("raywarp.core.pipeline.textures.compressed.py", Path(__file__).with_name("compressed.py").read_bytes())
-  )
-  return code_digest(sources)
-
-
 def _texel_path(cache: Path, digest: str) -> Path:
   """The texel file of content `digest` in `cache` (keyed by the code making the levels too)."""
-  return cache / f"{digest}-t{TEXEL_FORMAT}-{_code()}.npy"
+  return cache / f"{digest}-{code_version(*CODE)}.npy"
 
 
 # Serializes CUDA default-stream BC encoding, D2H cache readback, and D2A texture copies
@@ -193,10 +178,10 @@ def save_levels(cache: Path, levels: Sequence[object], texels: TexelFile) -> Non
   write_atomic(path, lambda f: np.save(f, flat, allow_pickle=False), "texture cache")
 
 
-# Supported block-compressed texture formats ("none": uncompressed).
-type BCFormat = Literal["bc1", "bc4", "bc5", "bc7"]
-BC_FORMATS: Final = ("bc1", "bc4", "bc5", "bc7")
-_BLOCK_BYTES: Final[dict[BCFormat, int]] = {"bc1": 8, "bc4": 8, "bc5": 16, "bc7": 16}
+# Block-compressed texture formats ("none": uncompressed).
+type BCFormat = Literal["bc4", "bc5", "bc7"]
+BC_FORMATS: Final = ("bc4", "bc5", "bc7")
+BLOCK_BYTES: Final[dict[BCFormat, int]] = {"bc4": 8, "bc5": 16, "bc7": 16}
 
 
 def bc_level_shapes(width: int, height: int) -> list[tuple[int, int, int]]:
@@ -214,7 +199,7 @@ def compressed_level_bytes(fmt: BCFormat, width: int, height: int) -> int:
   """Encoded byte size of one `(width, height)` mip level in format `fmt`."""
   bx = (max(width, 1) + 3) // 4
   by = (max(height, 1) + 3) // 4
-  return bx * by * _BLOCK_BYTES[fmt]
+  return bx * by * BLOCK_BYTES[fmt]
 
 
 def compressed_chain_bytes(fmt: BCFormat, width: int, height: int, nlevels: int | None = None) -> int:
@@ -293,16 +278,14 @@ def load_levels(
 def write_entry(path: Path, layout: int, texels: TexelFile, extra: Mapping[str, Json]) -> None:
   """Writes the entry of a texture (texel `layout`, its levels `texels` in `path`'s directory) and
   the caller's `extra` fields at `path`."""
-  body = {**extra, "format": TEXEL_FORMAT, "layout": layout, "texels": list(texels)}
+  body = {**extra, "layout": layout, "texels": list(texels)}
   write_atomic(path, lambda f: f.write(json.dumps(body).encode()), "texture cache")
 
 
 def read_entry(path: Path) -> Entry | None:
-  """The entry at `path`, or None (a miss, another format; a damaged entry warns)."""
+  """The entry at `path`, or None (a miss; a damaged entry warns)."""
   try:
     body = json.loads(path.read_bytes())
-    if body.pop("format") != TEXEL_FORMAT:
-      return None
     return Entry(int(body.pop("layout")), _texel_file(body.pop("texels")), body)
   except FileNotFoundError:
     return None

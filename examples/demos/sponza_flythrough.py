@@ -1,4 +1,4 @@
-"""Big-scene fly-through: Intel's New Sponza (CC BY 4.0, the `sponza` benchmark scene), the camera
+"""Big-scene fly-through: Intel's New Sponza (CC BY 4.0, the `sponza` demo scene), the camera
 gliding 5 m forward from the scene's view down the courtyard, swaying and looking around (other
 scenes: along their bounds' long axis), in daylight: Intel's sun and sky, without the scene's
 10,000 floating candles. Quality settings: 2 x 2 samples per pixel, soft shadows, probe GI,
@@ -21,9 +21,9 @@ from raywarp.viewer.camera import bounds
 # The camera glides from the shaded nave into the sunlit courtyard: exposure follows it.
 # Half a stop under the metered mean keeps the sunlit stone.
 QUALITY = {
+  "aa.mode": "none",
   "aa.spp": 2,
   "shadows.samples": 2,
-  "shadows.max_casters": 16,
   "exposure.adaptation": "continuous",
   "exposure.compensation": -0.5,
 }

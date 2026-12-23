@@ -3,7 +3,7 @@ the recorder and host-composed frames.
 
 Every demo has the same options: `--device` (cuda), `--worlds`, `--size` (the video frame: `WxH` or
 one number for a square; a batch is tiled on it), `--frames` (30 per second) and `--out` (the MP4).
-Scenes are a benchmark scene of `benchmarks/run.py` (franka, showcase, sponza: downloaded on first
+Scenes are one of `_scenes.py` (franka, showcase, sponza: downloaded on first
 use), a fixture name of `tests/data/scenes/` (cornell_rect, open_plan, ...) or a scene file path.
 """
 
@@ -13,13 +13,13 @@ import argparse
 import dataclasses
 import inspect
 import math
-import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast
 
 import numpy as np
 import warp as wp
+from _scenes import FILES, scene_file
 
 import raywarp as rw
 from raywarp.cli.record import orbit
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 
 REPO: Final = Path(__file__).resolve().parents[2]
 FIXTURES: Final = REPO / "tests" / "data" / "scenes"
-BENCHMARK_SCENES: Final = ("franka", "showcase", "sponza")
 FPS: Final = 30
 # A camera view: (eye, target, fovy [degrees]).
 type View = tuple[tuple[float, float, float], tuple[float, float, float], float]
@@ -74,11 +73,9 @@ def record(out: str, rgb: Rgb, cols: int = 0) -> Recorder:
 
 
 def scene_path(scene: str) -> tuple[Path, View | None]:
-  """The file of `scene` (benchmark scene, fixture name or path) and its benchmark view."""
-  if scene in BENCHMARK_SCENES:
-    sys.path.insert(0, str(REPO))  # benchmarks/ lives in the repository, beside examples/
-    from benchmarks.run import scene_file  # noqa: PLC0415  # the repository's, on use
-
+  """The file of `scene` (a scene of `_scenes.py`, a fixture name or a path) and, for the first, its
+  view."""
+  if scene in FILES:
     return scene_file(scene)
   for suffix in (".usda", ".xml"):
     if (FIXTURES / f"{scene}{suffix}").is_file():

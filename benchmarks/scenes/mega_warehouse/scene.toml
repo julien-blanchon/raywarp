@@ -1,0 +1,22 @@
+title = "Mega warehouse: eight 100 m aisles with racks to 10 m at night, 230 lamps, 27,712 instances"
+licence = "own scene; CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data"
+source = "raywarp"
+data = "hf://buckets/blanchon/raywarp-build-cache/scenes/mega_warehouse"
+original = "usd"
+ev100 = 6.116
+
+[files]
+usd = "hero/mega_warehouse.usdc"
+usd_batch = "batch/mega_warehouse.usdc"
+blend = "hero/mega_warehouse.blend"
+
+[camera]  # the scene's "hero" camera; a square image is the middle of its 16:9 frame
+eye = [5.3, 16.63, 1.46]
+target = [30.0, 17.55, 2.0]
+fovy = 40.13
+
+[motion]  # in the temporal check
+usd = ["*/robot_*"]
+pivot = [11.47, 17.75, 0.0]
+turn = 0.0
+move = [-1.2, 0.0, 0.0]

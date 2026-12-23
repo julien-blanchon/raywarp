@@ -10,21 +10,16 @@ import importlib.util
 import json
 import sys
 import tomllib
-import types
-import zlib
 from pathlib import Path
-from typing import Literal
 
 import numpy as np
 import pytest
 from PIL import Image
 
 import raywarp as rw
-from raywarp.formats import blend as blend_fmt
 from raywarp.formats.gltf import to_scene as gltf_to_scene
 from raywarp.scene.images import decode as imaging
 from raywarp.scene.images import exr
-from raywarp.scene.model import rayw
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -43,31 +38,27 @@ def test_pyproject_pillow_in_core_dependencies_and_extras_clean() -> None:
   assert "numpy" in core_deps
   assert any(d.startswith("warp-lang") for d in core_deps)
 
-  for extra_name in ("newton", "usd", "gltf", "viewer"):
-    assert extra_name in extras, f"extra {extra_name!r} must stay defined for backwards compatibility"
+  for extra_name in ("mujoco", "newton", "usd", "video"):
+    assert extra_name in extras, f"extra {extra_name!r} is documented"
     assert "pillow" not in extras[extra_name], f"redundant pillow in extra {extra_name!r}"
+  assert all(extras.values()), "an extra without packages does nothing"
 
   assert "materialx==1.39.5" in extras["usd"]
   assert any(d.startswith("openexr") for d in extras["usd"])
-  assert extras["gltf"] == []
-  assert extras["viewer"] == []
 
 
 # ---------------------------------------------------------------------------
-# 2. Fail-Loud MaterialX + Sound `mtlx_direct.can_convert()` + No Silent MDL Fallback
+# 2. Fail-Loud MaterialX + Sound `mtlx_direct` + No Silent MDL Fallback
 # ---------------------------------------------------------------------------
 
 
 def _block_materialx(monkeypatch: pytest.MonkeyPatch) -> None:
-  real_import = builtins.__import__
+  """Makes the `MaterialX` package missing."""
+  from raywarp.formats.usd import materials
 
-  def _no_mtlx(name: str, *args: object, **kwargs: object) -> object:
-    if name == "MaterialX" or name.startswith("MaterialX.") or name == "raywarp.formats.usd.materials.materialx":
-      raise ModuleNotFoundError("No module named 'MaterialX'", name="MaterialX")
-    return real_import(name, *args, **kwargs)  # pyrefly: ignore[bad-argument-type]
-
-  monkeypatch.setattr(builtins, "__import__", _no_mtlx)
+  monkeypatch.setitem(sys.modules, "MaterialX", None)
   monkeypatch.delitem(sys.modules, "raywarp.formats.usd.materials.materialx", raising=False)
+  monkeypatch.delattr(materials, "materialx", raising=False)
 
 
 def _write_tiny_png(path: Path) -> Path:
@@ -110,143 +101,19 @@ def test_select_has_no_silent_fallbacks_and_raises_import_error_without_material
     usd.read(stage)
 
 
-def test_mtlx_direct_can_convert_is_sound_for_uv_nodes_address_modes_and_unhandled_inputs(
-  tmp_path: Path,
-) -> None:
-  pxr = pytest.importorskip("pxr")
-  from raywarp.formats.usd.materials import mtlx_direct
-
-  tex = _write_tiny_png(tmp_path / "albedo.png")
-  stage = pxr.Usd.Stage.CreateInMemory()
-
-  def _make_tex_shader(
-    name: str,
-    *,
-    uv_node_id: str | None = None,
-    uv_inputs: dict[str, tuple[object, object]] | None = None,
-    img_inputs: dict[str, tuple[object, object]] | None = None,
-    chain_place2d: int = 0,
-  ) -> object:
-    surf = pxr.UsdShade.Shader.Define(stage, f"/{name}/S")
-    surf.CreateIdAttr("ND_open_pbr_surface_surfaceshader")
-    img = pxr.UsdShade.Shader.Define(stage, f"/{name}/Img")
-    img.CreateIdAttr("ND_image_color3")
-    img.CreateInput("file", pxr.Sdf.ValueTypeNames.Asset).Set(pxr.Sdf.AssetPath(str(tex)))
-    for k, (vt, val) in (img_inputs or {}).items():
-      img.CreateInput(k, vt).Set(val)
-    if chain_place2d > 0:
-      prev_out = None
-      for i in range(chain_place2d):
-        p = pxr.UsdShade.Shader.Define(stage, f"/{name}/P{i}")
-        p.CreateIdAttr("ND_place2d_vector2")
-        if prev_out is not None:
-          p.CreateInput("texcoord", pxr.Sdf.ValueTypeNames.Float2).ConnectToSource(prev_out)
-        prev_out = p.CreateOutput("out", pxr.Sdf.ValueTypeNames.Float2)
-      assert prev_out is not None
-      img.CreateInput("texcoord", pxr.Sdf.ValueTypeNames.Float2).ConnectToSource(prev_out)
-    elif uv_node_id is not None:
-      uv = pxr.UsdShade.Shader.Define(stage, f"/{name}/UV")
-      uv.CreateIdAttr(uv_node_id)
-      for k, (vt, val) in (uv_inputs or {}).items():
-        uv.CreateInput(k, vt).Set(val)
-      img.CreateInput("texcoord", pxr.Sdf.ValueTypeNames.Float2).ConnectToSource(
-        uv.CreateOutput("out", pxr.Sdf.ValueTypeNames.Float2)
-      )
-    surf.CreateInput("base_color", pxr.Sdf.ValueTypeNames.Color3f).ConnectToSource(
-      img.CreateOutput("out", pxr.Sdf.ValueTypeNames.Color3f)
-    )
-    return surf
-
-  # 1. Valid UV cases remain directly convertible.
-  assert mtlx_direct.can_convert(_make_tex_shader("ok_tc0", uv_node_id="ND_texcoord_vector2"))
-  assert mtlx_direct.can_convert(
-    _make_tex_shader("ok_tc1", uv_node_id="ND_texcoord_vector2", uv_inputs={"index": (pxr.Sdf.ValueTypeNames.Int, 1)})
-  )
-  assert mtlx_direct.can_convert(
-    _make_tex_shader("ok_wrap", img_inputs={"uaddressmode": (pxr.Sdf.ValueTypeNames.String, "clamp")})
-  )
-
-  # 2. Exceeding _MAX_DEPTH returns False (never silently defaults to identity UV).
-  assert not mtlx_direct.can_convert(_make_tex_shader("deep_uv", chain_place2d=mtlx_direct._MAX_DEPTH + 1))
-
-  # 3. Unrecognized UV nodes return False.
-  for bad_uv in (
-    "ND_multiply_vector2",
-    "ND_add_vector2",
-    "ND_rotate2d_vector2",
-    "ND_position_vector3",
-    "ND_triplanarprojection_color3",
-  ):
-    assert not mtlx_direct.can_convert(_make_tex_shader(f"bad_{bad_uv}", uv_node_id=bad_uv)), bad_uv
-
-  # 4. ND_texcoord with index >= 2 or < 0 returns False.
-  assert not mtlx_direct.can_convert(
-    _make_tex_shader("tc2", uv_node_id="ND_texcoord_vector2", uv_inputs={"index": (pxr.Sdf.ValueTypeNames.Int, 2)})
-  )
-  assert not mtlx_direct.can_convert(
-    _make_tex_shader("tc_neg", uv_node_id="ND_texcoord_vector2", uv_inputs={"index": (pxr.Sdf.ValueTypeNames.Int, -1)})
-  )
-
-  # 5. Unrecognized geompropvalue returns False.
-  assert not mtlx_direct.can_convert(
-    _make_tex_shader(
-      "bad_gp", uv_node_id="ND_geompropvalue_vector2", uv_inputs={"geomprop": (pxr.Sdf.ValueTypeNames.String, "UV2")}
-    )
-  )
-
-  # 6. Unknown uaddressmode / vaddressmode returns False (never silently assumes REPEAT).
-  assert not mtlx_direct.can_convert(
-    _make_tex_shader("bad_uaddr", img_inputs={"uaddressmode": (pxr.Sdf.ValueTypeNames.String, "border_invalid")})
-  )
-  assert not mtlx_direct.can_convert(
-    _make_tex_shader("bad_vaddr", img_inputs={"vaddressmode": (pxr.Sdf.ValueTypeNames.String, "decal")})
-  )
-
-  # 7. Unhandled authored inputs on OpenPBR / Standard Surface / Unlit return False.
-  unhandled_cases = [
-    ("ND_open_pbr_surface_surfaceshader", "geometry_tangent", pxr.Sdf.ValueTypeNames.Float3, (1.0, 0.0, 0.0)),
-    ("ND_open_pbr_surface_surfaceshader", "coat_roughness_anisotropy", pxr.Sdf.ValueTypeNames.Float, 0.5),
-    ("ND_standard_surface_surfaceshader", "coat_anisotropy", pxr.Sdf.ValueTypeNames.Float, 0.5),
-    ("ND_standard_surface_surfaceshader", "coat_rotation", pxr.Sdf.ValueTypeNames.Float, 0.25),
-    ("ND_standard_surface_surfaceshader", "subsurface_type", pxr.Sdf.ValueTypeNames.String, "diffusion"),
-    ("ND_standard_surface_surfaceshader", "transmission_extra_roughness", pxr.Sdf.ValueTypeNames.Float, 0.2),
-    ("ND_surface_unlit", "transmission_color", pxr.Sdf.ValueTypeNames.Color3f, (0.5, 0.5, 0.5)),
-    ("ND_surface_unlit", "base_color", pxr.Sdf.ValueTypeNames.Color3f, (1.0, 0.0, 0.0)),
-  ]
-  for shader_id, inp_name, vt, val in unhandled_cases:
-    st = pxr.Usd.Stage.CreateInMemory()
-    sh = pxr.UsdShade.Shader.Define(st, "/S")
-    sh.CreateIdAttr(shader_id)
-    sh.CreateInput(inp_name, vt).Set(val)
-    assert not mtlx_direct.can_convert(sh), f"{shader_id}.{inp_name} must not be silently ignored"
-
-  # 8. Unauthored (declared-only) inputs and `ext:` still convert.
-  st_ok = pxr.Usd.Stage.CreateInMemory()
-  sh_ok = pxr.UsdShade.Shader.Define(st_ok, "/S")
-  sh_ok.CreateIdAttr("ND_open_pbr_surface_surfaceshader")
-  sh_ok.CreateInput("base_color", pxr.Sdf.ValueTypeNames.Color3f).Set((0.5, 0.5, 0.5))
-  sh_ok.CreateInput("geometry_tangent", pxr.Sdf.ValueTypeNames.Float3)  # declared without value/connection
-  sh_ok.CreateInput("ext:wrap", pxr.Sdf.ValueTypeNames.Float).Set(0.25)
-  assert mtlx_direct.can_convert(sh_ok)
-
-
 # ---------------------------------------------------------------------------
 # 3. Fail-Loud Missing `OpenEXR` / `PIL` in `exr.py` and `decode.py`
 # ---------------------------------------------------------------------------
 
 
-def test_missing_openexr_and_pil_raise_import_error_loudly(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_missing_openexr_and_pil_raise_import_error_loudly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
   exr_path = tmp_path / "env.exr"
   exr_path.write_bytes(b"\x76\x2f\x31\x01")  # EXR magic header
   png_path = _write_tiny_png(tmp_path / "albedo.png")
 
   # Missing OpenEXR raises ImportError in exr._require, decode.probe, and decode.decode_base.
   real_find_spec = importlib.util.find_spec
-  monkeypatch.setattr(
-    importlib.util, "find_spec", lambda name, *a: None if name == "OpenEXR" else real_find_spec(name, *a)
-  )
+  monkeypatch.setattr(importlib.util, "find_spec", lambda name, *a: None if name == "OpenEXR" else real_find_spec(name, *a))
   with pytest.raises(ImportError, match=r"OpenEXR.*raywarp\[usd\]"):
     exr.read_header(str(exr_path))
   with pytest.raises(ImportError, match=r"OpenEXR.*raywarp\[usd\]"):
@@ -271,7 +138,7 @@ def test_missing_openexr_and_pil_raise_import_error_loudly(
     imaging.probe(imaging.ImageSource(path=str(png_path)))
   u8_info = imaging.ImageInfo(width=4, height=4, channels=4, pixel=rw.scene.PixelType.U8)
   with pytest.raises(ImportError, match="PIL"):
-    imaging.decode_base(imaging.ImageSource(path=str(png_path)), u8_info, png_path.read_bytes())
+    imaging.decode_base(imaging.ImageSource(path=str(png_path)), u8_info)
 
   # Corrupt/missing files still degrade gracefully (OSError/ValueError) when decoders exist.
   monkeypatch.undo()
@@ -281,48 +148,7 @@ def test_missing_openexr_and_pil_raise_import_error_loudly(
 
 
 # ---------------------------------------------------------------------------
-# 4. Deterministic `.rayw` Compression Codec (`rayw.py`)
-# ---------------------------------------------------------------------------
-
-
-def _compressed_codec(path: Path, array_name: str) -> object:
-  hdr = rayw.read_header(path)
-  compressed = hdr["compressed"]
-  assert isinstance(compressed, dict)
-  entry = compressed[array_name]
-  assert isinstance(entry, dict)
-  return entry["codec"]
-
-
-def test_rayw_compress_true_and_auto_always_use_portable_zlib_even_when_lz4_installed(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-  def fake_compress(src: bytes | memoryview, *, store_size: bool = True) -> bytes:
-    assert store_size is False
-    return zlib.compress(bytes(src), level=1)
-
-  def fake_decompress(src: bytes | memoryview, *, uncompressed_size: int = 0) -> bytes:
-    out = zlib.decompress(bytes(src))
-    assert len(out) == uncompressed_size
-    return out
-
-  monkeypatch.setattr(rayw, "_lz4_block_fns", lambda: (fake_compress, fake_decompress))
-
-  arr = np.repeat(np.arange(1024).astype(np.int32), 32)
-  modes: tuple[bool | Literal["auto", "zlib"], ...] = (True, "auto", "zlib")
-  for mode in modes:
-    p = tmp_path / f"mode_{mode}.rayw"
-    rayw.save(p, {"arr": arr}, dict, compress=mode)
-    assert _compressed_codec(p, "arr") == rayw.CODEC_ZLIB
-
-  # Explicit compress="lz4" still uses CODEC_LZ4 when installed.
-  p_lz4 = tmp_path / "mode_lz4.rayw"
-  rayw.save(p_lz4, {"arr": arr}, dict, compress="lz4")
-  assert _compressed_codec(p_lz4, "arr") == rayw.CODEC_LZ4
-
-
-# ---------------------------------------------------------------------------
-# 5. Explicit `LoadReport.dropped` in glTF (`to_scene.py`)
+# 4. Explicit `LoadReport.dropped` in glTF (`to_scene.py`)
 # ---------------------------------------------------------------------------
 
 
@@ -393,32 +219,8 @@ def test_gltf_reports_failed_spec_gloss_sheen_and_unsupported_optional_extension
 
 
 # ---------------------------------------------------------------------------
-# 6. Explicit `LoadReport.dropped` / `approximated` in Blender (`_blend_export.py` & `blend.py`)
+# 5. Explicit `LoadReport.dropped` / `approximated` in Blender (`_blend_export.py` & `blend.py`)
 # ---------------------------------------------------------------------------
-
-
-def _load_blend_export_mod() -> types.ModuleType:
-  fake_bpy = types.ModuleType("bpy")
-  fake_bpy.path = types.SimpleNamespace(abspath=lambda p: p)  # pyrefly: ignore[missing-attribute]
-  fake_mathutils = types.ModuleType("mathutils")
-  prev_bpy, prev_mu = sys.modules.get("bpy"), sys.modules.get("mathutils")
-  sys.modules["bpy"] = fake_bpy
-  sys.modules["mathutils"] = fake_mathutils
-  try:
-    spec = importlib.util.spec_from_file_location("_blend_export_w8", blend_fmt._EXPORTER_PATH)  # noqa: SLF001
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-  finally:
-    if prev_bpy is None:
-      sys.modules.pop("bpy", None)
-    else:
-      sys.modules["bpy"] = prev_bpy
-    if prev_mu is None:
-      sys.modules.pop("mathutils", None)
-    else:
-      sys.modules["mathutils"] = prev_mu
 
 
 class _FakeSock:
@@ -448,90 +250,3 @@ class _FakeNode:
     self.inputs = _FakeInputs(inputs or {})
     for k, v in extra.items():
       setattr(self, k, v)
-
-
-def test_blend_export_and_parse_forward_dropped_nodes_shaders_and_colorramp_approx(tmp_path: Path) -> None:
-  mod = _load_blend_export_mod()
-  extract_mat = mod._extract_material
-  diag: dict[str, list[dict[str, str]]] = {"dropped": [], "approximated": []}
-
-  # Material 1: Principled BSDF with TEX_NOISE, CURVE_RGB, non-alpha MATH, and VALTORGB ColorRamp.
-  noise = _FakeNode("TEX_NOISE")
-  curve = _FakeNode("CURVE_RGB")
-  math_mul = _FakeNode("MATH", operation="MULTIPLY")
-  ramp = _FakeNode(
-    "VALTORGB",
-    color_ramp=types.SimpleNamespace(
-      elements=[
-        types.SimpleNamespace(color=(0.1, 0.2, 0.3, 1.0)),
-        types.SimpleNamespace(color=(0.4, 0.5, 0.6, 1.0)),
-        types.SimpleNamespace(color=(0.7, 0.8, 0.9, 1.0)),
-      ]
-    ),
-  )
-  bsdf = _FakeNode(
-    "BSDF_PRINCIPLED",
-    {
-      "Base Color": _FakeSock("Base Color", [0.8, 0.8, 0.8, 1.0], link=_FakeLink(curve)),
-      "Roughness": _FakeSock("Roughness", 0.5, link=_FakeLink(noise)),
-      "Metallic": _FakeSock("Metallic", 0.0, link=_FakeLink(math_mul)),
-      "Emission Color": _FakeSock("Emission Color", [0.0, 0.0, 0.0, 1.0], link=_FakeLink(ramp)),
-    },
-  )
-  out1 = _FakeNode("OUTPUT_MATERIAL", {"Surface": _FakeSock("Surface", None, link=_FakeLink(bsdf))}, is_active_output=True)
-  mat1 = types.SimpleNamespace(
-    name="ProceduralMat",
-    diffuse_color=(0.8, 0.8, 0.8, 1.0),
-    metallic=0.0,
-    roughness=0.5,
-    use_nodes=True,
-    node_tree=types.SimpleNamespace(nodes=[noise, curve, math_mul, ramp, bsdf, out1]),
-  )
-
-  # Material 2: Non-Principled/Emission surface shaders (BSDF_GLASS and MIX_SHADER).
-  glass = _FakeNode("BSDF_GLASS", {"Color": _FakeSock("Color", [0.9, 0.95, 1.0, 1.0])})
-  out2 = _FakeNode("OUTPUT_MATERIAL", {"Surface": _FakeSock("Surface", None, link=_FakeLink(glass))}, is_active_output=True)
-  mat2 = types.SimpleNamespace(
-    name="GlassMat",
-    diffuse_color=(1.0, 1.0, 1.0, 1.0),
-    use_nodes=True,
-    node_tree=types.SimpleNamespace(nodes=[glass, out2]),
-  )
-
-  mix_sh = _FakeNode("MIX_SHADER")
-  out3 = _FakeNode("OUTPUT_MATERIAL", {"Surface": _FakeSock("Surface", None, link=_FakeLink(mix_sh))}, is_active_output=True)
-  mat3 = types.SimpleNamespace(
-    name="MixMat",
-    diffuse_color=(0.5, 0.5, 0.5, 1.0),
-    use_nodes=True,
-    node_tree=types.SimpleNamespace(nodes=[mix_sh, out3]),
-  )
-
-  m1 = extract_mat(mat1, tmp_path / "textures", {}, diag=diag)
-  m2 = extract_mat(mat2, tmp_path / "textures", {}, diag=diag)
-  m3 = extract_mat(mat3, tmp_path / "textures", {}, diag=diag)
-
-  # Write synthetic manifest with the collected diagnostics and parse via `blend.parse_export`.
-  export_dir = tmp_path / "export"
-  export_dir.mkdir()
-  manifest = {
-    "format": "raywarp-blend-v1",
-    "blender_version": "4.2.0",
-    "materials": [m1, m2, m3],
-    "meshes": [],
-    "instances": [],
-    "lights": [],
-    "cameras": [],
-    "world": None,
-    "dropped": diag["dropped"],
-    "approximated": diag["approximated"],
-  }
-  (export_dir / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
-
-  builder = blend_fmt.parse_export(export_dir)
-  assert builder.report.dropped["blend.node.CURVE_RGB"] == 1
-  assert builder.report.dropped["blend.node.TEX_NOISE"] == 1
-  assert builder.report.dropped["blend.node.MATH"] == 1
-  assert builder.report.dropped["blend.shader.BSDF_GLASS"] == 1
-  assert builder.report.dropped["blend.shader.MIX_SHADER"] == 1
-  assert builder.report.approximated["blend.node.VALTORGB(midpoint_constant)"] == 1

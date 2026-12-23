@@ -72,3 +72,24 @@ def test_columns_take_every_world_values_without_the_world_axis(scene: MakeScene
     rot.assign(values)
     np.testing.assert_allclose(rot.numpy(), np.broadcast_to(turn, (2, 1, 3, 3)))
   r.close()
+
+
+def test_a_view_field_no_camera_reads_is_refused(scene) -> None:
+  """Per-world intrinsics of a field-of-view camera, and the reverse, raise."""
+  s = scene(
+    "<mujoco><worldbody><geom size='1'/><camera name='cam' pos='0 -3 0' xyaxes='1 0 0 0 0 1'/></worldbody></mujoco>",
+    cam_res=(8, 6),
+  )
+  view, lens = s.scene.cameras["cam"], rw.CameraSpec(intrinsics=(8.0, 8.0, 4.0, 3.0), sensor_size=(8.0, 6.0))
+  for specs, field in (([view], "intrinsics"), ([lens], "fovy")):
+    with pytest.raises(ValueError, match=f'per-world "camera.{field}"'):
+      rw.Renderer(s.scene, nworld=2, cameras=specs, resolution=(8, 6), per_world=rw.PerWorld(camera=[field]))
+  for field in ("intrinsics", "fovy"):
+    rw.Renderer(s.scene, nworld=2, cameras=[view, lens], resolution=(8, 6), per_world=rw.PerWorld(camera=[field])).close()
+
+
+def test_a_material_field_of_a_scene_without_materials_is_refused(scene: MakeScene) -> None:
+  """A MuJoCo model colored by rgba has no material row: an empty table would vary nothing."""
+  for field in ("base_color", "specular_ior", "texture"):
+    with pytest.raises(ValueError, match=rf"material\.{field} varies nothing: the scene has no materials"):
+      scene(XML, nworld=2, cam_res=(8, 8), per_world=rw.PerWorld(material=[field]))

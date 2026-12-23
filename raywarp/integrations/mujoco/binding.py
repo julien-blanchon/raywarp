@@ -28,7 +28,7 @@ import warp as wp
 
 from raywarp._base.types import ColorRule
 from raywarp.core.kernels.abi.tables import tile_rows
-from raywarp.core.pipeline.gpu_scene.binding import Binding, RowsSource, Slots, merged
+from raywarp.core.pipeline.gpu_scene.binding import Binding, RowsSource, Slots
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.integrations.mujoco.capabilities import Content, LiveCapabilityCheck
 from raywarp.integrations.mujoco.hfield import HeightFields
@@ -53,7 +53,6 @@ MODEL_SLOTS: Final[dict[str, Callable[[mjw.Model], AnyDeviceArray]]] = {
   "material.emission": lambda m: m.mat_emission,
   "material.texture": lambda m: m.mat_texid,
   "material.tex_repeat": lambda m: m.mat_texrepeat,
-  "material.tex_uniform": lambda m: m.mat_texuniform,
   # The reflectance r (F0 = 0.16 r^2) is s: a write to `m.mat_specular` writes r (`materials.py`).
   "material.reflectance": lambda m: m.mat_specular,
   "light.type": lambda m: m.light_type,
@@ -69,6 +68,7 @@ MODEL_SLOTS: Final[dict[str, Callable[[mjw.Model], AnyDeviceArray]]] = {
 UNREAD_BATCHED: Final = {
   "cam_projection": "the projection: one CameraSpec per projection",
   "cam_sensorsize": 'the intrinsics: PerWorld(camera=["intrinsics"])',
+  "mat_texuniform": 'the texture scale: PerWorld(material=["tex_uniform"])',
   "light_exponent": "the spot falloff: read at scene creation (the inner cone, `lights.classic_cone_inner`)",
 }
 # ... or its array of the per-call `mjw.Data`.
@@ -236,7 +236,7 @@ class MjwBinding(Binding[mjw.Data]):
     if sim is not None:
       out |= {slot: pose(sim) for slot, pose in DATA_SLOTS.items()}
       out = self._tiled(out, sim.nworld)
-    return merged({}, out)
+    return out
 
   def _model_tables(self) -> dict[str, AnyDeviceArray]:
     """`m`'s tables by slot (re-read on every call: replacing an attribute of m takes effect)."""
@@ -248,11 +248,7 @@ class MjwBinding(Binding[mjw.Data]):
   def omm_static_slots(self) -> frozenset[str]:
     """Model slots whose `mjw.Model` table is single-row (not batched across worlds): safe for
     OptiX opacity micromap baking (`core/trace/omm_sources.py`) unless overridden via `PerWorld`."""
-    return frozenset(
-      slot
-      for slot, table in self._model_tables().items()
-      if table.ndim < BATCHED_NDIM or table.shape[0] <= 1
-    )
+    return frozenset(slot for slot, table in self._model_tables().items() if table.ndim < BATCHED_NDIM or table.shape[0] <= 1)
 
   @override
   def write_tables(self, sim: mjw.Data | None) -> None:

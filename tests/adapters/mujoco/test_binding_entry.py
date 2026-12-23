@@ -1,6 +1,5 @@
 """The adapters' Bind entry (W28): a binding rebuilt from a host scene's source-id column."""
 
-
 import numpy as np
 import pytest
 import warp as wp

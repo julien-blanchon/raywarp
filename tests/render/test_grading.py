@@ -66,21 +66,14 @@ def test_tungsten_grey_card_balances_neutral(scene):
   rgb = np.linalg.solve(np.asarray(colorimetry.RGB_TO_XYZ, np.float64).reshape(3, 3), xyz)
   card = (*tuple(0.18 * rgb / rgb.max()), 1.0)
   plain = _linear(_card(scene, card).rgb()[0]).mean(axis=(0, 1))
-  balanced = _linear(_card(scene, card, **{"grading.enabled": True, "grading.kelvin": 2856.0}).rgb()[0]).mean(axis=(0, 1))
+  balanced = _linear(_card(scene, card, **{"grading.kelvin": 2856.0}).rgb()[0]).mean(axis=(0, 1))
   assert plain[0] > 2 * plain[2]
   assert np.ptp(balanced) / balanced.mean() < 0.03, balanced
 
 
-def test_identity_grading_keeps_pixels(scene):
-  """Grading compiled in at its identity values (and an identity LUT) keeps every pixel."""
-  plain = _card(scene, (0.6, 0.3, 0.1, 1)).rgb()
-  graded = _card(scene, (0.6, 0.3, 0.1, 1), **{"grading.enabled": True}).rgb()
-  np.testing.assert_allclose(graded, plain, atol=1.01 / 255)
-
-
 def test_saturation_zero_is_grey(scene):
   """Saturation 0 leaves the Rec. 709 luminance in every channel."""
-  rgb = _card(scene, (0.6, 0.3, 0.1, 1), **{"grading.enabled": True, "grading.saturation": 0.0}).rgb()[0]
+  rgb = _card(scene, (0.6, 0.3, 0.1, 1), **{"grading.saturation": 0.0}).rgb()[0]
   assert np.abs(rgb - rgb[..., :1]).max() <= 1.01 / 255
 
 
@@ -89,7 +82,7 @@ def test_per_world_grading_never_recompiles(scene):
   desaturated; writing the tables keeps the Features."""
   decl = rw.PerWorld(env=["grading.white_balance", "grading.saturation"])
   xml = CARD.format(rgba="0.6 0.3 0.1 1")
-  s = scene(xml, nworld=2, cam_res=RES, per_world=decl, outputs=rw.Outputs.of("rgb"), **{**UNLIT, "grading.enabled": True})
+  s = scene(xml, nworld=2, cam_res=RES, per_world=decl, outputs=rw.Outputs.of("rgb"), **UNLIT)
   features = s.render().r.features
   with module_loads() as loads:
     s.r.per_world["grading.saturation"].assign(np.array([1.0, 0.0], np.float32))

@@ -1,29 +1,26 @@
 """Render settings: everything a user can switch or tune about a render, as frozen typed groups
-of fields (`RenderSettings`: `RenderSettings()` is the default; `FAST` the maximum-throughput field
-set).
+of fields (`RenderSettings`), and the presets (`FAST`, `BALANCED`, `QUALITY`: plain dicts of
+fields; `RenderSettings()` equals `BALANCED`).
 
 Rule: a setting that decides which code a kernel holds is compile-time (C): it is resolved into
 `Features` (`core/build/variants/resolve.py`), the key of the process-global kernel cache, and code
 it switches off is not emitted. A value the kernels read (the numbers, and the switches and choices
 a uniform branch selects: the tone mapper, the render order, the sensor effects, ...) is runtime
-(R): it reaches them through the small `Params` struct (or per-world arrays) and changing it never
-recompiles. Which is which is field metadata: `runtime_field` marks R, `setting` / `rebuild_field`
-and a plain default mark C (with the numeric limits that `validate` checks), as is what a change
-rebuilds (`rebuild`: "gi" the probe volume of GI, "light_grid" the light visibility grid);
-`RenderSettings.fields_table()` walks it. Under `performance.kernels="prebuilt"` a C change
-compiles nothing either while a kernel tier still serves it
-(`core/build/variants/tiers.py`: the default's, `FAST`'s or unlit compile-time settings, some of
-their effects turned off or read at run time). "auto" values resolve against the scene's
-capabilities.
+(R): it reaches them through the small `Params` struct (or per-world arrays) and changing it
+recompiles no kernel (what the OptiX driver may still do: `runtime_field`). Which is which is field
+metadata: `runtime_field` marks R, `setting` / `rebuild_field` and a plain default mark C (with the
+numeric limits that `validate` checks), as is what a change rebuilds (`rebuild`: "gi" the probe
+volume of GI, "light_grid" the light visibility grid); `RenderSettings.fields_table()` walks it.
+"auto" values resolve against the scene's capabilities.
 
 A setting is addressed as `group.field` ("shadows.samples"): `RenderSettings(shadows=Shadows(
 samples=4))`, `settings.replace(**{"shadows.samples": 4})`, `Renderer.update_settings(...)`.
 
 Layout: `fields` (the `Literal` choices and their id tables, field kinds, `validate`), one module
 per family of groups (`outputs`, `sampling`, `lighting`, `effects`, `openpbr`, `surfaces`,
-`atmosphere`, `imaging`, `sensor`, `performance`) and `render` (`RenderSettings`).
+`atmosphere`, `imaging`, `sensor`, `performance`), `render` (`RenderSettings`) and `presets`.
 
-The package (`rw.settings`) exports `RenderSettings`, `FAST`, `Outputs`, the settings groups
+The package (`rw.settings`) exports `RenderSettings`, the presets, `Outputs`, the settings groups
 (`rw.settings.Shadows(samples=4)`) and the output specs (`rw.settings.ColorOutput(channels=3)`);
 the rest is imported from its module. Most code never needs the groups: `RenderSettings.replace`
 takes a group's fields as a mapping (`rw.RenderSettings().replace(shadows={"max_casters": 2})`)
@@ -53,9 +50,10 @@ from raywarp.settings.outputs import NormalOutput as NormalOutput
 from raywarp.settings.outputs import Outputs as Outputs
 from raywarp.settings.outputs import ShadowOutput as ShadowOutput
 from raywarp.settings.performance import Performance as Performance
-from raywarp.settings.render import BALANCED as BALANCED
-from raywarp.settings.render import FAST as FAST
-from raywarp.settings.render import QUALITY as QUALITY
+from raywarp.settings.presets import BALANCED as BALANCED
+from raywarp.settings.presets import FAST as FAST
+from raywarp.settings.presets import PRESETS as PRESETS
+from raywarp.settings.presets import QUALITY as QUALITY
 from raywarp.settings.render import RenderSettings as RenderSettings
 from raywarp.settings.sampling import AntiAliasing as AntiAliasing
 from raywarp.settings.sensor import Sensor as Sensor

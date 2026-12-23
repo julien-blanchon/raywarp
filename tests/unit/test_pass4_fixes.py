@@ -2,13 +2,6 @@
 
 from __future__ import annotations
 
-import json
-import math
-import struct
-import threading
-import time
-from pathlib import Path
-
 import numpy as np
 import pytest
 import warp as wp
@@ -20,16 +13,8 @@ from raywarp.core.kernels.wf_common import _wf_blend_glass
 from raywarp.core.post.display import deferred
 from raywarp.core.post.exposure import auto as exposure_auto
 from raywarp.core.post.exposure import source as exposure_source
-from raywarp.core.shade.ao import contact
 from raywarp.core.trace.optix import dispatch
 from raywarp.core.trace.rays import camera as cam_rays
-from raywarp.formats import blend
-from raywarp.scene.model import rayw
-from raywarp.scene.model.types import ALIGN
-from raywarp.session.cache import SceneFingerprint, diff_fingerprints
-from raywarp.session.client import SessionClient
-from raywarp.session.daemon import SessionDaemon
-from raywarp.session.oracle import oracle_from_arrays
 
 # ---------------------------------------------------------------------------
 # P0-3: _wf_blend_glass guards negative instance_id (FLEX_HIT = -2)
@@ -80,7 +65,7 @@ def test_p0_3_wf_blend_glass_guards_flex_hit() -> None:
 
 
 def test_p0_2_sw_glass_blend_transparent_aov_passthrough() -> None:
-  """In `sw_fast_pbr_glass`, a transparent `AlphaMode.BLEND` plane (`opacity == 0`) passes depth
+  """In the software renderer, a transparent `AlphaMode.BLEND` plane (`opacity == 0`) passes depth
   and seg through to the opaque wall behind it."""
   b = rw.SceneBuilder()
   clear_mat = b.add_material(
@@ -190,184 +175,6 @@ def test_p1_2_locked_auto_exposure_remeters_after_black_frame_0() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P0-4..P0-8, P1-4, P1-5: Session daemon, cache & oracle fixes
-# ---------------------------------------------------------------------------
-
-
-def test_p0_8_p1_4_oracle_handles_flex_seg_and_inf_depth() -> None:
-  """Oracle handles deformable `FLEX_HIT = -2` seg IDs without crashing `np.bincount` and treats
-  `DepthOutput(miss='inf')` `+inf` pixels as valid misses rather than NaNs."""
-  rgb = np.full((16, 16, 4), [120, 120, 120, 255], dtype=np.uint8)
-  seg = np.full((16, 16), -1, dtype=np.int32)
-  seg[2:6, 2:6] = FLEX_HIT
-  seg[8:12, 8:12] = 0
-  depth = np.full((16, 16), np.inf, dtype=np.float32)
-  depth[8:12, 8:12] = 2.5
-  rep = oracle_from_arrays(rgb=rgb, depth=depth, seg=seg, instance_names=["/World/Cube"])
-  assert rep["nan_count"] == 0
-  assert "nan" not in rep["warnings"]
-  assert len(rep["top_objects"]) == 1 and rep["top_objects"][0]["name"] == "/World/Cube"
-
-
-def test_p0_5_p0_6_p1_5_session_per_world_restore_flock_and_meta(tmp_path: Path) -> None:
-  """Session daemon restores `per_world` DR overrides on subsequent renders, rejects a second
-  daemon binding the same locked socket, and detects `scene.meta` changes in `SceneFingerprint`."""
-  b1 = rw.SceneBuilder()
-  mat = b1.add_material(rw.Material(base_color=(0.8, 0.2, 0.2), specular_roughness=0.6))
-  b1.add_instance("box", size=(0.5, 0.5, 0.5), material=mat, path="/Box")
-  b1.add_light(rw.Light.sun((0.0, 0.0, -1.0), illuminance=30.0))
-  s1 = b1.build()
-  s2 = rw.Scene.from_arrays(s1.arrays(), meta={**s1.meta, "tag": "changed"})
-  fp1, fp2 = SceneFingerprint.of(s1), SceneFingerprint.of(s2)
-  assert diff_fingerprints(fp1, fp2, light_capacity=8).reuse == "rebuilt"
-
-  sock = tmp_path / "sess.sock"
-  daemon = SessionDaemon(device="cpu", spare_lights=4)
-  t = threading.Thread(target=daemon.serve, args=(sock,), daemon=True)
-  t.start()
-  for _ in range(50):
-    if sock.exists():
-      break
-    time.sleep(0.02)
-  try:
-    # Second daemon cannot hijack the locked live socket.
-    with pytest.raises(RuntimeError, match="already"):
-      SessionDaemon(device="cpu").serve(sock)
-
-    client = SessionClient(str(sock))
-    client.sync(s1)
-    pose = np.array([[[0.0, 0.0, 2.5, 0.0, 0.0, 0.0, 1.0]]], dtype=np.float32)
-    cfg = rw.RenderSettings(
-      gi=rw.settings.GI(enabled=False),
-      exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
-      performance=rw.settings.Performance(traversal="software"),
-      outputs=rw.Outputs.of("rgb"),
-    )
-    r0 = client.render(camera_pose=pose, resolution=(16, 16), settings=cfg, return_outputs=("rgb",))
-    base_rgb = r0["outputs"]["rgb"].copy()
-    # Apply a one-shot DR per_world override (bright blue color).
-    blue = np.array([[[0.0, 0.0, 1.0, 1.0]]], dtype=np.float32)
-    r1 = client.render(
-      camera_pose=pose,
-      resolution=(16, 16),
-      settings=cfg,
-      per_world={"material.base_color": blue},
-      return_outputs=("rgb",),
-    )
-    assert not np.array_equal(r1["outputs"]["rgb"], base_rgb)
-    # Next render without per_world must restore baseline (no stale blue contamination!).
-    r2 = client.render(camera_pose=pose, resolution=(16, 16), settings=cfg, return_outputs=("rgb",))
-    np.testing.assert_array_equal(r2["outputs"]["rgb"], base_rgb)
-    client.shutdown()
-  finally:
-    t.join(timeout=5.0)
-
-
-# ---------------------------------------------------------------------------
-# P0-11, P0-12, P1-7, P1-8: blend.py & rayw.py fixes
-# ---------------------------------------------------------------------------
-
-
-def test_p0_11_p1_7_blend_textured_defaults_and_blender42_lights(tmp_path: Path) -> None:
-  """`blend._parse_material` defaults omitted textured multipliers to 1.0/(1,1,1), and
-  `_parse_light` applies Blender 4.2 `exposure`, `normalize`, and `ELLIPSE size_y`."""
-  from PIL import Image
-
-  tex_dir = tmp_path / "textures"
-  tex_dir.mkdir()
-  Image.fromarray(np.full((4, 4, 4), 255, dtype=np.uint8), mode="RGBA").save(tex_dir / "m.png")
-  b = rw.SceneBuilder()
-  mid = blend._parse_material(
-    b,
-    {
-      "name": "TexturedMetal",
-      "textures": {
-        "base_color": {"path": "textures/m.png"},
-        "metallic": {"path": "textures/m.png"},
-        "roughness": {"path": "textures/m.png"},
-        "emission": {"path": "textures/m.png"},
-      },
-    },
-    tmp_path,
-    max_size=None,
-  )
-  blend._parse_light(
-    b,
-    {
-      "name": "Ellipse",
-      "type": "AREA",
-      "shape": "ELLIPSE",
-      "energy": 10.0,
-      "exposure": 2.0,
-      "normalize": False,
-      "size": 2.0,
-      "size_y": 8.0,
-      "xform": np.eye(4).tolist(),
-    },
-  )
-  scene = b.build()
-  m_idx = int(mid)
-  np.testing.assert_allclose(scene.materials.base_color[m_idx], [1.0, 1.0, 1.0])
-  assert float(scene.materials.base_metalness[m_idx]) == pytest.approx(1.0)
-  assert float(scene.materials.specular_roughness[m_idx]) == pytest.approx(1.0)
-  np.testing.assert_allclose(scene.materials.emission_color[m_idx], [1.0, 1.0, 1.0])
-  # Ellipse radius = 0.5 * sqrt(2 * 8) = 2.0; exposure +2 -> 4x energy; normalize=False -> 40 / pi.
-  assert float(scene.lights.radius[0]) == pytest.approx(2.0)
-  assert float(scene.lights.intensity[0]) == pytest.approx(40.0 / math.pi, rel=1e-5)
-
-
-def test_p0_12_p1_8_rayw_corrupt_block_load_fresh_and_size_guard(tmp_path: Path) -> None:
-  """`rayw.load_fresh` returns None on corrupt compressed blocks (never leaks `zlib.error`), and
-  `_parse_compressed` rejects absurdly oversized decompressed block headers."""
-  path = tmp_path / "corrupt.rayw"
-  arr = np.repeat(np.arange(1024).astype(np.float32), 64)
-  key = rayw.CacheKey(adapter="test", source=str(path), options={}, code="1")
-  rayw.save(
-    path,
-    {"a": arr},
-    lambda: {"meta": {"cache": {"key": key.to_json(), "dependencies": []}}},
-    compress="zlib",
-    block_size=65536,
-  )
-  # Flip bytes inside the first compressed block payload.
-  raw = bytearray(path.read_bytes())
-  raw[ALIGN + 4] ^= 0xFF
-  raw[ALIGN + 5] ^= 0xAA
-  path.write_bytes(bytes(raw))
-  with pytest.raises(ValueError, match="corrupt zlib"):
-    rayw.load(path)
-  assert rayw.load_fresh(path, key, verify="source") is None
-
-  # Malicious oversized header claims 100 GiB from a tiny file -> rejected before allocation.
-  bomb = tmp_path / "bomb.rayw"
-  hdr = {
-    "version": rayw.VERSION,
-    "arrays": {},
-    "compressed": {
-      "x": {
-        "dtype": "u1",
-        "shape": [100 << 30],
-        "codec": rayw.CODEC_ZLIB,
-        "blocks": [[ALIGN, 16, 100 << 30, 1]],
-      }
-    },
-  }
-  hb = json.dumps(hdr).encode()
-  data_end = ALIGN + 16
-  payload = (
-    rayw.MAGIC
-    + struct.pack("<I", rayw.VERSION)
-    + bytes(ALIGN - 8)
-    + bytes(16)
-    + hb
-    + rayw._TRAILER.pack(data_end, len(hb), rayw.END)
-  )
-  bomb.write_bytes(payload)
-  with pytest.raises(ValueError, match="exceeds safety limit"):
-    rayw.load(bomb)
-
-
-# ---------------------------------------------------------------------------
 # P1-9 & H1/H5/H7/H8: abba_gate, dispatch, contact AO, resolve, deferred
 # ---------------------------------------------------------------------------
 
@@ -411,7 +218,5 @@ def test_h1_h7_h8_speed_cliff_guards() -> None:
     assert r.context().effective.opacity_map is False
     # H1: `visible_lights=True` qualifies for OptiX `"rich"` instead of falling back to `"none"`.
     ctx = r.context()
-    tier = dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits, has_optix_tracer=True)
+    tier = dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits)
     assert tier == "rich"
-  # H5: `contact.group_rect_kernel` is registered in deferred reachable kernels.
-  assert contact.group_rect_kernel in set(deferred.reachable_kernels())

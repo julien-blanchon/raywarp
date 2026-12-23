@@ -20,7 +20,7 @@ import warp as wp
 
 from raywarp.core.kernels import native
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, casts_shadow, no_hit, world_transmit
+from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, blocks_light, no_hit
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.accel.instances import (
   SHARED_TREE,
@@ -160,7 +160,6 @@ def make_cast_ray(
   two_sided: bool,
   cut_away: CutAway | None,
   bound: int = 0,
-  world_optics: bool = False,
 ):
   """cast_ray(geo, worldid, ray) -> Hit: the unordered traversal of `trees`, specialised at compile
   time.
@@ -169,8 +168,7 @@ def make_cast_ray(
   `first_hit`: any-hit query (shadow rays): cheaper mesh / flex queries, returns the first hit
   before `ray.max_dist` (callers test `instance_id != -1`). `trees` (`Features.trees` without the
   planes): the BVHs traversed, shared one first (its hits bound the world's query; it occludes
-  most shadow rays), pose indexing, per-world visibility. `two_sided`, `world_optics`: see
-  `make_intersect`.
+  most shadow rays), pose indexing, per-world visibility. `two_sided`: see `make_intersect`.
   `cut_away`: the candidates' alpha test (`instances.make_intersect`; None: none). `bound`
   (Features.bound): the trees, visibility table and compact poses compiled in, each walked or read
   where the build word says so (`toggles.GEO_WORLD`, `GEO_SHARED`, `GEO_VISIBLE`, `GEO_COMPACT`).
@@ -183,7 +181,6 @@ def make_cast_ray(
     two_sided=two_sided,
     cut_away=cut_away,
     bound=bound,
-    world_optics=world_optics,
   )
   ntree = int(world_tree) + int(shared_tree)
   first_tree = SHARED_TREE if shared_tree else WORLD_TREE
@@ -229,7 +226,7 @@ def _stack_cast(candidate: Candidate, tree_on: TreeOn, *, ntree: int, first_tree
           hit = candidate(geo, worldid, tree, prim, ray, wp.where(wp.static(first_hit), best.dist, cut))
           if wp.static(first_hit):
             # Shadow / occlusion rays pass the instances casting no shadow (`types.NO_SHADOW`).
-            if hit.dist >= 0.0 and hit.dist < best.dist and casts_shadow(geo, hit.instance_id):
+            if hit.dist >= 0.0 and hit.dist < best.dist and blocks_light(geo, hit.instance_id, ray.links):
               return hit
           else:
             closer(best, hit)
@@ -246,14 +243,14 @@ def make_shadow_cast(
   two_sided: bool,
   cut_away: CutAway | None,
   bound: int = 0,
-  world_optics: bool = False,
   switch_translucent: bool = False,
 ):
-  """cast_shadow(geo, worldid, ray) -> RGB transmittance: the any-hit walk of `make_cast_ray`
-  whose translucent candidates (`instances.translucent_caster`) multiply their shadow transmittance
-  in and are passed (each instance is one BVH primitive: met once per walk), an opaque one ending
-  it with 0 (the OptiX shadow trace's any-hit rule, `trace/optix/device/trace.make_shadow`);
-  `bound`, `world_optics` (the world's transmittance, `trace.world_entry`): as `make_cast_ray`'s."""
+  """cast_shadow(geo, worldid, ray, see_through) -> (RGB transmittance, distance of the opaque
+  blocker, -1: none): the any-hit walk of `make_cast_ray`. With `see_through`, translucent
+  candidates (`instances.translucent_caster`) multiply their shadow transmittance in and are passed
+  (each instance is one BVH primitive: met once per walk); an opaque one ends it with 0 (the OptiX
+  shadow trace's any-hit rule, `trace/optix/device/trace.make_shadow`);
+  `bound`: as `make_cast_ray`'s."""
   world_tree, shared_tree = trees[0], trees[1]
   candidate = make_candidate(
     types=types,
@@ -262,7 +259,6 @@ def make_shadow_cast(
     two_sided=two_sided,
     cut_away=cut_away,
     bound=bound,
-    world_optics=world_optics,
   )
   ntree = int(world_tree) + int(shared_tree)
   first_tree = SHARED_TREE if shared_tree else WORLD_TREE
@@ -275,7 +271,8 @@ def make_shadow_cast(
     geo: G,
     worldid: int,
     ray: Ray,
-  ) -> wp.vec3:
+    see_through: bool,
+  ) -> tuple[wp.vec3, float]:
     """Transmittance of `ray` through this world's trees (see `make_shadow_cast`)."""
     t = wp.vec3(1.0)
     if wp.static(ntree > 0):
@@ -296,26 +293,16 @@ def make_shadow_cast(
           if prim < 0:
             break
           hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
-          if hit.dist >= 0.0 and hit.dist < ray.max_dist and casts_shadow(geo, hit.instance_id):
+          if hit.dist >= 0.0 and hit.dist < ray.max_dist and blocks_light(geo, hit.instance_id, ray.links):
             if wp.static(switch_translucent):
               if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
-                return wp.vec3(0.0)
-            if wp.static(world_optics):
-              # The world's transmittance read once (the per-instance form's two reads measured
-              # slower with per-world entries on A100).
-              passed = wp.vec3(0.0)
-              if hit.instance_id >= 0:
-                passed = world_transmit(geo, worldid, hit.instance_id)
-              if wp.max(passed[0], wp.max(passed[1], passed[2])) <= 0.0:
-                return wp.vec3(0.0)
-              t = wp.cw_mul(t, passed)
-            else:
-              pass_through = False
-              if hit.instance_id >= 0:
-                pass_through = translucent_caster(geo, hit.instance_id)
-              if not pass_through:
-                return wp.vec3(0.0)
-              t = wp.cw_mul(t, geo.instance_shadow_transmit[hit.instance_id])
-    return t
+                return wp.vec3(0.0), hit.dist
+            pass_through = False
+            if see_through and hit.instance_id >= 0:
+              pass_through = translucent_caster(geo, hit.instance_id)
+            if not pass_through:
+              return wp.vec3(0.0), hit.dist
+            t = wp.cw_mul(t, geo.instance_shadow_transmit[hit.instance_id])
+    return t, -1.0
 
   return cast_shadow

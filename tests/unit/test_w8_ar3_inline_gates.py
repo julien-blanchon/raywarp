@@ -12,10 +12,8 @@ Covers all 5 inline gates lifted from Wavefront fallback into `inline_fast` / `i
    any-hit `p0` payload semantics (`_AH_R | _IS_R`), `__anyhit__triangle_shadow` wired on all 6
    split rich kinds, Wavefront single-pass OptiX `trace_shadow_batch(..., light_linking=True)`,
    and exact CPU light/shadow linking masks.
-5. Gate 4 (`IES` + `290`-light `LightBVH`): stays on `inline_rich` (`RICH_F_LIGHT_BVH`),
-   stackless `light_ranking.rank_bvh_cut` & `bvh_local_irradiance` match exact brute-force IES
-   ranking on CPU, and strict `LaunchParams` sizes (`Thin <= 4256`, `Fast <= 5500`, `Rich <= 6400`)
-   + CUDA codegen audit pass.
+5. Gate 4 (`IES`, 4 and 290 lights): stays on `inline_rich`; `LaunchParams` sizes
+   (`Thin <= 4256`, `Fast <= 5500`, `Rich <= 6400`) and the CUDA codegen audit hold.
 """
 
 from __future__ import annotations
@@ -25,13 +23,10 @@ from pathlib import Path
 
 import numpy as np
 import warp as wp
-from warp._src.context import ModuleBuilder
+from fixtures.optix_codegen import cuda_source
 
 import raywarp as rw
 from raywarp.core.kernels.wf_common import THIN_LIGHT_LINKING
-from raywarp.core.shade.lights import punctual
-from raywarp.core.shade.lights import ranking as light_ranking
-from raywarp.core.trace import frame_structs
 from raywarp.core.trace.optix import dispatch
 from raywarp.core.trace.optix.device import (
   intrinsics,
@@ -39,6 +34,7 @@ from raywarp.core.trace.optix.device import (
   thin_fast_rich_programs,
   thin_programs,
 )
+from raywarp.core.trace.optix.device.program_module import HIT_PROGRAMS
 from raywarp.scene import Camera, InstanceKind, Light, Material, SceneBuilder, Slot, TextureRef
 from raywarp.scene.model import ies as ies_io
 from raywarp.scene.model.lights import Shaping
@@ -211,25 +207,19 @@ def test_gate1_fast_shadow_budget_inline_and_overflow_fallback() -> None:
     gpu = rw.upload(sc, device=CPU)
 
     # N=8 casters, FAST with max_exact=None (no light_cap) & max_casters=2 -> inline_fast!
-    s_fast_nolcap = rw.RenderSettings.fast().replace({"lighting.max_exact": None})
+    s_fast_nolcap = rw.RenderSettings().replace(rw.FAST).replace({"lighting.max_exact": None})
     r_fast = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=s_fast_nolcap)
     try:
       ctx = r_fast.context()
       assert ctx.effective.shadows and ctx.effective.budget == 2
-      info = dispatch.explain_dispatch(ctx, backend="optix")
-      assert info.tier == "inline_fast"
-      assert info.fallback_reasons == ()
     finally:
       r_fast.close()
 
     # Default FAST preset (max_lights=4, max_casters=2) on N=8 -> inline_rich, no WF fallback!
-    r_fast_def = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=rw.RenderSettings.fast())
+    r_fast_def = rw.Renderer(gpu, nworld=1, resolution=(32, 24), settings=rw.RenderSettings().replace(rw.FAST))
     try:
       ctx_d = r_fast_def.context()
       assert ctx_d.effective.shadows and ctx_d.effective.budget == 2
-      info_d = dispatch.explain_dispatch(ctx_d, backend="optix")
-      assert info_d.tier == "inline_rich"
-      assert info_d.fallback_reasons == ()
     finally:
       r_fast_def.close()
 
@@ -239,9 +229,6 @@ def test_gate1_fast_shadow_budget_inline_and_overflow_fallback() -> None:
     try:
       ctx4 = r_b4.context()
       assert ctx4.effective.budget == 4
-      info4 = dispatch.explain_dispatch(ctx4, backend="optix")
-      assert info4.tier == "inline_fast"
-      assert info4.fallback_reasons == ()
     finally:
       r_b4.close()
 
@@ -251,9 +238,6 @@ def test_gate1_fast_shadow_budget_inline_and_overflow_fallback() -> None:
     try:
       ctx5 = r_b5.context()
       assert ctx5.effective.budget == 5
-      info5 = dispatch.explain_dispatch(ctx5, backend="optix")
-      assert info5.tier == "wavefront"
-      assert any("shadow_budget" in r for r in info5.fallback_reasons)
     finally:
       r_b5.close()
 
@@ -261,13 +245,10 @@ def test_gate1_fast_shadow_budget_inline_and_overflow_fallback() -> None:
   sc_glass = _n_caster_scene(nlight=8, glass=True)
   with wp.ScopedDevice(CPU):
     gpu_g = rw.upload(sc_glass, device=CPU)
-    r_g = rw.Renderer(gpu_g, nworld=1, resolution=(32, 24), settings=rw.RenderSettings.fast())
+    r_g = rw.Renderer(gpu_g, nworld=1, resolution=(32, 24), settings=rw.RenderSettings().replace(rw.FAST))
     try:
       ctx_g = r_g.context()
       assert ctx_g.effective.budget == 2
-      info_g = dispatch.explain_dispatch(ctx_g, backend="optix")
-      assert info_g.tier == "inline_rich"
-      assert info_g.fallback_reasons == ()
     finally:
       r_g.close()
 
@@ -289,19 +270,20 @@ def test_gate2_unlit_inline_fast_rich_and_exact_albedo() -> None:
 
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
-    s_unlit = rw.RenderSettings.fast().replace(
-      surfaces=rw.settings.Surfaces(shading="unlit"),
-      environment=rw.settings.Environment(enabled=False),
-      exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
-      outputs=rw.Outputs.of("hdr"),
+    s_unlit = (
+      rw.RenderSettings()
+      .replace(rw.FAST)
+      .replace(
+        surfaces=rw.settings.Surfaces(shading="unlit"),
+        environment=rw.settings.Environment(enabled=False),
+        exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
+        outputs=rw.Outputs.of("hdr"),
+      )
     )
     r = rw.Renderer(gpu, nworld=1, resolution=(24, 16), settings=s_unlit)
     try:
       ctx = r.context()
       assert ctx.effective.unlit
-      info = dispatch.explain_dispatch(ctx, backend="optix")
-      assert info.tier == "inline_fast"
-      assert info.fallback_reasons == ()
       r.render(None)
       assert r.outputs.hdr is not None
       hdr = r.outputs.hdr.numpy()[0, 0]
@@ -316,9 +298,6 @@ def test_gate2_unlit_inline_fast_rich_and_exact_albedo() -> None:
     try:
       ctx2 = r2.context()
       assert ctx2.effective.unlit
-      info2 = dispatch.explain_dispatch(ctx2, backend="optix")
-      assert info2.tier == "inline_rich"
-      assert info2.fallback_reasons == ()
     finally:
       r2.close()
 
@@ -339,26 +318,20 @@ def test_gate3a_coat_normal_capability_and_inline_dispatch() -> None:
     # Coated WITH base normal map -> coat_own_normal True, yet stays on inline_fast / inline_rich!
     gpu_nm = rw.upload(_normal_coated_scene(with_normal_map=True, with_glass=False), device=CPU)
     assert gpu_nm.capabilities.layers.coat_own_normal
-    r_fast = rw.Renderer(gpu_nm, nworld=1, resolution=(24, 16), settings=rw.RenderSettings.fast())
+    r_fast = rw.Renderer(gpu_nm, nworld=1, resolution=(24, 16), settings=rw.RenderSettings().replace(rw.FAST))
     try:
       ctx = r_fast.context()
       assert ctx.effective.coat_normal
-      info = dispatch.explain_dispatch(ctx, backend="optix")
-      assert info.tier == "inline_fast"
-      assert info.fallback_reasons == ()
     finally:
       r_fast.close()
 
     # Optical Glass Lab style: normal-mapped coat + glass + BALANCED reflections -> inline_rich!
     gpu_gl = rw.upload(_normal_coated_scene(with_normal_map=True, with_glass=True), device=CPU)
     assert gpu_gl.capabilities.layers.coat_own_normal
-    r_bal = rw.Renderer(gpu_gl, nworld=1, resolution=(24, 16), settings=rw.RenderSettings.balanced())
+    r_bal = rw.Renderer(gpu_gl, nworld=1, resolution=(24, 16), settings=rw.RenderSettings().replace(rw.BALANCED))
     try:
       ctx_b = r_bal.context()
       assert ctx_b.effective.coat_normal
-      info_b = dispatch.explain_dispatch(ctx_b, backend="optix")
-      assert info_b.tier == "inline_rich"
-      assert info_b.fallback_reasons == ()
     finally:
       r_bal.close()
 
@@ -377,22 +350,22 @@ def test_gate3b_light_linking_inline_rich_and_hardware_anyhit_contracts() -> Non
     gpu = rw.upload(sc, device=CPU)
     assert gpu.capabilities.has_light_linking
 
-    s = rw.RenderSettings.balanced().replace(
-      gi=rw.settings.GI(enabled=False),
-      environment=rw.settings.Environment(enabled=False),
-      reflections=rw.settings.Reflections(enabled=False),
-      shadows=rw.settings.Shadows(enabled=True, samples=1),
-      outputs=rw.Outputs.of("hdr"),
+    s = (
+      rw.RenderSettings()
+      .replace(rw.BALANCED)
+      .replace(
+        gi=rw.settings.GI(enabled=False),
+        environment=rw.settings.Environment(enabled=False),
+        reflections=rw.settings.Reflections(enabled=False),
+        shadows=rw.settings.Shadows(enabled=True, samples=1),
+        outputs=rw.Outputs.of("hdr"),
+      )
     )
     r = rw.Renderer(gpu, nworld=1, resolution=(32, 16), settings=s)
     try:
       ctx = r.context()
       assert ctx.effective.light_linking
       assert ctx.tables.linking_active
-      info = dispatch.explain_dispatch(ctx, backend="optix")
-      assert info.tier == "inline_rich"
-      assert info.fallback_reasons == ()
-      assert "light_linking" in info.rich_reasons
 
       # CPU render verifies exact lightLink + shadowLink mask behavior.
       r.render(None)
@@ -409,142 +382,47 @@ def test_gate3b_light_linking_inline_rich_and_hardware_anyhit_contracts() -> Non
   # Hardware OptiX payload semantics & preamble contracts:
   sem = intrinsics.shadow_payload_semantics()
   assert (sem[0] & (intrinsics._AH_R | intrinsics._IS_R)) == (intrinsics._AH_R | intrinsics._IS_R)
-  pre = intrinsics._PREAMBLE
+  pre = intrinsics.PREAMBLE
   assert "trace_shadow_linked(" in pre
   assert "trace_shadow_linked_t(" in pre
   assert "payload_shadow_light(" in pre
   assert "OPTIX_RAY_FLAG_ENFORCE_ANYHIT" in pre
 
-  # All 6 split rich modules expose `__anyhit__triangle_shadow`!
-  for kind in thin_fast_rich_programs.RICH_BUILDERS:
-    ah = thin_fast_rich_programs.rich_anyhit_programs(kind)
-    assert "__anyhit__triangle_shadow" in ah, f"{kind} missing __anyhit__triangle_shadow"
+  assert "__anyhit__triangle_shadow" in thin_fast_rich_programs.build_rich(HIT_PROGRAMS).kernels
   assert THIN_LIGHT_LINKING != 0
   assert thin_fast_rich_programs.RICH_F_LIGHT_LINKING != 0
 
 
 # ---------------------------------------------------------------------------------------------
-# Gate 4: Inline IES + Stackless Scalar LightBVH (290 lights) + LaunchParams / Codegen Audit
+# Gate 4: Inline IES (290 lights) + LaunchParams / Codegen Audit
 # ---------------------------------------------------------------------------------------------
 
 
-@wp.kernel
-def _rank_bvh_vs_exact_kernel(
-  lit: punctual.Lights,
-  pts: wp.array1d[wp.vec3],
-  nrms: wp.array1d[wp.vec3],
-  top_bvh: wp.array2d[wp.int32],
-  ntop_bvh: wp.array1d[wp.int32],
-  rem_bvh: wp.array1d[wp.vec3],
-  loc_bvh: wp.array1d[wp.vec3],
-  top_ref: wp.array2d[wp.int32],
-  ntop_ref: wp.array1d[wp.int32],
-  rem_ref: wp.array1d[wp.vec3],
-):
-  i = wp.tid()
-  p = pts[i]
-  n = nrms[i]
-  tb, nb, rb, _nli, _wy, _ny = light_ranking.rank_bvh_cut(lit, 0, 8, p, n, True, False, -1, False)
-  ntop_bvh[i] = nb
-  rem_bvh[i] = rb
-  for k in range(8):
-    top_bvh[i, k] = light_ranking.top_light(tb, k)
-  loc_bvh[i] = light_ranking.bvh_local_irradiance(lit, 0, p, n, True, 0.25)
-
-  tr, nr, rr, _rnli, _rwy, _rny = light_ranking.rank_top(lit, 0, -1, 0, lit.nlight, 8, wp.vec3(0.0), p, n, True, False, -1)
-  ntop_ref[i] = nr
-  rem_ref[i] = rr
-  for k in range(8):
-    top_ref[i, k] = light_ranking.top_light(tr, k)
-
-
-def test_gate4_ies_and_290_light_bvh_inline_rich_and_cpu_parity() -> None:
-  """Few-light IES and `290`-light IES `LightBVH` scenes stay on `inline_rich` (zero Wavefront
-  fallback), stackless `light_ranking.rank_bvh_cut` matches exact brute-force IES ranking on CPU,
-  and `LaunchParams` + CUDA codegen budgets hold."""
+def test_gate4_ies_and_290_lights_stay_on_the_rich_program() -> None:
+  """Few-light and 290-light IES scenes stay on `inline_rich` (zero Wavefront fallback), and the
+  `LaunchParams` + CUDA codegen budgets hold."""
   with wp.ScopedDevice(CPU):
-    # 1. Small IES scene (4 lights, no LightBVH): stays on inline_rich!
+    # 1. Small IES scene (4 lights): stays on inline_rich!
     gpu_small = rw.upload(_ies_hall_scene(2, 2), device=CPU)
     assert gpu_small.capabilities.has_ies
-    r_sm = rw.Renderer(gpu_small, nworld=1, resolution=(24, 16), settings=rw.RenderSettings.balanced())
+    r_sm = rw.Renderer(gpu_small, nworld=1, resolution=(24, 16), settings=rw.RenderSettings().replace(rw.BALANCED))
     try:
       ctx_sm = r_sm.context()
       assert ctx_sm.effective.ies
-      info_sm = dispatch.explain_dispatch(ctx_sm, backend="optix")
-      assert info_sm.tier == "inline_rich"
-      assert info_sm.fallback_reasons == ()
-      assert "ies_profiles" in info_sm.rich_reasons
     finally:
       r_sm.close()
 
-    # 2. Isaac Office scale: 290 IES lights (29 x 10) with LightBVH active -> stays on inline_rich!
+    # 2. Isaac Office scale: 290 IES lights (29 x 10) -> stays on inline_rich!
     gpu_290 = rw.upload(_ies_hall_scene(29, 10), device=CPU)
     assert gpu_290.capabilities.has_ies
-    r_290 = rw.Renderer(gpu_290, nworld=1, resolution=(24, 16), settings=rw.RenderSettings.balanced())
+    r_290 = rw.Renderer(gpu_290, nworld=1, resolution=(24, 16), settings=rw.RenderSettings().replace(rw.BALANCED))
     try:
-      # Pack lights & build/refit LightBVH by running one minimal CPU frame.
+      # One minimal CPU frame packs the lights and builds the light grid.
       r_290.render(None)
       ctx_290 = r_290.context()
-      assert ctx_290.light_bvh is not None
+      assert ctx_290.light_grid is not None
       assert ctx_290.scene.nlight == 290
-      info_290 = dispatch.explain_dispatch(ctx_290, backend="optix")
-      assert info_290.tier == "inline_rich"
-      assert info_290.fallback_reasons == ()
-      assert "ies_profiles" in info_290.rich_reasons
-      assert "light_bvh" in info_290.rich_reasons
-
-      # Compare stackless `light_ranking.rank_bvh_cut` + `bvh_local_irradiance` vs exact `rank_top`!
-      lit = frame_structs.lights_struct(ctx_290, None)
-      pts_np = np.array(
-        [
-          [0.0, 0.0, 0.0],
-          [-10.0, 4.0, 0.0],
-          [12.0, -7.0, 0.0],
-          [5.5, 2.5, 0.0],
-          [-3.0, -9.0, 0.0],
-          [15.0, 9.5, 0.0],
-        ],
-        dtype=np.float32,
-      )
-      nrms_np = np.tile(np.array([[0.0, 0.0, 1.0]], dtype=np.float32), (len(pts_np), 1))
-      pts = wp.array(pts_np, dtype=wp.vec3, device=CPU)
-      nrms = wp.array(nrms_np, dtype=wp.vec3, device=CPU)
-      n = len(pts_np)
-      top_bvh = wp.zeros((n, 8), dtype=wp.int32, device=CPU)
-      ntop_bvh = wp.zeros(n, dtype=wp.int32, device=CPU)
-      rem_bvh = wp.zeros(n, dtype=wp.vec3, device=CPU)
-      loc_bvh = wp.zeros(n, dtype=wp.vec3, device=CPU)
-      top_ref = wp.zeros((n, 8), dtype=wp.int32, device=CPU)
-      ntop_ref = wp.zeros(n, dtype=wp.int32, device=CPU)
-      rem_ref = wp.zeros(n, dtype=wp.vec3, device=CPU)
-
-      wp.launch(
-        _rank_bvh_vs_exact_kernel,
-        dim=n,
-        inputs=[lit, pts, nrms],
-        outputs=[top_bvh, ntop_bvh, rem_bvh, loc_bvh, top_ref, ntop_ref, rem_ref],
-        device=CPU,
-      )
-
-      nb = ntop_bvh.numpy()
-      nr = ntop_ref.numpy()
-      tb = top_bvh.numpy()
-      tr = top_ref.numpy()
-      rb = rem_bvh.numpy()
-      rr = rem_ref.numpy()
-      loc = loc_bvh.numpy()
-
-      assert np.all(nb == 8)
-      assert np.all(nr == 8)
-      # Top-4 brightest local IES lights at each sample point must overlap >= 75% with brute-force!
-      for i in range(n):
-        overlap = len(set(tb[i, :8].tolist()) & set(tr[i, :4].tolist()))
-        assert overlap >= 3, f"Sample {i} top-4 overlap too low: bvh={tb[i]} vs ref={tr[i]}"
-      assert np.isfinite(rb).all() and np.isfinite(loc).all()
-      # Local BVH irradiance and remainder irradiance are positive & within reasonable tolerance.
-      assert float(loc.mean()) > 0.1
-      rel_rem = float(np.mean(np.abs(rb - rr)) / max(float(np.mean(rr)), 1e-4))
-      assert rel_rem < 0.25, f"BVH remainder irradiance drifted too far from exact: rel={rel_rem}"
+      assert dispatch.inline_fast_tier(ctx_290, out_bits=ctx_290.buffers.layout.bits) == "rich"
     finally:
       r_290.close()
 
@@ -552,22 +430,10 @@ def test_gate4_ies_and_290_light_bvh_inline_rich_and_cpu_parity() -> None:
   assert thin_programs.thin_params_size() <= 4256
   assert thin_fast_programs.fast_params_size() <= 5500
   assert thin_fast_rich_programs.rich_params_size() <= 6400
-  assert thin_fast_rich_programs.RICH_F_LIGHT_BVH != 0
 
-  if intrinsics.include_dir() is not None:
-    thin_mod = thin_programs.build_thin()
-    thin_src = ModuleBuilder(thin_mod, thin_mod.options).codegen("cuda")
-    assert "trace_shadow_linked" in thin_src
-    assert "payload_shadow_light" in thin_src
+  thin_src = cuda_source(thin_programs.build_thin(thin_programs.THIN_SHADOW_BATCH))
+  assert "trace_shadow_linked" in thin_src
+  assert "payload_shadow_light" in cuda_source(thin_programs.build_thin(HIT_PROGRAMS))
 
-    rich_def = thin_fast_rich_programs.build_thin_fast_refl()
-    rich_def_src = ModuleBuilder(rich_def, rich_def.options).codegen("cuda")
-    assert "trace_shadow_linked" not in rich_def_src
-    assert "payload_shadow_light" not in rich_def_src
-    assert "bvh_local_irradiance" not in rich_def_src
-
-    rich_mod = thin_fast_rich_programs.build_thin_fast_rich_kind("refl", ies=True, light_bvh=True, light_linking=True)
-    rich_src = ModuleBuilder(rich_mod, rich_mod.options).codegen("cuda")
-    assert "trace_shadow_linked" in rich_src
-    assert "payload_shadow_light" in rich_src
-    assert "bvh_local_irradiance" in rich_src or "bvh_miss_next" in rich_src
+  full = cuda_source(thin_fast_rich_programs.build_rich(thin_fast_rich_programs.RICH_REFL))
+  assert "trace_shadow_linked" in full

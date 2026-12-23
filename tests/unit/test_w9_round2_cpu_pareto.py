@@ -9,7 +9,6 @@
    `Baked.grid_for()` clears `self.grid` when culling disables.
 4. `reset_worlds()` on `FAST` does not thrash `graph_version` and avoids `wp.synchronize_device`
    for static tracked GI volumes without per-world GI fields.
-5. `profiler.measure_memory()` tracks `tracer._shadow_compact` accurately under `penumbra_bufs`.
 """
 
 from __future__ import annotations
@@ -19,7 +18,6 @@ import os
 import shutil
 import subprocess
 import sys
-import types
 import weakref
 
 import mujoco
@@ -30,7 +28,6 @@ import warp as wp
 
 import raywarp as rw
 import raywarp.integrations.mujoco as rw_mj
-from raywarp.core.pipeline import profiler
 from raywarp.core.pipeline.platform.device import process_cores
 
 NO_GI = rw.settings.GI(enabled=False)
@@ -69,12 +66,8 @@ def _reflective_room() -> rw.Scene:
   b.add_instance("box", size=(3.0, 0.05, 1.3), xform=np.c_[np.eye(3), [0.0, -3.0, 1.25]], material=wall)
   b.add_instance("sphere", size=(0.45, 0.45, 0.45), xform=np.c_[np.eye(3), [-0.6, 0.5, 0.45]], material=chrome)
   b.add_instance("sphere", size=(0.4, 0.4, 0.4), xform=np.c_[np.eye(3), [0.65, 0.4, 0.4]], material=red)
-  b.add_light(
-    rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=60.0, radius=0.25, xform=np.c_[np.eye(3), [-0.8, -0.5, 2.1]])
-  )
-  b.add_light(
-    rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=45.0, radius=0.25, xform=np.c_[np.eye(3), [0.9, -0.3, 2.0]])
-  )
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=60.0, radius=0.25, xform=np.c_[np.eye(3), [-0.8, -0.5, 2.1]]))
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=45.0, radius=0.25, xform=np.c_[np.eye(3), [0.9, -0.3, 2.0]]))
   return b.build()
 
 
@@ -89,7 +82,7 @@ def test_cpu_banded_rich_and_taa_bit_exact_vs_serial_debug(preset: str, monkeypa
   (also exercising banded `filter_soft_shadows` + bloom) match serial `wp.config.mode == 'debug'`
   execution bit-identically (`0.00e+00`)."""
   sc = rw.upload(_reflective_room(), device="cpu")
-  base = rw.RenderSettings.balanced() if preset == "balanced" else rw.RenderSettings.quality()
+  base = rw.RenderSettings().replace(rw.BALANCED) if preset == "balanced" else rw.RenderSettings().replace(rw.QUALITY)
   cfg = base.replace(gi=NO_GI, performance=rw.settings.Performance(traversal="software"))
   pose = np.array([[[0.0, -2.2, 1.0, 0.70710677, 0.0, 0.0, 0.70710677]]], dtype=np.float32)
 
@@ -134,7 +127,7 @@ def test_cpu_balanced_multicore_speedup_and_bit_exact_parity(tmp_path) -> None:
         "b.add_instance('sphere', size=(0.45, 0.45, 0.45), xform=np.c_[np.eye(3), [-0.6, 0.5, 0.45]], material=chrome)",
         "b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=60.0, radius=0.25, xform=np.c_[np.eye(3), [-0.8, -0.5, 2.1]]))",
         "sc = rw.upload(b.build(), device='cpu')",
-        "cfg = rw.RenderSettings.balanced(gi=rw.settings.GI(enabled=False), performance=rw.settings.Performance(traversal='software'))",
+        "cfg = rw.RenderSettings().replace(rw.BALANCED).replace(gi=rw.settings.GI(enabled=False), performance=rw.settings.Performance(traversal='software'))",
         "pose = np.array([[[0.0, -2.2, 1.0, 0.70710677, 0.0, 0.0, 0.70710677]]], dtype=np.float32)",
         "with rw.Renderer(sc, nworld=1, cameras=[rw.CameraSpec(fovy=55.0)], resolution=(256, 256), settings=cfg) as r:",
         "  r.camera_pose.assign(pose)",
@@ -175,7 +168,9 @@ def test_cpu_balanced_multicore_speedup_and_bit_exact_parity(tmp_path) -> None:
   ms_1c = _run(mask_1c, out_1c)
   ms_mc = _run(mask_mc, out_mc)
   speedup = ms_1c / max(ms_mc, 1e-6)
-  assert speedup > 2.0, f"expected >2.0x CPU BALANCED speedup across {len(cpus)} cores, got {speedup:.2f}x ({ms_1c:.1f} vs {ms_mc:.1f} ms)"
+  assert speedup > 2.0, (
+    f"expected >2.0x CPU BALANCED speedup across {len(cpus)} cores, got {speedup:.2f}x ({ms_1c:.1f} vs {ms_mc:.1f} ms)"
+  )
   rgb_1c = np.load(out_1c)
   rgb_mc = np.load(out_mc)
   assert float(np.max(np.abs(rgb_1c.astype(np.float64) - rgb_mc.astype(np.float64)))) == 0.0
@@ -196,7 +191,7 @@ def test_pareto_balanced_and_quality_preset_values() -> None:
   assert default.reflections.shadows == "sun"
   assert default.surfaces.anisotropy == 4
 
-  bal = rw.RenderSettings.balanced()
+  bal = rw.RenderSettings().replace(rw.BALANCED)
   bal.check()
   assert bal.shadows.filter == "off"
   assert bal.shadows.samples == 1
@@ -206,7 +201,7 @@ def test_pareto_balanced_and_quality_preset_values() -> None:
   assert bal.surfaces.anisotropy == 4
   assert not bal.soft_shadow_filter()
 
-  qual = rw.RenderSettings.quality()
+  qual = rw.RenderSettings().replace(rw.QUALITY)
   qual.check()
   assert qual.surfaces.anisotropy == 4
   assert qual.shadows.samples == 2
@@ -227,14 +222,18 @@ def test_baked_drop_probes_releases_schedule_and_probe_volume_refs() -> None:
   """`Baked.drop_probes()` (and `update_settings(gi.enabled=False)`) clears `self.schedule` so
   zero strong references retain the dropped `ProbeVolume`."""
   sc = rw.upload(_reflective_room(), device="cpu")
-  cfg = rw.RenderSettings.fast(
-    **{
-      "performance.traversal": "software",
-      "gi.enabled": True,
-      "gi.spacing": 1.0,
-      "gi.rays": 16,
-      "gi.bake_updates": 2,
-    }
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.FAST)
+    .replace(
+      **{
+        "performance.traversal": "software",
+        "gi.enabled": True,
+        "gi.spacing": 1.0,
+        "gi.rays": 16,
+        "gi.bake_updates": 2,
+      }
+    )
   )
   pose = np.array([[[0.0, -2.2, 1.0, 0.70710677, 0.0, 0.0, 0.70710677]]], dtype=np.float32)
   with rw.Renderer(sc, nworld=1, cameras=[rw.CameraSpec(fovy=55.0)], resolution=(24, 24), settings=cfg) as r:
@@ -258,14 +257,16 @@ def test_baked_grid_released_when_culling_disabled() -> None:
   wall = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7)))
   b.add_instance("box", size=(3.0, 3.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=wall)
   for k in range(4):
-    b.add_light(
-      rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=20.0, xform=np.c_[np.eye(3), [-1.2 + 0.8 * k, 0.0, 1.8]])
-    )
+    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=20.0, xform=np.c_[np.eye(3), [-1.2 + 0.8 * k, 0.0, 1.8]]))
   sc = rw.upload(b.build(), device="cpu")
-  cfg = rw.RenderSettings.fast(
-    gi=NO_GI,
-    lighting=rw.settings.Lights(light_grid=True, light_bvh=False),
-    performance=rw.settings.Performance(traversal="software"),
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.FAST)
+    .replace(
+      gi=NO_GI,
+      lighting=rw.settings.Lights(light_grid=True),
+      performance=rw.settings.Performance(traversal="software"),
+    )
   )
   pose = np.array([[[0.0, -2.2, 1.0, 0.70710677, 0.0, 0.0, 0.70710677]]], dtype=np.float32)
   with rw.Renderer(sc, nworld=1, cameras=[rw.CameraSpec(fovy=55.0)], resolution=(16, 16), settings=cfg) as r:
@@ -292,23 +293,27 @@ def test_fast_reset_worlds_does_not_thrash_graph_version_or_sync(monkeypatch: py
     d = mjw.make_data(mjm, nworld=4)
     mjw.forward(m, d)
   scene = rw_mj.scene(mjm, m)
-  cfg = rw.RenderSettings.fast(
-    **{
-      "performance.traversal": "software",
-      "gi.enabled": True,
-      "gi.spacing": 1.0,
-      "gi.rays": 16,
-      "gi.bake_updates": 2,
-      "exposure.mode": "auto",
-      "exposure.adaptation": "locked",
-    }
+  cfg = (
+    rw.RenderSettings()
+    .replace(rw.FAST)
+    .replace(
+      **{
+        "performance.traversal": "software",
+        "gi.enabled": True,
+        "gi.spacing": 1.0,
+        "gi.rays": 16,
+        "gi.bake_updates": 2,
+        "exposure.mode": "auto",
+        "exposure.adaptation": "locked",
+      }
+    )
   )
 
   with rw.Renderer(scene, nworld=4, cameras=["main"], resolution=(24, 18), settings=cfg) as r:
     # Warmup: Frame 0 bakes GI & meters+locks exposure; Frame 1 runs steady locked.
     r.render(d)
     r.render(d)
-    assert r._exposure_locked is True  # noqa: SLF001
+    assert r._hold.left_out == "display"  # noqa: SLF001
 
     sync_calls: list[object] = []
     orig_sync = wp.synchronize_device
@@ -340,37 +345,3 @@ def test_fast_reset_worlds_does_not_thrash_graph_version_or_sync(monkeypatch: py
       f"reset_worlds() thrashed graph_version: {ver_after_first} -> {r.debug.graph_version()}"
     )
     assert sync_calls == [], f"static multi-world GI reset_worlds() synchronized device: {sync_calls}"
-
-
-# ---------------------------------------------------------------------------
-# 5. `profiler.py` Tracks `_shadow_compact` Accurately (`R2-A3`)
-# ---------------------------------------------------------------------------
-
-
-def test_profiler_measure_memory_tracks_shadow_compact() -> None:
-  """`profiler.measure_memory()` attributes `tracer._shadow_compact` (fixed from typo
-  `_shadow_compaction`) into `penumbra_bufs`."""
-  sc = rw.upload(_reflective_room(), device="cpu")
-  cfg = rw.RenderSettings.fast(gi=NO_GI, performance=rw.settings.Performance(traversal="software"))
-  pose = np.array([[[0.0, -2.2, 1.0, 0.70710677, 0.0, 0.0, 0.70710677]]], dtype=np.float32)
-  with rw.Renderer(sc, nworld=1, cameras=[rw.CameraSpec(fovy=55.0)], resolution=(16, 16), settings=cfg) as r:
-    r.camera_pose.assign(pose)
-    r.render()
-    before = profiler.measure_memory(r)
-    dummy_compact = wp.zeros(4096, dtype=wp.uint32, device="cpu")
-    dummy_tracer = types.SimpleNamespace(_shadow_compact=dummy_compact)
-    wf = getattr(r._backend, "_wavefront", None)  # noqa: SLF001
-    assert wf is not None
-    orig_tracer = getattr(wf, "tracer", None)
-    wf.tracer = dummy_tracer
-    try:
-      after = profiler.measure_memory(r)
-    finally:
-      if orig_tracer is None:
-        delattr(wf, "tracer")
-      else:
-        wf.tracer = orig_tracer
-    expected_bytes = 4096 * 4
-    assert before.detailed_bytes is not None and after.detailed_bytes is not None
-    assert after.detailed_bytes["penumbra_bufs"] - before.detailed_bytes["penumbra_bufs"] == expected_bytes
-    assert any("optix.shadow_compact" in entry.label for entry in after.top_buffers)

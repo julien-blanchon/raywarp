@@ -29,12 +29,10 @@ aliasing MuJoCo Warp).
 
 from __future__ import annotations
 
-import contextlib
 import dataclasses
-import hashlib
 import threading
-from collections.abc import Generator, MutableMapping, Sequence
-from typing import TYPE_CHECKING, Final, Literal, final
+from collections.abc import Sequence
+from typing import TYPE_CHECKING, Literal, final
 
 import numpy as np
 import warp as wp
@@ -60,8 +58,8 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.derive.fields import DeriveInputs
   from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots
   from raywarp.core.pipeline.textures.dynamic import DynamicTextureBank
-  from raywarp.core.pipeline.upload.optics import OpticsInputs
   from raywarp.core.shade.materials.material import SurfaceExt
+  from raywarp.core.trace.optix.gas import MeshGases, MeshGasVariant
   from raywarp.settings.fields import OutputKind
 
 
@@ -90,58 +88,6 @@ def _consume_pending_surface_ext(
   if entry is not None and entry[0] is flags:
     return entry[1]
   return None
-
-# Optional scoped in-memory mesh BLAS cache (per device string), active only during a session
-# rebuild (`use_blas_cache`): unchanged meshes reuse their `wp.Mesh` BLAS across scene reloads
-# without retaining anything globally once exited.
-type BlasMemoryCache = MutableMapping[tuple[str, bool, bytes], wp.Mesh]
-_BLAS_CACHE_LOCK: Final = threading.RLock()
-_BLAS_CACHES: dict[str, list[tuple[BlasMemoryCache, dict[str, int] | None]]] = {}
-
-
-@contextlib.contextmanager
-def use_blas_cache(
-  device: wp.DeviceLike,
-  cache: BlasMemoryCache,
-  stats: dict[str, int] | None = None,
-) -> Generator[None]:
-  """Activates an in-memory `wp.Mesh` BLAS cache for `Meshes.bvhs` on `device`."""
-  key = str(wp.get_device(device))
-  entry = (cache, stats)
-  with _BLAS_CACHE_LOCK:
-    _BLAS_CACHES.setdefault(key, []).append(entry)
-  try:
-    yield
-  finally:
-    with _BLAS_CACHE_LOCK:
-      stack = _BLAS_CACHES.get(key)
-      if stack:
-        stack.remove(entry)
-        if not stack:
-          _BLAS_CACHES.pop(key, None)
-
-
-def _active_blas_cache(device: wp.Device) -> tuple[BlasMemoryCache, dict[str, int] | None] | None:
-  """The innermost active in-memory BLAS cache for `device`, or None."""
-  with _BLAS_CACHE_LOCK:
-    stack = _BLAS_CACHES.get(str(device))
-    return stack[-1] if stack else None
-
-
-def _mesh_geometry_digest(
-  points: np.ndarray[[int, 3], np.dtype[np.float32]],
-  faces: np.ndarray[[int, 3], np.dtype[np.int32]],
-) -> bytes:
-  """Fast 16-byte blake2b content digest of a single mesh's vertices and triangle indices."""
-  h = hashlib.blake2b(digest_size=16)
-  p = np.ascontiguousarray(points, np.float32)
-  f = np.ascontiguousarray(faces, np.int32)
-  h.update(f"{p.shape}:{f.shape}".encode())
-  if p.nbytes:
-    h.update(memoryview(p).cast("B"))
-  if f.nbytes:
-    h.update(memoryview(f).cast("B"))
-  return h.digest()
 
 
 @final
@@ -185,8 +131,7 @@ class CameraSpec:
     local: (position (3,), rotation (3, 3)) offset from the mount (a rotation matrix: orthonormal,
       det +1), or None.
     resolution: (width, height) of this camera (None: the Renderer's resolution). Cameras of
-      different resolutions render without the motion output and give
-      per-camera outputs (`RenderOutputs.cameras`).
+      different resolutions give per-camera outputs (`RenderOutputs.cameras`).
     exposure: exposure compensation [stops] over the world's exposure (USD camera `exposure`):
       the display image is 2^exposure brighter, the HDR output is unchanged.
     distortion: lens coefficients (None: none): OpenCV's distortion vector of a perspective
@@ -442,7 +387,6 @@ class LayerTables:
   Attributes:
     coat_darkening: (m,) OpenPBR coat darkening (0: none).
     wrap: (m,) cloth wrapped-diffuse width.
-    wrap_tint: (m, 3) the cloth's subsurface tint.
     flags: (m,) LayerFlag bits.
     mesh_tangent: (nnormal + 1,) packed uint32 octahedral per-vertex UV tangents + 1-bit handedness
       addressed like the meshes' normals, or None (no anisotropic material).
@@ -450,7 +394,6 @@ class LayerTables:
 
   coat_darkening: np.ndarray[[int], np.dtype[np.float32]]
   wrap: np.ndarray[[int], np.dtype[np.float32]]
-  wrap_tint: np.ndarray[[int, 3], np.dtype[np.float32]]
   flags: np.ndarray[[int], np.dtype[np.int32]]
   mesh_tangent: np.ndarray[[int], np.dtype[np.uint32]] | None = None
 
@@ -557,7 +500,6 @@ class Capabilities:
   clearcoat: bool = False
   sun_disc: bool = False
   has_ies: bool = False
-  has_textured_lights: bool = False
   has_light_linking: bool = False
   layers: LayerUse = LayerUse()
 
@@ -669,6 +611,8 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
   _bvhs: dict[tuple[str, bool, bool], tuple[wp.array[wp.uint64, [NMesh]], list[wp.Mesh]]] = dataclasses.field(
     default_factory=dict, init=False
   )
+  # Their OptiX GASes, one set per variant (`trace.optix.gas.mesh_gases`).
+  gases: dict[MeshGasVariant, MeshGases] = dataclasses.field(default_factory=dict, init=False)
   _boxes: tuple[wp.array[wp.vec3, [NMesh]], wp.array[wp.vec3, [NMesh]]] | None = dataclasses.field(default=None, init=False)
   _lock: threading.RLock = dataclasses.field(default_factory=threading.RLock, init=False, repr=False, compare=False)
   # The per-mesh addresses packed for the kernels (`MeshAdr`, one launch-parameter array).
@@ -722,41 +666,6 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
         self._boxes = (centre, half)
       return self._boxes
 
-  def _blas_or_cached(
-    self,
-    mesh_id: MeshId,
-    *,
-    va: int,
-    fa: int,
-    constructor: str,
-    framed: bool,
-    active: tuple[BlasMemoryCache, dict[str, int] | None] | None,
-  ) -> wp.Mesh:
-    """Returns a cached standalone `wp.Mesh` BLAS when `active` holds its geometry digest, else
-    builds one (storing standalone buffers in `active` so old scene pools are never retained)."""
-    if active is None or framed:
-      return self._blas(mesh_id, va=va, fa=fa, constructor=constructor, framed=framed)
-    cache, stats = active
-    pts = self.points[mesh_id]
-    fcs = self.faces[mesh_id]
-    key = (constructor, framed, _mesh_geometry_digest(pts, fcs))
-    hit = cache.get(key)
-    if hit is not None:
-      if stats is not None:
-        stats["blas_hits"] = stats.get("blas_hits", 0) + 1
-      return hit
-    device = self.vert.device
-    mesh = wp.Mesh(
-      points=wp.array(np.ascontiguousarray(pts, np.float32), dtype=wp.vec3, device=device),
-      indices=wp.array(np.ascontiguousarray(fcs, np.int32).reshape(-1), dtype=wp.int32, device=device),
-      bvh_constructor=constructor,
-      bvh_leaf_size=2,
-    )
-    cache[key] = mesh
-    if stats is not None:
-      stats["blas_misses"] = stats.get("blas_misses", 0) + 1
-    return mesh
-
   def bvhs(
     self, constructor: str, *, used: np.ndarray[[NMesh], np.dtype[np.bool_]] | None, framed: bool = False
   ) -> wp.array[wp.uint64, [NMesh]]:
@@ -772,16 +681,13 @@ class Meshes[NMesh: IntVar, NVert: IntVar, NFace: IntVar]:
           self.bvhs(constructor, used=used)  # the unframed BLASes, shared by the meshes without a frame
         base = self._bvhs[(constructor, False, every)][1] if framed else None
         vertadr, faceadr = host_copy(self.vertadr), host_copy(self.faceadr)
-        active = _active_blas_cache(self.vert.device)
         empty: list[wp.Mesh] = []  # one placeholder BLAS for every unused mesh
         registry = [
           self._placeholder(empty, constructor)
           if used is not None and not used[i]
           else base[i]
           if base is not None and i not in self.framed_points
-          else self._blas_or_cached(
-            MeshId(i), va=int(vertadr[i]), fa=int(faceadr[i]), constructor=constructor, framed=framed, active=active
-          )
+          else self._blas(MeshId(i), va=int(vertadr[i]), fa=int(faceadr[i]), constructor=constructor, framed=framed)
           for i in range(self.nmesh)
         ]
         ids = wp.array(np.array([m.id for m in registry], dtype=np.uint64), dtype=wp.uint64, device=self.vert.device)
@@ -970,10 +876,8 @@ class GpuScene[S]:
       culled, USD doubleSided, thin sheets seen from both sides; `CLOSED_PANE`: a closed
       see-through pane, its exit face stepped over by the camera rays; `NO_SHADOW`: shadow rays
       pass it, USD `primvars:doNotCastShadows`: `shadow_free`).
-    optics_inputs: what those three tables are composed of (`pipeline/upload/optics.compose`),
-      recomposed per world when a renderer chooses materials per world
-      (`core/pipeline/worlds/optics.py`); None when no material choice can change them (no solid,
-      volume or see-through material or color).
+    material_optics: (nmaterial,) int32 group of materials with the same optics
+      (`pipeline/upload/optics.optics_groups`; 0: opaque): per-world material choices stay in it.
     light_instance: (source_lights,) int32 instance whose emission each light stands for (emissive
       panels converted to rect lights), -1 for none. GI probes skip that emission (the light
       already carries it).
@@ -1020,7 +924,7 @@ class GpuScene[S]:
   instance_shadow_transmit: np.ndarray[[int, 3], np.dtype[np.float32]]
   instance_optics: np.ndarray[[int, int, int], np.dtype[np.float32]]
   instance_twosided: np.ndarray[[int], np.dtype[np.int32]]
-  optics_inputs: OpticsInputs | None
+  material_optics: np.ndarray[[int], np.dtype[np.int32]]
   light_instance: np.ndarray[[int], np.dtype[np.int32]]
   light_visible: np.ndarray[[int, 2], np.dtype[np.int32]]
   meshes: Meshes
@@ -1046,7 +950,6 @@ class GpuScene[S]:
   layers: LayerTables | None = None
   dynamic_textures: DynamicTextureBank | None = None
   portals: HostPortals = dataclasses.field(default_factory=HostPortals.empty)
-  light_tex_id: np.ndarray[[int], np.dtype[np.int32]] | None = None
   light_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
   shadow_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
   inst_light_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None

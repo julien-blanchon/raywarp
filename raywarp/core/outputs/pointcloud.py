@@ -559,7 +559,9 @@ def _sources[NWorld: IntVar](
   device = rig.device
   found = buffers.flat_of("depth")
   if depth is None or found is None:
-    raise ValueError("point_cloud needs the depth output (outputs.depth)")
+    raise ValueError(
+      'point_cloud needs the depth output: add it to the settings (outputs=rw.Outputs.of("rgb", "depth"), or "outputs.depth")'
+    )
   if rig.rays is not None:
     raise ValueError("point_cloud: ray-bundle cameras have no pinhole ray to unproject")
   cams = list(range(rig.ncam)) if req.cameras is None else list(req.cameras)

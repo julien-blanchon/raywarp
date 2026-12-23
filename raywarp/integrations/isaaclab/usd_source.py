@@ -385,7 +385,7 @@ class UsdSource:
 
     Combines the file-backed root/referenced layer anchor with a content digest of all anonymous
     and dirty layers (session overrides, clone deactivations, in-memory root edits), muted layers,
-    load rules and population mask. File-backed layers are verified by `Scene.load_fresh`.
+    load rules and population mask. File-backed layers are verified by `Scene.load_cached`.
     """
     view = self.stage
     used = view.GetUsedLayers()
@@ -406,9 +406,7 @@ class UsdSource:
       digest.update(b"root_edit:\0")
       digest.update(root.ExportToString().encode("utf-8"))
     extras = sorted(
-      layer.ExportToString()
-      for layer in used
-      if layer != session and layer != root and (layer.anonymous or layer.dirty)
+      layer.ExportToString() for layer in used if layer != session and layer != root and (layer.anonymous or layer.dirty)
     )
     for text in extras:
       digest.update(b"extra:\0")
@@ -422,7 +420,9 @@ class UsdSource:
     return dataclasses.replace(base, options={**base.options, "isaac_view_digest": digest.hexdigest()})
 
   def place_lights(self, host: Scene, gpu: GpuScene[NewtonState], model: newton.Model) -> None:
-    """Initialize scoped authored/panel light tables once; preserve upload's photometry."""
+    """Initialize the scoped authored lights' tables once; preserve upload's photometry. The lights
+    of emissive instances follow them in the renderer (`CarriedLights`): only their home's worlds
+    are set here."""
     from raywarp.integrations.newton import from_usd  # noqa: PLC0415
     from raywarp.scene.model import xform  # noqa: PLC0415
     from raywarp.scene.model.types import LightKind  # noqa: PLC0415
@@ -442,33 +442,23 @@ class UsdSource:
         "placements": placements,
       }
       poses, active = from_usd.static_light_poses(model, host, self.stage, **options)
-      has_panels = any(gpu.light_instance[c] >= 0 for c in range(len(authored), gpu.source_lights))
-      tables = from_usd.usd_tables(model, host, host.ninstance, self.stage, **options) if has_panels else None
       homes_arr = np.asarray(self.homes, np.int64)
       for column in range(gpu.source_lights):
-        if column < len(authored):
-          light = int(authored[column])
-          initial = host.lights.xform[light].astype(np.float64)
-          path = host.lights.paths[light]
-          placed = poses[:, light]
-          enabled[:, column] &= active[light]
-        elif gpu.light_instance[column] >= 0:
-          assert tables is not None
-          instance = int(gpu.light_instance[column])
-          initial = host.instances.xform[instance].astype(np.float64)
-          path = host.instances.paths[int(host.instances.prim[instance])]
-          placed = tables.local[:, instance]
-          if np.any(tables.body[:, instance] >= 0) or host.instances.source[instance] >= 0:
-            enabled[:, column] = False
-            host.report.drop("isaac.emissive_light.live_binding(unsupported)", path)
-        else:
+        instance = int(gpu.light_instance[column])
+        if column >= len(authored) and instance < 0:
           continue  # an emitter standing for no instance: nothing moves it
-        old_rotation = xform.pose_matrix(xform.rigid(initial[None])[0])[:, :3]
+        light = int(authored[column]) if column < len(authored) else -1
+        path = host.lights.paths[light] if light >= 0 else host.instances.paths[int(host.instances.prim[instance])]
         home = self.home_of(path)
         if home >= 0:
           enabled[:, column] &= homes_arr == home
+        if light < 0:
+          continue
+        enabled[:, column] &= active[light]
+        initial = host.lights.xform[light].astype(np.float64)
+        old_rotation = xform.pose_matrix(xform.rigid(initial[None])[0])[:, :3]
         for world in range(nworld):
-          frame = xform.pose_matrix(placed[world].astype(np.float64))
+          frame = xform.pose_matrix(poses[world, light].astype(np.float64))
           rotation = frame[:, :3] @ old_rotation.T
           vectors["light.pos"][world, column] = rotation @ (vectors["light.pos"][world, column] - initial[:, 3]) + frame[:, 3]
           for key in ("light.dir", "light.axis"):

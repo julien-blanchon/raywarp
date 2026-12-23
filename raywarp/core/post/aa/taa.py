@@ -1,18 +1,18 @@
-"""Lightweight 1-spp temporal anti-aliasing (`aa.mode="taa"`): per-world 16-tap Halton(2, 3)
-sub-pixel jitter stored on `Temporal` (0 bytes in OptiX `LaunchParams`), unjittered motion
-vectors, 5-tap Catmull-Rom bicubic history sampling, and log-luminance exposure-normalized
-YCoCg 3x3 variance clipping on linear HDR.
+"""Temporal anti-aliasing and upscaling (`aa.mode="taa"`, `aa.scale`): each frame takes one sample
+per traced pixel, moved within it (`Temporal.jitter`), and every output pixel averages the samples
+that fell on it over the past frames, along the motion vectors.
 
-Every buffer is pre-allocated and
-indexed by `Temporal.frame[w] % 2`, so every launch has fixed addresses (100 % CUDA-graph
-capturable, zero host sync) and per-world RL episode resets (`Temporal.reset_history[w]`) clear
-only reset worlds without disturbing other worlds.
+The traced image may be smaller than the output (`aa.scale < 1`): an output pixel then waits a few
+frames for a sample of its own, and a sample counts for the output pixels around it by its distance
+(`sample_weight`). At `aa.scale = 1` each sample counts for its pixel alone.
+
+Every world alternates two slots of each buffer (`Temporal.frame[w] % 2`), so a launch's addresses
+never change (CUDA graphs) and `Temporal.reset_history[w]` restarts one world alone.
 """
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Sequence
 from typing import TYPE_CHECKING, Final, final
 
 import warp as wp
@@ -23,10 +23,7 @@ if TYPE_CHECKING:
 from raywarp.core.kernels.abi.output_layout import (
   OUT_DEPTH,
   OUT_DEPTH_RADIAL,
-  OUT_HDR,
-  OUT_HDR_SQRT,
   OUT_MISS_FAR,
-  FlowStatus,
 )
 from raywarp.core.kernels.abi.structs import (
   WANT_RGB,
@@ -35,34 +32,53 @@ from raywarp.core.kernels.abi.structs import (
   f16s,
   f32s,
   skipped,
-  u8s,
-  vec3hs,
-  vec3s,
 )
 from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import store_hdr
 from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
-from raywarp.core.post.exposure.source import pack_r11g11b10f_sqrt, unpack_r11g11b10f_sqrt
+from raywarp.core.post.exposure.source import pack_rgb9e5_sqrt, unpack_rgb9e5_sqrt
 from raywarp.core.post.grading import color
-from raywarp.core.post.temporal.state import HALF_MAX, Temporal, read_motion
+from raywarp.core.post.temporal.left import SLIDING, frame_mark, mark_left
+from raywarp.core.post.temporal.state import Temporal, colors_restart, read_motion
 from raywarp.core.shade.ao import contact
 from raywarp.core.trace.rays import camera
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
 
-# Maximum accumulated Halton cycle length (matches 16-tap Halton(2, 3) jitter).
-_TAA_MAX_HIST: Final = 16
-# Steady-state blend weight floor (1 / 16).
-_TAA_MIN_ALPHA: Final = 0.0625
-# Variance clipping half-extent gamma (wider when static, tighter under motion).
-_TAA_GAMMA_STATIC: Final = 1.25
-_TAA_GAMMA_MOVING: Final = 1.0
+# Samples averaged at most: about two jitter cycles at rest; few in motion, where each frame
+# resamples the last one and blurs it a little more (a robot's thin legs faded into the ground).
+_REST_SAMPLES: Final = 31.0
+_MOVING_SAMPLES: Final = 4.0
+_MOVING: Final = 0.1  # output pixels per frame
+# A pixel's surroundings (`nearby`): samples up to 1.5 output pixels away count in full (the 3x3
+# pixels at `aa.scale = 1`), those from `_NEAR_END` on not at all. Its nearest and farthest surface
+# are looked for among samples that count at least half.
+_NEAR_FULL: Final = 1.5
+_NEAR_END: Final = 3.0
+_NEAR_MIN: Final = 0.5
+# Share of the 3x3 neighborhood's standard deviation in the half size of the clipping box.
+_SPACE_SIGMA: Final = 0.75
+# The clipping box is at least this large: the rounding of the packed history, in log luminance.
+_ROUNDING: Final = 1.0 / 256.0
+# Weight of the newest frame in a pixel's deviation over time (one jitter cycle).
+_TIME_ALPHA: Final = 1.0 / 16.0
+# A pixel at rest that differs from its past by more than this many deviations has new light: what a
+# jittered sample hits once in a cycle stays within 7.
+_NEW_LIGHT: Final = 12.0
+# Depth of a pixel without a surface: behind everything.
+_BACKGROUND: Final = 1.0e30
+# `Taa.record`: the samples, and above them the square root of the deviation, which keeps small
+# deviations exact enough to compare with. A full-size trace adds whole samples: 5 bits, and 11 for
+# the deviation (up to 4). A smaller one adds parts of a sample: quarters in 7 bits, and 9 bits for
+# the deviation (up to 2).
+_WHOLE_BITS: Final = 5
+_PART_BITS: Final = 7
 
 
 @wp.func
-def _read_depth(
+def read_depth(
   # In:
   out: OutputArrays,
   w: int,
@@ -70,8 +86,21 @@ def _read_depth(
 ) -> float:
   """Reads pixel depth (float32 or float16)."""
   if out_half(out.half, wp.static(OUT_DEPTH)):
-    return float(f16s(out, out.table.depth16, 1)[w, adr])
+    return float(f16s(out, out.table.depth, 1)[w, adr])
   return f32s(out, out.table.depth)[w, adr]
+
+
+@wp.func(inline=True)
+def view_depth(
+  # In:
+  z: float,
+  lens: Lens,
+  radial: bool,
+  miss_far: bool,
+  half: bool,
+) -> float:
+  """A stored depth `z` with the background behind everything."""
+  return wp.where(camera.is_depth_miss(z, lens, radial, miss_far, half), wp.static(_BACKGROUND), z)
 
 
 @wp.func(inline=True)
@@ -84,7 +113,7 @@ def _log1p_over_x(l: float) -> float:
 
 
 @wp.func(inline=True)
-def _hdr_compress_clean(
+def hdr_compress_clean(
   # In:
   c: wp.vec3,
 ) -> wp.vec3:
@@ -100,7 +129,7 @@ def _hdr_compress(
 ) -> wp.vec3:
   """Log-luminance HDR compression `c * log(1 + Y) / Y`: suppresses fireflies while preserving
   full float32 dynamic range across physical outdoor HDR (>= 1e5 nits) without hard-clipping."""
-  return _hdr_compress_clean(color.sanitize_hdr(c_exp))
+  return hdr_compress_clean(color.sanitize_hdr(c_exp))
 
 
 @wp.func
@@ -112,9 +141,7 @@ def _hdr_uncompress(
   c = wp.max(c_tm, wp.vec3(0.0))
   l_tm = wp.min(wp.max(color.luminance(c), 0.0), 40.0)
   if l_tm <= 0.69314718:
-    inv_scale = (1.0 + l_tm * (0.11694051 + l_tm * 0.01979384)) / (
-      1.0 + l_tm * (-0.38305666 + l_tm * 0.04462073)
-    )
+    inv_scale = (1.0 + l_tm * (0.11694051 + l_tm * 0.01979384)) / (1.0 + l_tm * (-0.38305666 + l_tm * 0.04462073))
   else:
     inv_scale = (wp.exp(l_tm) - 1.0) / l_tm
   return c * inv_scale
@@ -142,135 +169,199 @@ def ycocg_to_rgb(
   return wp.vec3(t + ycc[1], ycc[0] + ycc[2], t - ycc[1])
 
 
-@wp.func
-def _clip_aabb(
+@wp.struct
+class Images:
+  """One camera's traced image and its output image: address of the first pixel, width, height."""
+
+  traced_adr: int
+  traced_width: int
+  traced_height: int
+  adr: int
+  width: int
+  height: int
+
+
+@wp.struct
+class Nearest:
+  """The traced pixel whose sample is nearest to an output pixel's centre, and the distance from
+  the centre to the sample [output pixels]."""
+
+  x: int
+  y: int
+  offset: wp.vec2
+
+
+@wp.func(inline=True)
+def nearest_sample(
   # In:
-  aabb_min: wp.vec3,
-  aabb_max: wp.vec3,
-  sample: wp.vec3,
-) -> tuple[wp.vec3, float]:
-  """Clips `sample` toward the box center onto `[aabb_min, aabb_max]`, returning `(clipped,
-  max_unit)` where `max_unit > 1` measures how far outside the variance box the history lay."""
-  box_c = 0.5 * (aabb_max + aabb_min)
-  box_e = 0.5 * (aabb_max - aabb_min) + wp.vec3(1.0e-6)
-  v_clip = sample - box_c
-  v_unit = wp.vec3(v_clip[0] / box_e[0], v_clip[1] / box_e[1], v_clip[2] / box_e[2])
-  max_unit = wp.max(wp.abs(v_unit[0]), wp.max(wp.abs(v_unit[1]), wp.abs(v_unit[2])))
-  if max_unit > 1.0:
-    return box_c + v_clip / max_unit, max_unit
-  return sample, max_unit
-
-
-@wp.func
-def _prev_depth_consistent_z(
-  # In:
-  tmp: Temporal,
-  w: int,
-  prev_slot: int,
-  c_adr: int,
-  width: int,
-  height: int,
-  cur_z: float,
-  px_prev: int,
-  py_prev: int,
-) -> bool:
-  """Rejects history on visibility/scale pop-ins and sky<->foreground transitions while tolerating
-  sub-pixel Halton jitter across silhouettes via a 3x3 previous-depth fallback (uses already-loaded
-  `cur_z` instead of re-reading `tmp.gz[w, cur_slot, adr]`)."""
-  if tmp.gz.shape[1] != 2:
-    return True
-  prev_z = float(tmp.gz[w, prev_slot, c_adr + py_prev * width + px_prev])
-  if cur_z == 0.0 and prev_z == 0.0:
-    return True
-  if cur_z > 0.0 and prev_z > 0.0 and wp.abs(cur_z - prev_z) <= 0.15 * wp.max(cur_z, prev_z) + 0.02:
-    return True
-  for ky in range(-1, 2):
-    ny = wp.clamp(py_prev + ky, 0, height - 1)
-    for kx in range(-1, 2):
-      nx = wp.clamp(px_prev + kx, 0, width - 1)
-      nz = float(tmp.gz[w, prev_slot, c_adr + ny * width + nx])
-      if cur_z == 0.0:
-        if nz == 0.0:
-          return True
-      elif nz > 0.0 and wp.abs(cur_z - nz) <= 0.15 * wp.max(cur_z, nz) + 0.02:
-        return True
-  return False
-
-
-@wp.func
-def _neighborhood_stats(
-  # In:
-  out: OutputArrays,
-  w: int,
-  cam_adr: int,
+  im: Images,
   x: int,
   y: int,
-  width: int,
-  height: int,
-  exp_s: float,
-  lens: Lens,
-  cur_tm: wp.vec3,
-  ao_att: wp.vec3,
-) -> tuple[int, wp.vec3, wp.vec3, bool, float]:
-  """Returns `(closest_depth_adr, ycocg_mean, ycocg_stddev, is_depth_edge, center_z_clamped)` over
-  the 3x3 window in compressed YCoCg space (unweighted moments over tone-compressed samples,
-  reusing `cur_tm` and applying pre-TAA contact AO attenuation `ao_att`)."""
-  best_z = float(1.0e30)
-  max_z = float(0.0)
-  center_z = float(0.0)
-  any_hit = bool(False)
-  any_miss = bool(False)
-  best_adr = cam_adr + y * width + x
-  m1 = wp.vec3(0.0)
-  m2 = wp.vec3(0.0)
-  radial = out_on(out.bits, wp.static(OUT_DEPTH_RADIAL))
-  miss_far = out_on(out.bits, wp.static(OUT_MISS_FAR))
-  half = out_half(out.half, wp.static(OUT_DEPTH))
-  hdr_sqrt = out_on(out.bits, wp.static(OUT_HDR_SQRT))
-  hdr_half = out_half(out.half, wp.static(OUT_HDR))
-  for ky in range(-1, 2):
-    ny = wp.clamp(y + ky, 0, height - 1)
-    row_off = cam_adr + ny * width
-    for kx in range(-1, 2):
-      nx = wp.clamp(x + kx, 0, width - 1)
-      nadr = row_off + nx
-      if half:
-        nz = float(f16s(out, out.table.depth16, 1)[w, nadr])
-      else:
-        nz = f32s(out, out.table.depth)[w, nadr]
-      is_hit = not camera.is_depth_miss(nz, lens, radial, miss_far, half)
-      if is_hit:
-        any_hit = True
-        if nz < best_z:
-          best_z = nz
-          best_adr = nadr
-        if nz > max_z:
-          max_z = nz
-      else:
-        any_miss = True
-      if kx == 0 and ky == 0:
-        center_z = wp.where(is_hit, wp.min(nz, wp.static(HALF_MAX)), 0.0)
-        nycc = rgb_to_ycocg(cur_tm)
-      elif hdr_sqrt:
-        s = wp.vec3(vec3hs(out, out.table.hdr16)[w, nadr])
-        nycc = rgb_to_ycocg(_hdr_compress_clean(wp.cw_mul(wp.cw_mul(s, s), ao_att) * exp_s))
-      elif hdr_half:
-        nc = wp.cw_mul(wp.vec3(vec3hs(out, out.table.hdr16)[w, nadr]), ao_att) * exp_s
-        nycc = rgb_to_ycocg(_hdr_compress(nc))
-      else:
-        nc = wp.cw_mul(vec3s(out, out.table.hdr)[w, nadr], ao_att) * exp_s
-        nycc = rgb_to_ycocg(_hdr_compress(nc))
-      m1 += nycc
-      m2 += wp.cw_mul(nycc, nycc)
-  inv_n = wp.static(1.0 / 9.0)
-  mu = m1 * inv_n
-  sigma = wp.vec3(
-    wp.sqrt(wp.max(m2[0] * inv_n - mu[0] * mu[0], 0.0)),
-    wp.sqrt(wp.max(m2[1] * inv_n - mu[1] * mu[1], 0.0)),
-    wp.sqrt(wp.max(m2[2] * inv_n - mu[2] * mu[2], 0.0)),
-  )
-  is_depth_edge = (any_hit and any_miss) or (any_hit and (max_z - best_z) > 0.10 * wp.max(best_z, 1.0e-3))
-  return best_adr, mu, sigma, is_depth_edge, center_z
+  jitter: wp.vec2,
+) -> Nearest:
+  """The `Nearest` of output pixel `(x, y)`: up to one pixel outside the traced image, whose border
+  pixels repeat there."""
+  sx = float(im.width) / float(im.traced_width)
+  sy = float(im.height) / float(im.traced_height)
+  px = (float(x) + 0.5) / sx - jitter[0]
+  py = (float(y) + 0.5) / sy - jitter[1]
+  s = Nearest()
+  s.x = int(wp.floor(px))
+  s.y = int(wp.floor(py))
+  s.offset = wp.vec2((float(s.x) + 0.5 - px) * sx, (float(s.y) + 0.5 - py) * sy)
+  return s
+
+
+@wp.func(inline=True)
+def traced_address(
+  # In:
+  im: Images,
+  x: int,
+  y: int,
+) -> int:
+  """The address of traced pixel `(x, y)`, or of the border pixel nearest to it."""
+  return im.traced_adr + wp.clamp(y, 0, im.traced_height - 1) * im.traced_width + wp.clamp(x, 0, im.traced_width - 1)
+
+
+@wp.func(inline=True)
+def sample_weight(
+  # In:
+  distance: float,
+  spacing: float,
+) -> float:
+  """How much a sample at `distance` counts for an output pixel, along one axis: 1 inside the
+  pixel, less outside, 0 where the next sample is inside (samples are `spacing` output pixels
+  apart; 1: a sample counts for its own pixel only)."""
+  outside = wp.abs(distance) - 0.5
+  if outside <= 0.0:
+    return 1.0
+  if outside >= spacing - 1.0:
+    return 0.0
+  inside = 1.0 - outside / (spacing - 1.0)
+  return inside * inside
+
+
+@wp.func(inline=True)
+def nearby(
+  # In:
+  distance: float,
+) -> float:
+  """How much a sample at `distance` belongs to an output pixel's surroundings, along one axis."""
+  return wp.clamp((wp.static(_NEAR_END) - wp.abs(distance)) / wp.static(_NEAR_END - _NEAR_FULL), 0.0, 1.0)
+
+
+@wp.struct
+class Neighborhood:
+  """The 3x3 traced pixels around an output pixel, colors in compressed YCoCg.
+
+  Fields:
+    sum, sum_sq, count: the colors, their squares and the pixels, weighted by `nearby`.
+    weighted, weight: the colors and weights of the samples on the output pixel itself.
+    smooth, smooth_weight: the same with wider weights: this frame's interpolation.
+    near_z, far_z, near, far: depth and address of the nearest and the farthest surface."""
+
+  sum: wp.vec3
+  sum_sq: wp.vec3
+  count: float
+  weighted: wp.vec3
+  weight: float
+  smooth: wp.vec3
+  smooth_weight: float
+  near_z: float
+  far_z: float
+  near: int
+  far: int
+
+
+@wp.func(inline=True)
+def neighborhood(
+  # In:
+  adr: int,
+) -> Neighborhood:
+  """No pixels yet, around the traced pixel at `adr` (the nearest one where all are background)."""
+  n = Neighborhood()
+  n.near_z = wp.static(_BACKGROUND)
+  n.near = adr
+  n.far_z = -1.0
+  return n
+
+
+@wp.func(inline=True)
+def add_neighbor(
+  # In:
+  n: Neighborhood,
+  color_ycc: wp.vec3,
+  z: float,
+  adr: int,
+  weight: float,
+  near: float,
+) -> Neighborhood:
+  """`n` with the traced pixel at `adr`, at depth `z`."""
+  if near >= wp.static(_NEAR_MIN) and z < n.near_z:
+    n.near_z = z
+    n.near = adr
+  if near >= wp.static(_NEAR_MIN) and z > n.far_z:
+    n.far_z = z
+    n.far = adr
+  n.sum += color_ycc * near
+  n.sum_sq += wp.cw_mul(color_ycc, color_ycc) * near
+  n.count += near
+  sharp = weight * weight * weight * weight
+  n.weighted += color_ycc * sharp
+  n.weight += sharp
+  n.smooth += color_ycc * weight
+  n.smooth_weight += weight
+  return n
+
+
+@wp.struct
+class RecordFormat:
+  """How `Taa.record` holds a pixel: bits of the samples, steps in a sample, steps in 1 of the
+  deviation's root, and what is added to those before they are cut (a pixel without a sample in this
+  frame must not lose a step)."""
+
+  bits: int
+  sample: float
+  root: float
+  rounding: float
+
+
+@wp.func(inline=True)
+def record_format(
+  # In:
+  im: Images,
+) -> RecordFormat:
+  """The format for a trace of the output's size, or for a smaller one."""
+  whole = im.traced_width == im.width and im.traced_height == im.height
+  f = RecordFormat()
+  f.bits = wp.where(whole, wp.static(_WHOLE_BITS), wp.static(_PART_BITS))
+  f.sample = wp.where(whole, 1.0, 4.0)
+  f.root = wp.where(whole, 1023.0, 361.0)
+  f.rounding = wp.where(whole, 0.0, 0.25)
+  return f
+
+
+@wp.func(inline=True)
+def pack_record(
+  # In:
+  f: RecordFormat,
+  samples: float,
+  deviation: float,
+) -> wp.uint16:
+  """A pixel's `Taa.record`. The deviation rounds down, so that it always fades out."""
+  steps = wp.min(int(wp.sqrt(deviation) * f.root + f.rounding), (1 << (16 - f.bits)) - 1)
+  return wp.uint16(int(samples * f.sample + 0.5) | (steps << f.bits))
+
+
+@wp.func(inline=True)
+def unpack_record(
+  # In:
+  f: RecordFormat,
+  record: wp.uint16,
+) -> wp.vec2:
+  """The samples and the deviation of `pack_record`."""
+  root = float(int(record) >> f.bits) / f.root
+  return wp.vec2(float(int(record) & ((1 << f.bits) - 1)) / f.sample, root * root)
 
 
 @wp.func(inline=True)
@@ -278,10 +369,10 @@ def _pack_hdr(
   # In:
   c: wp.vec3,
 ) -> wp.uint32:
-  """Sanitizes and packs linear HDR as `sqrt(c)` in unsigned `R11G11B10F` (`uint32`, 4 B/px;
-  covers `[3.6e-12, 4.16e9]` nits, halving TAA/TSR history VRAM and Catmull-Rom bandwidth vs
+  """Sanitizes and packs linear HDR as `sqrt(c)` in unsigned `RGB9E5` (`uint32`, 4 B/px;
+  covers `[3.6e-12, 4.16e9]` nits, halving history VRAM and Catmull-Rom bandwidth vs
   `vec4h`)."""
-  return pack_r11g11b10f_sqrt(c)
+  return pack_rgb9e5_sqrt(c)
 
 
 @wp.func(inline=True)
@@ -289,8 +380,8 @@ def _unpack_hdr(
   # In:
   h: wp.uint32,
 ) -> wp.vec3:
-  """Decodes `R11G11B10F` `sqrt(HDR)` (`uint32`, 4 B/px) TAA/TSR history back to linear HDR."""
-  return unpack_r11g11b10f_sqrt(h)
+  """Decodes `RGB9E5` `sqrt(HDR)` (`uint32`, 4 B/px) history back to linear HDR."""
+  return unpack_rgb9e5_sqrt(h)
 
 
 @wp.func(inline=True)
@@ -302,9 +393,9 @@ def _fetch_compressed(
   idx: int,
   exp_s: float,
 ) -> wp.vec3:
-  """Fetches one R11G11B10F sqrt(HDR) history texel into exposure-normalized log-luminance
+  """Fetches one RGB9E5 sqrt(HDR) history texel into exposure-normalized log-luminance
   compressed space (history was sanitized when packed, skipping redundant sanitization)."""
-  return _hdr_compress_clean(_unpack_hdr(history[w, slot, idx]) * exp_s)
+  return hdr_compress_clean(_unpack_hdr(history[w, slot, idx]) * exp_s)
 
 
 @wp.func
@@ -356,8 +447,7 @@ def _sample_catmull_rom_5tap(
   t21 = _fetch_compressed(history, w, slot, row2 + ix1, exp_s)
   t22 = _fetch_compressed(history, w, slot, row2 + ix2, exp_s)
   s0 = (
-    _fetch_compressed(history, w, slot, row0 + ix1, exp_s) * wx1
-    + _fetch_compressed(history, w, slot, row0 + ix2, exp_s) * wx2
+    _fetch_compressed(history, w, slot, row0 + ix1, exp_s) * wx1 + _fetch_compressed(history, w, slot, row0 + ix2, exp_s) * wx2
   )
   s1 = (
     _fetch_compressed(history, w, slot, row1 + ix0, exp_s) * wx0
@@ -372,8 +462,7 @@ def _sample_catmull_rom_5tap(
     + _fetch_compressed(history, w, slot, row2 + ix3, exp_s) * wx3
   )
   s3 = (
-    _fetch_compressed(history, w, slot, row3 + ix1, exp_s) * wx1
-    + _fetch_compressed(history, w, slot, row3 + ix2, exp_s) * wx2
+    _fetch_compressed(history, w, slot, row3 + ix1, exp_s) * wx1 + _fetch_compressed(history, w, slot, row3 + ix2, exp_s) * wx2
   )
   acc = s0 * wy0 + s1 * wy1 + s2 * wy2 + s3 * wy3
   w_sum = (wx1 + wx2) * (wy0 + wy3) + (wx0 + wx1 + wx2 + wx3) * (wy1 + wy2)
@@ -388,213 +477,271 @@ def _taa_reset(
   mask: wp.array1d[bool],
   # Out:
   history: wp.array3d[wp.uint32],
-  hist_len: wp.array3d[wp.uint8],
+  record: wp.array3d[wp.uint16],
+  left: wp.array3d[wp.uint8],
 ):
-  """Zeroes TAA history buffers and lengths only for masked worlds (empty mask: all)."""
+  """Zeroes the buffers of masked worlds (empty mask: all). `left` has fewer pixels."""
   w, i = wp.tid()
   if mask.shape[0] == 0 or mask[w]:
     history[w, 0, i] = wp.uint32(0)
     history[w, 1, i] = wp.uint32(0)
-    hist_len[w, 0, i] = wp.uint8(0)
-    hist_len[w, 1, i] = wp.uint8(0)
+    record[w, 0, i] = wp.uint16(0)
+    record[w, 1, i] = wp.uint16(0)
+    if i < left.shape[2]:
+      left[w, 0, i] = wp.uint8(0)
+      left[w, 1, i] = wp.uint8(0)
 
 
 @wp.func(inline=True)
-def resolve_from_stats(
+def restart(
   # In:
-  out: OutputArrays,
-  tmp: Temporal,
   w: int,
-  c_adr: int,
+  slot: int,
+  adr: int,
+  hdr: wp.vec3,
+  f: RecordFormat,
+  samples: float,
+  # Out:
+  history: wp.array3d[wp.uint32],
+  record: wp.array3d[wp.uint16],
+):
+  """Starts pixel `adr`'s average at this frame's color `hdr`."""
+  history[w, slot, adr] = _pack_hdr(hdr)
+  record[w, slot, adr] = pack_record(f, samples, 0.0)
+
+
+@wp.struct
+class View:
+  """What one launch row resolves: a world (-1: nothing), its camera, the camera's images and its
+  exposure for comparing colors (`exp_s`) and for the display (`disp_exp`)."""
+
+  world: int
+  cam: int
+  images: Images
+  exp_s: float
+  disp_exp: float
+
+
+@wp.func(inline=True)
+def view_of(
+  # In:
+  row: int,
+  cam: int,
+  traced: OutputArrays,
+  exposure: wp.array1d[float],
+  auto_scale: wp.array2d[float],
+  lens: wp.array1d[Lens],
+  shown_lens: wp.array1d[Lens],
+  traced_size: wp.vec2i,
+  size: wp.vec2i,
+  worlds: wp.array1d[int],
+) -> View:
+  """The `View` of launch row `row` (`cam < 0`: all `-cam` cameras, of one size, at once)."""
+  v = View()
+  unit = row
+  v.cam = cam
+  if cam < 0:
+    unit = row // -cam
+    v.cam = row + unit * cam
+  v.world = _unit_world(worlds, unit)
+  if v.world < 0 or skipped(traced, v.world) or (lens[v.cam].wants & wp.static(WANT_RGB)) == 0:
+    v.world = -1
+    return v
+  im = Images()
+  im.traced_adr = lens[v.cam].adr
+  im.traced_width = traced_size[0]
+  im.traced_height = traced_size[1]
+  im.adr = shown_lens[v.cam].adr
+  im.width = size[0]
+  im.height = size[1]
+  v.images = im
+  a_scale = auto_scale[v.world % auto_scale.shape[0], v.cam % auto_scale.shape[1]]
+  manual_exp = exposure_at(exposure, v.world) * lens[v.cam].exposure
+  v.disp_exp = manual_exp * a_scale
+  v.exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
+  return v
+
+
+@wp.func(inline=True)
+def recorded(
+  # In:
+  tmp: Temporal,
+  v: View,
+  record: wp.array3d[wp.uint16],
+  slot: int,
+  p: wp.vec2,
+) -> wp.vec2:
+  """The samples and the deviation of the output pixel at image position `p`, in `slot` of `record`;
+  zeros where nothing is known: outside the image and after a restart."""
+  im = v.images
+  if colors_restart(tmp, v.world, v.cam):
+    return wp.vec2(0.0)
+  if p[0] < 0.0 or p[1] < 0.0 or p[0] >= float(im.width) or p[1] >= float(im.height):
+    return wp.vec2(0.0)
+  return unpack_record(record_format(im), record[v.world, slot, im.adr + int(p[1]) * im.width + int(p[0])])
+
+
+@wp.func(inline=True)
+def resolve_from_neighborhood(
+  # In:
+  tmp: Temporal,
+  v: View,
   x: int,
   y: int,
-  adr: int,
-  width: int,
-  height: int,
-  exp_s: float,
-  disp_exp: float,
-  cur_hdr: wp.vec3,
-  cur_tm: wp.vec3,
-  cur_ycc: wp.vec3,
-  best_adr: int,
-  mu: wp.vec3,
-  sigma: wp.vec3,
-  is_depth_edge: bool,
-  cur_z_planar: float,
+  s: Nearest,
+  n: Neighborhood,
   # In / Out:
   history: wp.array3d[wp.uint32],
-  hist_len: wp.array3d[wp.uint8],
+  record: wp.array3d[wp.uint16],
+  left: wp.array3d[wp.uint8],
 ) -> wp.vec3:
-  """Resolves pixel `(x, y)` from precomputed 3x3 neighborhood stats (shared by scalar
-  `resolve_pixel` and 16x16 smem-tiled `deferred_taa_display`), writing `R11G11B10F` `history`
-  and `hist_len` and returning exposed linear HDR."""
-  cur_slot = tmp.frame[w] % 2
+  """Averages output pixel `(x, y)` over its past frames; writes `history` and `record`, returns
+  the exposed linear HDR.
+
+  The past average is clipped to a box around the mean of this frame's 3x3 traced pixels. The box
+  adds their deviation and the pixel's own deviation over time. The second keeps what is thinner
+  than a pixel: most jittered samples miss a wire, so this frame's 3x3 pixels often do not contain
+  it. A past average outside the box is a real change, and the farther outside, the fewer samples
+  stay in the average. Where a shadow's edge passes, the 3x3 pixels hold both the old and the new
+  light and the box does not tell them apart: there a jump far beyond the pixel's own deviation
+  restarts the average. Colors are compared in log luminance and averaged in linear light, as in an
+  image of many samples per pixel."""
+  w, im, exp_s = v.world, v.images, v.exp_s
+  frame = tmp.frame[w]
+  cur_slot = frame % 2
   prev_slot = 1 - cur_slot
-  mv = read_motion(tmp, w, best_adr)
-  status = int(u8s(out, out.table.flow_status, 1)[w, best_adr])
+  adr = im.adr + y * im.width + x
+  cur_ycc = n.weighted / n.weight
+  cur = _hdr_uncompress(ycocg_to_rgb(cur_ycc))
+  even = _hdr_uncompress(ycocg_to_rgb(n.smooth / n.smooth_weight))
+  # The nearest surface's motion: an edge moves with the object in front.
+  traced_mv = read_motion(tmp, w, n.near)
+  scale = wp.vec2(float(im.width) / float(im.traced_width), float(im.height) / float(im.traced_height))
+  mv = wp.cw_mul(traced_mv, scale)
   p_prev = wp.vec2(float(x) + 0.5, float(y) + 0.5) + mv
-  in_bounds = p_prev[0] >= 0.0 and p_prev[1] >= 0.0 and p_prev[0] < float(width) and p_prev[1] < float(height)
-  valid_status = (
-    status != wp.static(int(FlowStatus.UNKNOWN))
-    and status != wp.static(int(FlowStatus.OUT_OF_FRAME))
-    and status != wp.static(int(FlowStatus.BEHIND))
-  )
-  px_prev = wp.clamp(int(wp.floor(p_prev[0])), 0, width - 1)
-  py_prev = wp.clamp(int(wp.floor(p_prev[1])), 0, height - 1)
-  prev_n = int(hist_len[w, prev_slot, c_adr + py_prev * width + px_prev])
-  cur_gz = cur_z_planar
-  if out_on(out.bits, wp.static(OUT_DEPTH_RADIAL)) and tmp.gz.shape[1] == 2:
-    cur_gz = float(tmp.gz[w, cur_slot, adr])
-  depth_ok = _prev_depth_consistent_z(tmp, w, prev_slot, c_adr, width, height, cur_gz, px_prev, py_prev)
-  if not in_bounds or not valid_status or prev_n <= 0 or not depth_ok:
-    history[w, cur_slot, adr] = _pack_hdr(cur_hdr)
-    hist_len[w, cur_slot, adr] = wp.uint8(1)
-    return cur_hdr * disp_exp
-  is_static = wp.length(mv) < 0.25
-  gamma = wp.where(is_static, wp.static(_TAA_GAMMA_STATIC), wp.static(_TAA_GAMMA_MOVING))
-  hist_tm = _sample_catmull_rom_5tap(history, w, prev_slot, c_adr, width, height, p_prev, exp_s)
-  hist_ycc = rgb_to_ycocg(hist_tm)
-  react = float(0.0)
-  if not is_depth_edge:
-    d_cur = (
-      wp.abs(hist_ycc[0] - cur_ycc[0])
-      + 0.5 * (wp.abs(hist_ycc[1] - cur_ycc[1]) + wp.abs(hist_ycc[2] - cur_ycc[2]))
-    )
-    d_mu = wp.abs(hist_ycc[0] - mu[0]) + 0.5 * (wp.abs(hist_ycc[1] - mu[1]) + wp.abs(hist_ycc[2] - mu[2]))
-    d_cur_mu = wp.abs(cur_ycc[0] - mu[0]) + 0.5 * (wp.abs(cur_ycc[1] - mu[1]) + wp.abs(cur_ycc[2] - mu[2]))
-    d_change = wp.min(d_cur, d_mu)
-    same_dir = (hist_ycc[0] - cur_ycc[0]) * (hist_ycc[0] - mu[0]) > 0.0
-    thresh = wp.max(0.14, 1.3 * sigma[0])
-    if same_dir and d_mu > thresh and d_mu > 1.5 * d_cur_mu:
-      t_react = wp.clamp((d_change - thresh) / 0.16, 0.0, 1.0)
-      react = t_react * t_react * (3.0 - 2.0 * t_react)
-  gamma = gamma * (1.0 - react) + 0.50 * react
-  clipped_ycc, max_unit = _clip_aabb(mu - sigma * gamma, mu + sigma * gamma, hist_ycc)
-  clipped_tm = wp.max(ycocg_to_rgb(clipped_ycc), wp.vec3(0.0))
-  clip_err = wp.length(hist_ycc - clipped_ycc)
-  if max_unit > 4.0 and clip_err > 0.08:
-    new_n = wp.where(is_static, wp.min(prev_n, 4), 1)
-  elif max_unit > 2.5 and clip_err > 0.04:
-    new_n = wp.min(prev_n, wp.where(is_static, 6, 2))
-  else:
-    new_n = wp.min(prev_n + 1, wp.static(_TAA_MAX_HIST))
-  alpha = wp.max(wp.static(_TAA_MIN_ALPHA), 1.0 / float(new_n))
-  if react > 0.0:
-    alpha = wp.max(alpha, wp.static(_TAA_MIN_ALPHA) * (1.0 - react) + 0.70 * react)
-    eff_n = int(wp.round(1.0 / wp.max(alpha, wp.static(_TAA_MIN_ALPHA))))
-    new_n = wp.min(new_n, wp.max(eff_n, 1))
-  resolved_tm = clipped_tm * (1.0 - alpha) + cur_tm * alpha
-  resolved_exp = _hdr_uncompress(resolved_tm)
-  resolved_hdr = resolved_exp / exp_s
-  history[w, cur_slot, adr] = _pack_hdr(resolved_hdr)
-  hist_len[w, cur_slot, adr] = wp.uint8(new_n)
-  if disp_exp >= 1.0e-12:
-    return resolved_exp
-  return resolved_hdr * disp_exp
+  f = record_format(im)
+  past = recorded(tmp, v, record, prev_slot, p_prev)
+  samples = past[0]
+  deviation = past[1]
+  if samples == 0.0:
+    restart(w, cur_slot, adr, even / exp_s, f, 1.0 / scale[0], history, record)
+    return even / exp_s * v.disp_exp
+  # Where surfaces slide over each other, or did in the last frame, past frames saw another
+  # surface: no deviation.
+  slides = wp.length_sq(wp.cw_mul(traced_mv - read_motion(tmp, w, n.far), scale)) > wp.static(SLIDING * SLIDING)
+  if slides:
+    mark_left(w, frame, im.traced_adr, im.traced_width, im.traced_height, wp.cw_div(p_prev, scale), left)
+  changes = left[w, prev_slot, traced_address(im, s.x, s.y)] == frame_mark(frame - 1)
+  slides = slides or changes
+  if slides:
+    deviation = 0.0
+  mean = n.sum / n.count
+  var = wp.max(n.sum_sq / n.count - wp.cw_mul(mean, mean), wp.vec3(0.0))
+  spread = wp.vec3(wp.sqrt(var[0]), wp.sqrt(var[1]), wp.sqrt(var[2]))
+  if samples <= 1.0 and not slides:
+    deviation = wp.max(deviation, spread[0])  # no past yet: as over space
+  size = spread * wp.static(_SPACE_SIGMA) + wp.vec3(deviation + wp.static(_ROUNDING))
+  past_ycc = rgb_to_ycocg(_sample_catmull_rom_5tap(history, w, prev_slot, im.adr, im.width, im.height, p_prev, exp_s))
+  change = cur_ycc[0] - past_ycc[0]
+  offset = past_ycc - mean
+  outside = wp.max(1.0, wp.max(wp.abs(wp.cw_div(offset, size))))
+  changes = changes or wp.length_sq(mv) > wp.static(_MOVING * _MOVING)
+  most = wp.where(changes, wp.static(_MOVING_SAMPLES), wp.static(_REST_SAMPLES))
+  # What this frame adds. Settled: the samples on the pixel itself. Else its interpolation, on
+  # every pixel alike: a pattern of pixels with and without a sample of their own would show. It
+  # counts for less than a sample, the farther the samples are apart.
+  here = wp.min(n.weight, 1.0)
+  new_light = wp.abs(change) > wp.static(_NEW_LIGHT) * (deviation + wp.static(_ROUNDING))
+  new_light = new_light and here >= 0.5 and not changes and samples > wp.static(_MOVING_SAMPLES)
+  # The first jump of a long steady pixel is not its own flicker: its deviation stays as it was, and
+  # the pixels around it, likely on the same edge, forget in the next frame.
+  first_jump = new_light and samples > wp.static(_REST_SAMPLES - 1.0)
+  if first_jump:
+    mark_left(w, frame, im.traced_adr, im.traced_width, im.traced_height, wp.cw_div(p_prev, scale), left)
+  # Cut to the record's steps: less than a step of the past is nothing.
+  samples = wp.where(new_light, 0.0, wp.floor(samples / (outside * outside) * f.sample) / f.sample)
+  settled = wp.where(changes, 0.0, wp.min(samples / wp.static(_MOVING_SAMPLES), 1.0))
+  own = settled * here
+  between = (1.0 - settled) / scale[0]
+  weight = own + between
+  samples = wp.min(samples, most - weight)
+  rest = wp.max(1.0 - samples - weight, 0.0)  # less than one sample in all
+  past_ycc = mean + offset / outside
+  resolved = _hdr_uncompress(ycocg_to_rgb(past_ycc)) * samples + cur * own + even * (between + rest)
+  samples += weight
+  resolved = resolved / (samples + rest)
+  history[w, cur_slot, adr] = _pack_hdr(resolved / exp_s)
+  if not slides and not first_jump:
+    # From the average before it was clipped: ribs finer than a pixel are all dark in some frames,
+    # and an average pulled to dark would hide that they flicker.
+    alpha = wp.static(_TIME_ALPHA) * here
+    deviation = wp.sqrt((1.0 - alpha) * (deviation * deviation + alpha * change * change))
+  record[w, cur_slot, adr] = pack_record(f, samples, deviation)
+  return resolved / exp_s * v.disp_exp
 
 
 @wp.func(inline=True)
 def resolve_pixel(
   # In:
-  out: OutputArrays,
+  traced: OutputArrays,
   tmp: Temporal,
   lens: Lens,
-  w: int,
-  c: int,
-  c_adr: int,
+  v: View,
   i: int,
-  width: int,
-  height: int,
-  exp_s: float,
-  disp_exp: float,
   ao_att: wp.vec3,
   # In / Out:
   history: wp.array3d[wp.uint32],
-  hist_len: wp.array3d[wp.uint8],
+  record: wp.array3d[wp.uint16],
+  left: wp.array3d[wp.uint8],
 ) -> wp.vec3:
-  """Resolves pixel `i` of camera `c` in world `w` with 5-tap Catmull-Rom history +
-  exposure-normalized log-luminance YCoCg 3x3 variance clipping (with optional pre-TAA contact AO
-  attenuation `ao_att`), writes ping-pong `R11G11B10F` `history[w, cur_slot, adr]` and
-  `hist_len[w, cur_slot, adr]`, and returns the resolved exposed linear HDR (`resolved_hdr *
-  disp_exp`) for immediate display/grading without a write-back pass."""
-  adr = c_adr + i
-  cur_slot = tmp.frame[w] % 2
-  cur_hdr = wp.cw_mul(color.sanitize_hdr(_read_hdr(out, w, adr)), ao_att)
-  cur_tm = _hdr_compress_clean(cur_hdr * exp_s)
-
-  is_reset = tmp.reset_history[w] != wp.uint8(0) or tmp.count[w, c] == 0
-  if is_reset:
-    history[w, cur_slot, adr] = _pack_hdr(cur_hdr)
-    hist_len[w, cur_slot, adr] = wp.uint8(1)
-    return cur_hdr * disp_exp
-
-  y = i // width
-  x = i - y * width
-  best_adr, mu, sigma, is_depth_edge, center_z = _neighborhood_stats(
-    out, w, c_adr, x, y, width, height, exp_s, lens, cur_tm, ao_att
-  )
-  return resolve_from_stats(
-    out,
-    tmp,
-    w,
-    c_adr,
-    x,
-    y,
-    adr,
-    width,
-    height,
-    exp_s,
-    disp_exp,
-    cur_hdr,
-    cur_tm,
-    rgb_to_ycocg(cur_tm),
-    best_adr,
-    mu,
-    sigma,
-    is_depth_edge,
-    center_z,
-    history,
-    hist_len,
-  )
+  """`resolve_from_neighborhood` of output pixel `i` of view `v`, read from the traced image
+  (`ao_att`: the contact occlusion of its light)."""
+  w, im = v.world, v.images
+  y = i // im.width
+  x = i - y * im.width
+  s = nearest_sample(im, x, y, tmp.jitter[w])
+  sx = float(im.width) / float(im.traced_width)
+  sy = float(im.height) / float(im.traced_height)
+  radial = out_on(traced.bits, wp.static(OUT_DEPTH_RADIAL))
+  miss_far = out_on(traced.bits, wp.static(OUT_MISS_FAR))
+  half = out_half(traced.half, wp.static(OUT_DEPTH))
+  n = neighborhood(traced_address(im, s.x, s.y))
+  for dy in range(-1, 2):
+    wy = sample_weight(s.offset[1] + float(dy) * sy, sy)
+    ny = nearby(s.offset[1] + float(dy) * sy)
+    for dx in range(-1, 2):
+      nadr = traced_address(im, s.x + dx, s.y + dy)
+      z = view_depth(read_depth(traced, w, nadr), lens, radial, miss_far, half)
+      ycc = rgb_to_ycocg(_hdr_compress(wp.cw_mul(_read_hdr(traced, w, nadr), ao_att) * v.exp_s))
+      n = add_neighbor(
+        n, ycc, z, nadr, wy * sample_weight(s.offset[0] + float(dx) * sx, sx), ny * nearby(s.offset[0] + float(dx) * sx)
+      )
+  return resolve_from_neighborhood(tmp, v, x, y, s, n, history, record, left)
 
 
 @wp.kernel
 def taa_resolve(
   # In:
-  out: OutputArrays,
+  traced: OutputArrays,
   tmp: Temporal,
   exposure: wp.array1d[float],
   auto_scale: wp.array2d[float],
   lens: wp.array1d[Lens],
+  shown_lens: wp.array1d[Lens],
   cam: int,
-  cam_adr: int,
-  width: int,
-  height: int,
+  traced_size: wp.vec2i,
+  size: wp.vec2i,
   worlds: wp.array1d[int],
   # In / Out:
   history: wp.array3d[wp.uint32],
-  hist_len: wp.array3d[wp.uint8],
+  record: wp.array3d[wp.uint16],
+  left: wp.array3d[wp.uint8],
 ):
-  """Resolves linear HDR with 5-tap Catmull-Rom history + exposure-normalized log-luminance
-  YCoCg 3x3 variance clipping into FP16 `history[w, cur_slot, adr]` (race-free read from `out.hdr`
-  and `1 - cur_slot`). When `cam < 0`, batches all `-cam` uniform-resolution cameras in 1 launch."""
-  uc, i = wp.tid()
-  unit = uc
-  c = cam
-  c_adr = cam_adr
-  if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c = uc - unit * ncam
-    c_adr = lens[c].adr
-  w = _unit_world(worlds, unit)
-  if w < 0 or skipped(out, w) or (lens[c].wants & wp.static(WANT_RGB)) == 0:
-    return
-  a_scale = auto_scale[w % auto_scale.shape[0], c % auto_scale.shape[1]]
-  manual_exp = exposure_at(exposure, w) * lens[c].exposure
-  disp_exp = manual_exp * a_scale
-  exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
-  resolve_pixel(out, tmp, lens[c], w, c, c_adr, i, width, height, exp_s, disp_exp, wp.vec3(1.0), history, hist_len)
+  """TAA of the "hdr" image of `traced` into `history`, slot `frame % 2` (`cam`: see `view_of`)."""
+  row, i = wp.tid()
+  v = view_of(row, cam, traced, exposure, auto_scale, lens, shown_lens, traced_size, size, worlds)
+  if v.world >= 0:
+    resolve_pixel(traced, tmp, lens[v.cam], v, i, wp.vec3(1.0), history, record, left)
 
 
 @functools.cache
@@ -609,46 +756,49 @@ def make_resolve_ao() -> wp.Kernel:
   )
   def taa_resolve_ao(
     # In:
-    out: OutputArrays,
+    traced: OutputArrays,
     tmp: Temporal,
     exposure: wp.array1d[float],
     auto_scale: wp.array2d[float],
     lens: wp.array1d[Lens],
+    shown_lens: wp.array1d[Lens],
     proxies: contact.Proxies,
     strength: float,
     cam: int,
-    cam_adr: int,
-    width: int,
-    height: int,
+    traced_size: wp.vec2i,
+    size: wp.vec2i,
     worlds: wp.array1d[int],
     # In / Out:
     history: wp.array3d[wp.uint32],
-    hist_len: wp.array3d[wp.uint8],
+    record: wp.array3d[wp.uint16],
+    left: wp.array3d[wp.uint8],
   ):
-    """Pre-TAA contact AO + 5-tap Catmull-Rom TAA resolve (`cam < 0`: batch `-cam` cameras)."""
-    uc, i = wp.tid()
-    unit = uc
-    c = cam
-    c_adr = cam_adr
-    if cam < 0:
-      ncam = -cam
-      unit = uc // ncam
-      c = uc - unit * ncam
-      c_adr = lens[c].adr
-    w = _unit_world(worlds, unit)
-    if w < 0 or skipped(out, w) or (lens[c].wants & wp.static(WANT_RGB)) == 0:
+    """`taa_resolve` with the contact occlusion of the nearest sample applied first."""
+    row, i = wp.tid()
+    v = view_of(row, cam, traced, exposure, auto_scale, lens, shown_lens, traced_size, size, worlds)
+    if v.world < 0:
       return
-    a_scale = auto_scale[w % auto_scale.shape[0], c % auto_scale.shape[1]]
-    manual_exp = exposure_at(exposure, w) * lens[c].exposure
-    disp_exp = manual_exp * a_scale
-    exp_s = wp.max(manual_exp * wp.where(a_scale > 0.0, a_scale, 1.0), 1.0e-12)
-    y = i // width
-    x = i - y * width
-    cur_exp = color.sanitize_hdr(_read_hdr(out, w, c_adr + i)) * exp_s
+    w, c, im = v.world, v.cam, v.images
+    s = nearest_sample(im, i % im.width, i // im.width, tmp.jitter[w])
+    x = wp.clamp(s.x, 0, im.traced_width - 1)
+    y = wp.clamp(s.y, 0, im.traced_height - 1)
+    cur_exp = color.sanitize_hdr(_read_hdr(traced, w, traced_address(im, x, y))) * v.exp_s
     att = contact.factor(
-      cur_exp, out, proxies, lens[c], w, c, c_adr, x, y, width, height, strength, tmp.jitter[w]
+      cur_exp,
+      traced,
+      proxies,
+      lens[c],
+      w,
+      c,
+      im.traced_adr,
+      x,
+      y,
+      im.traced_width,
+      im.traced_height,
+      strength,
+      tmp.jitter[w],
     )
-    resolve_pixel(out, tmp, lens[c], w, c, c_adr, i, width, height, exp_s, disp_exp, att, history, hist_len)
+    resolve_pixel(traced, tmp, lens[c], v, i, att, history, record, left)
 
   return taa_resolve_ao
 
@@ -660,116 +810,104 @@ def taa_write_back(
   history: wp.array3d[wp.uint32],
   lens: wp.array1d[Lens],
   cam: int,
-  cam_adr: int,
   worlds: wp.array1d[int],
   # Out:
   out: OutputArrays,
 ):
-  """Copies the resolved linear HDR from FP16 `history[w, cur_slot, adr]` into `out.hdr` (batches
-  all `-cam` uniform-resolution cameras into 1 launch when `cam < 0`)."""
-  uc, i = wp.tid()
-  unit = uc
+  """Copies `history`, slot `frame % 2`, into the "hdr" output (`cam < 0`: see `view_of`)."""
+  row, i = wp.tid()
+  unit = row
   c = cam
-  c_adr = cam_adr
   if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c = uc - unit * ncam
-    c_adr = lens[c].adr
+    unit = row // -cam
+    c = row + unit * cam
   w = _unit_world(worlds, unit)
   if w < 0 or skipped(out, w) or (lens[c].wants & wp.static(WANT_RGB)) == 0:
     return
-  adr = c_adr + i
-  cur_slot = tmp.frame[w] % 2
-  store_hdr(out, w, adr, _unpack_hdr(history[w, cur_slot, adr]))
+  adr = lens[c].adr + i
+  store_hdr(out, w, adr, _unpack_hdr(history[w, tmp.frame[w] % 2, adr]))
 
 
 @final
 class Taa[NWorld: IntVar]:
-  """Pre-allocated 1-spp TAA pass (`aa.mode="taa"`), double-buffered in `R11G11B10F` `sqrt(HDR)`
-  (`uint32`, 4 B/px)."""
+  """The buffers and launches of `aa.mode="taa"`.
+
+  Attributes:
+    traced_sizes, sizes: (width, height) of each camera's traced image and of its output.
+    history: the average color of each output pixel, scene-linear, as RGB9E5 of its square root.
+    record: samples in that average and the pixel's deviation over time (`pack_record`).
+    left: where a moving object's edge was in the last traced frame (`temporal/left.py`).
+  """
 
   history: wp.array[wp.uint32, [NWorld, 2, int]]
-  hist_len: wp.array[wp.uint8, [NWorld, 2, int]]
+  record: wp.array[wp.uint16, [NWorld, 2, int]]
+  left: wp.array[wp.uint8, [NWorld, 2, int]]
 
-  def __init__(self, device: wp.Device, nworld: Int[NWorld], sizes: Sequence[tuple[int, int]], adr: Sequence[int]) -> None:
-    """Allocates double-buffered R11G11B10F linear HDR history and history-length buffers."""
+  def __init__(
+    self, device: wp.Device, nworld: Int[NWorld], traced_sizes: list[tuple[int, int]], sizes: list[tuple[int, int]]
+  ) -> None:
+    """Allocates the buffers for the cameras of these sizes (width, height)."""
     self.device, self.nworld = device, nworld
-    self.cameras = list(zip(adr, sizes, strict=True))
-    npix = sum(w * h for w, h in sizes)
-    self.npix = npix
-    self.history = wp.zeros((nworld, 2, npix), dtype=wp.uint32, device=device)
-    self.hist_len = wp.zeros((nworld, 2, npix), dtype=wp.uint8, device=device)
+    self.traced_sizes, self.sizes = list(traced_sizes), list(sizes)
+    self.npix = sum(w * h for w, h in sizes)
+    self.history = wp.zeros((nworld, 2, self.npix), dtype=wp.uint32, device=device)
+    self.record = wp.zeros((nworld, 2, self.npix), dtype=wp.uint16, device=device)
+    self.left = wp.zeros((nworld, 2, sum(w * h for w, h in traced_sizes)), dtype=wp.uint8, device=device)
     self._no_mask = wp.zeros(0, dtype=bool, device=device)
     self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=device)
     self._ones = wp.ones((1, 1), dtype=float, device=device)
 
   def reset(self, worlds: wp.array[bool, [NWorld]] | wp.array[bool, [int]] | None) -> None:
-    """Zeroes TAA history only for masked worlds (None: all)."""
+    """Drops the past of the masked worlds (None: all)."""
     mask = self._no_mask if worlds is None else worlds
     wp.launch(
       _taa_reset,
       dim=(self.nworld, self.npix),
       inputs=[mask],
-      outputs=[self.history, self.hist_len],
+      outputs=[self.history, self.record, self.left],
       device=self.device,
     )
 
   def run(
     self,
+    traced: OutputArrays,
     out: OutputArrays,
     tmp: Temporal,
     exposure: wp.array[float, [int]],
     lens: wp.array[Lens, [int]],
+    shown_lens: wp.array[Lens, [int]],
     auto_scale: wp.array[float, [int, int]] | None = None,
     worlds: wp.array[int, [int]] | None = None,
     *,
     write_back: bool = True,
     ao: tuple[float, contact.Proxies] | None = None,
   ) -> None:
-    """Runs 5-tap Catmull-Rom + exposure-normalized log-luminance YCoCg variance-clipped TAA on
-    linear `out.hdr` (with optional pre-TAA contact AO `ao = (strength, proxies)`). Uniform-
-    resolution multi-camera rigs batch into 1 launch per pass. Set `write_back=False` when
-    downstream display reads `self.history` directly via `exposure_source.HDR_TAA_SQRT16`."""
+    """Averages the "hdr" image of `traced` (cameras `lens`) over time, at the size of `out`
+    (cameras `shown_lens`). `ao`: strength and proxies of the contact occlusion to apply first.
+    `write_back=False`: the display reads `history` itself (`exposure_source.HDR_TAA_SQRT16`)."""
     scale = self._ones if auto_scale is None else auto_scale
     w_arr = self._no_worlds if worlds is None else worlds
     nunit = w_arr.shape[0] or self.nworld
-    ncam = len(self.cameras)
+    ncam = len(self.sizes)
     resolve_k = make_resolve_ao() if ao is not None else taa_resolve
     ao_args: list[object] = [ao[1], float(ao[0])] if ao is not None else []
-    if ncam >= 2 and all(sz == self.cameras[0][1] for _, sz in self.cameras):
-      width, height = self.cameras[0][1]
-      npix = width * height
+    together = ncam >= 2 and len(set(self.sizes)) == 1
+    for cam in (-ncam,) if together else range(ncam):
+      rows = nunit * ncam if together else nunit
+      size = wp.vec2i(*self.sizes[max(cam, 0)])
+      traced_size = wp.vec2i(*self.traced_sizes[max(cam, 0)])
       wp.launch(
         resolve_k,
-        dim=(nunit * ncam, npix),
-        inputs=[out, tmp, exposure, scale, lens, *ao_args, -ncam, 0, width, height, w_arr],
-        outputs=[self.history, self.hist_len],
+        dim=(rows, size[0] * size[1]),
+        inputs=[traced, tmp, exposure, scale, lens, shown_lens, *ao_args, cam, traced_size, size, w_arr],
+        outputs=[self.history, self.record, self.left],
         device=self.device,
       )
       if write_back:
         wp.launch(
           taa_write_back,
-          dim=(nunit * ncam, npix),
-          inputs=[tmp, self.history, lens, -ncam, 0, w_arr],
-          outputs=[out],
-          device=self.device,
-        )
-      return
-    for cam, (cam_adr, (width, height)) in enumerate(self.cameras):
-      npix = width * height
-      wp.launch(
-        resolve_k,
-        dim=(nunit, npix),
-        inputs=[out, tmp, exposure, scale, lens, *ao_args, cam, cam_adr, width, height, w_arr],
-        outputs=[self.history, self.hist_len],
-        device=self.device,
-      )
-      if write_back:
-        wp.launch(
-          taa_write_back,
-          dim=(nunit, npix),
-          inputs=[tmp, self.history, lens, cam, cam_adr, w_arr],
+          dim=(rows, size[0] * size[1]),
+          inputs=[tmp, self.history, shown_lens, cam, w_arr],
           outputs=[out],
           device=self.device,
         )

@@ -53,14 +53,17 @@ def test_unit_weight_preserves_existing_coefficients(metallic: float) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# Compiled weight paths, live canonical rows and unchanged custom-curve semantics.
+# Compiled weight paths, live canonical rows.
+
+
+# A pixel keeps its light as half floats while its reflection ray is under way.
+HALF_ROUNDING = 2.0**-11
 
 
 def _scene(
   *,
   weight: float,
   metallic: float,
-  curve: bool = False,
   lighting: Literal["sun", "area", "environment"] = "sun",
   native: bool = False,
   mixed: bool = False,
@@ -72,9 +75,7 @@ def _scene(
       base_metalness=metallic,
       specular_weight=weight,
       specular_roughness=0.35,
-      ext=rw.scene.RaywarpExt(
-        flags=MaterialFlags.DIELECTRIC_SPECULAR_LEVEL if native else MaterialFlags(0)
-      ),
+      ext=rw.scene.RaywarpExt(flags=MaterialFlags.DIELECTRIC_SPECULAR_LEVEL if native else MaterialFlags(0)),
     )
   )
   b.add_instance("box", size=(2.0, 2.0, 0.1), material=m)
@@ -98,7 +99,6 @@ def _renderer(
   metallic: float,
   *,
   declared: bool,
-  curve: bool = False,
   lighting: Literal["sun", "area", "environment"] = "sun",
   device: str = "cpu",
   backend: Literal["software", "optix"] = "software",
@@ -107,9 +107,7 @@ def _renderer(
   mixed: bool = False,
   flex_material: bool = False,
 ) -> rw.Renderer[None]:
-  scene = rw.upload(
-    _scene(weight=weight, metallic=metallic, curve=curve, lighting=lighting, native=native, mixed=mixed), device
-  )
+  scene = rw.upload(_scene(weight=weight, metallic=metallic, lighting=lighting, native=native, mixed=mixed), device)
   if flex_material:
     from raywarp.core.pipeline.gpu_scene.deformables import Deformables, Part
     from raywarp.scene.model.types import MaterialId
@@ -164,7 +162,8 @@ def test_compiled_metal_live_weight_is_world_local_and_linear(lighting: Literal[
     r.render()
     half = required(r.outputs.hdr).numpy()
     np.testing.assert_array_equal(half[0], full[0])
-    np.testing.assert_allclose(half[1], full[1] * 0.5, rtol=2e-6)
+    # Only the environment's light is reflected by a ray.
+    np.testing.assert_allclose(half[1], full[1] * 0.5, rtol=HALF_ROUNDING if lighting == "environment" else 2e-6)
   finally:
     r.close()
 
@@ -193,14 +192,14 @@ def test_captured_weight_update_and_selective_history_reset(backend: Literal["so
   mask = wp.array([False, True], dtype=bool, device="cuda:0")
 
   def reset() -> None:
-    r.reset_history(mask)
+    r.reset_worlds(mask)
 
   try:
     assert r.features.traversal == backend
     assert r.features.specular_weight and r.features.history
     weight = whole_table(r.per_world["material.specular_weight"])
     graph = r.capture(reset, seed=17, arrays=lambda: {"reset": mask})
-    r.reset_history()
+    r.reset_worlds()
     weight.assign(np.array([[0.0], [0.5]], np.float32))
     graph.launch()
     half = required(r.outputs.hdr).numpy().copy()
@@ -221,11 +220,12 @@ def test_captured_weight_update_and_selective_history_reset(backend: Literal["so
     # Poison the former input: a recapture must retain and read the replacement instead.
     weight.fill_(2.0)
     rebound = r.capture(reset, seed=17, arrays=lambda: {"reset": mask})
-    r.reset_history()
+    r.reset_worlds()
     rebound.launch()
     quarter = required(r.outputs.hdr).numpy().copy()
     np.testing.assert_array_equal(quarter[0], full[0])
-    np.testing.assert_allclose(quarter[1], full[1] * 0.25, rtol=2e-6)
+    # At a quarter of the weight no reflection ray is sent.
+    np.testing.assert_allclose(quarter[1], full[1] * 0.25, rtol=HALF_ROUNDING)
     reset()
     r.render(seed=17)
     np.testing.assert_array_equal(required(r.outputs.hdr).numpy(), quarter)
@@ -233,10 +233,9 @@ def test_captured_weight_update_and_selective_history_reset(backend: Literal["so
     r.close()
 
 
-@pytest.mark.parametrize("curve", [False, True], ids=["dielectric-level", "custom-curve"])
-def test_mixed_native_model_keeps_unscaled_metal(curve: bool) -> None:
-  reference = _renderer(0.0, 1.0, declared=False, native=not curve, curve=curve)
-  mixed = _renderer(0.0, 1.0, declared=False, native=not curve, curve=curve, mixed=True)
+def test_mixed_native_model_keeps_unscaled_metal() -> None:
+  reference = _renderer(0.0, 1.0, declared=False, native=True)
+  mixed = _renderer(0.0, 1.0, declared=False, native=True, mixed=True)
   try:
     assert not reference.features.specular_weight
     assert mixed.features.specular_weight
@@ -255,10 +254,10 @@ def test_active_carriers_add_only_weight_and_shared_models() -> None:
 
   from raywarp.core.shade.materials.material import LayeredMaterials, Materials, material_type
 
-  # 1624 B of shading and alpha-test tables + 8 B texture_taps/bits (aligned) + 8 B `mip_coverage`
-  # (aligned) + 56 B shared `material_shading` (moved onto the base carrier) + 56 B `surface_ext`
-  # descriptor = 1752 B. Active optional lobes share the unified `LayeredMaterials` carrier.
-  assert type_size_in_bytes(Materials) == 1624 + 8 + 8 + 56 + 56
+  # 1568 B of shading and alpha-test tables + 8 B texture_taps/bits (aligned) + 8 B `mip_coverage`
+  # (aligned) + 56 B shared `material_model` (moved onto the base carrier) + 56 B `surface_ext`
+  # descriptor = 1696 B. Active optional lobes share the unified `LayeredMaterials` carrier.
+  assert type_size_in_bytes(Materials) == 1568 + 8 + 8 + 56 + 56
   assert type_size_in_bytes(LayeredMaterials) > type_size_in_bytes(Materials)
   assert material_type(diffuse_roughness=False, specular_weight=True) is LayeredMaterials
   assert material_type(diffuse_roughness=True, specular_weight=True) is LayeredMaterials

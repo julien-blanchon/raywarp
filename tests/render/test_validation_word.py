@@ -71,6 +71,7 @@ def test_a_late_copy_of_a_reported_error_does_not_raise_again():
   r.render(d)  # its check flags env.id
   host = r._watch.validator.host
   reported = host.numpy().copy()
+  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
   with pytest.raises(ValueError, match=r"env\.id"):
     r.render(d)
   whole_table(r.per_world["env.id"]).zero_()
@@ -103,6 +104,7 @@ def test_validate_every_checks_one_frame_in_n():
   assert len(checks) == 2
   r.per_world["env.id"].assign(np.array([0, 7], np.int32))
   r.render(d)  # frame 6: checks, flags env.id
+  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
   with pytest.raises(ValueError, match=r"env\.id"):
     r.render(d)
 
@@ -116,7 +118,9 @@ def test_poll_does_not_write_the_pinned_word():
   r.per_world["env.id"].assign(np.array([0, 7], np.int32))
   r.render(d)
   host = r._watch.validator.host
+  wp.synchronize()
   before = host.numpy().copy()
+  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
   with pytest.raises(ValueError, match=r"env\.id"):
     r.render(d)
   np.testing.assert_array_equal(host.numpy(), before)
@@ -136,6 +140,7 @@ def test_a_move_undone_before_the_poll_still_raises():
   d.geom_xpos.assign(moved)
   r.render(d)  # its check flags the move
   d.geom_xpos.assign(pos)
+  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
   with pytest.raises(ValueError, match=r"shared scenery \(back in place by now\) moved or changed"):
     r.render(d)
   r.render(d)
@@ -250,8 +255,10 @@ def test_a_poll_during_a_landing_copy_reads_one_whole_word(monkeypatch):
   one (an env.id out of range). The word is now one int32, read in one load."""
   from raywarp.core.pipeline.worlds import validator as validate
 
-  mjm, m, d = _mj()
-  r = _renderer(mjm, m, rw.PerWorld(material=["color"], env=["id"]))
+  # The halves are copied by hand: on the CPU only, a CUDA frame replays its copy in a graph.
+  with wp.ScopedDevice("cpu"):
+    mjm, m, d = _mj()
+    r = _renderer(mjm, m, rw.PerWorld(material=["color"], env=["id"]))
   r.render(d)
   color = r.per_world["instance.color"]
   good = color.numpy().copy()
@@ -259,6 +266,7 @@ def test_a_poll_during_a_landing_copy_reads_one_whole_word(monkeypatch):
   bad[1, 1, 0] = np.nan
   color.assign(bad)
   r.render(d)  # its check flags the color
+  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
   with pytest.raises(ValueError, match="finite"):
     r.render(d)
   color.assign(good)
@@ -280,6 +288,7 @@ def test_a_poll_during_a_landing_copy_reads_one_whole_word(monkeypatch):
   monkeypatch.setattr(wp, "copy", landing)
   r.render(d)  # its check flags env.id; its copy lands while polled
   assert polled == [validate.NO_FLAGS] or polled == [validate.NO_FLAGS._replace(env_id=True)]
+  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
   with pytest.raises(ValueError, match=r"env\.id"):
     r.render(d)
 
@@ -437,4 +446,18 @@ def test_fused_validator_catches_camera_pose_and_world_id():
     bad_worlds = wp.array(np.array([0, 99], np.int32), dtype=wp.int32, device="cpu")
     r.render(active=bad_worlds)
     with pytest.raises(ValueError, match="active"):
+      r.render()
+
+
+@pytest.mark.parametrize("field", ["fuzz_color", "coat_color", "tex_affine", "uv_world"])
+def test_a_nan_in_any_declared_material_table_is_reported(field: str) -> None:
+  """Every float field of the table (`frame.FIELDS`) has limits, vectors and matrices included."""
+  with _host_renderer(rw.PerWorld(material=[field])) as r:
+    r.render()
+    table = r.per_world[f"material.{field}"]
+    values = table.numpy().copy()
+    values.reshape(-1)[-1] = np.nan
+    table.assign(values)
+    r.render()
+    with pytest.raises(ValueError, match=rf"material\.{field} in \[.*\]: world {NWORLD - 1} has nan \(1 values\)"):
       r.render()

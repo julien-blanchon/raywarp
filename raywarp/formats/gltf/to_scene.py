@@ -83,7 +83,7 @@ _REPEAT: Final = 10497
 _Y_TO_Z: Final = np.array(
   [[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0]], dtype=np.float64
 )
-# Camera defaults (matching `to_usd.py`).
+# Camera defaults.
 _ASPECT: Final = 1.5
 _APERTURE_MM: Final = 24.0
 _NEAR_M: Final = 0.1
@@ -332,9 +332,7 @@ class _SceneReader:
   ) -> tuple[int, np.ndarray[[int, int, 4], np.dtype[np.uint8]], np.ndarray[[int, int], np.dtype[np.uint8]]] | None:
     """Bakes one `KHR_materials_pbrSpecularGlossiness` material's `(base_rgba, metal_u8)`."""
     m_idx, d_src, s_src, diffuse, spec = job
-    if (d_src is not None and d_src not in self._decoded_images) or (
-      s_src is not None and s_src not in self._decoded_images
-    ):
+    if (d_src is not None and d_src not in self._decoded_images) or (s_src is not None and s_src not in self._decoded_images):
       return None
     d_arr = self._to_rgba_cached(d_src) if d_src is not None else None
     s_arr = self._to_rgba_cached(s_src) if s_src is not None else None
@@ -400,9 +398,12 @@ class _SceneReader:
 
   # Images & textures -------------------------------------------------------------------------
 
-  def _image_source(self, texture_index: int) -> Path | np.ndarray[[int, int, int], np.dtype[np.uint8 | np.float32]] | None:
+  def _image_source(
+    self, texture_index: int, where: str
+  ) -> Path | np.ndarray[[int, int, int], np.dtype[np.uint8 | np.float32]] | None:
     """Resolves glTF texture `texture_index`'s image to a file `Path` or decoded image array
-    (returns `None` and reports `gltf.image.decode_failed` if Pillow cannot decode it)."""
+    (returns `None` and reports a missing file, named by `where`, or `gltf.image.decode_failed` if
+    Pillow cannot decode it)."""
     source = self._checked_index(self.gltf.texture_source(texture_index), len(self.doc.images), "image")
     if source in self._decoded_images:
       return self._decoded_images[source]
@@ -422,8 +423,8 @@ class _SceneReader:
         self._decoded_images[source] = arr
         return arr
       self.builder.dependencies.add(str(path))
-      self._decoded_images[source] = path
-      return path
+      self.report.missing_file(str(path), where)
+      return None
     try:
       with Image.open(io.BytesIO(self.gltf.image_bytes(source))) as img:
         arr = decode_pil_array(img)
@@ -471,7 +472,7 @@ class _SceneReader:
   ) -> TextureRef | None:
     """Builds a `TextureRef` for glTF `textureInfo` (returns None if texture is unusable)."""
     index = _index(info.index, f"{where} textureInfo")
-    src = self._image_source(index)
+    src = self._image_source(index, where)
     if src is None:
       return None
     ws, wt = self._sampler_wrap(index)
@@ -610,10 +611,10 @@ class _SceneReader:
       mat = self._bake_spec_gloss(mat, diff_info, sg_info, diffuse, spec, alpha_mode_str, name, material_index=material_index)
     return self._alpha_ext(mat, alpha_mode_str, alpha_cutoff)
 
-  def _load_rgba_array(self, info: TextureInfo) -> np.ndarray[[int, int, 4], np.dtype[np.uint8]]:
+  def _load_rgba_array(self, info: TextureInfo, where: str) -> np.ndarray[[int, int, 4], np.dtype[np.uint8]]:
     """Loads a glTF texture image as an RGBA uint8 array for per-texel spec-gloss baking."""
     idx = _index(info.index, "specGloss texture")
-    src = self._image_source(idx)
+    src = self._image_source(idx, where)
     if src is None:
       raise ValueError(f"texture {idx} failed to decode")
     if isinstance(src, Path):
@@ -651,8 +652,8 @@ class _SceneReader:
       has_diff = diff_info is not None
     else:
       try:
-        d_arr = self._load_rgba_array(diff_info) if diff_info is not None else None
-        s_arr = self._load_rgba_array(sg_info) if sg_info is not None else None
+        d_arr = self._load_rgba_array(diff_info, name) if diff_info is not None else None
+        s_arr = self._load_rgba_array(sg_info, name) if sg_info is not None else None
       except (OSError, ValueError):
         self.report.drop("gltf.KHR_materials_pbrSpecularGlossiness.bake_failed", name)
         return mat
@@ -690,17 +691,11 @@ class _SceneReader:
       specular_weight=1.0,
     )
     if base_tex != NO_TEXTURE:
-      mat = mat.with_texture(
-        Slot.BASE_COLOR, TextureRef(base_tex, channel=CHANNEL_RGB, uv_xform=uv_xform, uv_set=uv_set)
-      )
+      mat = mat.with_texture(Slot.BASE_COLOR, TextureRef(base_tex, channel=CHANNEL_RGB, uv_xform=uv_xform, uv_set=uv_set))
       if alpha_mode_str != "OPAQUE":
-        mat = mat.with_texture(
-          Slot.GEOMETRY_OPACITY, TextureRef(base_tex, channel=CHANNEL_A, uv_xform=uv_xform, uv_set=uv_set)
-        )
+        mat = mat.with_texture(Slot.GEOMETRY_OPACITY, TextureRef(base_tex, channel=CHANNEL_A, uv_xform=uv_xform, uv_set=uv_set))
     if metal_tex != NO_TEXTURE:
-      mat = mat.with_texture(
-        Slot.BASE_METALNESS, TextureRef(metal_tex, channel=CHANNEL_R, uv_xform=uv_xform, uv_set=uv_set)
-      )
+      mat = mat.with_texture(Slot.BASE_METALNESS, TextureRef(metal_tex, channel=CHANNEL_R, uv_xform=uv_xform, uv_set=uv_set))
     return mat
 
   def _read_maps(self, mat: Material, m: schema.Material, flags: MaterialFlags, name: str) -> tuple[Material, MaterialFlags]:
@@ -844,9 +839,7 @@ class _SceneReader:
           mat = mat.with_texture(Slot.TRANSMISSION_WEIGHT, ref)
     return mat, flags
 
-  def _read_khr_volume(
-    self, mat: Material, extras: OpenPbrExtras, vol: Object, name: str
-  ) -> tuple[Material, OpenPbrExtras]:
+  def _read_khr_volume(self, mat: Material, extras: OpenPbrExtras, vol: Object, name: str) -> tuple[Material, OpenPbrExtras]:
     """`KHR_materials_volume` -> solid refractive volume + Beer-Lambert absorption depth & color."""
     thickness = num(vol, "thicknessFactor", 0.0)
     if "thicknessTexture" in vol:
@@ -940,7 +933,7 @@ class _SceneReader:
       sr_info = _texture_info(obj(sheen, "sheenRoughnessTexture"))
       sr_idx = _index(sr_info.index, f"{name}.sheenRoughness textureInfo")
       try:
-        rgba = self._load_rgba_array(sr_info)
+        rgba = self._load_rgba_array(sr_info, name)
       except (OSError, ValueError):
         self.report.drop("gltf.KHR_materials_sheen.sheenRoughnessTexture", name)
         rgba = None
@@ -1295,5 +1288,8 @@ def read(
   """Reads glTF 2.0 file `source` directly into `builder` (new by default) with full OpenPBR
   fidelity."""
   gltf = Gltf(Path(source))
-  target = SceneBuilder() if builder is None else builder
-  return _SceneReader(gltf, target, max_texture_size=options.max_texture_size).run()
+  if builder is None:
+    builder = SceneBuilder(missing_files=options.missing_files)
+  elif builder.missing_files != options.missing_files:
+    raise ValueError(f"gltf.read: options.missing_files conflicts with the supplied SceneBuilder's {builder.missing_files!r}")
+  return _SceneReader(gltf, builder, max_texture_size=options.max_texture_size).run()

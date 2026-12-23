@@ -13,7 +13,8 @@ from pathlib import Path
 import numpy as np
 import pytest
 from conftest import DATA, required
-from rw_helpers import bind, mdl_material, new_stage, preview_material, quad, write_png
+from PIL import Image
+from rw_helpers import bind, mdl_material, new_stage, preview_material, quad, texel, write_png
 
 import raywarp as rw
 import raywarp.formats.usd
@@ -23,7 +24,7 @@ from raywarp.settings.fields import DEFAULT_EV100
 pytest.importorskip("pxr")
 mx = pytest.importorskip("MaterialX")
 
-from pxr import Sdf, UsdShade  # after the skips
+from pxr import Sdf, Usd, UsdShade  # after the skips
 
 from raywarp.formats.usd.materials import materialx
 from raywarp.scene.model.report import LoadReport
@@ -210,7 +211,8 @@ def test_udim_files_of_documents_are_reported_unbound(tmp_path):
   mx.readFromXmlString(doc, _DATA_IMAGES.replace('"c.png"', '"c.<UDIM>.png"'))
   report = LoadReport()
   out = materialx.generate(materialx.Network(document=doc, material="M"), report, "t")
-  assert report.dropped["mtlx.image.udim"] == 1 and "c.<UDIM>.png" not in {Path(_asset(i.value)).name for i in out.inputs}
+  assert "c.<UDIM>.png" in report.missing
+  assert "c.<UDIM>.png" not in {Path(_asset(i.value)).name for i in out.inputs}
 
 
 def test_a_preview_stage_never_imports_materialx(tmp_path):
@@ -292,6 +294,41 @@ def test_a_textured_metal_keeps_its_maps_and_averages_nothing(tmp_path):
   assert not [k for k in builder.report.approximated if "texture mean" in k]
 
 
+@pytest.mark.parametrize("bound", [False, True])
+@pytest.mark.parametrize("kind", ["png", "webp", "usdz"])
+def test_a_udim_set_in_a_graph_shows_each_tile_in_its_place(tmp_path, kind, bound):
+  """Baked, or bound as it is; also tiles the MDL SDK does not open itself (WebP, packaged)."""
+  _sdk()
+  suffix = "webp" if kind == "webp" else "png"
+  colors = {1001: (255, 0, 0), 1002: (0, 255, 0), 1011: (0, 0, 255), 1012: (200, 90, 120)}
+  for tile, rgb in colors.items():
+    Image.fromarray(np.full((32, 32, 3), rgb, np.uint8)).save(tmp_path / f"wood.{tile}.{suffix}", lossless=True)
+  write_png(tmp_path / "white.png", np.full((32, 32, 3), 255, np.uint8))
+  stage, surface = _network_stage(tmp_path)
+  product = UsdShade.Shader.Define(stage, "/Looks/M/Product")
+  product.CreateIdAttr("ND_multiply_color3")
+  for name, file in (("in1", f"wood.<UDIM>.{suffix}"), ("in2", "white.png")):
+    if bound and name == "in2":
+      product.CreateInput(name, Sdf.ValueTypeNames.Color3f).Set((1.0, 1.0, 1.0))
+      continue
+    image = UsdShade.Shader.Define(stage, f"/Looks/M/{name}")
+    image.CreateIdAttr("ND_image_color3")
+    image.CreateInput("file", Sdf.ValueTypeNames.Asset).Set(file)
+    product.CreateInput(name, Sdf.ValueTypeNames.Color3f).ConnectToSource(image.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
+  surface.GetInput("base_color").ConnectToSource(product.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
+  if kind == "usdz":
+    stage.Save()
+    with Sdf.ZipFileWriter.CreateNew(str(tmp_path / "scene.usdz")) as package:
+      for file in (Path(stage.GetRootLayer().realPath), *sorted(tmp_path.glob("*.png"))):
+        package.AddFile(str(file), file.name)
+    stage = Usd.Stage.Open(str(tmp_path / "scene.usdz"))
+  builder = rw.formats.usd.read(stage)
+  assert builder.report.counts["mdl.baked"] == (not bound)
+  for tile, rgb in colors.items():
+    v, u = divmod(tile - 1001, 10)
+    np.testing.assert_allclose(texel(builder, "/Looks/M", (u + 0.5, v + 0.5)), rgb, atol=4)  # the SDK's gamma is 2.2
+
+
 def test_a_procedural_graph_is_baked(tmp_path):
   _sdk()
   stage, surface = _network_stage(tmp_path)
@@ -323,7 +360,7 @@ def test_a_bake_that_reads_the_position_is_reported_as_such(tmp_path, node):
 
 def test_a_network_the_library_rejects_is_the_error_material(tmp_path):
   _sdk()
-  from raywarp.formats.usd.materials.mdl.baker import ERROR
+  from raywarp.formats.usd.materials.mdl.converter import ERROR
 
   stage, surface = _network_stage(tmp_path)
   image = UsdShade.Shader.Define(stage, "/Looks/M/Bad")
@@ -349,6 +386,30 @@ def test_without_the_mdl_sdk_a_materialx_stage_raises(tmp_path, monkeypatch):
   surface.GetInput("base_color").ConnectToSource(noise.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
   with pytest.raises(sdk.MdlSdkError):
     rw.formats.usd.read(stage)
+
+
+def test_a_network_converted_once_needs_neither_the_sdk_nor_materialx(tmp_path, monkeypatch):
+  """A second read with the disk cache replays a network the library converted; an edited input is
+  another conversion."""
+  _sdk()
+  import sys
+
+  from raywarp.formats.usd.materials.mdl import sdk
+
+  stage, surface = _network_stage(tmp_path)
+  noise = UsdShade.Shader.Define(stage, "/Looks/M/Noise")
+  noise.CreateIdAttr("ND_noise2d_color3")
+  noise.CreateInput("amplitude", Sdf.ValueTypeNames.Float3).Set((0.5, 0.5, 0.5))
+  surface.GetInput("base_color").ConnectToSource(noise.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
+  first = rw.formats.usd.read(stage, mdl_cache=tmp_path / "cache")
+  monkeypatch.setattr(sdk, "api", lambda: pytest.fail("the SDK is not needed"))
+  monkeypatch.setitem(sys.modules, "MaterialX", None)
+  monkeypatch.delitem(sys.modules, "raywarp.formats.usd.materials.materialx")
+  second = rw.formats.usd.read(stage, mdl_cache=tmp_path / "cache")
+  assert second.report.counts["mdl.disk_cached"] == 1 and _material(second, "/Looks/M") == _material(first, "/Looks/M")
+  noise.GetInput("amplitude").Set((0.25, 0.5, 0.5))
+  with pytest.raises(pytest.fail.Exception, match="not needed"):
+    rw.formats.usd.read(stage, mdl_cache=tmp_path / "cache")
 
 
 @pytest.mark.parametrize("path", sorted((DATA / "mtlx").glob("*/*.mtlx")), ids=lambda p: p.stem)

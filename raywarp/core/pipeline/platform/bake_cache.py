@@ -44,6 +44,7 @@ import warp as wp
 
 from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import cache_dir, write_atomic
+from raywarp.cache.prune import keep_under_limit
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 
 if TYPE_CHECKING:
@@ -52,12 +53,19 @@ if TYPE_CHECKING:
 # Bumped when the stored layout of a bake changes.
 FORMAT: Final = 1
 # The packages whose code keys every bake (GI probes, light grid, environment prefilter):
-# shading, traversal, kernels, shared types and settings. Post-processing, outputs, sensors, and
-# build/cache plumbing live outside this set so editing them never invalidates bakes.
+# shading, traversal, kernels, shared types and settings, and the pipeline, which decides what a
+# bake reads and names it (`pipeline/baked.py`, `bake_keys.py`, the per-world and derived tables,
+# the upload), the scene's own derivations (its lights, the sun taken from an environment) and the
+# build's Features, which choose the kernels. What the readers and integrations hand it is keyed by
+# value. Post-processing, outputs and sensors live outside this set so editing them never
+# invalidates bakes.
 CODE_PACKAGES: Final = (
   "raywarp.core.shade",
   "raywarp.core.trace",
   "raywarp.core.kernels",
+  "raywarp.core.pipeline",
+  "raywarp.core.build",
+  "raywarp.scene",
   "raywarp._base",
   "raywarp.settings",
 )
@@ -194,10 +202,10 @@ class _StructVar(Protocol):
   type: object
 
 
-def _struct_vars(s: object) -> Mapping[str, _StructVar]:
-  """Field name -> variable of a Warp struct instance's type, in declaration order."""
+def struct_vars(struct: type) -> Mapping[str, _StructVar]:
+  """Field name -> variable of a Warp struct type, in declaration order."""
   # Warp has no public field table of a struct instance (stub gap WS8 hides the private one).
-  return type(s)._cls.vars  # pyrefly: ignore[missing-attribute]  # stub gap WS8
+  return struct._cls.vars
 
 
 @final
@@ -284,7 +292,7 @@ class Digest:
 
   def struct(self, s: object) -> Digest:
     """Hashes every field of a Warp struct instance (nested structs, arrays, textures, scalars)."""
-    for name, var in _struct_vars(s).items():
+    for name, var in struct_vars(type(s)).items():
       value = getattr(s, name)
       self.add(name)
       if isinstance(value, wp.array):
@@ -307,7 +315,7 @@ class Digest:
 
 def fields(s: object) -> dict[str, object]:
   """Field name -> value of a Warp struct instance (the table `Digest.struct` hashes)."""
-  return {name: getattr(s, name) for name in _struct_vars(s)}
+  return {name: getattr(s, name) for name in struct_vars(type(s))}
 
 
 def _file(kind: str, digest: str) -> Path | None:
@@ -324,10 +332,11 @@ def load(key: Digest | None) -> Bake | None:
 
 
 def save(key: Digest | None, arrays: Mapping[str, AnyHostArray]) -> None:
-  """Stores a bake's arrays (`store_arrays`)."""
+  """Stores a bake's arrays (`store_arrays`) and keeps the caches under their limit."""
   path = None if key is None else _file(key.kind, key.hexdigest())
   if path is not None:
     store_arrays(path, arrays)
+    keep_under_limit(path)
 
 
 def cached[T](

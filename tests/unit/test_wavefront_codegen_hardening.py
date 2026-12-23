@@ -3,21 +3,22 @@ thread-safety, startup warmup, resolve, and profiler hardening."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from types import SimpleNamespace
 from typing import cast
 
 import numpy as np
 import pytest
 import warp as wp
+from fixtures import optix_fake
 
 import raywarp as rw
 from raywarp._base.types import ShapeType
 from raywarp.core.build.variants import resolve
 from raywarp.core.trace.accel import bounds, nodes, ordered
 from raywarp.core.trace.accel.packed import PackedNodes
-from raywarp.core.trace.optix import accel as optix_accel
 from raywarp.core.trace.optix import thin_optix, wavefront
-from raywarp.core.trace.optix.context import DeviceContext, OptixObject
+from raywarp.core.trace.optix.context import OptixObject
 from raywarp.core.trace.optix.device.thin_programs import ThinLaunchParams
 from raywarp.core.trace.rays import camera as cam_rays
 from raywarp.core.trace.software_backend import SoftwareBackend
@@ -266,8 +267,8 @@ def test_clearcoat_64x64_reflection_queue_zero_overflow(monkeypatch: pytest.Monk
   """Full-screen 64x64 clearcoat + glossy surface sizes `reflect_queue` for >= 2*p_batch so
   neither top nor bottom half reflections are dropped."""
   # Force Wavefront so this Wavefront-specific reflection queue test exercises `reflect_queue`
-  # rather than the SW BALANCED inline fast tier (`sw_fast_pbr_refl`).
-  monkeypatch.setattr(wavefront, "can_use_sw_inline_fast", lambda *_a, **_kw: False)
+  # rather than the SW BALANCED inline fast tier.
+  monkeypatch.setattr(wavefront, "inline_fast_tier", lambda *_a, **_kw: "none")
   b = rw.SceneBuilder()
   b.add_camera("cam", rw.scene.Camera(xform=_xform_look_at((0.0, -3.0, 0.0), (0.0, 0.0, 0.0))))
   # Full-screen clearcoat metallic wall facing the camera, plus a bright red wall behind camera.
@@ -280,16 +281,10 @@ def test_clearcoat_64x64_reflection_queue_zero_overflow(monkeypatch: pytest.Monk
       coat_roughness=0.05,
     )
   )
-  m_ref = b.add_material(
-    rw.Material(base_color=(1.0, 0.1, 0.1), emission_color=(1.0, 0.1, 0.1), emission_luminance=3.0)
-  )
+  m_ref = b.add_material(rw.Material(base_color=(1.0, 0.1, 0.1), emission_color=(1.0, 0.1, 0.1), emission_luminance=3.0))
   b.add_instance("box", material=m_coat, size=(5.0, 0.1, 5.0), xform=np.c_[np.eye(3, dtype=np.float32), [0.0, 0.0, 0.0]])
-  b.add_instance(
-    "box", material=m_ref, size=(8.0, 0.1, 8.0), xform=np.c_[np.eye(3, dtype=np.float32), [0.0, -6.0, 0.0]]
-  )
-  b.add_light(
-    rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=2.0, xform=_xform_look_at((0.0, -2.0, 2.0), (0.0, 0.0, 0.0)))
-  )
+  b.add_instance("box", material=m_ref, size=(8.0, 0.1, 8.0), xform=np.c_[np.eye(3, dtype=np.float32), [0.0, -6.0, 0.0]])
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=2.0, xform=_xform_look_at((0.0, -2.0, 2.0), (0.0, 0.0, 0.0))))
 
   with wp.ScopedDevice("cpu"):
     scene = rw.upload(b.build())
@@ -347,46 +342,16 @@ def test_resolve_auto_textures_with_declared_material_texture() -> None:
   assert f_dyn_alpha["opacity_map"] is True
 
 
-def test_resolve_tinted_shadows_for_switched_transmissive_material() -> None:
-  """Declaring per-world `instance.material` enables `tinted_shadows` when an unused scene
-  material has tinted transmittance."""
-  b = rw.SceneBuilder()
-  b.add_camera("cam", rw.scene.Camera(xform=_xform_look_at((0.0, -3.0, 1.0), (0.0, 0.0, 0.0))))
-  m_opaque = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
-  b.add_material(
-    rw.Material(
-      base_color=(1.0, 0.1, 0.1),
-      transmission_weight=1.0,
-      transmission_color=(1.0, 0.1, 0.1),
-      specular_ior=1.5,
-    )
-  )
-  b.add_instance("sphere", material=m_opaque, size=(0.5, 0.5, 0.5), xform=np.c_[np.eye(3, dtype=np.float32), [0.0, 0.0, 0.0]])
-  b.add_light(
-    rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=2.0, xform=np.c_[np.eye(3, dtype=np.float32), [0.0, 0.0, 3.0]])
-  )
-  with wp.ScopedDevice("cpu"):
-    gpu = rw.upload(b.build())
-
-  s = rw.RenderSettings().replace(**{"shadows.translucent": "transmittance"})
-  f_static = resolve._shadows(s, gpu, frozenset(), frozenset(), casters=1, glossy=0)  # noqa: SLF001
-  assert f_static["tinted_shadows"] is False
-
-  f_switched = resolve._shadows(s, gpu, frozenset({"instance.material"}), frozenset(), casters=1, glossy=0)  # noqa: SLF001
-  assert f_switched["translucent_shadows"] is True
-  assert f_switched["tinted_shadows"] is True
-
-
 # ---------------------------------------------------------------------------
 # 6. OptixThinPipeline capture slot pre-alloc, _build cleanup, job non-poisoning
 # ---------------------------------------------------------------------------
 
 
-def test_optix_thin_pipeline_preallocates_capture_slot_and_cleans_up_on_build_error(
+def test_optix_thin_pipeline_preallocates_capture_slot(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   """Eager `launch()` pre-allocates `(program, len(chunks), -1, -1)` so first capture never
-  calls `wp.zeros`; `_build` failure destroys already-owned handles; failed PTX job is popped."""
+  calls `wp.zeros`."""
   pipe = object.__new__(thin_optix.OptixThinPipeline)
   pipe.device = wp.get_device("cpu")
   pipe._destroyed = False
@@ -431,113 +396,13 @@ def test_optix_thin_pipeline_preallocates_capture_slot_and_cleans_up_on_build_er
     raise AssertionError("wp.zeros must not be called mid-capture")
 
   monkeypatch.setattr(wp, "zeros", _forbid_zeros)
-  cut_calls: list[tuple[str, int]] = []
-  pipe.launch("__raygen__primary_pinhole", params, 100, cut_fn=lambda _p, prog, cnt: cut_calls.append((prog, cnt)))
+  cut_calls: list[Callable[[wp.Stream], None]] = []
+  pipe.launch("__raygen__primary_pinhole", params, 100, cut_fn=lambda _p, launch: cut_calls.append(launch))
   monkeypatch.setattr(wp, "zeros", orig_zeros)
   assert pipe._params_buf[cap_slot] is pre_buf
-  assert cut_calls == [("__raygen__primary_pinhole", 100)]
-
-  destroyed_ids: list[int] = []
-
-  class _FakeObj:
-    def __init__(self, hid: int) -> None:
-      self.handle = hid
-
-    def destroy(self) -> None:
-      destroyed_ids.append(self.handle)
-      self.handle = 0
-
-  with monkeypatch.context() as mp:
-    mp.setattr(
-      thin_optix,
-      "_get_thin_ptx_and_module",
-      lambda _ctx, _dev, **_kw: (b"ptx", cast(OptixObject, _FakeObj(999))),
-    )
-
-    def _failing_build(
-      self_p: thin_optix.OptixThinPipeline, _ctx: DeviceContext, _scene: optix_accel.OptixScene
-    ) -> None:
-      self_p._owned.append(cast(OptixObject, _FakeObj(101)))
-      self_p._owned.append(cast(OptixObject, _FakeObj(102)))
-      raise RuntimeError("boom during build")
-
-    mp.setattr(thin_optix.OptixThinPipeline, "_build", _failing_build)
-    with pytest.raises(RuntimeError, match="boom during build"):
-      thin_optix.OptixThinPipeline(cast(optix_accel.OptixScene, SimpleNamespace(ctx=object())), wp.get_device("cpu"))
-    assert destroyed_ids == [102, 101]
-
-  arch = 9999
-
-  class _FailJob:
-    def result(self) -> bytes:
-      raise RuntimeError("nvrtc transient failure")
-
-  monkeypatch.setattr(thin_optix, "ptx_arch", lambda _d: arch)
-  monkeypatch.setattr(thin_optix, "PtxCompile", lambda *_a, **_k: _FailJob())
-  fake_dev = cast(wp.Device, SimpleNamespace(arch=86))
-  with pytest.raises(RuntimeError, match="nvrtc transient failure"):
-    thin_optix._get_thin_ptx_and_module(cast(DeviceContext, object()), fake_dev)
-  assert arch not in thin_optix._THIN_PTX_JOBS
-
-
-# ---------------------------------------------------------------------------
-# 7. WavefrontScratch trim/release/vram_bytes & persistent area queues
-# ---------------------------------------------------------------------------
-
-
-def test_wavefront_scratch_trim_release_and_area_persistence() -> None:
-  """`WavefrontScratch` grows with `refl_mult`, reports all buffers in `vram_bytes()`, trims
-  disabled feature buffers outside capture, and `release()` frees VRAM; `_GiScratch.ensure_area`
-  persists buffers across frames."""
-  dev = wp.get_device("cpu")
-  sc = wavefront.WavefrontScratch(dev)
-  base_bytes = sc.vram_bytes()
-  sc.ensure(
-    p_batch=2048,
-    pix_1x=2048,
-    need_reflect=True,
-    need_layers=True,
-    need_budget=True,
-    need_direct=True,
-    need_indirect=True,
-    need_shadow_aov=True,
-    need_center=True,
-    need_svgf=True,
-    need_linking=True,
-    shadow_mult=2,
-    refl_mult=3,
-  )
-  assert sc.rq_cap >= 3 * 2048
-  full_bytes = sc.vram_bytes()
-  assert full_bytes > base_bytes + 200_000
-
-  sc.ensure(
-    p_batch=2048,
-    pix_1x=2048,
-    need_reflect=False,
-    need_layers=False,
-    need_budget=False,
-    need_direct=False,
-    need_indirect=False,
-    need_shadow_aov=False,
-    need_center=False,
-    need_svgf=False,
-    need_linking=False,
-    shadow_mult=1,
-    refl_mult=1,
-  )
-  trimmed_bytes = sc.vram_bytes()
-  assert trimmed_bytes < full_bytes * 0.5
-  assert sc.rq_cap == 0 and sc.link_cap == 0
-
-  sc.release()
-  assert sc.vram_bytes() == base_bytes
-
-  gs = wavefront._GiScratch(dev)
-  gs.ensure_area(128, 256, 1024)
-  pq0, cb0, iq0 = gs.area_pq, gs.area_cb, gs.area_iq
-  gs.ensure_area(64, 128, 512)
-  assert gs.area_pq is pq0 and gs.area_cb is cb0 and gs.area_iq is iq0
+  assert len(cut_calls) == 1 and len(traced) == 1
+  cut_calls[0](optix_fake.STREAM)
+  assert traced[1:] == [("__raygen__primary_pinhole", 100, cap_slot)]
 
 
 # ---------------------------------------------------------------------------
@@ -545,8 +410,7 @@ def test_wavefront_scratch_trim_release_and_area_persistence() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_profiler_tracks_gi_and_lut_memory_and_execution() -> None:
-  """`Renderer.profile()` executes GI + LUT + local probes + decals and counts their buffers."""
+def test_profile_counts_the_gi_and_lut_memory() -> None:
   b = rw.SceneBuilder()
   b.add_camera("cam", rw.scene.Camera(xform=_xform_look_at((0.0, -3.0, 1.0), (0.0, 0.0, 0.0))))
   m = b.add_material(rw.Material(base_color=(0.6, 0.5, 0.4)))
@@ -570,24 +434,17 @@ def test_profiler_tracks_gi_and_lut_memory_and_execution() -> None:
   with rw.Renderer(gpu, nworld=1, resolution=(16, 16), settings=s) as r:
     r.set_lut(lut, strength=1.0)
     prof = r.profile(warmup=0, repeats=1)
-    assert len(prof.passes) == 13
-    assert prof.memory.gi_bakes_bytes > 0
-    assert prof.memory.textures_bytes > 0
-    assert prof.stage("gi_bakes").launches > 0
-    # With default auto-exposure, the 3D LUT fuses directly into `deferred_display` (zero extra
-    # `sensor_post` launch).
-    assert prof.stage("imaging_display").launches > 0
-    assert prof.stage("sensor_post").launches == 0
+    assert prof.memory["light grid and GI"] > 0
+    assert prof.memory["textures"] > 0
 
 
 # ---------------------------------------------------------------------------
-# 9. DR resolve fixes: P0-1 (alpha), PC-5 (coat), PC-6 (no glossy => no traced reflections)
+# 9. DR resolve fixes: PC-5 (coat), PC-6 (no glossy => no traced reflections)
 # ---------------------------------------------------------------------------
 
 
-def test_dr_resolve_p0_1_pc_5_pc_6_fixes() -> None:
+def test_dr_resolve_pc_5_pc_6_fixes() -> None:
   """Verifies DR handoff fixes in `resolve.py`:
-  - P0-1: `PerWorld(material=["alpha"])` plumbs `alpha=True` to `world_optics` & shadows.
   - PC-5: `PerWorld(material=["coat"])` does NOT force `specular_weight=True`.
   - PC-6: `reflections.enabled=False` clears traced-reflection features (`glossy`,
     `hit_light_cap`, `reflection_shadows`, `light_panels`).
@@ -595,7 +452,6 @@ def test_dr_resolve_p0_1_pc_5_pc_6_fixes() -> None:
   b = rw.SceneBuilder()
   b.add_camera("cam", rw.scene.Camera(xform=_xform_look_at((0.0, -3.0, 1.0), (0.0, 0.0, 0.0))))
   m = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), specular_roughness=0.05, base_metalness=1.0))
-  # Unused translucent material populates `gpu.optics_inputs` while the rendered instance is opaque.
   b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), transmission_weight=1.0, specular_ior=1.5))
   b.add_instance("sphere", material=m, size=(0.5, 0.5, 0.5), xform=np.c_[np.eye(3, dtype=np.float32), [0.0, 0.0, 0.0]])
   b.add_light(
@@ -604,17 +460,6 @@ def test_dr_resolve_p0_1_pc_5_pc_6_fixes() -> None:
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(b.build())
     s_auto = rw.RenderSettings(performance=rw.settings.Performance(traversal="software"))
-
-    # P0-1: PerWorld(alpha=True) plumbs alpha=True into world_optics and translucent_shadows.
-    with rw.Renderer(
-      gpu, nworld=2, resolution=(8, 8), settings=s_auto, per_world=rw.PerWorld(material=["base_color"], alpha=False)
-    ) as r_opaque:
-      assert r_opaque.features.world_optics is False
-    with rw.Renderer(
-      gpu, nworld=2, resolution=(8, 8), settings=s_auto, per_world=rw.PerWorld(material=["base_color"], alpha=True)
-    ) as r_alpha:
-      assert r_alpha.features.world_optics is True
-      assert r_alpha.features.translucent_shadows is True
 
     # PC-5: PerWorld(material=["coat_weight"]) does NOT force specular_weight on default scene.
     with rw.Renderer(
@@ -631,3 +476,49 @@ def test_dr_resolve_p0_1_pc_5_pc_6_fixes() -> None:
       assert r_no_refl.features.hit_light_cap == 0
       assert r_no_refl.features.reflection_shadows == 0
       assert r_no_refl.features.light_panels is False
+
+
+def test_wavefront_scratch_trim_release() -> None:
+  """`WavefrontScratch` grows with `refl_mult`, reports all buffers in `vram_bytes()`, trims
+  disabled feature buffers outside capture, and `release()` frees VRAM."""
+  dev = wp.get_device("cpu")
+  sc = wavefront.WavefrontScratch(dev)
+  base_bytes = sc.vram_bytes()
+  sc.ensure(
+    p_batch=2048,
+    pix_1x=2048,
+    need_reflect=True,
+    need_layers=True,
+    need_budget=True,
+    need_direct=True,
+    need_indirect=True,
+    need_shadow_aov=True,
+    need_center=True,
+    need_linking=True,
+    shadow_mult=2,
+    refl_mult=3,
+  )
+  assert sc.rq_cap >= 3 * 2048
+  full_bytes = sc.vram_bytes()
+  assert full_bytes > base_bytes + 200_000
+
+  sc.ensure(
+    p_batch=2048,
+    pix_1x=2048,
+    need_reflect=False,
+    need_layers=False,
+    need_budget=False,
+    need_direct=False,
+    need_indirect=False,
+    need_shadow_aov=False,
+    need_center=False,
+    need_linking=False,
+    shadow_mult=1,
+    refl_mult=1,
+  )
+  trimmed_bytes = sc.vram_bytes()
+  assert trimmed_bytes < full_bytes * 0.5
+  assert sc.rq_cap == 0 and sc.link_cap == 0
+
+  sc.release()
+  assert sc.vram_bytes() == base_bytes

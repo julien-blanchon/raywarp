@@ -28,7 +28,7 @@ Precision: the reflectance, roughness and coat are computed in float64 from the 
 and rounded once, as the upload computes them from its float32 columns; the emission is one
 float32 product. Equal to a fresh upload at float32 values (the roughening's 4th root within 1
 ulp; `derive_kernels.py`, no FMA contraction); a float64-authored value is rounded to float32 in
-the user table. A non-finite or out-of-range value derives from the scene's (`RANGES`) and the
+the user table. A value outside `FieldSpec.limits` derives from the scene's and the
 validation raises (`Word.DERIVED`). The scene's value is the upload's: on MuJoCo, an invalid
 `specular_weight` falls back to the model's specular at scene creation, not its live
 `m.mat_specular` (whose inverse is the undeclared weight).
@@ -68,11 +68,9 @@ import warp as wp
 
 from raywarp._base.types import ShadingFlag, TexRole
 from raywarp.core.pipeline.derive import kernels as derive_kernels
-from raywarp.core.pipeline.derive.kernels import RANGES
 from raywarp.core.pipeline.derive.materials import thin_share
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.platform.launches import CachedLaunch, recorded
-from raywarp.core.pipeline.worlds.validator import Range
 from raywarp.scene.model.types import MaterialFlags, Slot
 
 if TYPE_CHECKING:
@@ -111,15 +109,14 @@ class DeriveInputs:
     roughenable: (nmat,) a coupled coat roughens the roughness (SPECULAR_ROUGHNESS untextured).
     base_roughness: (nmat,) `specular_roughness` before the coat roughening.
     tint: (nmat, 3) emission_color / peak (zeros without a color).
-    diffuse_source: (nmat, 2) `base_weight`, and 1 where neither subsurface nor transmission
-      replaces the diffuse lobe (`pipeline.derive.materials.DerivedMaterials`).
+    diffuse_source: (nmat, 2) `base_weight`, and 1 where no transmission replaces
+      the diffuse lobe (`pipeline.derive.materials.DerivedMaterials`).
     base_lit: (nmat,) a per-world luminance needs an emission tint map (`emission_maps`): none
       registered (nothing emitted at upload) and a peak color > 0 (MuJoCo: none, its emission is
       the base color's by definition).
     from_shininess: (nmat,) the roughness is 1 - shininess (MuJoCo: roughness unset; its scene
       shininess is `values["material.shininess"]`), derived from the live shininess
       (`SHININESS_SLOT`); none elsewhere.
-    subsurface_weight: (nmat,) OpenPBR `subsurface_weight` in `[0, 1]` (per-material SSS mask).
   """
 
   diffuse_source: Rows[np.float32, 2]
@@ -134,7 +131,6 @@ class DeriveInputs:
   tint: Rows[np.float32, 3]
   base_lit: Column[np.bool_]
   from_shininess: Column[np.bool_]
-  subsurface_weight: Column[np.float32]
 
   @staticmethod
   def of(mats: Materials, derived: DerivedMaterials, texid: Column[np.int32] | None) -> DeriveInputs:
@@ -167,7 +163,6 @@ class DeriveInputs:
       tint=tint,
       base_lit=np.zeros(len(color), bool) if texid is None else (texid < 0) & lit & (derived.emission <= 0.0),
       from_shininess=np.zeros(len(color), bool),
-      subsurface_weight=derived.subsurface_weight,
     )
 
 
@@ -441,11 +436,6 @@ class DerivedTables:
     if self.specular_weight:
       return {"material.specular_weight": self._input("material.specular_weight")}
     return {}
-
-  def ranges(self) -> list[Range]:
-    """The range of each declared field's user table: what the validation checks
-    (`validator.Validator.ranges`)."""
-    return [Range(field, table, *RANGES[field]) for field, table in self.user.items()]
 
   def bind(self, field: str, array: AnyDeviceArray) -> None:
     """Retains a validated replacement user table (the launches reading it re-record)."""

@@ -50,7 +50,7 @@ KEY = 0.18
 def test_off_allocates_nothing(scene):
   """Without any deferred stage the renderer has no deferred display and writes no hdr."""
   s = _scene(scene)
-  assert s.r._imaging is None
+  assert s.r._display.imaging is None
   assert not s.r.settings.deferred_display()
 
 
@@ -62,7 +62,7 @@ def test_default_is_automatic():
   assert not s.replace(**{"exposure.mode": "manual", "exposure.ev100": 12.0}).auto_exposure()
   assert not s.replace(**{"surfaces.shading": "unlit"}).auto_exposure()
   assert not rw.RenderSettings(outputs=rw.Outputs.of("depth", "seg")).auto_exposure()
-  for name in ("fast", "default", "quality", "rtx_look", "reference"):
+  for name in ("fast", "balanced", "quality", "rtx_look", "reference"):
     assert recipe(name).auto_exposure(), name
 
 
@@ -90,7 +90,7 @@ def test_histogram_rejects_a_hot_spot(scene, monkeypatch):
 
 def _ev(s):
   """The metered EV of world 0, camera 0 after a render."""
-  return float(s.r._imaging.auto.ev.numpy()[0, 0])
+  return float(s.r._display.imaging.auto.ev.numpy()[0, 0])
 
 
 def _exposed(s, y, x):
@@ -169,17 +169,17 @@ def test_adaptation_reset_and_skip(scene, monkeypatch):
   kw = {**AUTO, "exposure.adaptation": "continuous", "exposure.frame_time": dt}
   s = _scene(scene, nworld=2, per_world=decl, rgba=(0.2, 0.2, 0.2, 1), **kw)
   s.render()
-  ev0 = s.r._imaging.auto.ev.numpy().copy()
+  ev0 = s.r._display.imaging.auto.ev.numpy().copy()
   _brighten(s, 4.0)  # the card at 0.8
   s.render()
-  ev1 = s.r._imaging.auto.ev.numpy().copy()  # a copy: on the CPU numpy() is a view of the state
+  ev1 = s.r._display.imaging.auto.ev.numpy().copy()  # a copy: on the CPU numpy() is a view of the state
   rate = 1.0 - np.exp(-dt * up)
   assert target > ev0[0, 0] + 1.0
   np.testing.assert_allclose(ev1 - ev0, (target - ev0) * rate, atol=0.01)
   first = s.rgb().copy()
-  s.r.reset_history(rw_array([True, True], s))
+  s.r.reset_worlds(rw_array([True, True], s))
   s.r.render(s.d, active=wp.array([1], dtype=wp.int32, device=s.r.device))
-  ev2 = s.r._imaging.auto.ev.numpy()
+  ev2 = s.r._display.imaging.auto.ev.numpy()
   np.testing.assert_allclose(ev2[0], ev1[0])  # skipped: kept
   np.testing.assert_allclose(ev2[1], target, atol=0.01)  # reset: the metered EV at once
   np.testing.assert_array_equal(s.rgb()[0], first[0])
@@ -222,15 +222,15 @@ def test_locked_exposure_meters_once(scene):
   first = s.render().rgb().copy()
   stateless = _scene(scene, rgba=(0.2, 0.2, 0.2, 1), **AUTO).render().rgb()
   np.testing.assert_array_equal(first[0], stateless[0])  # the first frame at its own EV
-  ev0 = s.r._imaging.auto.ev.numpy().copy()
+  ev0 = s.r._display.imaging.auto.ev.numpy().copy()
   _brighten(s, 4.0)
   s.render()
-  np.testing.assert_array_equal(s.r._imaging.auto.ev.numpy(), ev0)  # locked
+  np.testing.assert_array_equal(s.r._display.imaging.auto.ev.numpy(), ev0)  # locked
   ref = _scene(scene, rgba=(0.8, 0.8, 0.8, 1), **AUTO)
   ref.render()
-  s.r.reset_history(rw_array([False, True], s))
+  s.r.reset_worlds(rw_array([False, True], s))
   s.render()
-  ev = s.r._imaging.auto.ev.numpy()
+  ev = s.r._display.imaging.auto.ev.numpy()
   np.testing.assert_allclose(ev[0], ev0[0])
   np.testing.assert_allclose(ev[1, 0], _ev(ref), atol=0.01)
 
@@ -305,7 +305,7 @@ def test_recipes_auto_exposure_and_grading(scene, recipe_name):
   its sampling (spp 2, more shadow samples)."""
   target = recipe(recipe_name)
   over = {k: v for k, v in rw.RenderSettings().diff(target).items() if not k.startswith(("gi.", "outputs"))}
-  kw = {**over, **AUTO, "grading.enabled": True, "grading.saturation": 0.0, "post.tone_mapper": "clamp"}
+  kw = {**over, **AUTO, "grading.saturation": 0.0, "post.tone_mapper": "clamp"}
   s = _scene(scene, rgba=(0.6, 0.3, 0.1, 1), **kw)
   for _ in range(2):
     s.render()
@@ -319,14 +319,12 @@ def test_black_background_is_not_metered(scene):
   card filling a quarter of a black frame is exposed as if it filled the frame."""
   # Use a matte card (`specular="0"`) so the camera headlight does not create a radial specular
   # hotspot whose mean radiance genuinely increases (+5.9%) when cropped to the centre quarter.
-  matte_card = CARD.replace(
-    "<asset>", '<asset><material name="matte" specular="0" rgba="0.5 0.5 0.5 1"/>'
-  ).replace('rgba="{rgba}"', 'material="matte"')
+  matte_card = CARD.replace("<asset>", '<asset><material name="matte" specular="0" rgba="0.5 0.5 0.5 1"/>').replace(
+    'rgba="{rgba}"', 'material="matte"'
+  )
   full_xml = matte_card.format(emission=0.0, spot="0 0", half=0.0001)
   full = _linear(
-    scene(full_xml, cam_res=RES, cameras=["cam"], outputs=rw.Outputs.of("rgb", "hdr"), **{**BASE, **AUTO})
-    .render()
-    .rgb()[0]
+    scene(full_xml, cam_res=RES, cameras=["cam"], outputs=rw.Outputs.of("rgb", "hdr"), **{**BASE, **AUTO}).render().rgb()[0]
   )
   part_xml = matte_card.replace('size="5 5 0.01"', 'size="0.3 0.3 0.01"').format(emission=0.0, spot="0 0", half=0.0001)
   s = scene(

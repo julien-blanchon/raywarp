@@ -5,25 +5,19 @@ ConstantFolder provenance, and RoboLab/AirSim/OpenFly integrations."""
 
 from __future__ import annotations
 
-import importlib.util
 import json
-import sys
 import types
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
 
 import raywarp as rw
 from raywarp._base.types import MEDIUM_IOR, ROW_MEDIUM, TexRole
 from raywarp.core.pipeline.upload.optics import material_optics
-from raywarp.formats import blend as blend_fmt
 from raywarp.formats.gltf import reader as gltf_reader
 from raywarp.formats.gltf import to_scene as gltf_to_scene
-from raywarp.integrations import airsim, openfly, robolab
 from raywarp.scene.model.types import InstanceFlags, MaterialFlags, Slot
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -135,19 +129,6 @@ def test_ies_fixtures_scene_loads_valid_profiles() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 5. W7-4 P0-1: CONVERTER version bumped for W5-1/W7-Fix-A changes
-# ---------------------------------------------------------------------------
-
-
-def test_usd_converter_version_matches_golden() -> None:
-  from raywarp.formats.usd import version
-
-  golden = json.loads((ROOT / "tests" / "data" / "converter_golden.json").read_text())
-  assert version.CONVERTER >= 2
-  assert golden["converter"] == version.CONVERTER
-
-
-# ---------------------------------------------------------------------------
 # 6. W7-4 P0-2 / P1-9 / P2-5: glTF iridescence, diffuseFactor, index guards & drops
 # ---------------------------------------------------------------------------
 
@@ -252,30 +233,6 @@ def test_gltf_reports_dropped_skin_and_morph_targets(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def _load_blend_export_mod() -> types.ModuleType:
-  fake_bpy = types.ModuleType("bpy")
-  fake_bpy.path = types.SimpleNamespace(abspath=lambda p: p)  # type: ignore[attr-defined]
-  fake_mathutils = types.ModuleType("mathutils")
-  prev_bpy, prev_mu = sys.modules.get("bpy"), sys.modules.get("mathutils")
-  sys.modules["bpy"] = fake_bpy
-  sys.modules["mathutils"] = fake_mathutils
-  try:
-    spec = importlib.util.spec_from_file_location("_blend_export_w7", blend_fmt._EXPORTER_PATH)  # noqa: SLF001
-    assert spec is not None and spec.loader is not None
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-  finally:
-    if prev_bpy is None:
-      sys.modules.pop("bpy", None)
-    else:
-      sys.modules["bpy"] = prev_bpy
-    if prev_mu is None:
-      sys.modules.pop("mathutils", None)
-    else:
-      sys.modules["mathutils"] = prev_mu
-
-
 class _FakeSock:
   def __init__(self, name: str, default: object = 0.0, link: object = None) -> None:
     self.name = name
@@ -315,126 +272,6 @@ class _FakeImage:
     return id(self)
 
 
-def test_blend_export_preserves_pbr_textures_bump_vcolor_and_alpha_affine(tmp_path: Path) -> None:
-  mod = _load_blend_export_mod()
-  tex_path = tmp_path / "map.png"
-  # Gradient height map so bump normal conversion is non-flat.
-  grad = np.tile(np.linspace(0, 255, 8, dtype=np.uint8)[None, :], (8, 1))
-  Image.fromarray(grad, mode="L").save(tex_path)
-
-  def tex_link(sock_name: str = "Color") -> _FakeLink:
-    node = _FakeNode("TEX_IMAGE", image=_FakeImage(tex_path), extension="REPEAT")
-    return _FakeLink(node, _FakeSock(sock_name))
-
-  # MAP_RANGE [0, 1] -> [0.2, 0.8] (scale=0.6, bias=0.2) into LESS_THAN(0.5) => invert composed:
-  # new_scale = -0.6, new_bias = 0.8 (NOT clobbered to -1.0 / 1.0!).
-  mr_node = _FakeNode(
-    "MAP_RANGE",
-    {
-      "Value": _FakeSock("Value", 0.0, link=tex_link()),
-      "From Min": _FakeSock("From Min", 0.0),
-      "From Max": _FakeSock("From Max", 1.0),
-      "To Min": _FakeSock("To Min", 0.2),
-      "To Max": _FakeSock("To Max", 0.8),
-    },
-  )
-  math_node = _FakeNode(
-    "MATH",
-    {
-      "Value": _FakeSock("Value", 0.0, link=_FakeLink(mr_node, _FakeSock("Result"))),
-      "Value_001": _FakeSock("Value", 0.5),
-    },
-    operation="LESS_THAN",
-  )
-  bump_node = _FakeNode(
-    "BUMP",
-    {
-      "Strength": _FakeSock("Strength", 0.8),
-      "Distance": _FakeSock("Distance", 0.5),
-      "Height": _FakeSock("Height", 0.0, link=tex_link()),
-      "Normal": _FakeSock("Normal", [0.0, 0.0, 1.0]),
-    },
-    invert=False,
-  )
-  vc_node = _FakeNode("VERTEX_COLOR")
-  bsdf = _FakeNode(
-    "BSDF_PRINCIPLED",
-    {
-      "Base Color": _FakeSock("Base Color", [0.8, 0.8, 0.8, 1.0], link=_FakeLink(vc_node, _FakeSock("Color"))),
-      "IOR": _FakeSock("IOR", 1.45, link=tex_link()),
-      "Transmission Weight": _FakeSock("Transmission Weight", 0.0, link=tex_link()),
-      "Coat Weight": _FakeSock("Coat Weight", 0.0, link=tex_link()),
-      "Subsurface Weight": _FakeSock("Subsurface Weight", 0.0, link=tex_link()),
-      "Sheen Weight": _FakeSock("Sheen Weight", 0.0, link=tex_link()),
-      "Anisotropic": _FakeSock("Anisotropic", 0.0, link=tex_link()),
-      "Alpha": _FakeSock("Alpha", 1.0, link=_FakeLink(math_node, _FakeSock("Value"))),
-      "Normal": _FakeSock("Normal", [0.0, 0.0, 1.0], link=_FakeLink(bump_node, _FakeSock("Normal"))),
-    },
-  )
-  textures: dict[str, dict[str, object]] = {}
-  out: dict[str, object] = {"name": "PBR", "ior": 1.5, "textures": textures}
-  mod.__dict__["_extract_principled_bsdf"](bsdf, out, tmp_path, {})
-
-  # Unsupported scalar texture (IOR) must NOT be forced to 1.0.
-  assert out["ior"] == pytest.approx(1.45)
-  assert "ior" not in textures
-  # Supported PBR scalar textures must be exported (not dropped).
-  for key in ("transmission", "coat_weight", "subsurface_weight", "sheen_weight", "anisotropic"):
-    assert key in textures, key
-  # Vertex color node sets use_vertex_color=True.
-  assert out.get("use_vertex_color") is True
-  # Bump node exports bump texture with strength & distance.
-  assert textures["normal"]["bump"] is True
-  assert textures["normal"]["strength"] == pytest.approx(0.8)
-  assert textures["normal"]["distance"] == pytest.approx(0.5)
-  # Alpha LESS_THAN composes with upstream MAP_RANGE instead of overwriting.
-  assert textures["alpha"]["scale"] == pytest.approx([-0.6, -0.6, -0.6, -0.6])
-  assert textures["alpha"]["bias"] == pytest.approx([0.8, 0.8, 0.8, 0.8])
-
-  # End-to-end into blend._parse_material: transmission, extra maps, bump normal & VERTEX_COLOR.
-  builder = rw.SceneBuilder()
-  mid = blend_fmt._parse_material(builder, out, tmp_path, max_size=None)  # noqa: SLF001
-  mat = builder.material(mid)
-  assert mat.texture(Slot.TRANSMISSION_WEIGHT) is not None
-  assert mat.texture(Slot.GEOMETRY_NORMAL) is not None
-  assert mat.ext.flags & int(MaterialFlags.VERTEX_COLOR)
-  assert mat.extras is not None
-  extra_keys = {k for k, _ in mat.extras.textures}
-  assert {"coat_weight", "subsurface_weight", "fuzz_weight", "specular_roughness_anisotropy"} <= extra_keys
-
-
-# ---------------------------------------------------------------------------
-# 8. W7-4 P0-4 / P2-8: Oracle RGBA/CHW HDR and sparse large object IDs
-# ---------------------------------------------------------------------------
-
-
-def test_oracle_handles_rgba_and_chw_hdr_and_sparse_large_seg_ids() -> None:
-  from raywarp.session.oracle import oracle_from_arrays
-
-  rng = np.random.default_rng(7)
-  hdr_rgb = rng.uniform(0.05, 0.9, size=(16, 20, 3)).astype(np.float32)
-  hdr_rgba = np.concatenate([hdr_rgb, np.full((16, 20, 1), 1.0, dtype=np.float32)], axis=2)
-  hdr_chw3 = np.ascontiguousarray(np.transpose(hdr_rgb, (2, 0, 1)))
-  hdr_chw4 = np.ascontiguousarray(np.transpose(hdr_rgba, (2, 0, 1)))
-
-  ref = oracle_from_arrays(hdr=hdr_rgb)
-  for variant in (hdr_rgba, hdr_chw3, hdr_chw4):
-    rep = oracle_from_arrays(hdr=variant)
-    assert rep["Y_p05"] == ref["Y_p05"]
-    assert rep["Y_p50"] == ref["Y_p50"]
-    assert rep["Y_p95"] == ref["Y_p95"]
-    assert rep["nan_count"] == 0
-
-  # Sparse huge object ID (1e8) must not allocate dense bincount array.
-  seg = np.full((16, 20), -1, dtype=np.int32)
-  seg[2:6, 4:10] = 100_000_000
-  seg[8:12, 12:16] = 250_000_000
-  depth = np.full((16, 20), 2.5, dtype=np.float32)
-  rep = oracle_from_arrays(hdr=hdr_rgba, seg=seg, depth=depth)
-  assert [o["id"] for o in rep["top_objects"]] == [100_000_000, 250_000_000]
-  assert rep["top_objects"][0]["depth"] == pytest.approx(2.5)
-
-
 # ---------------------------------------------------------------------------
 # 9. W7-4 P1-5: Upload ConstantFolder keeps flat normal affine & folded ORM provenance
 # ---------------------------------------------------------------------------
@@ -466,49 +303,3 @@ def test_upload_constant_folder_retains_flat_normal_affine_and_orm_provenance() 
   assert float(aff[TexRole.ORM, 1, 3]) == 1.0
   assert float(aff[TexRole.ORM, 1, 1]) == 1.0
   assert float(aff[TexRole.ORM, 1, 2]) == 0.0
-
-
-# ---------------------------------------------------------------------------
-# 10. W7-4 P1-10 / P2-1: RoboLab deep camera nesting & AirSim/OpenFly resolution validation
-# ---------------------------------------------------------------------------
-
-
-def test_robolab_patch_env_cfg_deep_nesting_and_cycles(monkeypatch: pytest.MonkeyPatch) -> None:
-  @dataclass
-  class _Cam:
-    renderer_cfg: object = None
-
-  @dataclass
-  class _Sensors:
-    head_cam: _Cam = field(default_factory=_Cam)
-
-  @dataclass
-  class _Robot:
-    sensors: _Sensors = field(default_factory=_Sensors)
-    parent: object = None
-
-  @dataclass
-  class _Scene:
-    robot: _Robot = field(default_factory=_Robot)
-
-  @dataclass
-  class _Env:
-    scene: _Scene = field(default_factory=_Scene)
-
-  sentinel = object()
-  monkeypatch.setattr(robolab, "_make_cfg", lambda *_args, **_kw: sentinel)
-  env = _Env()
-  env.scene.robot.parent = env.scene  # cycle guard test
-  robolab.patch_env_cfg(env)
-  assert env.scene.robot.sensors.head_cam.renderer_cfg is sentinel
-
-
-@pytest.mark.parametrize("bad_res", [(0, 64), (64, 0), (-16, 64), (64, -16), (True, 64)])
-def test_airsim_and_openfly_reject_non_positive_resolution(bad_res: tuple[int, int]) -> None:
-  b = rw.SceneBuilder()
-  b.add_instance("box", size=(1.0, 1.0, 1.0), material=b.add_material(rw.Material()))
-  gpu = rw.upload(b.build(), "cpu")
-  with pytest.raises(ValueError, match="resolution"):
-    airsim.RaywarpAirSimClient(gpu, resolution=bad_res)
-  with pytest.raises(ValueError, match="resolution"):
-    openfly.RaywarpOpenFlyBridge(gpu, resolution=bad_res)

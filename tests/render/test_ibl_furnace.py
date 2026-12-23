@@ -52,7 +52,7 @@ def _inner_disc(settings: rw.RenderSettings, material: rw.Material) -> np.ndarra
 
 # balanced (probe GI, the test session's 1 m grid) and balanced with GI off (the environment
 # unoccluded).
-_BALANCED_GI = recipe("default").replace(gi=rw.settings.GI(enabled=True))
+_BALANCED_GI = recipe("balanced").replace(gi=rw.settings.GI(enabled=True))
 _RECIPES = {
   "default": rw.RenderSettings(),  # GI off
   "default_gi": _BALANCED_GI,
@@ -194,13 +194,25 @@ def test_white_furnace_rough_metals_openpbr_multiscatter_conservation():
   out_dir = wp.zeros(len(novs_np), dtype=wp.vec3, device=dev)
   out_ibl = wp.zeros(len(novs_np), dtype=wp.vec3, device=dev)
   for r in (0.3, 0.5, 0.7, 0.85, 1.0):
-    wp.launch(_eval_openpbr_metal_furnace, dim=len(novs_np), inputs=[dfg_tex, wp.vec3(1.0), r, novs], outputs=[out_dir, out_ibl], device=dev)
+    wp.launch(
+      _eval_openpbr_metal_furnace,
+      dim=len(novs_np),
+      inputs=[dfg_tex, wp.vec3(1.0), r, novs],
+      outputs=[out_dir, out_ibl],
+      device=dev,
+    )
     np.testing.assert_allclose(out_dir.numpy()[:, 0], 1.0, atol=0.005)
     np.testing.assert_allclose(out_ibl.numpy()[:, 0], 1.0, atol=0.001)
 
   # 3. Colored rough metal (F0 = 0.5, r = 1.0): matches exact OpenPBR / Kulla-Conty multi-scatter
   # (eliminating the ~4.8% over-brightening error of Filament's single-parameter `1 + F0*(1/y-1)`).
-  wp.launch(_eval_openpbr_metal_furnace, dim=len(novs_np), inputs=[dfg_tex, wp.vec3(0.5), 1.0, novs], outputs=[out_dir, out_ibl], device=dev)
+  wp.launch(
+    _eval_openpbr_metal_furnace,
+    dim=len(novs_np),
+    inputs=[dfg_tex, wp.vec3(0.5), 1.0, novs],
+    outputs=[out_dir, out_ibl],
+    device=dev,
+  )
   e_avg_y = float(ms_lut[-1, 0, 2])
   e_avg_x = float(ms_lut[-1, 0, 3])
   f_avg = (0.5 * e_avg_y + 0.5 * e_avg_x) / e_avg_y

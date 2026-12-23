@@ -1,6 +1,6 @@
-"""The public benchmark's scene files on the public assets bucket (`blanchon/raywarp-assets`,
-`benchmarks.run.ASSETS_BUCKET`; `benchmarks/run.py` downloads them), one directory per
-scene-file version (`benchmarks/<key>/`, `benchmarks.run.key()`: v<.rayw format>-c<USD converter>).
+"""The demos' scene files on the public assets bucket (`blanchon/raywarp-assets`,
+`examples/demos/_scenes.py` downloads them), one directory per
+release (`benchmarks/<release>/`, `SCENES_RELEASE`).
 
   python -m tools.release.benchmark_scenes layout SRC OUT    # SRC: franka.tar, showcase.rayw,
                                                              # sponza.rayw, cameras.json
@@ -8,10 +8,10 @@ scene-file version (`benchmarks/<key>/`, `benchmarks.run.key()`: v<.rayw format>
                                                              # user-approved
 
 `layout`: SRC's scene files and their cameras (built by the development repository's
-public-scenes script) become `OUT/benchmarks/<key>/`: each xz-compressed and
+public-scenes script) become `OUT/benchmarks/<release>/`: each xz-compressed and
 `files.json` (their sha256 and size decompressed), the layout the asset store reads
-(`raywarp/core/build/kernel_cache/store.py`). `publish`: uploads it, files.json last, and refuses
-a key the bucket already holds (a published version is never written again: new scene content
+(`raywarp/cache/store.py`). `publish`: uploads it, files.json last, and refuses
+a release the bucket already holds (a published version is never written again: new scene content
 needs a new converter or format version). Never run `publish` without the user's go.
 """
 
@@ -23,8 +23,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
-from benchmarks.run import ASSETS_BUCKET, CAMERAS, FILES, key
-from raywarp.core.build.kernel_cache import store
+from examples.demos._scenes import ASSETS_BUCKET, CAMERAS, FILES, SCENES_RELEASE
+from raywarp.cache import store
 
 # The public assets bucket.
 BUCKET = ASSETS_BUCKET
@@ -63,7 +63,7 @@ def layout(src: Path, out: Path) -> Path:
   missing = [str(p) for p in files.values() if not p.is_file()]
   if missing:
     raise SystemExit(f"missing scene files: {missing} (internal/benchmarks/public_scenes.py builds them)")
-  dest = out / "benchmarks" / key()
+  dest = out / "benchmarks" / SCENES_RELEASE
   for rel, path in files.items():
     _compress(path, dest / store.remote_name(rel))
   (dest / store.FILES).write_bytes(store.Listing.encode(files))
@@ -76,7 +76,7 @@ def publish(out: Path, bucket: str = BUCKET, prefix: str = "") -> None:
   Raises:
     SystemExit: the bucket holds this version already.
   """
-  rel = f"benchmarks/{key()}"
+  rel = f"benchmarks/{SCENES_RELEASE}"
   root = f"{bucket}/{prefix.strip('/')}" if prefix.strip("/") else bucket
   if _published(root, rel) is not None:
     raise SystemExit(f"{root}/{rel} is published already (never overwritten)")

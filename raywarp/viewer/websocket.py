@@ -141,9 +141,7 @@ def read(
     TimeoutError: when `stream` times out before the next message begins.
     ValueError: for a malformed, reserved-opcode or oversized message.
   """
-  final, opcode, payload = _frame(
-    stream, max_message=max_message, require_masked=require_masked, allow_initial_timeout=True
-  )
+  final, opcode, payload = _frame(stream, max_message=max_message, require_masked=require_masked, allow_initial_timeout=True)
   if opcode == CONTINUATION:
     raise ValueError("unexpected WebSocket continuation frame")
   if opcode >= CLOSE or final:

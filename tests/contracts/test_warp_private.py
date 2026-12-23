@@ -17,7 +17,6 @@ import pytest
 import warp as wp
 import warp._src.codegen
 import warp._src.context
-import warp._src.texture
 import warp._src.types
 
 from raywarp import _warp_compat
@@ -58,21 +57,13 @@ CPP_FIELDS: Final = {
   "bvh.h": ("node_lowers", "node_uppers", "primitive_indices", "num_nodes", "max_nodes", "max_depth"),
   "mesh.h": ("points", "indices", "bvh"),
 }
-# Native runtime functions `textures.MipTexture2D` calls (Runtime.core, ctypes).
-CORE: Final = (
-  "wp_texture_get_mip_level_array_device",
-  "wp_texture_copy_device",
-  "wp_texture_object_destroy_device",
-)
 # Private Python of Warp: (name in raywarp's source, where it is used).
 PYTHON: Final = (
   ("warp._src.codegen", "_warp_compat / module_lock (_codegen_lock)"),
-  ("warp._src.texture", "textures (MemoryType)"),
   ("warp._src.types", "_warp_compat / optix/params (array_t)"),
   ("warp._src.context", "_warp_compat / viewer/watch (Module._compile, runtime, user_modules)"),
   ("_detach_references", "_warp_compat / optix/launch (Module)"),
   ("_cls.vars", "_warp_compat / bake_cache (struct instance fields)"),
-  ("_upload_mipmap_chain", "textures.MipTexture2D (override)"),
   ("_generate_mipmap_chain", "textures.MipTexture2D (override)"),
 )
 
@@ -96,18 +87,15 @@ def test_cpp_private_uses_exist_in_the_installed_warp() -> None:
 
 def test_python_private_uses_exist_in_the_installed_warp() -> None:
   wp.init()
-  assert warp._src.texture.MemoryType.ARRAY and warp._src.texture.MemoryType.HOST
   assert hasattr(warp._src.context, "runtime")
   runtime = warp._src.context.runtime
   assert runtime is not None
-  assert all(hasattr(runtime.core, name) for name in CORE)
   assert callable(getattr(wp.Module, "_detach_references", None))
   # viewer/watch wraps it: (module, device, ...) -> True when it compiled, False on a cache hit.
   compile_module = warp._src.context.Module._compile
   assert inspect.signature(compile_module).return_annotation in (bool, "bool")
   assert "compilation was performed" in " ".join((inspect.getdoc(compile_module) or "").split())
-  for method in ("_upload_mipmap_chain", "_generate_mipmap_chain"):
-    assert callable(getattr(wp.Texture2D, method, None)), method
+  assert callable(getattr(wp.Texture2D, "_generate_mipmap_chain", None))
 
   @wp.struct
   class _S:
@@ -142,15 +130,12 @@ def test_warp_compat_wrappers_match_installed_warp() -> None:
   assert list(_warp_compat.struct_vars(_CompatStruct())) == ["x"]
 
 
-def test_srgb_texture_object_swap_uses_fields_warp_owns() -> None:
-  """`MipTexture2D(srgb8=True)` replaces Warp's texture object over Warp's CUDA array: the fields
-  it reads and writes are ones Warp's Texture sets and its destructor frees (`_tex_handle`, a
-  mipmapped `_array_handle` when `_is_mipmapped`)."""
-  init = inspect.getsource(wp.Texture.__init__) + inspect.getsource(wp.Texture.__new__)
+def test_warps_destructor_frees_a_texture_made_through_the_driver() -> None:
+  """`MipTexture2D` leaves its CUDA array and texture object to Warp's destructor."""
   free = inspect.getsource(wp.Texture.__del__)
-  for field in ("_tex_handle", "_array_handle", "_is_mipmapped", "_num_mip_levels", "_address_mode_u", "_address_mode_v"):
-    assert f"self._{field[1:]}" in init or f"instance.{field}" in init, field
   assert "wp_texture_object_destroy_device(self.device.context, self._tex_handle)" in free
+  assert "if self._array_handle and self._array_owner:" in free
+  assert re.search(r"wp_texture_destroy_device\(\s*self.device.context, self._array_handle, self._is_mipmapped\s*\)", free)
 
 
 # Patterns of private Python uses of Warp in raywarp's source (each match must be fenced).
@@ -165,7 +150,7 @@ def test_every_private_use_is_fenced() -> None:
   sources = _sources()
   text = "\n".join(sources.values())
   found = {m.group(1) or m.group(0).replace("wp._src", "warp._src").lstrip(".") for m in _PRIVATE_PY.finditer(text)}
-  fenced = {name for name, _ in PYTHON} | set(CORE)
+  fenced = {name for name, _ in PYTHON}
   assert found <= fenced, sorted(found - fenced)
   assert fenced <= found, f"listed but no longer used: {sorted(fenced - found)}"
   cpp = {m for text in sources.values() for m in re.findall(r"\bwp::([A-Za-z_]\w*)", text)}

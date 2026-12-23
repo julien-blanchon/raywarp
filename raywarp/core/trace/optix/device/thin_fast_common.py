@@ -30,9 +30,11 @@ from raywarp.core.kernels.abi.structs import (
   Cameras,
   EnvFields,
   EnvironmentArrays,
+  EnvMap,
   Lens,
   OutputArrays,
   OutputCore,
+  SunDisc,
   i32s,
   lens_coefficients,
 )
@@ -43,8 +45,8 @@ from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import probes as gi_probes
 from raywarp.core.shade.gi.probes import RenderVolume, render_volume_from
-from raywarp.core.shade.lights.bvh import LightExtras
 from raywarp.core.shade.lights.ies_table import IesTable
+from raywarp.core.shade.lights.linking import LightLinks
 from raywarp.core.shade.lights.punctual import Light, LightHot, Lights
 from raywarp.core.trace.accel.instances import closer
 from raywarp.core.trace.accel.primitives import ray_cylinder, ray_ellipsoid
@@ -81,7 +83,6 @@ COMMON_GEO_FIELDS: Final[tuple[str, ...]] = (
   "ray_floor",
   "rt_handle",
   "rt_cell",
-  "rt_grid",
   "rt_shared",
 )
 
@@ -145,7 +146,6 @@ class FastParams:
   headlight_color: wp.vec3
   headlight_intensity: float
   ambient: wp.vec3
-  inv_texel_angle: float
   background_map: int
   background_scale: float
   tone_mapper: int
@@ -158,18 +158,19 @@ class FastParams:
 
 @wp.struct
 class InlineParams:
-  """Slim runtime settings for `RichLaunchParams` (omits fog height; uses `InlineToggles`)."""
+  """Slim runtime settings for `RichLaunchParams` (uses `InlineToggles`)."""
 
   headlight_color: wp.vec3
   headlight_intensity: float
   ambient: wp.vec3
-  inv_texel_angle: float
   background_map: int
   background_scale: float
   tone_mapper: int
   reflection_max_roughness: float
   reflection_fade_roughness: float
   reflection_min_weight: float
+  fog_height_falloff: float
+  fog_base_height: float
   max_layers: int
   spp: int
   skip_display: int
@@ -190,7 +191,6 @@ class InlineCameras:
   camera_rot: wp.array2d[wp.mat33]
   nrender: int
   nray: int
-  nworld: int
   worlds: wp.array1d[int]
   order: wp.array1d[wp.vec2i]
   camera_res: wp.array1d[wp.vec2i]
@@ -209,7 +209,7 @@ class FastLights:
 
 @wp.struct
 class RichLights:
-  """Light struct for `RichLaunchParams` (includes `ies` and `extras` for inline IES, LightBVH,
+  """Light struct for `RichLaunchParams` (includes `ies` and `links` for inline IES
   and hardware any-hit light/shadow linking while keeping `RichLaunchParams <= 6,400 B`)."""
 
   lights: wp.array2d[Light]
@@ -230,7 +230,7 @@ class RichLights:
   bits: wp.int32
   bits2: wp.int32
   falloff_floor: wp.float32
-  extras: wp.array1d[LightExtras]
+  links: wp.array1d[LightLinks]
 
 
 @wp.struct
@@ -244,13 +244,11 @@ class FastEnvironmentArrays:
   dfg_lut: wp.Texture2D
   env_radiance: wp.array1d[wp.Texture2D]
   env_prefiltered: wp.array1d[wp.Texture3D]
-  env_sh: wp.array2d[wp.vec3]
-  env_scale: wp.array1d[float]
+  env_maps: wp.array1d[EnvMap]
   env_id: wp.array1d[int]
   env_intensity: wp.array1d[float]
   env_yaw: wp.array1d[float]
-  env_sun: wp.array1d[wp.vec4]
-  env_sun_radiance: wp.array1d[wp.vec3]
+  env_sun: wp.array1d[SunDisc]
   view_exposure: wp.array1d[float]
   gi: RenderVolume
   params: FastParams
@@ -260,8 +258,8 @@ class FastEnvironmentArrays:
 
 @wp.struct
 class RichEnvironmentArrays:
-  """Slim environment struct for `RichLaunchParams` (`-580 B` vs `EnvironmentArrays`: uses
-  `RenderVolume` + `InlineParams`, omits `fog_color`, `fog_range`, `look`)."""
+  """Slim environment struct for `RichLaunchParams` (vs `EnvironmentArrays`: uses
+  `RenderVolume` + `InlineParams`, omits `look`)."""
 
   exposure: wp.array1d[float]
   ambient_radiance: wp.array1d[wp.vec3]
@@ -269,13 +267,13 @@ class RichEnvironmentArrays:
   dfg_lut: wp.Texture2D
   env_radiance: wp.array1d[wp.Texture2D]
   env_prefiltered: wp.array1d[wp.Texture3D]
-  env_sh: wp.array2d[wp.vec3]
-  env_scale: wp.array1d[float]
+  env_maps: wp.array1d[EnvMap]
   env_id: wp.array1d[int]
   env_intensity: wp.array1d[float]
   env_yaw: wp.array1d[float]
-  env_sun: wp.array1d[wp.vec4]
-  env_sun_radiance: wp.array1d[wp.vec3]
+  env_sun: wp.array1d[SunDisc]
+  fog_color: wp.array1d[wp.vec3]
+  fog_range: wp.array1d[wp.vec3]
   view_exposure: wp.array1d[float]
   gi: RenderVolume
   params: InlineParams
@@ -295,12 +293,9 @@ class FastOutputTable:
   chw8: wp.uint64
   chw16: wp.uint64
   depth: wp.uint64
-  depth16: wp.uint64
   seg: wp.uint64
   hdr: wp.uint64
-  hdr16: wp.uint64
   luminance: wp.uint64
-  luminance16: wp.uint64
 
 
 @wp.struct
@@ -316,41 +311,39 @@ class FastOutputArrays:
 
 @wp.struct
 class RichOutputTable:
-  """Slim output table for `RichLaunchParams` (`-116 B` vs `OutputTable`: omits `world_skip`,
-  `shadow_light`, `direct`/`16`, `indirect`/`16`, `shadow`/`16`, `flow_status`)."""
+  """Slim output table for `RichLaunchParams` (`OutputTable` without `world_skip` and
+  `flow_status`). The 4-byte fields stand together: each would else be padded to 8 bytes."""
 
   wants: int
-  segment_id: wp.array2d[int]
   flex_segment: int
-  semantic_id: wp.array2d[int]
   semantic_flex: int
+  shadow_light: int
+  segment_id: wp.array2d[int]
+  semantic_id: wp.array2d[int]
   rgb: wp.uint64
   rgb_hwc: wp.uint64
   chw8: wp.uint64
   chw16: wp.uint64
   depth: wp.uint64
-  depth16: wp.uint64
   seg: wp.uint64
   semantic: wp.uint64
   hdr: wp.uint64
-  hdr16: wp.uint64
   albedo: wp.uint64
-  albedo16: wp.uint64
   normal: wp.uint64
-  normal16: wp.uint64
   position: wp.uint64
-  position16: wp.uint64
   uv: wp.uint64
-  uv16: wp.uint64
   material: wp.uint64
   roughness: wp.uint64
-  roughness16: wp.uint64
   metallic: wp.uint64
-  metallic16: wp.uint64
   emission: wp.uint64
-  emission16: wp.uint64
   luminance: wp.uint64
-  luminance16: wp.uint64
+  direct: wp.uint64
+  indirect: wp.uint64
+  shadow: wp.uint64
+  left: wp.uint64
+  frame: wp.uint64
+  before_pos: wp.uint64
+  before_rot: wp.uint64
 
 
 @wp.struct
@@ -373,7 +366,6 @@ _INLINE_CAM_FIELDS: Final[tuple[str, ...]] = (
   "camera_rot",
   "nrender",
   "nray",
-  "nworld",
   "worlds",
   "order",
   "camera_res",
@@ -394,7 +386,7 @@ _RICH_LIGHT_FIELDS: Final[tuple[str, ...]] = (
   "ies",
   "visible",
   "nvisible",
-  "extras",
+  "links",
 )
 _ENV_CORE_FIELDS: Final[tuple[str, ...]] = (
   "exposure",
@@ -403,13 +395,11 @@ _ENV_CORE_FIELDS: Final[tuple[str, ...]] = (
   "dfg_lut",
   "env_radiance",
   "env_prefiltered",
-  "env_sh",
-  "env_scale",
+  "env_maps",
   "env_id",
   "env_intensity",
   "env_yaw",
   "env_sun",
-  "env_sun_radiance",
   "view_exposure",
   "bits",
   "bits2",
@@ -418,7 +408,6 @@ _FAST_PARAMS_FIELDS: Final[tuple[str, ...]] = (
   "headlight_color",
   "headlight_intensity",
   "ambient",
-  "inv_texel_angle",
   "background_map",
   "background_scale",
   "tone_mapper",
@@ -432,6 +421,8 @@ _RICH_PARAMS_FIELDS: Final[tuple[str, ...]] = (
   "reflection_max_roughness",
   "reflection_fade_roughness",
   "reflection_min_weight",
+  "fog_height_falloff",
+  "fog_base_height",
   "spp",
 )
 _FAST_OUT_TABLE_FIELDS: Final[tuple[str, ...]] = (
@@ -443,12 +434,9 @@ _FAST_OUT_TABLE_FIELDS: Final[tuple[str, ...]] = (
   "chw8",
   "chw16",
   "depth",
-  "depth16",
   "seg",
   "hdr",
-  "hdr16",
   "luminance",
-  "luminance16",
 )
 _RICH_OUT_TABLE_FIELDS: Final[tuple[str, ...]] = (
   *_FAST_OUT_TABLE_FIELDS,
@@ -456,20 +444,21 @@ _RICH_OUT_TABLE_FIELDS: Final[tuple[str, ...]] = (
   "semantic_flex",
   "semantic",
   "albedo",
-  "albedo16",
   "normal",
-  "normal16",
   "position",
-  "position16",
   "uv",
-  "uv16",
   "material",
   "roughness",
-  "roughness16",
   "metallic",
-  "metallic16",
   "emission",
-  "emission16",
+  "direct",
+  "indirect",
+  "shadow",
+  "shadow_light",
+  "left",
+  "frame",
+  "before_pos",
+  "before_rot",
 )
 
 
@@ -488,7 +477,7 @@ def fast_lights_from(lit: Lights) -> FastLights:
 
 
 def rich_lights_from(lit: Lights) -> RichLights:
-  """Copies the rich lighting fields of `Lights` (including `ies` & `extras`) into `RichLights`."""
+  """Copies the rich lighting fields of `Lights` (including `ies` & `links`) into `RichLights`."""
   rl = RichLights()
   copy_fields(rl, lit, _RICH_LIGHT_FIELDS)
   return rl
@@ -513,6 +502,8 @@ def rich_env_from(env: EnvironmentArrays) -> RichEnvironmentArrays:
   """Copies the rich-path environment fields into `RichEnvironmentArrays`."""
   re_ = RichEnvironmentArrays()
   copy_fields(re_, env, _ENV_CORE_FIELDS)
+  re_.fog_color = env.fog_color
+  re_.fog_range = env.fog_range
   re_.gi = render_volume_from(env.gi)
   ip = InlineParams()
   copy_fields(ip, env.params, _RICH_PARAMS_FIELDS)
@@ -587,15 +578,6 @@ def bound_layout_of(struct_instance: object, fields: tuple[tuple[str, ...], ...]
   return tuple(layout)
 
 
-def optix_device_source_digest(scope: str = "fast") -> str:
-  """Cached AST-normalized digest of Raywarp device sources scoped to OptiX program `scope`
-  (`"thin"`, `"fast"`, `"rich"`, or `"all"`), so comment edits and unrelated post/host edits never
-  invalidate cached OptiX PTX."""
-  from raywarp.core.build.kernel_cache import kernel_code  # noqa: PLC0415
-
-  return kernel_code.program_digest(scope)  # pyrefly: ignore[bad-argument-type]
-
-
 @wp.func(inline=True)
 def fast_div(x: int, m: wp.uint32, s: wp.uint32) -> int:
   """Zero-`idiv` unsigned floor division `x // d` using precomputed `barrett_params(d)`."""
@@ -627,6 +609,18 @@ def optix_pose[G: OptixFields](geo: G, worldid: int, gi: int) -> tuple[wp.vec3, 
     if slot < 0:
       return geo.shared_pos[gi], geo.shared_rot[gi]
   return geo.instance_pos[worldid, gi], geo.instance_rot[worldid, gi]
+
+
+@wp.func(inline=True)
+@device_generic
+def optix_pose_column[G: OptixFields](geo: G, gi: int) -> int:
+  """Column of instance `gi` in the per-world pose tables; negative: a shared instance."""
+  if (geo.bits & wp.static(toggles.GEO_COMPACT | toggles.GEO_SHARED)) == 0:
+    return gi
+  slot = geo.pose_slot[gi]
+  if slot < 0 or (geo.bits & wp.static(toggles.GEO_COMPACT)) != 0:
+    return slot
+  return gi
 
 
 @wp.func(inline=True)
@@ -738,7 +732,7 @@ def diffuse_ambient[E: EnvFields](
     return fill, wp.vec3(probes[0], probes[1], probes[2]) * ao + user, probes, probes[3], q_gi
   if env_on:
     e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-    sky = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
+    sky = envmap.eval_sh9(env.env_maps, e, envmap.rotate_yaw(normal, -yaw)) * scale
     return fill, (fill + sky) * ao + user, probes, float(1.0), q_gi
   return fill, fill * ao + user, probes, float(1.0), q_gi
 
@@ -776,4 +770,4 @@ def write_geometry_core[O: OutputCore](
     if hit.instance_id != -1:
       dist = hit.dist + near_d
       depth = wp.where(out_on(out.bits, wp.static(OUT_DEPTH_RADIAL)), dist, dist * depth_z)
-    put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, out.table.depth16, worldid, adr, depth)
+    put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, worldid, adr, depth)

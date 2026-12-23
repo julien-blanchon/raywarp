@@ -61,9 +61,7 @@ def read_linear(path: str, space: ColorSpace) -> tuple[LinearRGBA | None, ColorS
   space, "") through the library's decoders; (None, space, the error) when it cannot be decoded.
   Color spaces convert to linear Rec.709 (`colorspace.decode`); data stays data."""
   source = images.ImageSource(path=path, transfer=texel_transfer(space))
-  data, _ = images.read_file(source)
-  info = images.probe(source, data)
-  texels, error = images.decode_base(source, info, data)
+  texels, error = images.decode_base(source, images.probe(source))
   if error:
     return None, space, error
   if space == ColorSpace.DATA:

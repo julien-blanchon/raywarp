@@ -26,7 +26,7 @@ def load(device, mods, block_dim):
     time.sleep(0.2)
     finished.set()
 
-warmup.first_frame = lambda ctx, backend: SimpleNamespace(modules=lambda: ([object()], []))
+warmup.first_frame = lambda ctx, backend: SimpleNamespace(modules=lambda: ([SimpleNamespace(name="fake")], []))
 warmup.Warmup._run = staticmethod(load)
 warmup._fetch = lambda device, mods, block_dim: None  # no bundle fetch for the fake modules
 atexit.register(lambda: output.write_text(str(finished.is_set())))

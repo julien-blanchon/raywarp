@@ -190,7 +190,7 @@ def open_sky[E: EnvFields](
   if fade <= 0.0:
     return probes
   e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-  sky = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
+  sky = envmap.eval_sh9(env.env_maps, e, envmap.rotate_yaw(normal, -yaw)) * scale
   return probes + (wp.vec4(sky[0], sky[1], sky[2], 1.0) - probes) * fade
 
 
@@ -237,7 +237,7 @@ def make_diffuse_ambient(f: Features):
     if wp.static(env_lit):
       if gate(env.bits, wp.static(toggles.SETTING_ENV_LIT)) and on(rt.flags, wp.static(toggles.ENV_LIT)):
         e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-        sky = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
+        sky = envmap.eval_sh9(env.env_maps, e, envmap.rotate_yaw(normal, -yaw)) * scale
         return fill, (fill + sky) * ao + user, probes, sky_seen
     return fill, fill * ao + user, probes, sky_seen
 
@@ -265,8 +265,8 @@ def gi_bounce_radiance[E: EnvFields](
   if v_sky <= 0.0:
     return raw
   e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-  sky_sh = envmap.eval_sh9(env.env_sh, e, envmap.rotate_yaw(normal, -yaw)) * scale
-  sky_down = envmap.eval_sh9(env.env_sh, e, wp.vec3(0.0, 0.0, -1.0)) * scale
+  sky_sh = envmap.eval_sh9(env.env_maps, e, envmap.rotate_yaw(normal, -yaw)) * scale
+  sky_down = envmap.eval_sh9(env.env_maps, e, wp.vec3(0.0, 0.0, -1.0)) * scale
   f_up = 0.5 * (1.0 + wp.clamp(normal[2], -1.0, 1.0))
   f_down = 1.0 - f_up
   low_sky = wp.min(sky_sh, sky_down)
@@ -341,34 +341,17 @@ def make_lobe_ambient(f: Features):  # local probes + directional AO + env specu
   return lobe_ambient
 
 
-@specialize
-def make_base_ambient(f: Features):
-  """base_ambient(lobes, nov, irradiance, specular) -> the base lobes' ambient radiance: the
-  diffuse albedo times the irradiance (a wrapped cloth, Features.fuzz: Filament's image-based
-  tint saturate(tint + NoV); not its Fd_Wrap(NoV, w): the direct wrap is energy-normalised under
-  uniform light, which the irradiance already is, and Fd_Wrap(NoV) would darken the image-based
-  cloth by up to a third against a dome of lights of the same radiance), plus the specular albedo
-  times the specular radiance (both already occluded)."""
-  wrapped = f.fuzz
-
-  @wp.func
-  def base_ambient(
-    # In:
-    lobes: Lobes,
-    nov: float,
-    irradiance: wp.vec3,
-    specular: wp.vec3,
-  ) -> wp.vec3:
-    """The base lobes' ambient radiance (`make_base_ambient`)."""
-    diffuse = wp.cw_mul(irradiance, lobes.diffuse_color)
-    if wp.static(wrapped):
-      if lobes.wrap > 0.0:
-        tint = lobes.wrap_tint + wp.vec3(nov)
-        tint = wp.vec3(wp.clamp(tint[0], 0.0, 1.0), wp.clamp(tint[1], 0.0, 1.0), wp.clamp(tint[2], 0.0, 1.0))
-        diffuse = wp.cw_mul(diffuse, tint)
-    return diffuse + wp.cw_mul(specular, wp.cw_mul(lobes.spec_albedo, lobes.energy_comp))
-
-  return base_ambient
+@wp.func
+def base_ambient(
+  # In:
+  lobes: Lobes,
+  irradiance: wp.vec3,
+  specular: wp.vec3,
+) -> wp.vec3:
+  """The base lobes' ambient radiance: the diffuse albedo times the irradiance plus the specular
+  albedo times the specular radiance (both already occluded). A wrapped cloth's is Lambert's: its
+  direct wrap is energy-normalised under uniform light, which the irradiance already is."""
+  return wp.cw_mul(irradiance, lobes.diffuse_color) + wp.cw_mul(specular, wp.cw_mul(lobes.spec_albedo, lobes.energy_comp))
 
 
 @specialize
@@ -556,12 +539,11 @@ def make_deferred_layered_ambient(f: Features):
 def make_hit_ambient(f: Features):
   """hit_ambient(env, worldid, lobes, surface, point, normal, view, nov, spread) -> (the ambient
   radiance of a glossy-reflection hit: the camera hits' terms (`make_diffuse_ambient`,
-  `make_lobe_ambient` about the anisotropic bent normal, `make_base_ambient`,
+  `make_lobe_ambient` about the anisotropic bent normal, `base_ambient`,
   `make_layered_ambient`) without a traced reflection; the cosine-weighted sky fraction seen about
   the normal; the GI probe irradiance E / pi at the hit, zero without GI)."""
   diffuse_ambient = make_diffuse_ambient(f)
   lobe_ambient = make_lobe_ambient(f)
-  base_ambient = make_base_ambient(f)
   layered_ambient = make_layered_ambient(f)
   anisotropy = f.specular_anisotropy
   horizon = f.horizon_fade
@@ -614,16 +596,7 @@ def make_hit_ambient(f: Features):
     if wp.static(horizon):
       if gate(lobes.bits, wp.static(toggles.SCENE_HORIZON_FADE)):
         specular = specular * horizon_fade(view, normal, surface.outward)
-    radiance = base_ambient(lobes, nov, irradiance, specular)
-    if lobes.thin_walled and lobes.subsurface_weight > 0.0:
-      # Back-side IBL / GI query for thin-walled foliage in secondary reflections
-      # (volumetric SSS already folds `subsurface_color` into `diffuse_color` during derive).
-      _bfill, back_irr, _bprobes, _bsky = diffuse_ambient(env, worldid, point, -surface.ambient_normal, -surface.outward, ao)
-      trans_coupling = wp.where(
-        wp.length_sq(lobes.thin_walled_diffuse) > 0.0, lobes.thin_walled_diffuse, wp.vec3(1.0 - lobes.metallic)
-      )
-      trans_tint = wp.cw_mul(trans_coupling, lobes.subsurface_color) * wp.clamp(lobes.subsurface_weight, 0.0, 1.0)
-      radiance = radiance + wp.cw_mul(back_irr, trans_tint)
+    radiance = base_ambient(lobes, irradiance, specular)
     if wp.static(layered):
       if gate(lobes.bits, wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)):
         radiance = layered_ambient(env, worldid, lobes, surface, point, normal, view, nov, fill, probes, spread, radiance)

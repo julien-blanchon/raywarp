@@ -32,8 +32,7 @@ def run(args: argparse.Namespace) -> int:
   import warp as wp  # noqa: PLC0415
 
   from raywarp.cache.paths import cache_dir  # noqa: PLC0415
-  from raywarp.core.build.kernel_cache.local_cache import driver_version  # noqa: PLC0415
-  from raywarp.core.pipeline.platform.device import has_rt_cores  # noqa: PLC0415
+  from raywarp.core.pipeline.platform.device import driver_version, has_rt_cores  # noqa: PLC0415
 
   arch = _detect_arch(args.device)
   print(f"warp           {wp.config.version}")

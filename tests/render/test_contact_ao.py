@@ -193,7 +193,9 @@ def test_contact_ao_respects_no_shadow_and_orthographic_camera():
     cube_m = b.add_material(rw.Material(base_color=(0.8, 0.2, 0.2), specular_weight=0.0, specular_roughness=1.0))
     b.add_instance("box", size=(2.0, 2.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=floor_m)
     flags = int(rw.scene.InstanceFlags.DEFAULT) if cast_shadow else 0
-    b.add_instance("box", size=(0.1, 0.1, 0.1), xform=np.c_[np.eye(3), [0.0, 0.0, 0.1]], material=cube_m, path="dyn", flags=flags)
+    b.add_instance(
+      "box", size=(0.1, 0.1, 0.1), xform=np.c_[np.eye(3), [0.0, 0.0, 0.1]], material=cube_m, path="dyn", flags=flags
+    )
     b.add_environment(rw.scene.EnvironmentLight(intensity=0.5))
     cam = rw.CameraSpec(projection="orthographic", fovy=0.8) if ortho else rw.CameraSpec(fovy=40.0)
     pose = np.array([[[0.0, -0.9, 0.7, 0.42261826, 0.0, 0.0, 0.90630779]]], np.float32)

@@ -91,21 +91,17 @@ def test_usd_mtlx_normalmap_binds_the_normal_slot(tmp_path):
 
 
 def test_gltf_normal_texture_scale(tmp_path):
-  """glTF normalTexture.scale k folds into the UsdUVTexture scale / bias
-  (`raywarp.formats.gltf.to_usd`): the binding is the unpack with strength k on x and y."""
+  """glTF normalTexture.scale k is the unpack with strength k on x and y."""
   pygltflib = pytest.importorskip("pygltflib", reason="needs the gltf extra")
-  pytest.importorskip("pxr")
   from fixtures.gltf import quad_glb
 
-  import raywarp.formats.usd  # noqa: F401  # the adapter
-  from raywarp.formats.gltf.to_usd import convert
+  from raywarp.formats import gltf
 
   quad_glb(tmp_path / "quad.glb")
   doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
   doc.materials[0].normalTexture.scale = 0.5
   doc.save_binary(str(tmp_path / "s.glb"))
-  convert(tmp_path / "s.glb", tmp_path / "usd" / "s.usda")
-  scene = rw.formats.usd.read(tmp_path / "usd" / "s.usda").build()
+  scene = gltf.load(tmp_path / "s.glb", cache=None)
   mid = int(scene.instances.material[0])
   np.testing.assert_allclose(scene.materials.tex_scale[mid, S.GEOMETRY_NORMAL], (1.0, 1.0, 2.0, 1.0))
   np.testing.assert_allclose(scene.materials.tex_bias[mid, S.GEOMETRY_NORMAL], (-0.5, -0.5, -1.0, 0.0))

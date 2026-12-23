@@ -93,6 +93,65 @@ def test_with_lighting_appends_without_copying_the_mapped_blob(tmp_path):
     np.testing.assert_array_equal(again.images.level(i), lit.images.level(i))
 
 
+@pytest.mark.parametrize(
+  ("arguments", "message"),
+  [
+    ({"envmap": np.full((8, 16, 3), 128, np.uint8)}, "linear radiance in floats, got uint8"),
+    ({"envmap": np.ones((8, 8, 3), np.float32)}, "twice as wide as high, got 8 x 8"),
+    ({"envmap_intensity": 2.0}, "without an envmap"),
+  ],
+)
+def test_lighting_refuses_what_it_dropped(arguments, message):
+  """An 8-bit map was read as radiance (255 times too bright), and the others were ignored."""
+  with pytest.raises(ValueError, match=message):
+    rw.Lighting(**arguments)
+
+
+def test_a_rotation_turns_a_models_own_sky_and_needs_one():
+  """`envmap_rotation` turns a MuJoCo model's skybox too; with nothing to turn it raises."""
+  sky = """<mujoco><asset>
+      <texture name="s" type="skybox" builtin="gradient" rgb1="1 0 0" rgb2="0 0 1" width="32" height="192"/>
+    </asset><worldbody><geom type="sphere" size=".2"/></worldbody></mujoco>"""
+  turned = rw.Lighting(envmap_rotation=90.0)
+  mjm = mujoco.MjModel.from_xml_string(sky)
+  assert rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm), lighting=turned).environment.yaw == pytest.approx(np.pi / 2)
+  with pytest.raises(ValueError, match="without an envmap, and the model"):
+    _mujoco(turned)
+  with pytest.raises(ValueError, match="does nothing without an envmap"):
+    _host().with_lighting(turned)
+
+
+def test_an_envmap_file_that_is_not_equirectangular_raises(tmp_path):
+  """A square photo was stretched over the sphere."""
+  from PIL import Image
+
+  Image.fromarray(np.full((8, 8, 3), 128, np.uint8)).save(tmp_path / "photo.png")
+  with pytest.raises(ValueError, match="twice as wide as high, got 8 x 8"):
+    _host().with_lighting(rw.Lighting(envmap=tmp_path / "photo.png"))
+  with pytest.raises(ValueError, match="twice as wide as high, got 8 x 8"):
+    _mujoco(rw.Lighting(envmap=tmp_path / "photo.png"))
+
+
+def test_ambient_lights_beside_a_background_map():
+  """With `environment.enabled=False` the map is the background and the ambient lights; with the
+  map lighting, `explain` lists the ambient as unused."""
+  sky = np.full((8, 16, 3), 0.25, np.float32)
+
+  def centre(settings, **arguments):
+    host = _host().with_lighting(rw.Lighting(envmap=sky, **arguments))
+    r = rw.Renderer(rw.upload(host, "cpu"), nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings)
+    r.camera_pose.fill_(wp.transformf((0.0, 0.0, 3.0), wp.quat_identity()))
+    rows = [row.setting for row in r.explain().rows if row.feature == "unused"]
+    return int(required(r.render().rgb).numpy()[0, 0, 4, 4, 0]), rows
+
+  on = recipe("fast").replace(outputs=rw.Outputs.of("rgb"))
+  off = on.replace({"environment.enabled": False})
+  ambient = {"ambient": (0.5, 0.5, 0.5)}
+  assert centre(on, **ambient) == (centre(on)[0], ["the scene's ambient light"])
+  assert centre(on)[1] == centre(off, **ambient)[1] == []
+  assert centre(off, **ambient)[0] > centre(off)[0] + 50
+
+
 def test_missing_envmap_file_raises(tmp_path):
   """An envmap path that names no readable image raises (never a constant environment)."""
   with pytest.raises(ValueError, match="missing or unsupported"):

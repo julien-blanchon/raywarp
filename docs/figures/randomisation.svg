@@ -1,0 +1,82 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 332" width="1000" height="332" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img">
+  <title>Declare the fields that vary, write the tables, render: world w reads row w</title>
+  <style>
+    .bg { fill: #ffffff; }
+    .given { fill: #eef1f5; stroke: #8a94a6; }
+    .main { fill: #e6f0ff; stroke: #3b6fd8; }
+    .store { fill: #fff4e5; stroke: #d98a1c; }
+    .out { fill: #e8f6ee; stroke: #2f9e5b; }
+    .given, .main, .store, .out { stroke-width: 1.4; }
+    .off { fill: none; stroke: #8a94a6; stroke-width: 1.2; stroke-dasharray: 4 3; }
+    .t { fill: #1c2230; font-size: 14px; font-weight: 600; }
+    .s { fill: #4a5468; font-size: 12px; }
+    .h { fill: #1c2230; font-size: 13px; font-weight: 700; }
+    .e { stroke: #6b7486; stroke-width: 1.4; fill: none; marker-end: url(#a); }
+    .ed { stroke: #6b7486; stroke-width: 1.2; fill: none; stroke-dasharray: 4 3; marker-end: url(#a); }
+    .ah { fill: #6b7486; }
+    .lane { stroke: #c8ceda; stroke-width: 1; stroke-dasharray: 2 4; }
+    @media (prefers-color-scheme: dark) {
+      .bg { fill: #0d1117; }
+      .given { fill: #1b2230; stroke: #7d8799; }
+      .main { fill: #142544; stroke: #6f9bf0; }
+      .store { fill: #33260f; stroke: #e0a24a; }
+      .out { fill: #12301f; stroke: #4cc282; }
+      .off { stroke: #7d8799; }
+      .t, .h { fill: #e6edf3; }
+      .s { fill: #a8b3c4; }
+      .e, .ed { stroke: #8b95a7; }
+      .ah { fill: #8b95a7; }
+      .lane { stroke: #39414f; }
+    }
+  </style>
+  <defs>
+    <marker id="a" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="7" markerHeight="7" orient="auto"><path class="ah" d="M0 0 L8 4 L0 8 z"/></marker>
+  </defs>
+  <rect class="bg" width="1000" height="332"/>
+  <text class="h" x="30" y="40" text-anchor="start">1. Declare</text>
+  <text class="h" x="360" y="40" text-anchor="start">2. Write</text>
+  <text class="h" x="690" y="40" text-anchor="start">3. Render</text>
+  <rect class="given" x="30" y="60" width="280" height="240" rx="8"/>
+  <text class="t" x="170" y="142.5" text-anchor="middle">PerWorld</text>
+  <text class="s" x="170" y="160.5" text-anchor="middle">material=[&quot;base_color&quot;]</text>
+  <text class="s" x="170" y="177.5" text-anchor="middle">light=[&quot;strength&quot;]</text>
+  <text class="s" x="170" y="194.5" text-anchor="middle">visible=[&quot;distractor_*&quot;]</text>
+  <text class="s" x="170" y="211.5" text-anchor="middle"></text>
+  <text class="s" x="170" y="228.5" text-anchor="middle">once, with the Renderer</text>
+  <text class="s" x="465" y="76" text-anchor="middle">colour</text>
+  <text class="s" x="535" y="76" text-anchor="middle">light</text>
+  <text class="s" x="605" y="76" text-anchor="middle">object</text>
+  <rect class="store" x="360" y="88" width="280" height="44" rx="8"/>
+  <text class="t" x="372" y="115" text-anchor="start">world 0</text>
+  <text class="s" x="465" y="115" text-anchor="middle">0.9</text>
+  <text class="s" x="535" y="115" text-anchor="middle">1.2</text>
+  <text class="s" x="605" y="115" text-anchor="middle">shown</text>
+  <rect class="out" x="690" y="88" width="280" height="44" rx="8"/>
+  <text class="t" x="830" y="115" text-anchor="middle">image of world 0</text>
+  <path class="e" d="M640 110 H688"/>
+  <rect class="store" x="360" y="142" width="280" height="44" rx="8"/>
+  <text class="t" x="372" y="169" text-anchor="start">world 1</text>
+  <text class="s" x="465" y="169" text-anchor="middle">0.2</text>
+  <text class="s" x="535" y="169" text-anchor="middle">0.7</text>
+  <text class="s" x="605" y="169" text-anchor="middle">hidden</text>
+  <rect class="out" x="690" y="142" width="280" height="44" rx="8"/>
+  <text class="t" x="830" y="169" text-anchor="middle">image of world 1</text>
+  <path class="e" d="M640 164 H688"/>
+  <rect class="store" x="360" y="196" width="280" height="44" rx="8"/>
+  <text class="t" x="372" y="223" text-anchor="start">world 2</text>
+  <text class="s" x="465" y="223" text-anchor="middle">0.5</text>
+  <text class="s" x="535" y="223" text-anchor="middle">1.0</text>
+  <text class="s" x="605" y="223" text-anchor="middle">shown</text>
+  <rect class="out" x="690" y="196" width="280" height="44" rx="8"/>
+  <text class="t" x="830" y="223" text-anchor="middle">image of world 2</text>
+  <path class="e" d="M640 218 H688"/>
+  <rect class="store" x="360" y="250" width="280" height="44" rx="8"/>
+  <text class="t" x="372" y="277" text-anchor="start">world 3</text>
+  <text class="s" x="465" y="277" text-anchor="middle">0.7</text>
+  <text class="s" x="535" y="277" text-anchor="middle">1.4</text>
+  <text class="s" x="605" y="277" text-anchor="middle">hidden</text>
+  <rect class="out" x="690" y="250" width="280" height="44" rx="8"/>
+  <text class="t" x="830" y="277" text-anchor="middle">image of world 3</text>
+  <path class="e" d="M640 272 H688"/>
+  <path class="e" d="M310 180 H358"/>
+</svg>

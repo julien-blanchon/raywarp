@@ -1,4 +1,5 @@
-"""Emissive geometry -> rect / disk lights (a pass over a built `Scene`, its public tables only).
+"""Emissive geometry -> rect / disk / sphere / tube lights (a pass over a built `Scene`, its
+public tables only).
 
 Emission is otherwise only seen at the hit: an emissive ceiling panel lights nothing. This pass
 fits lights to the emitting parts of emissive instances and gives them the parts' emitted
@@ -12,16 +13,26 @@ Detection, per instance with an emissive material (radiance >= `min_radiance`; s
 * boxes whose thinnest side is < `max_thickness` x their largest, and finite planes; other boxes
   one light per face, emitting outwards (faces carrying less than MIN_PART_POWER of the box's
   power, a strip's ends, stay geometry only);
+* spheres: a sphere light; capsules, cylinders and ellipsoids: a ball, a tube or disks
+  (`emitter_shapes.capsule`, `cylinder`, `ellipsoid`) of their power;
 * meshes: the emitting faces (below) as one flat rectangle: the world-space points' oriented
   bounding box (normal = least-variance axis, then the minimum-area rectangle of the projected
   convex hull) must be flat (thickness < `max_thickness` x the largest side) and rectangular (the
   faces' area covering the rectangle, counted on the side that covers most of it, >= `min_fill`
   x its area);
-* else one light per connected part of those faces (at most MAX_PARTS parts; parts carrying less
-  than MIN_PART_POWER of the power stay geometry): a flat rectangle, a flat disk (a round
-  downlight's diffuser) or a tube (a fluorescent tube in its troffer). A tube becomes its
-  silhouette (a 2 r x l rect at its surface) facing the side its emission leaves the instance's
-  own geometry by: the core's tube light samples its axis, inside the tube's own triangles.
+* else one light per connected part of those faces (parts carrying less than MIN_PART_POWER of the
+  power stay geometry): a flat rectangle, a flat disk (a round downlight's diffuser), a tube (a
+  fluorescent tube in its troffer), a ball (a light bulb), or the rectangle around another flat part
+  (a sign's letter). A tube becomes its silhouette (a 2 r x l rect at its surface) facing the side
+  its emission leaves the instance's own geometry by, a tube light when it leaves all around. A ball
+  becomes the sphere around its globe;
+* more than MAX_PARTS parts (an LED array, a louvred ceiling, a chandelier): the parts in
+  MAX_PARTS groups of neighbours (`_groups`), one light each with the group's power: the rectangle
+  around a flat group, else the group's middle part's shape.
+
+An emitter larger than its faces is dimmed so that it emits their power. An instance, or a part of
+one, that fits none of these shapes lights nothing: the load report drops it
+(`emissive_light(no shape fits)`).
 
 A one-sided emitter (planes; meshes whose faces agree on a side) gets one light, emitting along the
 faces' normals. A two-sided one (boxes, closed or double-sided meshes) gets two, back to back,
@@ -29,7 +40,8 @@ one per side, unless one side emits into the instance's own geometry (a diffuser
 its housing: rays from the face hit the mesh), which then gets none. Coplanar rectangles of one
 fixture that together fill a rectangle (a diffuser split by frame bars) are one light. Each
 light is placed `offset` in front of the emitting face, so shadow rays towards it end before
-reaching the geometry: the panel does not shadow its own light.
+reaching the geometry: the panel does not shadow its own light. A light that another object hides
+is dropped (`_hidden`: an LED strip's back in its channel).
 `Lights.instance` records the instance.
 
 Textured emission (meshes with UVs): the texture (the scene's decoded texels, `images/decode.py`,
@@ -38,19 +50,16 @@ emitting at least half the peak (a fixture's diffuser, a screen, a tube) are fit
 radiance is the factor times the texture's mean over its faces (FACE_SAMPLES stratified points per
 face, area-weighted), divided by the light's area over theirs: the light emits the faces' power (a
 diffuser's grid lines and dimmer edges included); a tube's silhouette shows the tube's mean surface
-radiance. A fixture whose emitting parts fit none of these shapes (a clock face, a sign's letters)
-stays emissive geometry only. For primitives the factor alone is used (approximate).
+radiance. For primitives the factor alone is used (approximate).
 """
 
 from __future__ import annotations
 
 import concurrent.futures
 import dataclasses
-import functools
 import hashlib
 import json
 import os
-import sys
 import warnings
 from pathlib import Path
 from typing import Final
@@ -58,7 +67,7 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 
-from raywarp.cache.code_version import code_digest
+from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import cache_dir, write_atomic
 from raywarp.scene.images import colorspace, mips
 from raywarp.scene.images import decode as imaging
@@ -66,10 +75,7 @@ from raywarp.scene.images.colorspace import ColorSpace
 from raywarp.scene.lighting import emitter_fixture as fixtures
 from raywarp.scene.lighting import emitter_shapes as shapes
 from raywarp.scene.lighting.checks import check_light
-from raywarp.scene.lighting.emitter_shapes import Emitter, Panel
-from raywarp.scene.model import lights as scene_lights
-from raywarp.scene.model import tables as scene_tables
-from raywarp.scene.model import types as scene_types
+from raywarp.scene.lighting.emitter_shapes import Ball, Disk, Emitter, Panel, Tube
 from raywarp.scene.model.lights import Light, Lights
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
@@ -79,6 +85,7 @@ from raywarp.scene.model.types import (
   UV_SET_WORLD,
   Array,
   Column,
+  InstanceFlags,
   InstanceId,
   InstanceKind,
   LightKind,
@@ -95,11 +102,18 @@ from raywarp.scene.model.types import (
 TEXEL_LIMIT: Final = 256
 PREFETCH_THREADS: Final = min(16, os.cpu_count() or 1)
 
+# A box frame's determinant at or below this is flat: nothing is inside it.
+_MIN_BOX_DET: Final = 1e-18
+
 type Vec3 = np.ndarray[[3], np.dtype[np.float64]]
-# A fixture's emitting faces become at most this many lights (one per connected part); a part
-# carrying less than MIN_PART_POWER of the fixture's emitted power stays glowing geometry only.
+# A fixture's emitting faces become at most this many lights (one per connected part, or per group
+# of parts); a part carrying less than MIN_PART_POWER of the fixture's emitted power stays glowing
+# geometry only, unless the parts are that many that together they matter (MIN_KEPT_POWER).
 MAX_PARTS: Final = 8
 MIN_PART_POWER: Final = 0.02
+MIN_KEPT_POWER: Final = 0.9
+# A flat emitter at most this much larger than the faces it stands for shows their radiance itself.
+OWN_AREA: Final = 1.2
 
 
 def _face_samples(g: int = 8) -> Rows[np.float64, 3]:
@@ -266,36 +280,66 @@ def _box_faces(xform: np.ndarray[[3, 4], np.dtype[np.float64]], size: Vec3) -> l
   return faces
 
 
-def _buried_test(scene: Scene):
-  """buried(light, i): whether `light` (of instance i) sits inside another box instance (an
-  emissive box's face against a wall or the floor: its light would light nothing)."""
+def _hidden(scene: Scene, lights: Lights, offset: float) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(n,) the panel lights that light nothing: inside another box instance (an emissive box's face
+  against a wall or the floor), or placed through the surface of an opaque mesh that covers their
+  face (an LED strip's back in its channel)."""
+  hidden = np.zeros(len(lights), np.bool_)
+  if len(lights):
+    hidden |= _in_a_box(scene, lights)
+    hidden |= _behind_a_mesh(scene, lights, offset)
+  return hidden
+
+
+def _in_a_box(scene: Scene, lights: Lights) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(n,) whether each light's centre is inside a box instance other than its own."""
   inst = scene.instances
-  box_idx = np.flatnonzero(np.asarray(inst.kind) == int(InstanceKind.BOX))
-  if not len(box_idx):
-    return lambda _light, _i: False
-  sizes = inst.size[box_idx].astype(np.float64)
-  valid = np.all(sizes > 0.0, axis=1)
-  box_idx = box_idx[valid]
-  sizes = sizes[valid]
-  if not len(box_idx):
-    return lambda _light, _i: False
-  xforms = inst.xform[box_idx].astype(np.float64)
-  mats = xforms[:, :, :3] * sizes[:, None, :]
-  finite = np.all(np.isfinite(mats), axis=(1, 2))
-  safe_mats = np.where(finite[:, None, None], mats, np.eye(3))
-  keep = finite & (np.abs(np.linalg.det(safe_mats)) > 1e-18)
-  box_idx = box_idx[keep]
-  if not len(box_idx):
-    return lambda _light, _i: False
-  inv_frames = np.linalg.inv(mats[keep])
-  centres = xforms[keep, :, 3]
+  boxes = np.flatnonzero((np.asarray(inst.kind) == int(InstanceKind.BOX)) & np.all(inst.size > 0.0, axis=1))
+  frames = inst.xform[boxes, :, :3].astype(np.float64) * inst.size[boxes, None, :].astype(np.float64)
+  solid = np.abs(np.linalg.det(np.where(np.isfinite(frames), frames, 0.0))) > _MIN_BOX_DET
+  boxes, inverse = boxes[solid], np.linalg.inv(frames[solid])
+  centres = inst.xform[boxes, :, 3].astype(np.float64)
+  out = np.zeros(len(lights), np.bool_)
+  for k, (centre, own) in enumerate(zip(lights.xform[:, :, 3], lights.instance, strict=True)):
+    local = np.einsum("bij,bj->bi", inverse, centre - centres)
+    out[k] = bool(np.any(np.all(np.abs(local) < 1.0, axis=1) & (boxes != own)))
+  return out
 
-  def buried(light: Light, i: int) -> bool:
-    p = np.asarray(light.xform, np.float64)[:, 3]
-    local = np.einsum("bij,bj->bi", inv_frames, p - centres)
-    return bool(np.any(np.all(np.abs(local) < 1.0, axis=1) & (box_idx != i)))
 
-  return buried
+def _behind_a_mesh(scene: Scene, lights: Lights, offset: float) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(n,) whether opaque meshes of the light's body cover all its face: the way from the face to
+  the light (`offset` in front of it) enters their surface at every point of the face's grid."""
+  inst, mats, meshes = scene.instances, scene.materials, scene.meshes
+  opaque = (mats.transmission_weight == 0.0) & (mats.geometry_opacity == 1.0) & (mats.tex[:, Slot.GEOMETRY_OPACITY] < 0)
+  covers = (np.asarray(inst.kind) == int(InstanceKind.MESH)) & (np.asarray(inst.mesh) >= 0)
+  covers &= (np.asarray(inst.flags) & int(InstanceFlags.CAST_SHADOW)) != 0
+  covers &= np.append(opaque, True)[inst.material]  # material -1: the default one, opaque
+  covers = np.flatnonzero(covers)
+  boxes = meshes.aabb[inst.mesh[covers]].astype(np.float64)
+  xforms = inst.xform[covers].astype(np.float64)
+  middle = np.einsum("cij,cj->ci", xforms[:, :, :3], boxes.mean(1)) + xforms[:, :, 3]
+  half = np.einsum("cij,cj->ci", np.abs(xforms[:, :, :3]), 0.5 * (boxes[:, 1] - boxes[:, 0]))
+  # The way starts just inside the face: a surface in the face's own plane covers it.
+  way = 1.05 * offset
+  out = np.zeros(len(lights), np.bool_)
+  for k in np.flatnonzero(np.isin(lights.kind, (LightKind.RECT, LightKind.DISK))).tolist():
+    xform = lights.xform[k].astype(np.float64)
+    emit = -xform[:, 2]
+    disk = lights.kind[k] == LightKind.DISK
+    size = np.full(2, lights.radius[k]) if disk else 0.5 * np.array([lights.width[k], lights.height[k]])
+    face = xform[:, 3] - emit * way + (fixtures.face_grid(disk=bool(disk)) * size) @ xform[:, :2].T
+    reach = np.all(np.abs(middle - face.mean(0)) <= half + np.abs(face - face.mean(0)).max(0) + way, axis=1)
+    reach &= (covers != lights.instance[k]) & (inst.body[covers] == lights.body[k])
+    covered = np.zeros(len(face), np.bool_)
+    for c in np.flatnonzero(reach).tolist():
+      linear = xforms[c, :, :3]
+      if np.linalg.det(linear) == 0.0:
+        continue
+      inverse, mesh = np.linalg.inv(linear), meshes.get(int(inst.mesh[covers[c]]))
+      local = (face - xforms[c, :, 3]) @ inverse.T
+      covered |= fixtures.enters(mesh.points.astype(np.float64), mesh.tris.astype(np.int64), local, step=inverse @ emit * way)
+    out[k] = bool(covered.all())
+  return out
 
 
 def _plane_panel(xform: np.ndarray[[3, 4], np.dtype[np.float64]], size: Vec3) -> Panel | None:
@@ -332,7 +376,7 @@ def _emitting_area(e: Emitter) -> float:
   cover (a two-sided fit, `side` 0, emits from both: a closed thin box or a double-layer sheet,
   whose faces' power counts both layers), fixed before `open_sides` drops a side into the
   fixture."""
-  return shapes.area(e) * (2.0 if e.side == 0 else 1.0)
+  return shapes.area(e) * (2.0 if isinstance(e, Panel | Disk) and e.side == 0 else 1.0)
 
 
 def _part(
@@ -345,9 +389,9 @@ def _part(
 ) -> tuple[Emitter, float] | None:
   """(emitter, area its power spreads over) of one connected emitting part, or None.
 
-  A flat rectangle or disk emits the part's power over its own area, per emitting side
-  (`_emitting_area`); a tube's silhouette (facing the side its emission leaves the `fixture`
-  (points, triangles) by) at the tube's surface radiance, the part's power over its faces' area.
+  An emitter emits the part's power over its own area, per emitting side (`_emitting_area`), but a
+  tube's silhouette (facing the side its emission leaves the `fixture` (points, triangles) by):
+  the tube's surface radiance, the part's power over its faces' area.
   """
   max_thickness, min_fill = limits
   flat = shapes.flat(points, tris, max_thickness)  # the rectangle and the disk test the same fit
@@ -359,10 +403,13 @@ def _part(
     return disk, _emitting_area(disk)
   tube = shapes.mesh_tube(points, tris, limits[1])
   if tube is None:
-    return None
+    ball = shapes.mesh_ball(points, tris, offset=offset)
+    rest = ball if ball is not None or flat is None else flat.panel
+    return None if rest is None else (rest, _emitting_area(rest))
   side = fixtures.open_side(tube, fixture[0], fixture[1], offset=offset)
   if side is None:
-    return None
+    bare = dataclasses.replace(tube, radius=tube.radius + offset)
+    return bare, _emitting_area(bare)
   faces = float(shapes.face_areas(points, tris).sum())
   silhouette = Panel(
     centre=tube.centre + side * tube.radius,
@@ -375,6 +422,56 @@ def _part(
   return silhouette, faces
 
 
+def _groups(centres: Rows[np.float64, 3], count: int) -> list[Column[np.int64]]:
+  """The parts at `centres` in at most `count` groups of neighbours: the widest group is halved at
+  the middle of its longest side until there are `count` (or no two parts are apart)."""
+  groups = [np.arange(len(centres)).astype(np.int64)]
+  while len(groups) < count:
+    extents = [np.ptp(centres[g], axis=0) for g in groups]
+    k = max(range(len(groups)), key=lambda g: float(extents[g].max()))
+    axis = max(range(3), key=lambda a: float(extents[k][a]))
+    if extents[k][axis] <= 0.0:
+      break
+    group = groups.pop(k)
+    along = centres[group, axis]
+    low = along < 0.5 * (along.min() + along.max())
+    groups += [group[low], group[~low]]
+  return groups
+
+
+def _fit_groups(
+  points: Rows[np.float64, 3],
+  tris: Rows[np.int64, 3],
+  power: Rows[np.float64, 3],
+  *,
+  parts: list[Column[np.int64]],
+  fixture: tuple[Rows[np.float64, 3], Rows[np.int64, 3]],
+  limits: tuple[float, float],
+  offset: float,
+) -> tuple[list[tuple[Emitter, Vec3]], int]:
+  """((emitter, radiance scale) list, parts without a light) of a fixture of more than MAX_PARTS
+  `parts`: one emitter with the power of each group of neighbours (`_groups`)."""
+  corners = points[tris].mean(1)
+  centres = np.stack([corners[faces].mean(0) for faces in parts])
+  out: list[tuple[Emitter, Vec3]] = []
+  dark = 0
+  for group in _groups(centres, MAX_PARTS):
+    faces = np.concatenate([parts[int(k)] for k in group])
+    total = power[faces].sum(0)
+    flat = shapes.flat(*_subset(points, tris[faces]), limits[0])
+    if flat is not None:
+      emitter: Emitter = fixtures.open_sides(flat.panel, *fixture, offset=offset)
+      out.append((emitter, total / _emitting_area(flat.panel)))
+      continue
+    middle = group[int(np.argmin(np.linalg.norm(centres[group] - centres[group].mean(0), axis=1)))]
+    found = _part(*_subset(points, tris[parts[int(middle)]]), fixture, limits=limits, offset=offset)
+    if found is None:
+      dark += len(group)
+    else:
+      out.append((fixtures.open_sides(found[0], *fixture, offset=offset), total / found[1]))
+  return out, dark
+
+
 def _fit(
   points: Rows[np.float64, 3],
   tris: Rows[np.int64, 3],
@@ -384,40 +481,63 @@ def _fit(
   fixture: tuple[Rows[np.float64, 3], Rows[np.int64, 3]],
   limits: tuple[float, float],
   offset: float,
-) -> list[tuple[Emitter, Vec3]]:
-  """(emitter, radiance scale) of emitting faces `tris` with power `power` (per face: factor x
-  area): one flat rectangle over all of them, else one emitter per connected part (`_part`) for
-  at most MAX_PARTS parts; a part carrying less than MIN_PART_POWER of the power stays geometry.
+) -> tuple[list[tuple[Emitter, Vec3]], int]:
+  """((emitter, radiance scale) list, parts without a light) of emitting faces `tris` with power
+  `power` (per face: factor x area): one flat rectangle over all of them, else one emitter per
+  connected part (`_part`), or per group of parts beyond MAX_PARTS of them (`_fit_groups`); a part
+  carrying less than MIN_PART_POWER of the power stays geometry.
   A two-sided emitter loses the side that emits into its `fixture` (`emitter_fixture.open_sides`),
   and coplanar part rectangles filling a common one become it (`emitter_fixture.merge_coplanar`).
-  `uniform`: an untextured emission (scale 1: each emitter shows the faces' radiance).
+  `uniform`: an untextured emission (scale 1: an emitter as large as the faces shows their
+  radiance).
   """
   sub_points, sub_tris = _subset(points, tris)
   whole = shapes.mesh_panel(shapes.flat(sub_points, sub_tris, limits[0]), min_fill=limits[1])
   if whole is not None:
     scale = np.ones(3) if uniform else power.sum(0) / _emitting_area(whole)
-    return [(fixtures.open_sides(whole, *fixture, offset=offset), scale)]
+    return [(fixtures.open_sides(whole, *fixture, offset=offset), scale)], 0
   parts = shapes.components(sub_points, sub_tris)
-  if len(parts) > MAX_PARTS:
-    return []
   total = float(power.sum(0).max())
+  powers = np.array([float(power[faces].sum(0).max()) for faces in parts])
+  strong = [parts[int(k)] for k in np.flatnonzero(powers >= MIN_PART_POWER * total)]
+  if len(strong) > MAX_PARTS or powers[powers >= MIN_PART_POWER * total].sum() < MIN_KEPT_POWER * total:
+    return _fit_groups(sub_points, sub_tris, power, parts=parts, fixture=fixture, limits=limits, offset=offset)
   out: list[tuple[Emitter, Vec3]] = []
-  for faces in parts:
+  dark = 0
+  for faces in strong:
     p = power[faces].sum(0)
-    if float(p.max()) < MIN_PART_POWER * total:
-      continue
     part_points, part_tris = _subset(sub_points, sub_tris[faces])
     found = _part(part_points, part_tris, fixture, limits=limits, offset=offset)
     if found is not None:
       emitter = fixtures.open_sides(found[0], *fixture, offset=offset)
-      out.append((emitter, np.ones(3) if uniform else p / max(found[1], 1e-30)))
+      # A flat light on the faces shows their radiance; one around them, or over gaps, their power.
+      own = uniform and isinstance(emitter, Panel | Disk)
+      own = own and found[1] <= OWN_AREA * float(shapes.face_areas(part_points, part_tris).sum())
+      out.append((emitter, np.ones(3) if own else p / max(found[1], 1e-30)))
     else:
       box_faces = shapes.mesh_box(part_points, part_tris, min_fill=limits[1], min_part_power=MIN_PART_POWER)
       if box_faces:
         box_area = max(float(shapes.face_areas(part_points, part_tris).sum()), 1e-30)
         scale = np.ones(3) if uniform else p / box_area
         out.extend((face, scale) for face in box_faces)
-  return fixtures.merge_coplanar(out)
+      else:
+        dark += 1
+  return fixtures.merge_coplanar(out), dark
+
+
+@dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
+class _Fit:
+  """The lights to be of an instance.
+
+  Attributes:
+    emitters: (emitter, radiance scale) of each.
+    dark: emitting parts that fit no shape: they light nothing.
+    textured: the scales hold the emission texture.
+  """
+
+  emitters: list[tuple[Emitter, Vec3]] = dataclasses.field(default_factory=list)
+  dark: int = 0
+  textured: bool = False
 
 
 def _mesh_emitters(
@@ -427,8 +547,8 @@ def _mesh_emitters(
   emission: _Emission | None,
   limits: tuple[float, float],
   offset: float,
-) -> tuple[list[tuple[Emitter, Vec3]], bool]:
-  """((emitter, radiance scale) list, textured) of a mesh placed by `xform` (the frame the
+) -> _Fit:
+  """The emitters of a mesh placed by `xform` (the frame the
   emitters are fitted in; `offset` in that frame's units).
 
   Textured (meshes with UVs): the faces (with UVs) emitting at least half the peak at their
@@ -443,36 +563,47 @@ def _mesh_emitters(
   uv1 = emission is not None and emission.uv_set == 1
   uvs, uv_idx = (mesh.uvs1, mesh.uv1_idx) if uv1 else (mesh.uvs, mesh.uv_idx)
   if len(tris) == 0:
-    return [], False
+    return _Fit()
   if emission is None or len(uvs) == 0 or emission.uv_set == UV_SET_WORLD:
     area = shapes.face_areas(world, tris)
-    return _fit(
+    emitters, dark = _fit(
       world, tris, np.repeat(area[:, None], 3, 1), uniform=True, fixture=(world, tris), limits=limits, offset=offset
-    ), False
+    )
+    return _Fit(emitters=emitters, dark=dark)
   tri_uv = uvs[np.maximum(uv_idx, 0)].astype(np.float64)  # corner UVs (faces without: masked)
   e = emission.at(tri_uv.mean(1))
   lum = np.where(np.all(uv_idx >= 0, axis=1), e.max(1), 0.0)
   if lum.max() <= 0:
-    return [], True
+    return _Fit(textured=True)
   lit = lum >= 0.5 * lum.max()
   sub = tris[lit]
   area = shapes.face_areas(world, sub)
   points = np.einsum("sk,fkd->fsd", FACE_SAMPLES, tri_uv[lit]).reshape(-1, 2)
   face_mean = emission.at(points).reshape(int(lit.sum()), len(FACE_SAMPLES), 3).mean(1)
   power: Rows[np.float64, 3] = (face_mean * area[:, None]).astype(np.float64)
-  return _fit(world, sub, power, uniform=False, fixture=(world, tris), limits=limits, offset=offset), True
+  emitters, dark = _fit(world, sub, power, uniform=False, fixture=(world, tris), limits=limits, offset=offset)
+  return _Fit(emitters=emitters, dark=dark, textured=True)
 
 
 def _lights(e: Emitter, radiance: Vec3, offset: float, *, instance: InstanceId, name: str) -> list[Light]:
   """The rect (panel) or disk light(s) of an emitter: one per emitting side, `offset` in front of
-  its face; the color is the panel's radiance [nits] (intensity 1, exposure 0: the upload's
-  radiance is exactly that color)."""
+  its face; the sphere light of a ball, the tube light of a tube. The color is the emitter's
+  radiance [nits] (intensity 1, exposure 0: the upload's radiance is exactly that color)."""
+  r, g, b = (float(c) for c in radiance)
+  if isinstance(e, Ball):
+    xform = np.c_[np.eye(3), e.centre]
+    path = f"{name}#emissive_light"
+    return [Light(kind=LightKind.SPHERE, color=(r, g, b), radius=e.radius, xform=xform, instance=instance, path=path)]
+  if isinstance(e, Tube):
+    xform = np.c_[e.axis, *shapes.frame(e.axis), e.centre]
+    path = f"{name}#emissive_light"
+    kind = LightKind.CYLINDER
+    return [Light(kind=kind, color=(r, g, b), radius=e.radius, length=e.length, xform=xform, instance=instance, path=path)]
   out: list[Light] = []
   if isinstance(e, Panel):
     kind, axis, width, height, radius = LightKind.RECT, e.axis, float(2.0 * e.half[0]), float(2.0 * e.half[1]), 0.0
   else:
     kind, axis, width, height, radius = LightKind.DISK, shapes.frame(e.normal)[0], 0.0, 0.0, float(e.radius)
-  r, g, b = (float(c) for c in radiance)
   for side in (1, -1) if e.side == 0 else (e.side,):
     emit = e.normal * side
     z = -emit  # a rect / disk light emits along its -Z
@@ -506,13 +637,41 @@ class _Fits:
 
   emissions: dict[MaterialId, _Emission | None] = dataclasses.field(default_factory=dict)
   texels: dict[TextureId, LinearRGBA] = dataclasses.field(default_factory=dict)
-  local: dict[tuple[int, int, float], tuple[list[tuple[Emitter, Vec3]], bool]] = dataclasses.field(default_factory=dict)
+  local: dict[tuple[int, int, float], _Fit] = dataclasses.field(default_factory=dict)
 
 
-def _instance_emitters(
-  scene: Scene, i: int, fits: _Fits, *, limits: tuple[float, float], offset: float
-) -> tuple[list[tuple[Emitter, Vec3]], bool]:
-  """((emitter, radiance scale) list, textured) of instance `i` (meshes, boxes, planes).
+def _round_emitters(kind: InstanceKind, xform: np.ndarray[[3, 4], np.dtype[np.float64]], size: Vec3, *, offset: float) -> _Fit:
+  """The emitters of a sphere, capsule, cylinder or ellipsoid, `offset` outside its surface, with
+  its power (none under a transform that shears or stretches it)."""
+  scale = shapes.similarity(xform)
+  if scale is None or size[0] <= 0.0:
+    return _Fit(dark=1)
+  centre, axes = xform[:, 3], xform[:, :3] / scale
+  size = size * scale
+  radius, half = float(size[0]), float(size[1])
+  if kind == InstanceKind.CYLINDER:
+    emitters = shapes.cylinder(centre, axes[:, 2], radius, half)
+    total = shapes.primitive_area(kind, size)
+    emitters = [e for e in emitters if shapes.area(e) >= MIN_PART_POWER * total]
+    return _Fit(emitters=[(_grown(e, offset), np.full(3, shapes.area(e) / shapes.area(_grown(e, offset)))) for e in emitters])
+  if kind == InstanceKind.SPHERE:
+    area, found = 4.0 * np.pi * radius**2, [Ball(centre=centre, radius=radius)]
+  elif kind == InstanceKind.CAPSULE:
+    area, found = shapes.primitive_area(kind, size), shapes.capsule(centre, axes[:, 2], radius, half)
+  else:
+    area, found = shapes.primitive_area(kind, size), shapes.ellipsoid(centre, axes, size)
+  grown = [_grown(e, offset) for e in found]
+  return _Fit(emitters=[(e, np.full(3, area / _emitting_area(e))) for e in grown])
+
+
+def _grown(e: Emitter, offset: float) -> Emitter:
+  """A ball or a tube `offset` outside its surface, where its light is placed (`_lights` moves the
+  flat ones)."""
+  return dataclasses.replace(e, radius=e.radius + offset) if isinstance(e, Ball | Tube) else e
+
+
+def _instance_emitters(scene: Scene, i: int, fits: _Fits, *, limits: tuple[float, float], offset: float) -> _Fit:
+  """The emitters of instance `i`.
 
   A mesh under a similarity (uniform scale x rotation + translation) is fitted once per (mesh,
   material, scale) in its own frame and the emitters placed (`emitter_shapes.placed`: the fits
@@ -530,16 +689,17 @@ def _instance_emitters(
     if key not in fits.local:
       own = np.c_[np.eye(3), np.zeros(3)]
       fits.local[key] = _mesh_emitters(scene.meshes.get(mesh_id), own, emission=emission, limits=limits, offset=offset / scale)
-    emitters, textured = fits.local[key]
-    return [(shapes.placed(e, xform, scale), k) for e, k in emitters], textured
-  panel = None
+    fit = fits.local[key]
+    return dataclasses.replace(fit, emitters=[(shapes.placed(e, xform, scale), k) for e, k in fit.emitters])
   if kind == InstanceKind.BOX:
     panel = _box_panel(xform, size, limits[0])
-    if panel is None:
-      return [(face, np.ones(3)) for face in _box_faces(xform, size)], False
+    faces = _box_faces(xform, size) if panel is None else [panel]
   elif kind == InstanceKind.PLANE:
     panel = _plane_panel(xform, size)
-  return ([] if panel is None else [(panel, np.ones(3))]), False
+    faces = [] if panel is None else [panel]
+  else:
+    return _round_emitters(InstanceKind(kind), xform, size, offset=offset)
+  return _Fit(emitters=[(face, np.ones(3)) for face in faces], dark=int(not faces))
 
 
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
@@ -560,13 +720,14 @@ def add_panel_lights(
   min_fill: float = 0.9,
   offset: float = 2.0e-3,
 ) -> Scene:
-  """`scene` plus rect / disk lights for the flat rectangles, disks and tubes of every emissive
-  instance.
+  """`scene` plus rect / disk / sphere / tube lights for the flat parts, tubes and balls of
+  every emissive instance.
 
   The fit is remembered on disk (`<cache dir>/emissive/panels-<key>.npz`: the added lights and
   the report entries) under the digest of everything it reads (`_fit_key`): the emissive
   instances, their materials' emission and emission textures (image content digests), their
-  meshes, the thresholds and the code; a repeat upload of the same scene fits nothing.
+  meshes, the thresholds and the code; a repeat upload of the same scene fits nothing. The lights
+  that other instances hide (`_hidden`) are dropped on every upload.
   """
   limits = _Limits(min_radiance=min_radiance, max_thickness=max_thickness, min_fill=min_fill, offset=offset)
   lit = _lit_instances(scene, min_radiance)
@@ -580,7 +741,9 @@ def add_panel_lights(
       _write_fit(path, added, report)
   else:
     added, report = cached
+  added = added.take(np.flatnonzero(~_hidden(scene, added, offset)))
   scene.report.merge(report)
+  scene.report.count("lights.emissive_panels", len(added))
   return dataclasses.replace(scene, lights=scene.lights.concat(added))
 
 
@@ -590,27 +753,6 @@ def _lit_instances(scene: Scene, min_radiance: float) -> Column[np.int64]:
   emitted = mats.emission()
   bright = np.flatnonzero(emitted.max(axis=1) >= min_radiance) if len(mats) else np.zeros(0, np.int64)
   return np.flatnonzero(np.isin(np.asarray(scene.instances.material), bright)).astype(np.int64, copy=False)
-
-
-# The fit entries' format (`_write_fit`) and the modules deciding a fit (`_fit_key`).
-_FIT_FORMAT: Final = 1
-_FIT_MODULES: Final = (
-  sys.modules[__name__],
-  shapes,
-  fixtures,
-  scene_lights,
-  colorspace,
-  imaging,
-  mips,
-  scene_tables,
-  scene_types,
-)
-
-
-@functools.cache
-def _fit_code() -> str:
-  """`code_digest` of the modules deciding a fit (`_FIT_MODULES`, named by their dotted names)."""
-  return code_digest((f"{m.__name__}.py", Path(m.__file__).read_bytes()) for m in _FIT_MODULES if m.__file__ is not None)
 
 
 def _fit_key(scene: Scene, lit: Column[np.int64], limits: _Limits) -> str:
@@ -631,10 +773,8 @@ def _fit_key(scene: Scene, lit: Column[np.int64], limits: _Limits) -> str:
       h.update(f"{a.dtype.str}{a.shape}".encode())
       h.update(a.data)
 
-  h.update(repr((_FIT_FORMAT, _fit_code(), dataclasses.astuple(limits), len(inst), len(textures))).encode())
+  h.update(repr((code_version("raywarp.scene"), dataclasses.astuple(limits), len(inst), len(textures))).encode())
   add(lit, inst.kind[lit], inst.xform[lit], inst.size[lit], inst.mesh[lit], inst.material[lit], inst.prim[lit], inst.body[lit])
-  boxes = np.flatnonzero(np.asarray(inst.kind) == int(InstanceKind.BOX))
-  add(boxes, inst.xform[boxes], inst.size[boxes])
   prims = np.asarray(inst.prim)[lit]
   h.update(repr([inst.paths[int(p)] if p >= 0 else "" for p in prims]).encode())
   material = np.unique(np.asarray(inst.material)[lit])
@@ -648,46 +788,13 @@ def _fit_key(scene: Scene, lit: Column[np.int64], limits: _Limits) -> str:
     raise ValueError("an emission image has no content digest (Images.digest): a scene not made by SceneBuilder")
   add(textures.colorspace[texture], digests)
   hm = scene.meshes
-  raw_digests = scene.meta.get("mesh_digests")
-  use_precomputed = (
-    isinstance(raw_digests, dict)
-    and isinstance(raw_digests.get("points"), str)
-    and isinstance(raw_digests.get("tris"), str)
-  )
-  # Track which emissive meshes actually have an emission texture (and which UV set) so untextured
-  # emissive meshes never fault UV/normal/color `.rayw` mmap pools during warm cache key hashing.
-  inst_mesh = np.asarray(inst.mesh)
-  inst_mat = np.asarray(inst.material)
-  textured_uv_sets: dict[int, set[int]] = {}
-  for idx in lit.tolist():
-    m_id = int(inst_mesh[idx])
-    if m_id < 0:
-      continue
-    mid = int(inst_mat[idx])
-    if int(mats.tex[mid, slot]) >= 0:
-      textured_uv_sets.setdefault(m_id, set()).add(int(mats.uv_set[mid, slot]))
-  if use_precomputed:
-    assert isinstance(raw_digests, dict)
-    h.update(f"md:{raw_digests['points']}:{raw_digests['tris']}".encode())
-  for mesh in np.unique(inst_mesh[lit]).tolist():
+  for mesh in np.unique(np.asarray(inst.mesh)[lit]).tolist():
     if mesh >= 0:
-      if use_precomputed:
-        va, vn = int(hm.vert_adr[mesh]), int(hm.vert_num[mesh])
-        ta, tn = int(hm.tri_adr[mesh]), int(hm.tri_num[mesh])
-        h.update(f"m:{mesh}:{va}:{vn}:{ta}:{tn}".encode())
-      else:
-        va, vn = int(hm.vert_adr[mesh]), int(hm.vert_num[mesh])
-        ta, tn = int(hm.tri_adr[mesh]), int(hm.tri_num[mesh])
-        add(hm.points[va : va + vn], hm.tris[ta : ta + tn])
-      uv_sets = textured_uv_sets.get(mesh)
-      if uv_sets:
-        ta, tn = int(hm.tri_adr[mesh]), int(hm.tri_num[mesh])
-        if 0 in uv_sets or any(s != 1 for s in uv_sets):
-          ua, un = int(hm.uv_adr[mesh]), int(hm.uv_num[mesh])
-          add(hm.uvs[ua : ua + un], hm.uv_idx[ta : ta + tn])
-        if 1 in uv_sets:
-          u1a, u1n = int(hm.uv1_adr[mesh]), int(hm.uv1_num[mesh])
-          add(hm.uvs[u1a : u1a + u1n], hm.uv1_idx[ta : ta + tn])
+      tris = slice(int(hm.tri_adr[mesh]), int(hm.tri_adr[mesh]) + int(hm.tri_num[mesh]))
+      va, ua, u1a = int(hm.vert_adr[mesh]), int(hm.uv_adr[mesh]), int(hm.uv1_adr[mesh])
+      add(hm.points[va : va + int(hm.vert_num[mesh])], hm.tris[tris])
+      add(hm.uvs[ua : ua + int(hm.uv_num[mesh])], hm.uv_idx[tris])
+      add(hm.uvs[u1a : u1a + int(hm.uv1_num[mesh])], hm.uv1_idx[tris])
   return h.hexdigest()
 
 
@@ -726,26 +833,25 @@ def _panel_lights(scene: Scene, lit: Column[np.int64], limits: _Limits) -> Light
   _prefetch(scene, [MaterialId(int(m)) for m in np.unique(material[meshes])], fits.texels)
   added: list[Light] = []
   bodies: list[int] = []
-  buried = _buried_test(scene)
   for i in lit.tolist():
     mid = int(material[i])
     radiance = emitted[mid]
-    emitters, textured = _instance_emitters(scene, i, fits, limits=thresholds, offset=limits.offset)
+    fit = _instance_emitters(scene, i, fits, limits=thresholds, offset=limits.offset)
+    emitters, textured = fit.emitters, fit.textured
     prim = int(inst.prim[i])
     name = inst.paths[prim] if prim >= 0 else f"instance{i}"
     if emitters and int(mats.tex[mid, Slot.EMISSION_COLOR]) >= 0 and not textured:
       report.approx("emissive_light.texture(factor only)", name)
+    if fit.dark:
+      report.drop("emissive_light(no shape fits)", name, fit.dark)
     for k, (emitter, scale) in enumerate(emitters):
       if textured and (radiance * scale).max() < limits.min_radiance:
         continue
       # One path per light: a fixture's parts are numbered.
       part = name if len(emitters) == 1 else f"{name}#part{k}"
-      new = [
-        li for li in _lights(emitter, radiance * scale, limits.offset, instance=InstanceId(i), name=part) if not buried(li, i)
-      ]
+      new = _lights(emitter, radiance * scale, limits.offset, instance=InstanceId(i), name=part)
       for light in new:
-        check_light(light, ntexture=len(scene.textures), ninstance=len(inst), where=f"emissive light {light.path!r}")
+        check_light(light, ninstance=len(inst), where=f"emissive light {light.path!r}")
       added += new
       bodies += [int(inst.body[i])] * len(new)
-  report.count("lights.emissive_panels", len(added))
   return Lights.from_records(added, bodies=bodies)

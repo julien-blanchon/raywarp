@@ -10,7 +10,6 @@ from typing import Final, Literal, final
 from raywarp._base.arguments import is_number
 from raywarp.settings.fields import (
   Box,
-  ReflectionMode,
   ReflectionShadowMode,
   Tri,
   is_numbers,
@@ -35,27 +34,23 @@ class Reflections:
   Attributes:
     enabled: traced reflections: for surfaces smoother than `max_roughness`, one ray along the
       GGX dominant direction that replaces the environment's specular term (texture mips at the
-      hit chosen by a ray cone widened by the roughness); off: no reflection ray (C). A material's
-      mirror reflectance (MuJoCo `reflectance`) is its specular F0 whatever this: its reflection
-      is this ray.
+      hit chosen by a ray cone widened by the roughness); off: no reflection ray (C). MuJoCo's
+      mirror `reflectance` is not drawn, on or off (the load report counts it): give the material
+      a low roughness instead.
     max_roughness: perceptual roughness above which no reflection ray is traced; the traced
       reflection fades to the environment's specular term from half of it, and contributions of
       a faded specular albedo below `core.kernels.reflections.MIN_WEIGHT` fade out (no ray) (R).
     shadows: shadow rays at the reflection hits: "sun" (directional lights only, e.g. `env_sun`:
       what keeps sunlight out of indoor reflections; the other lights unshadowed) or "off" (every
       light unshadowed) (C).
-    max_exact: at reflection hits, shade at most this many lights exactly (the strongest), the
-      rest without a highlight (`lighting.max_exact`); None: every light of the cell (C).
-    mode: reflection ray direction model: "dominant" (deterministic GGX dominant direction) or
-      "vndf" (1-spp stochastic Dupuy-Benyoub spherical-cap GGX VNDF sampling with temporal
-      low-discrepancy seeding) (R).
+    max_exact: at reflection hits, shade at most this many lights (1 to 8) exactly (the strongest),
+      the rest without a highlight (`lighting.max_exact`); None: every light of the cell (C).
   """
 
   enabled: bool = True
   max_roughness: float = runtime_field(0.5, ge=0, le=1)
   shadows: ReflectionShadowMode = "sun"
-  max_exact: int | None = setting(2, ge=1, le=16)
-  mode: ReflectionMode = runtime_field("dominant")  # noqa: RUF009  # a dataclasses.field
+  max_exact: int | None = setting(2, ge=1, le=8, none="every light")
 
   def __post_init__(self) -> None:
     """Validates the group (ValueError for an invalid value)."""
@@ -71,11 +66,10 @@ class Transparency:
     enabled: composite translucent layers front to back; "auto" = on when the scene has a
       translucent instance, material or texture, or `instance.color` / `material.base_color` are
       declared per world (C).
-    max_layers: translucent layers a camera ray composites (a closed pane's exit face: only its
-      coverage again, no layer; a solid's exit face: its medium's absorption, no layer); what is
-      behind the last one is not traced, the background along the ray (environment or background
-      color) shows through its transmittance (R: the layer loops' bound at run time; a change
-      re-bakes the GI probes, whose rays follow the layers too).
+    max_layers: surfaces a camera ray lights: the first ones and always the one it ends on.
+      Between them, further see-through surfaces tint and bend the ray but add no reflection
+      (a pane's or a solid's exit face is no layer). R: a change re-bakes the GI probes, whose
+      rays follow the layers too.
   """
 
   enabled: Tri = "auto"
@@ -105,8 +99,6 @@ class GI:
       visibility (the default: against path-traced references it cut the mean FLIP of
       window-lit, closed and open tabletop rooms by 47-83 % for no measurable frame cost); off:
       split-sum IBL, the environment unoccluded (C; rebuilds the volume).
-    basis: full-resolution additive light-group basis GI attached to the probe volume for instant
-      relighting across light groups (`core/shade/gi/basis.py`) (R; rebuilds the volume).
     spacing: target probe spacing [m]; None (the default): derived from the scene, the median
       over survey points of their harmonic mean free distance to the geometry, divided by
       `shade.gi.volume.FREE_PATH_CELLS`: about 0.5 m in a furnished room (where a fixed 0.5 m cut
@@ -117,10 +109,11 @@ class GI:
     bounds: ((x0, y0, z0), (x1, y1, z1)) box covered by the probes; None = world 0's static
       instance bounds without planes, padded by one spacing, at least 2 spacings per axis (R;
       rebuilds the volume).
-    rays: rays per probe per update (256: a window-lit room's mean FLIP 0.120 -> 0.080 from 64,
-      the small opening's noise; a bake-time cost only; the bake traces them once); the static
-      bake (distance moments) traces `shade.gi.volume.STATIC_RAYS` per probe in sets of `rays` (R;
-      rebuilds the volume).
+    rays: rays per probe per update, 1 to 16384 (light met by a single ray is dropped as noise: with
+      1024 a window or a sunlit patch across the room is met by several, with 256 a window-lit room
+      lost half of its light; a bake-time cost only with `update_every` 0; the bake traces them
+      once); the static bake (distance moments) traces `shade.gi.volume.STATIC_RAYS` per probe in
+      sets of `rays` (R; rebuilds the volume).
     normal_bias: lookup offset along the normal, fraction of the probe spacing (R; rebuilds).
     update_every: 0 = bake once at the first render (frozen); N = one more update every N
       renders (R).
@@ -135,11 +128,10 @@ class GI:
   """
 
   enabled: bool = rebuild_field(default=True, rebuild="gi")
-  basis: bool = runtime_field(False, rebuild="gi")
   spacing: float | None = runtime_field(None, rebuild="gi", gt=0, lt=math.inf)
   max_probes: int = runtime_field(32768, rebuild="gi", ge=1)
   bounds: Box | None = runtime_field(None, rebuild="gi")  # noqa: RUF009  # a dataclasses.field
-  rays: int = runtime_field(256, rebuild="gi", ge=1)
+  rays: int = runtime_field(1024, rebuild="gi", ge=1, le=16384)
   normal_bias: float = runtime_field(0.1, rebuild="gi", ge=0, lt=math.inf)
   update_every: int = runtime_field(0, ge=0)
   bake_updates: int = runtime_field(8, rebuild="gi", ge=1)

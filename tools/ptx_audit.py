@@ -4,14 +4,15 @@ Compiles key Warp/OptiX modules offline via `wp.compile_aot_module(..., arch=89)
 external CUDA CLI tools required: parses real `.cubin` ELF64 sections and `.ptx` text in pure
 Python) and reports / asserts:
   - `0` `vprintf` external calls across every audited module
-  - `0 B` `.local` memory across all 24 `optix_thin` entrypoints
+  - `0 B` `.local` memory across the OptiX thin programs (`optix_thin_*`: each raygen, and the
+    hit programs)
   - per-kernel register count, static SMEM bytes, local spill / frame bytes, SASS instruction
     count, constant-parameter bytes, and offline compile time (with JSON export for CI).
 
 Usage:
   python -m tools.ptx_audit --arch 89
   python -m tools.ptx_audit --arch 89 --suite fast --json /tmp/audit.json
-  python -m tools.ptx_audit --arch 89 --targets wf_finalize_fast,optix_thin --json-stdout
+  python -m tools.ptx_audit --arch 89 --targets wf_finalize_fast,optix_thin_primary --json-stdout
 """
 
 from __future__ import annotations
@@ -20,6 +21,7 @@ import argparse
 import concurrent.futures
 import dataclasses
 import datetime
+import functools
 import importlib
 import json
 import os
@@ -33,6 +35,14 @@ from pathlib import Path
 from typing import Final, Literal, final
 
 import warp as wp
+
+from raywarp.core.trace.optix.device import intrinsics, thin_programs
+from raywarp.core.trace.optix.device.program_module import HIT_PROGRAMS
+
+# Audit target -> OptiX program module: every thin raygen, and the hit programs.
+OPTIX_TARGETS: Final = {
+  f"optix_thin_{program.removeprefix('__raygen__')}": program for program in (*thin_programs.THIN_RAYGENS, HIT_PROGRAMS)
+}
 
 # NVIDIA CUBIN ELF `.nv.info` attribute codes (cuda_elf.h / cuobjdump).
 _EIFMT_NVAL: Final = 1
@@ -438,11 +448,16 @@ def _load_static_module(mod_name: str) -> wp.Module:
   return wp.get_module(mod_name)
 
 
+def _load_thin_program(program: str) -> wp.Module:
+  module = thin_programs.build_thin(program)
+  wp.set_module_options({"extra_build_options": intrinsics.build_options()}, module)
+  return module
+
+
 def default_targets(*, include_optix: bool = True) -> dict[str, TargetSpec]:
   """Returns the registry of key Wavefront + OptiX Thin + Software BVH audit targets."""
   from raywarp.core.kernels import wf_finalize, wf_primary, wf_secondary
   from raywarp.core.trace.optix import thin_software
-  from raywarp.core.trace.optix.device import intrinsics, thin_programs
 
   targets: dict[str, TargetSpec] = {
     "wf_common": TargetSpec(
@@ -505,25 +520,26 @@ def default_targets(*, include_optix: bool = True) -> dict[str, TargetSpec]:
     ),
   }
   if include_optix and intrinsics.include_dir() is not None:
-    targets["optix_thin"] = TargetSpec(
-      name="optix_thin",
-      kind="ptx_only",
-      loader=thin_programs.build_thin,
-      max_local_bytes=0,
-      require_zero_local=True,
-    )
+    for name, program in OPTIX_TARGETS.items():
+      targets[name] = TargetSpec(
+        name=name,
+        kind="ptx_only",
+        loader=functools.partial(_load_thin_program, program),
+        max_local_bytes=0,
+        require_zero_local=True,
+      )
   return targets
 
 
 SUITES: Final[dict[str, tuple[str, ...]]] = {
-  "fast": ("wf_common", "wf_geometry_only", "wf_finalize_fast", "optix_thin"),
+  "fast": ("wf_common", "wf_geometry_only", "wf_finalize_fast", *OPTIX_TARGETS),
   "core": (
     "wf_common",
     "wf_geometry_only",
     "wf_finalize_fast",
     "wf_primary_fast",
     "wf_reflect_fast",
-    "optix_thin",
+    *OPTIX_TARGETS,
     "sw_primary",
     "sw_closest",
     "sw_shadow",
@@ -536,7 +552,7 @@ SUITES: Final[dict[str, tuple[str, ...]]] = {
     "wf_primary_fast",
     "wf_primary_full",
     "wf_reflect_fast",
-    "optix_thin",
+    *OPTIX_TARGETS,
     "sw_primary",
     "sw_closest",
     "sw_shadow",
@@ -636,9 +652,9 @@ def run_audit(
 
   selected: list[TargetSpec] = []
   for name in chosen_names:
-    if name == "optix_thin" and name not in registry:
+    if name in OPTIX_TARGETS and name not in registry:
       if require_optix:
-        raise RuntimeError("optix_thin requested but bundled OptiX SDK headers are not installed")
+        raise RuntimeError(f"{name} requested but bundled OptiX SDK headers are not installed")
       continue
     if name not in registry:
       raise ValueError(f"unknown audit target {name!r} (available: {sorted(registry)})")

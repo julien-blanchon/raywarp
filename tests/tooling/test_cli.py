@@ -13,6 +13,7 @@ import warp as wp
 from raywarp import cli
 from raywarp.cache import prune
 from raywarp.cli import convert, record, warmup
+from raywarp.core.build import programs
 
 
 def test_every_command_parses() -> None:
@@ -21,16 +22,13 @@ def test_every_command_parses() -> None:
   args = p.parse_args(["record", "s.rayw", "o.mp4", "--size", "64x32", "--worlds", "4", "--settings", "fast"])
   assert args.size == (64, 32) and args.worlds == 4 and args.run is record.run
   assert p.parse_args(["convert", "a.glb", "a.xml", "--normalize", "0.3"]).normalize == 0.3
-  w_default = p.parse_args(["warmup"])
-  assert w_default.device == "cuda:0" and w_default.backend == "auto" and w_default.rich is False and w_default.run is warmup.run
-  w_rich = p.parse_args(["warmup", "--device", "cpu", "--backend", "software", "--rich"])
-  assert w_rich.device == "cpu" and w_rich.backend == "software" and w_rich.rich is True
+  assert p.parse_args(["warmup"]).device == "cuda:0" and p.parse_args(["warmup"]).run is warmup.run
   assert p.parse_args(["cache", "prune", "--max-gb", "2"]).max_gb == 2.0
   assert p.parse_args(["prepare", "a.usd", "-o", "b.rayw"]).out == Path("b.rayw")
   for bad in (
     ["warm"],
     ["kernels", "info"],
-    ["warmup", "--backend", "invalid"],
+    ["warmup", "--rich"],
     ["explain"],
     ["record", "s", "o", "--size", "0x3"],
     ["cache", "prune"],
@@ -53,57 +51,35 @@ def test_cache_info_and_prune(tmp_path: Path, capsys: pytest.CaptureFixture[str]
   assert not (tmp_path / "bakes" / "old.npz").exists() and (tmp_path / "kernels" / "k").exists()  # the store stays
 
 
-def test_warmup_help_and_paths(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
-  """`raywarp warmup` supports `--help`, software/CPU path, mocked OptiX path, and validates
-  missing CUDA / incompatible `--backend optix`."""
-  with pytest.raises(SystemExit) as exc:
-    cli.parser().parse_args(["warmup", "--help"])
-  assert exc.value.code == 0
-  help_out = capsys.readouterr().out
-  assert "--device" in help_out and "--backend" in help_out and "--rich" in help_out
+def test_warmup_compiles_every_program_once_and_again_after_an_edit(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+  loaded: list[str] = []
 
-  # Missing CUDA device fails loudly when cuda:0 is requested.
+  def force_load(*, modules: list[wp.Module], **_options: object) -> None:
+    for module in modules:
+      loaded.append(module.name)
+      (tmp_path / "warp" / module.get_module_identifier()).mkdir(parents=True, exist_ok=True)
+
+  def warmup_loads() -> list[str]:
+    loaded.clear()
+    assert cli.main(["warmup", "--device", "cpu"]) == 0
+    return sorted(loaded)
+
+  wp.init()  # it sets the cache folder: started later, it would undo the one below
+  monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path / "raywarp"))
+  monkeypatch.setattr(wp.config, "kernel_cache_dir", str(tmp_path / "warp"))
+  monkeypatch.setattr(programs, "warp_modules", lambda: [wp.Module("one", None), wp.Module("two", None)])
+  monkeypatch.setattr(wp, "force_load", force_load)
+  assert warmup_loads() == ["one", "two"] and "2 programs ready" in capsys.readouterr().out
+  assert warmup_loads() == [] and "every program is ready" in capsys.readouterr().out
+  next((tmp_path / "warp").iterdir()).rmdir()  # a cleared cache
+  assert warmup_loads() == ["one", "two"] and warmup_loads() == []
+  monkeypatch.setattr(warmup, "code_version", lambda _package: "edited")
+  assert warmup_loads() == ["one", "two"]
   monkeypatch.setattr(wp, "get_cuda_device_count", lambda: 0)
   with pytest.raises(SystemExit, match="no CUDA GPU is available"):
     cli.main(["warmup", "--device", "cuda:0"])
-
-  # `--backend optix` on CPU fails loudly.
-  with pytest.raises(SystemExit, match="--backend optix requires a CUDA device"):
-    cli.main(["warmup", "--device", "cpu", "--backend", "optix"])
-
-  # Software / CPU path invokes `_warm_software` with mocked kernel loads.
-  sw_calls: list[tuple[str, bool]] = []
-
-  def fake_warm_sw(dev: wp.Device, *, rich: bool) -> list[tuple[str, float]]:
-    sw_calls.append((dev.alias, rich))
-    print("  sw_fast_pbr_prims    0.01s")
-    return [("sw_fast_pbr_prims", 0.01)]
-
-  monkeypatch.setattr(warmup, "_warm_software", fake_warm_sw)
-  assert cli.main(["warmup", "--device", "cpu", "--backend", "auto"]) == 0
-  out = capsys.readouterr().out
-  assert "device=cpu backend=software rich=False" in out and "done in" in out
-  assert cli.main(["warmup", "--device", "cpu", "--backend", "software", "--rich"]) == 0
-  assert sw_calls == [("cpu", False), ("cpu", True)]
-
-  # Mocked CUDA + OptiX path invokes `_warm_optix` for both default and `--rich`.
-  optix_calls: list[tuple[str, bool]] = []
-
-  class FakeCudaDev:
-    alias = "cuda:0"
-    is_cuda = True
-
-  monkeypatch.setattr(wp, "get_cuda_device_count", lambda: 1)
-  monkeypatch.setattr(wp, "get_device", lambda _d: FakeCudaDev())
-  monkeypatch.setattr(warmup, "_resolve_backend", lambda b, _dev: "optix" if b in ("auto", "optix") else b)
-
-  def fake_warm_optix(dev: object, *, rich: bool) -> list[tuple[str, float]]:
-    optix_calls.append((getattr(dev, "alias", ""), rich))
-    return [("thin_fast", 0.02)]
-
-  monkeypatch.setattr(warmup, "_warm_optix", fake_warm_optix)
-  assert cli.main(["warmup", "--device", "cuda:0", "--backend", "optix", "--rich"]) == 0
-  assert optix_calls == [("cuda:0", True)]
 
 
 def test_info_on_a_cpu_machine(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
@@ -112,22 +88,16 @@ def test_info_on_a_cpu_machine(monkeypatch: pytest.MonkeyPatch, capsys: pytest.C
   assert "CPU (no CUDA device)" in capsys.readouterr().out
 
 
-def test_convert_routes_by_suffix(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_convert_writes_mjcf_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
   calls: list[tuple[str, ...]] = []
-  pytest.importorskip("pygltflib", reason="needs the gltf extra")
-  pytest.importorskip("pxr", reason="needs the usd extra")
-  from raywarp.formats.gltf import to_usd
+  pytest.importorskip("pygltflib", reason="needs pygltflib")
   from raywarp.integrations.mujoco import from_gltf as to_mjcf
 
-  monkeypatch.setattr(to_usd, "convert", lambda src, out: calls.append(("usd", src.name, out.name)) or {})
-  monkeypatch.setattr(
-    to_mjcf, "convert", lambda src, d, name, s, n: calls.append(("mjcf", src.name, name, str(s), str(n))) or d
-  )
-  assert cli.main(["convert", "a.glb", str(tmp_path / "a.usdc")]) == 0
+  monkeypatch.setattr(to_mjcf, "convert", lambda src, d, name, s, n: calls.append((src.name, name, str(s), str(n))) or d)
   assert cli.main(["convert", "a.gltf", str(tmp_path / "robot.xml"), "--scale", "2"]) == 0
-  assert calls == [("usd", "a.glb", "a.usdc"), ("mjcf", "a.gltf", "robot", "2.0", "None")]
-  with pytest.raises(SystemExit, match=r"write \.usd"):
-    convert.run(argparse.Namespace(source=Path("a.glb"), out=Path("a.obj"), scale=1.0, normalize=None))
+  assert calls == [("a.gltf", "robot", "2.0", "None")]
+  with pytest.raises(SystemExit, match=r"write \.xml"):
+    convert.run(argparse.Namespace(source=Path("a.glb"), out=Path("a.usdc"), scale=1.0, normalize=None))
   with pytest.raises(SystemExit, match="not a glTF"):
     convert.run(argparse.Namespace(source=Path("a.usd"), out=Path("a.xml"), scale=1.0, normalize=None))
 
@@ -259,7 +229,6 @@ def test_cli_record_codec_and_quality_settings_preset(tmp_path: Path, monkeypatc
   from raywarp.cli import common
   from raywarp.viewer import scenes
 
-  assert "quality" in common.SETTINGS
   assert common.settings("quality") == rw.RenderSettings().replace(rw.QUALITY)
 
   captured: dict[str, object] = {}

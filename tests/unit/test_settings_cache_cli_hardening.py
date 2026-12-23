@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import ctypes
-import json
 import os
 import sys
 import types
@@ -17,18 +16,14 @@ import pytest
 
 from raywarp._base.arguments import check_numbers
 from raywarp._base.types import TEX_IDENTITY, UV_IDENTITY
-from raywarp.cache import code_digest, code_version, paths, prune
+from raywarp.cache import paths, prune
 from raywarp.cli import convert, info, prepare, record
 from raywarp.core.post.grading.lut import MAX_CUBE_FILE_BYTES, load_cube_lut
 from raywarp.settings import (
   GI,
   Atmosphere,
-  ColorOutput,
-  DepthOutput,
   OpenPBR,
-  Outputs,
   Post,
-  RenderSettings,
 )
 from raywarp.settings.fields import is_numbers, is_rgb
 from raywarp.settings.surfaces import TextureStorage
@@ -46,37 +41,27 @@ def _touch(path: Path, size: int, used: float) -> Path:
 # -------------------------------------------------------------------------------------------------
 
 
-def test_prune_skips_live_tmp_files_and_gltf_tmp_dirs(tmp_path: Path) -> None:
-  """`prune` skips `.tmp-<host>-<pid>-<token>` files and glTF temp dirs of concurrent writers."""
+def test_prune_skips_live_tmp_files(tmp_path: Path) -> None:
+  """`prune` skips `.tmp-<host>-<pid>-<token>` files of concurrent writers."""
   old_bake = _touch(tmp_path / "bakes" / "old.npz", 100, 10.0)
   live_bake_tmp = _touch(tmp_path / "bakes" / "live.npz.tmp-host123-42-abcdef012345", 500, 1.0)
   live_rayw_tmp = _touch(tmp_path / "scene.rayw.tmp-host123-42-abcdef012345", 500, 1.0)
-  live_ptx_tmp = _touch(tmp_path / "ptx" / "k.ptx.tmp-host123-42-abcdef012345", 500, 1.0)
-  live_gltf_tmp = _touch(tmp_path / "gltf" / "duck.tmp-host123-42-abcdef012345" / "duck.usda", 500, 1.0)
-  real_gltf = _touch(tmp_path / "gltf" / "duck-1" / "duck.usda", 100, 20.0)
 
   done = prune.prune(0, tmp_path)
-  assert (done.removed, done.freed, done.kept) == (2, 200, 0)
-  assert not old_bake.exists() and not real_gltf.parent.exists()
-  assert live_bake_tmp.exists() and live_rayw_tmp.exists() and live_ptx_tmp.exists() and live_gltf_tmp.exists()
+  assert (done.removed, done.freed, done.kept) == (1, 100, 0)
+  assert not old_bake.exists()
+  assert live_bake_tmp.exists() and live_rayw_tmp.exists()
 
 
-def test_prune_skips_symlinks_and_only_credits_successful_deletions(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_prune_skips_symlinks_and_only_credits_successful_deletions(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
   """Symlinks are never followed or deleted; failed deletions are not credited to `freed`."""
   outside = tmp_path / "outside"
   outside_file = _touch(outside / "secret.bin", 256, 1.0)
-  outside_dir = outside / "target_dir"
-  _touch(outside_dir / "keep.usda", 256, 1.0)
 
   cache_root = tmp_path / "cache"
   (cache_root / "bakes").mkdir(parents=True)
-  (cache_root / "gltf").mkdir(parents=True)
   file_link = cache_root / "bakes" / "link.npz"
   file_link.symlink_to(outside_file)
-  dir_link = cache_root / "gltf" / "link_dir"
-  dir_link.symlink_to(outside_dir, target_is_directory=True)
 
   blocked = _touch(cache_root / "bakes" / "blocked.npz", 100, 10.0)
   ok_file = _touch(cache_root / "bakes" / "ok.npz", 100, 20.0)
@@ -94,7 +79,6 @@ def test_prune_skips_symlinks_and_only_credits_successful_deletions(
   assert done.removed == 1 and done.freed == 100 and done.kept == 100
   assert blocked.exists() and not ok_file.exists()
   assert file_link.is_symlink() and outside_file.exists()
-  assert dir_link.is_symlink() and (outside_dir / "keep.usda").exists()
 
 
 # -------------------------------------------------------------------------------------------------
@@ -176,35 +160,6 @@ def test_pid_alive_nonpositive_and_windows_branch(monkeypatch: pytest.MonkeyPatc
 
 
 # -------------------------------------------------------------------------------------------------
-# 3. raywarp/cache/code_version.py
-# -------------------------------------------------------------------------------------------------
-
-
-def test_corrupt_cross_typed_memo_does_not_crash_code_units_or_digest(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-  """Cross-typed or malformed `_Memo` entries are discarded instead of crashing `code_units`."""
-  monkeypatch.setenv(paths.CACHE_ENV, str(tmp_path))
-  monkeypatch.setattr(paths, "_CLEANED_DIRS", set())
-  src = b"def f(x):\n  return x + 1\n"
-  raw = code_digest.raw_digest(src)
-
-  # Poison UNITS memo with a `str` (DIGESTS format) and non-string dict values.
-  units_memo = tmp_path / code_digest.memo_name(code_digest.UNITS)
-  units_memo.write_text(json.dumps({raw: "wrong_type_string", "other": {"a": 123}}))
-
-  # Poison DIGESTS memo with a `dict` (UNITS format).
-  digests_memo = tmp_path / code_digest.memo_name(code_digest.DIGESTS)
-  digests_memo.write_text(json.dumps({raw: {"f": "wrong_type_dict"}}))
-
-  units = code_version.code_units([("pkg/mod.py", src)])
-  assert "pkg/mod.py:f" in units and isinstance(units["pkg/mod.py:f"], str)
-
-  digest = code_version.code_digest([("pkg/mod.py", src)])
-  assert isinstance(digest, str) and len(digest) == 24
-
-
-# -------------------------------------------------------------------------------------------------
 # 4. raywarp/settings/ and raywarp/_base/arguments.py
 # -------------------------------------------------------------------------------------------------
 
@@ -220,23 +175,6 @@ def test_openpbr_layers_rejects_int_and_float_zero() -> None:
   for bad in (0, 0.0, 1, True, np.int64(0), np_true, "off"):
     with pytest.raises(ValueError, match=r"openpbr\.layers"):
       OpenPBR(layers=bad)  # type: ignore[arg-type]
-
-
-def test_render_settings_rejects_float16_depth_with_sss_or_post_dof() -> None:
-  """`RenderSettings.check()` requires float32 planar depth for screen-space SSS and post DoF."""
-  f16_depth = Outputs(rgb=ColorOutput(), depth=DepthOutput(dtype="float16", convention="planar"))
-  f32_depth = Outputs(rgb=ColorOutput(), depth=DepthOutput(dtype="float32", convention="planar"))
-
-  with pytest.raises(ValueError, match="float32 planar depth"):
-    RenderSettings(outputs=f16_depth, post=Post(sss_strength=0.5)).check()
-  with pytest.raises(ValueError, match="float32 planar depth"):
-    RenderSettings(outputs=f16_depth, post=Post(dof_aperture=0.05, dof_mode="post")).check()
-
-  # Valid configurations pass.
-  RenderSettings(outputs=f32_depth, post=Post(sss_strength=0.5)).check()
-  RenderSettings(outputs=f32_depth, post=Post(dof_aperture=0.05, dof_mode="post")).check()
-  # Ray DoF does not need float32 planar depth.
-  RenderSettings(outputs=f16_depth, post=Post(dof_aperture=0.05, dof_mode="ray")).check()
 
 
 def test_bytes_and_strings_rejected_in_rgb_numbers_and_check_numbers() -> None:
@@ -288,19 +226,16 @@ def test_validate_normalizes_reals_texture_storage_accepts_np_int_and_gi_bounds_
 # -------------------------------------------------------------------------------------------------
 
 
-def test_cli_info_reports_gpu_and_local_caches(
-  monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
+def test_cli_info_reports_gpu_and_local_caches(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
   """`raywarp info` prints GPU, driver, OptiX, traversal, and local cache paths (no network I/O)."""
   import warp as wp
 
-  from raywarp.core.build.kernel_cache import local_cache
   from raywarp.core.pipeline.platform import device as dev_mod
 
   fake_device = types.SimpleNamespace(alias="cuda:0", name="FakeGPU")
   monkeypatch.setattr(info, "_detect_arch", lambda _dev: 89)
   monkeypatch.setattr(wp, "get_device", lambda _dev: fake_device)
-  monkeypatch.setattr(local_cache, "driver_version", lambda: "570.0")
+  monkeypatch.setattr(dev_mod, "driver_version", lambda: "570.0")
   monkeypatch.setattr(dev_mod, "has_rt_cores", lambda _arch: True)
   monkeypatch.setattr(info, "_optix_reason", lambda: None)
 
@@ -324,7 +259,7 @@ def test_cli_record_convert_prepare_validation() -> None:
           size=(64, 64),
           worlds=1,
           orbit=bad_orbit,
-          settings="default",
+          settings="balanced",
           backend="auto",
           device="cpu",
         )

@@ -131,7 +131,6 @@ def test_inactive_carrier_and_forced_neutral_pixels():
   assert material_type(diffuse_roughness=True) is LayeredMaterials
   off = _render(0.0, 1.0, OpenPBR(diffuse_roughness=False))
   forced = _render(0.0, 1.0, OpenPBR(diffuse_roughness=True))
-  assert off.context().tables.diffuse_source is None
   assert forced.features.diffuse_roughness
   np.testing.assert_array_equal(required(off.outputs.hdr).numpy(), required(forced.outputs.hdr).numpy())
 
@@ -177,18 +176,19 @@ def test_mixed_substrate_omission_is_explicit():
   builder = rw.SceneBuilder()
   material = builder.add_material(
     rw.Material(
-      extras=rw.scene.OpenPbrExtras(base_diffuse_roughness=1.0, subsurface_weight=0.5),
+      extras=rw.scene.OpenPbrExtras(base_diffuse_roughness=1.0),
+      transmission_weight=0.5,
     )
   )
   builder.add_instance("box", size=(1.0, 1.0, 0.1), material=material)
   uploaded = rw.upload(builder.build(), "cpu")
-  assert uploaded.report.dropped["gpu.material.base_diffuse_roughness(subsurface/transmission fallback)"] == 1
+  assert uploaded.report.dropped["gpu.material.base_diffuse_roughness(transmission fallback)"] == 1
   assert uploaded.derive_inputs.diffuse_source[0, 1] == 0.0
 
 
 def test_declared_roughness_reports_initially_smooth_mixed_substrate():
   builder = rw.SceneBuilder()
-  material = builder.add_material(rw.Material(extras=rw.scene.OpenPbrExtras(subsurface_weight=0.5)))
+  material = builder.add_material(rw.Material(transmission_weight=0.5))
   builder.add_instance("box", size=(2.0, 2.0, 0.1), material=material)
   builder.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=10.0, angle=0.0))
   renderer = rw.Renderer(
@@ -206,7 +206,7 @@ def test_declared_roughness_reports_initially_smooth_mixed_substrate():
     ),
     per_world=rw.PerWorld(material=["base_diffuse_roughness"]),
   )
-  key = "gpu.material.base_diffuse_roughness(declared on subsurface/transmission fallback)"
+  key = "gpu.material.base_diffuse_roughness(declared on transmission fallback)"
   assert renderer.scene.report.dropped[key] == 1
   renderer.camera_pose.assign(np.array([[[0.0, 0.0, 2.0, *DOWN]]], np.float32))
   renderer.render()
@@ -425,7 +425,7 @@ def test_material_lighting_and_layer_bugfixes():
   @wp.kernel(module="unique")
   def _check(geo: rays.SoftwareGeometry, env: EnvironmentArrays, out: wp.array[float]):
     dfg = env.dfg_lut
-    # 1. Uncoupled wrap (fuzz_weight == 0.0 still keeps wrap and wrap_tint).
+    # 1. Uncoupled wrap (fuzz_weight == 0.0 still keeps wrap).
     s = Surface()
     s.bits = toggles.CLASS_MATERIALS | toggles.CLASS_COAT | toggles.CLASS_LAYERS
     s.bits2 = toggles.MAT_SPECULAR_WEIGHT | toggles.LAYER_FUZZ
@@ -437,11 +437,9 @@ def test_material_lighting_and_layer_bugfixes():
     s.diffuse_base_weight = 1.0
     s.fuzz_weight = 0.0
     s.wrap = 0.6
-    s.wrap_tint = wp.vec3(0.9, 0.3, 0.1)
     s.coat_nov = 0.8
     lobes_wrap = _full_lobes(dfg, s, 0.8)
     out[0] = lobes_wrap.wrap
-    out[1] = lobes_wrap.wrap_tint[0]
 
     # 2. Coat darkening uses coat_nov (not base nov).
     s.clearcoat = 1.0
@@ -541,7 +539,7 @@ def test_material_lighting_and_layer_bugfixes():
   out = wp.zeros(11, dtype=float, device=device)
   wp.launch(_check, dim=1, inputs=[geo, env], outputs=[out], device=device)
   v = out.numpy()
-  assert v[0] == pytest.approx(0.6) and v[1] == pytest.approx(0.9)
+  assert v[0] == pytest.approx(0.6)
   assert v[2] != pytest.approx(v[3])  # coat darkening depends on coat_nov
   assert v[4] > 0.0 and v[5] < v[4]  # anisotropic source_widening lowers peak
   assert v[6] == 1.0  # antiparallel half-vector finite

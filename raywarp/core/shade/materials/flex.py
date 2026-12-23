@@ -17,11 +17,11 @@ from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import COAT_ROUGHNESS_SHIFT, COAT_WEIGHT_SHIFT, DEFAULT_MATERIAL_PARAMS, LayerFlag, ShadingFlag
+from raywarp._base.types import COAT_ROUGHNESS_SHIFT, COAT_WEIGHT_SHIFT, DEFAULT_MATERIAL_PARAMS, ShadingFlag
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields, Hit, offset_floor, ray_offset
-from raywarp.core.kernels.abi.tables import batched, material_rgba, material_value, table_row
+from raywarp.core.kernels.abi.tables import batched, material_rgba, material_value
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials import texture
 from raywarp.core.shade.materials.layers import make_coat_frame, make_layer_frame, make_layer_inputs
@@ -32,6 +32,8 @@ from raywarp.core.shade.materials.material import (
   diffuse_parameters,
   scalar_emission,
   specular_weight_parameter,
+  tint_specular,
+  unlit_surface,
 )
 from raywarp.core.shade.materials.octahedral import unpack_unit_or_zero
 from raywarp.core.shade.materials.shape_normal import face_viewer
@@ -43,8 +45,6 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 _NO_METALLIC: Final = DEFAULT_MATERIAL_PARAMS[0]
 _NO_ROUGHNESS: Final = DEFAULT_MATERIAL_PARAMS[1]
 _NO_REFLECTANCE: Final = DEFAULT_MATERIAL_PARAMS[2]
-_EXT_THIN_WALLED: Final = int(LayerFlag.THIN_WALLED)
-_EXT_SPECULAR_COLOR: Final = int(LayerFlag.SPECULAR_COLOR)
 
 
 @wp.func
@@ -194,19 +194,6 @@ def make_flex_maps(f: Features):
   return flex_maps
 
 
-@wp.func
-def _rotate_tangent(
-  # In:
-  t: wp.vec3,
-  n: wp.vec3,
-  angle: float,
-) -> wp.vec3:
-  """Tangent `t` (orthogonal to unit `n`) turned by `angle` counter-clockwise about `n`."""
-  if angle == 0.0:
-    return t
-  return t * wp.cos(angle) + wp.cross(n, t) * wp.sin(angle)
-
-
 @specialize
 def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
   """flex_surface(geo, mats, worldid, hit, point, direction, footprint) -> (surface, viewer-facing
@@ -221,7 +208,7 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
   coat_frame = f.coat_normal or f.coat_layer
   layer_inputs = make_layer_inputs(f)
   coat_frame_of = make_coat_frame(f)
-  layer_frame = make_layer_frame(f, has_mesh=False, has_primitive=False)
+  layer_frame = make_layer_frame(f)
   gate = toggles.bound_on(f.bound)  # the materials, map class, deformable-materials and specular-curve bits
   field = toggles.bound_on(f.bound, high=True)
   any_map = toggles.CLASS_BASE_MAP | toggles.CLASS_MAPS | toggles.CLASS_LAYER_MAPS
@@ -273,8 +260,8 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
     if with_materials:
       mat_id = part.material
       if wp.static(f.specular_weight or f.clearcoat or f.unlit_emission):
-        if mat_id >= 0 and mat_id < mats.material_shading.shape[0]:
-          model = mats.material_shading[mat_id]
+        if mat_id >= 0 and mat_id < mats.material_model.shape[0]:
+          model = mats.material_model[mat_id].flags
       if wp.static(f.specular_weight):
         if materials_on:
           weight, _flags = weight_of(mats, worldid, mat_id)
@@ -305,21 +292,7 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
             geo, mats, worldid, hit, mat_id, direction, normal, side, shading, footprint, surface, emission
           )
       shading = face_viewer(shading, -direction)
-      if mats.surface_ext.shape[0] > 0 and mat_id >= 0 and mat_id < mats.surface_ext.shape[1]:
-        ext = mats.surface_ext[table_row(worldid, mats.surface_ext.shape[0]), mat_id]
-        if (ext.flags & wp.static(_EXT_SPECULAR_COLOR)) != 0 or (
-          ext.specular_color[0] != 1.0 or ext.specular_color[1] != 1.0 or ext.specular_color[2] != 1.0
-        ):
-          if surface.has_specular_color:
-            surface.specular_color = wp.cw_mul(surface.specular_color, ext.specular_color)
-          else:
-            surface.specular_color = ext.specular_color
-            surface.has_specular_color = True
-        if ext.subsurface_weight > 0.0:
-          surface.subsurface_weight = ext.subsurface_weight
-          surface.subsurface_color = ext.subsurface_color
-          surface.subsurface_radius = ext.subsurface_radius
-          surface.thin_walled = (ext.flags & wp.static(_EXT_THIN_WALLED)) != 0
+      surface = tint_specular(mats, worldid, mat_id, surface)
       if wp.static(f.alpha_cutout):
         if mat_id >= 0:
           if batched(geo.cut.material_alpha_cutoff, worldid, mat_id) > 0.0:
@@ -328,19 +301,7 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
         surface.emissive = scalar_emission(mats, worldid, mat_id, surface.base_color, emission)
       if wp.static(f.unlit_emission):
         if materials_on and field(surface.bits2, wp.static(toggles.MAT_UNLIT)):
-          if (model & wp.static(int(ShadingFlag.UNLIT))) != 0:
-            surface.emissive = surface.base_color + surface.emissive
-            surface.base_color = wp.vec3(0.0)
-            surface.metallic = 0.0
-            surface.reflectance = 0.0
-            surface.clearcoat = 0.0
-            surface.fuzz_weight = 0.0
-            surface.subsurface_weight = 0.0
-            surface.wrap = 0.0
-            surface.unlit = True
-            surface.display_emission = True
-          elif (model & wp.static(int(ShadingFlag.DISPLAY_EMISSION))) != 0:
-            surface.display_emission = True
+          surface = unlit_surface(surface, model)
       if wp.static(coat_frame):
         if layered_on:
           surface = coat_frame_of(
@@ -348,28 +309,14 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
           )
       if wp.static(layered):
         if layered_on:
-          aniso_raw = surface.anisotropy
-          rot_raw = surface.tangent[0]
-          nov = wp.max(wp.dot(shading, -direction), 1.0e-4)
-          surface = layer_frame(
-            geo, mats, worldid, hit, 0, False, point, normal, wp.identity(3, dtype=float), shading, nov, surface
-          )
+          tangent = wp.vec3(0.0)
           if wp.static(f.specular_anisotropy):
-            if (
-              field(surface.bits2, wp.static(toggles.LAYER_ANISOTROPY))
-              and aniso_raw != 0.0
-              and part.uvadr >= 0
-              and hit.face_id >= 0
-              and mat_id >= 0
-            ):
-              repeat = batched(mats.material_tex_repeat, worldid, mat_id)
-              _uv, uv_t, _uv_b, _per_l = flex_uv_frame(geo, hit, part.uvadr, repeat)
-              t_proj = uv_t - shading * wp.dot(shading, uv_t)
-              if wp.length_sq(t_proj) > 1.0e-12:
-                rot = rot_raw + wp.where(aniso_raw < 0.0, wp.static(0.5 * wp.pi), 0.0)
-                t = _rotate_tangent(wp.normalize(t_proj), shading, rot)
-                surface.tangent = t
-                surface.bitangent = wp.cross(shading, t)
+            if field(surface.bits2, wp.static(toggles.LAYER_ANISOTROPY)) and surface.anisotropy != 0.0:
+              if part.uvadr >= 0 and hit.face_id >= 0 and mat_id >= 0:
+                repeat = batched(mats.material_tex_repeat, worldid, mat_id)
+                _uv, tangent, _b, _density = flex_uv_frame(geo, hit, part.uvadr, repeat)
+          nov = wp.max(wp.dot(shading, -direction), 1.0e-4)
+          surface = layer_frame(mats, tangent, normal, wp.identity(3, dtype=float), shading, nov, surface)
     else:
       surface.base_color = wp.vec3(rgba[0], rgba[1], rgba[2])
       surface.alpha = rgba[3]
@@ -378,7 +325,6 @@ def make_flex_surface(f: Features):  # noqa: C901, PLR0915 (one static branch an
       surface.reflectance = wp.static(_NO_REFLECTANCE)
     ray_eps = ray_offset(point, offset_floor(geo, -1))
     surface.origin = point + lift + normal * ray_eps
-    surface.back_origin = point - normal * ray_eps
     surface.outward = normal
     surface.ambient_normal = ambient_normal(unmapped, shading)
     return surface, shading

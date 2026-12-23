@@ -18,8 +18,8 @@ _REPO_PATH = re.compile(r"\b(?:tests|benchmarks|docs|tools|webui|third_party)/[\
 _MARKDOWN = re.compile(r"(?<![\w/.-])[\w-]+\.md\b")
 # Development notes are git-ignored or move: never cited from the library.
 _NOTES = re.compile(r"\b(?:results|research)/")
-# Bug / review / perf-item / lane ids: BUG-12, (B58), P13, W1-6, "lane L1", "[O F1]".
-_IDS = re.compile(r"\bBUG-\d+|\b[BP]\d{1,3}\b|\bW\d+-\d+\b|\bW\d{1,3}\b|\blane L\w+|\[[A-Z]\d? (?:[A-Z]+ ?\d+|§ ?\d)")
+# Bug / review / perf-item / lane ids: BUG-12, AR-1, (B58), P13, W1-6, "lane L1", "[O F1]".
+_IDS = re.compile(r"\b(?:BUG|AR|PC)-\d+|\b[BP]\d{1,3}\b|\bW\d+-\d+\b|\bW\d{1,3}\b|\blane L\w+|\[[A-Z]\d? (?:[A-Z]+ ?\d+|§ ?\d)")
 # Tokens that look like ids but are names: Display P3, OpenEXR's B44 compression, NVENC's quoted
 # presets ("P1" ... "P7"), ruff codes.
 _NOT_IDS = re.compile(r'\bP3\b|\bB44\b|"P[1-7]"|noqa: [A-Z0-9, ]+')

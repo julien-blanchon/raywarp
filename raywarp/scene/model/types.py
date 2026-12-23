@@ -68,6 +68,9 @@ class AlphaMode(enum.IntEnum):
   OPAQUE = 0
   BLEND = 1
   MASK = 2  # opaque where opacity >= alpha_cutoff, else fully transparent
+  # An opacity texture without an authored mode (USD, MaterialX): `SceneBuilder.build` makes it MASK
+  # when its texels are a cut-out (`mips.is_cutout`: leaves, fences), else BLEND.
+  AUTO = 3
 
 
 class Slot(enum.IntEnum):

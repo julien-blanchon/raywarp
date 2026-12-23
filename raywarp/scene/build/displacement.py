@@ -16,7 +16,6 @@ import numpy as np
 
 from raywarp.scene.build.mesh_pool import MeshAttributes, MeshPool
 from raywarp.scene.images import colorspace, decode, mips
-from raywarp.scene.images.blob import Probed
 from raywarp.scene.images.mips import Transfer
 from raywarp.scene.model import geometry
 from raywarp.scene.model.material import Displacement, Material
@@ -242,18 +241,15 @@ def _distances(  # noqa: PLR0913 (the refined mesh, then the height binding)
   return distance
 
 
-def _height(
-  source: decode.ImageSource, probed: Probed, channel: int, *, transfer: Transfer | None = None
-) -> Rows[np.float32, int]:
-  """Channel `channel` of an image as linear float32 heights (its read-ahead top level, else decoded
-  now).
+def _height(source: decode.ImageSource, channel: int, *, transfer: Transfer | None = None) -> Rows[np.float32, int]:
+  """Channel `channel` of an image as linear float32 heights.
 
   Raises:
     ValueError: for an undecodable image or non-finite heights.
   """
-  pixels, error = (probed.base, probed.error) if probed.base is not None else decode.decode_base(source, probed.info)
-  if error or probed.info.error:
-    raise ValueError(error or probed.info.error)
+  pixels, error = decode.decode_base(source, decode.probe(source))
+  if error:
+    raise ValueError(error)
   rgba = decode.linear_rgba(pixels, transfer=source.transfer if transfer is None else transfer)
   result = rgba[..., channel].copy()
   if not np.all(np.isfinite(result)):
@@ -297,7 +293,6 @@ class _Preparation:
   original: Meshes
   textures: Sequence[tuple[ImageId, int, int, int]]
   sources: Sequence[decode.ImageSource]
-  probed: Sequence[Probed]
   options: DisplacementOptions
   report: LoadReport
   remaining: int
@@ -309,7 +304,7 @@ class _Preparation:
     transfer = colorspace.texel_transfer(colorspace.from_code(cs_code))
     key = (image, amount.channel, transfer)
     if key not in self.decoded:
-      self.decoded[key] = _height(self.sources[image], self.probed[image], amount.channel, transfer=transfer)
+      self.decoded[key] = _height(self.sources[image], amount.channel, transfer=transfer)
     return self.decoded[key], (ws, wt)
 
   def variant(self, mesh_id: int, amount: float | TextureRef, name: str) -> MeshId | None:
@@ -353,7 +348,6 @@ def prepare(  # noqa: PLR0913 (explicit scene preparation inputs)
   materials: Sequence[Material],
   textures: Sequence[tuple[ImageId, int, int, int]],
   sources: Sequence[decode.ImageSource],
-  probed: Sequence[Probed],
   options: DisplacementOptions,
   report: LoadReport,
 ) -> None:
@@ -378,7 +372,6 @@ def prepare(  # noqa: PLR0913 (explicit scene preparation inputs)
     original=pool.table(),
     textures=textures,
     sources=sources,
-    probed=probed,
     options=options,
     report=report,
     remaining=options.max_triangles,

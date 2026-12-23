@@ -38,7 +38,7 @@ def _move_body(s, dx: float) -> None:
 def test_everything_off_compiles_the_plain_megakernel(scene):
   s = scene(XML, outputs=_GEOM, aa=rw.settings.AntiAliasing())
   assert not s.r.features.history and s.r.debug.history_length is None
-  s.r.reset_history()  # a no-op
+  s.r.reset_worlds()  # a no-op
 
 
 @pytest.mark.parametrize("moving", ["body", "projection"])
@@ -66,7 +66,7 @@ def test_reset_discards_prior_pose_motion_only_in_selected_world(scene: MakeScen
     _move_body(s, 0.0)
   else:
     fovy.assign(projection)
-  s.r.reset_history(wp.array([False, True], dtype=bool, device=s.r.device))
+  s.r.reset_worlds(wp.array([False, True], dtype=bool, device=s.r.device))
   s.render(seed=5)
   np.testing.assert_array_equal(required(s.out.rgb).numpy()[1], original[1])
   motion = required(s.out.motion).numpy()
@@ -192,3 +192,4 @@ def test_invalid_camera_pose_raises(scene, pose):
   with pytest.raises(ValueError, match="camera poses must be finite"):
     for _ in range(3):
       s.render()
+      wp.synchronize_device()  # a frame's check is read by the first render after it is done

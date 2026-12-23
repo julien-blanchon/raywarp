@@ -4,6 +4,7 @@ import os
 import sys
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -71,6 +72,16 @@ def test_cpu_bands_keep_a_cuda_default_device():
       assert wp.get_device().alias == "cuda:0"
 
 
+def test_process_cores_respects_a_container_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+  limit = tmp_path / "cpu.max"
+  monkeypatch.setattr(device, "_CGROUP_QUOTA", limit)
+  every = device.process_cores()
+  limit.write_text("max 100000\n")
+  assert device.process_cores() == every
+  limit.write_text("100000 100000\n")
+  assert device.process_cores() == 1
+
+
 def test_concurrent_callers_share_the_process_cores():
   """Worker threads baking at once share one band per core of the process (each call had its own
   pool of a thread per core: N workers ran N x cores threads)."""
@@ -125,7 +136,7 @@ def test_pool_follows_the_process_mask_not_the_first_caller(monkeypatch: pytest.
   worker.join()
   masks.clear()
   device.launch_bands(wp.get_module(__name__), device=CPU, n=64, launch=run, min_band=1)
-  assert len(masks) == min(len(process), 64)
+  assert len(masks) == min(device.process_cores(), 64)  # a container may allow fewer cores than the mask
   assert all(m == process for m in masks)
 
 

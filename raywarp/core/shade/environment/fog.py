@@ -21,9 +21,9 @@ import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.structs import EnvironmentArrays
+from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays, FogEnvironment
 from raywarp.core.kernels.abi.tables import batched1d, exposure_at
-from raywarp.core.kernels.generic import specialize
+from raywarp.core.kernels.generic import device_generic, specialize
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -34,9 +34,10 @@ _SMALL_U: Final = 1.0e-4
 
 
 @wp.func
-def fog_exposure(
+@device_generic
+def fog_exposure[E: EnvFields](
   # Model:
-  env: EnvironmentArrays,
+  env: E,
   # In:
   worldid: int,
   exposure: float,
@@ -132,6 +133,30 @@ def height_fog_amount(
   return 1.0 - (1.0 - linear) * wp.exp(-tau)
 
 
+@wp.func
+@device_generic
+def fog_ahead[E: FogEnvironment](
+  # Model:
+  env: E,
+  # In:
+  worldid: int,
+  origin: wp.vec3,
+  direction: wp.vec3,
+  dist: float,
+  exposure: float,
+) -> tuple[float, wp.vec3]:
+  """(the share of light that comes through the fog, the fog's own light) over `dist` of a ray."""
+  hidden = height_fog_amount(
+    batched1d(env.fog_range, worldid),
+    env.params.fog_height_falloff,
+    env.params.fog_base_height,
+    origin,
+    direction,
+    dist,
+  )
+  return 1.0 - hidden, batched1d(env.fog_color, worldid) * (hidden / fog_exposure(env, worldid, exposure))
+
+
 @specialize
 def make_apply_fog(setting: Callable[[int, int, int], bool]):
   """apply_fog(env, worldid, radiance, origin, direction, instance_id, dist, exposure): `radiance`
@@ -160,15 +185,7 @@ def make_apply_fog(setting: Callable[[int, int, int], bool]):
     d = dist
     if instance_id == -1:
       d = float(MJ_MAXVAL)
-    t = 1.0 - height_fog_amount(
-      batched1d(env.fog_range, worldid),
-      env.params.fog_height_falloff,
-      env.params.fog_base_height,
-      origin,
-      direction,
-      d,
-    )
-    fog = batched1d(env.fog_color, worldid) / fog_exposure(env, worldid, exposure)
-    return radiance * t + fog * (1.0 - t)
+    share, fog = fog_ahead(env, worldid, origin, direction, d, exposure)
+    return radiance * share + fog
 
   return apply_fog

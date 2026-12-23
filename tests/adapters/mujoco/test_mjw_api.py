@@ -238,7 +238,8 @@ def test_no_argument_is_silently_ignored(model):
     mjr.create_render_context(mjm, splat_position=np.zeros((1, 3), np.float32))
   with pytest.raises(ValueError, match="alpha must be 1"):
     mjr.create_render_context(mjm, background_color=(0.1, 0.2, 0.3, 0.5))
-  rc = mjr.create_render_context(mjm, background_color=(0.1, 0.2, 0.3, 1.0), use_fast_math=False, deterministic=True)
+  with pytest.warns(UserWarning, match="use_fast_math=False, deterministic=True has no effect"):
+    rc = mjr.create_render_context(mjm, background_color=(0.1, 0.2, 0.3, 1.0), use_fast_math=False, deterministic=True)
   assert rc.settings.environment.background_color == pytest.approx((0.1, 0.2, 0.3))
 
 

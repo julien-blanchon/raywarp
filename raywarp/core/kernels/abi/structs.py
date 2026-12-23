@@ -13,6 +13,7 @@ from typing import Final, Literal, Protocol, TypedDict
 
 import warp as wp
 
+from raywarp._base.warp_types import lens_coefficients
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.tables import batched1d, in_table
@@ -45,7 +46,6 @@ class Params:
       divide it by each world's exposure).
     ambient: `lighting.fill` x `lighting.fill_color`, display-relative (the kernels divide
       it by each world's exposure: a radiance).
-    inv_texel_angle: inverse angular size of an environment radiance texel.
     tone_mapper: the display transform (`settings.TONE_MAPPERS` id; `color.display_transform`).
     reflection_max_roughness, reflection_fade_roughness, reflection_min_weight: the glossy
       reflection trigger (`RenderSettings.reflections`; read only with glossy reflections
@@ -74,7 +74,6 @@ class Params:
   headlight_color: wp.vec3
   headlight_intensity: float
   ambient: wp.vec3
-  inv_texel_angle: float
   background_map: int
   background_scale: float
   tone_mapper: int
@@ -91,11 +90,6 @@ class Params:
   rt: Toggles
 
 
-# A camera's per-world lens coefficients (`Cameras.camera_distortion`, the per-world
-# "camera.distortion" field): OpenCV's (k1, k2, p1, p2, k3, k4, k5, k6, s1, s2, s3, s4) of a
-# perspective camera (`camera.distort`: radial, rational, tangential and thin prism terms), the
-# Kannala-Brandt (k1, k2, k3, k4, then zeros) of a fisheye camera; ignored by orthographic cameras.
-lens_coefficients = wp.types.vector(length=12, dtype=wp.float32)
 # Entries of `lens_coefficients`.
 NLENS: Final = 12
 
@@ -118,6 +112,8 @@ class Lens:
       AND-ed with the Renderer's `OutputTable.wants`).
     scale: the image's scale n over the camera's resolution: 1, or the OptiX supersampled image's
       `aa.spp` (`CameraRig.scaled_lens`: its n x n pixels per output pixel, run-time data).
+    footprint: the width that textures and surfaces are filtered over, in pixels of the image (below
+      1 for an image that TAA brings to a larger size: `aa.scale`).
     aperture_radius: thin-lens aperture radius [m] for stochastic ray DoF (0: pinhole).
     focus_distance: thin-lens focal plane distance [m] (default 1.0).
     rolling_shutter: ray-traced per-scanline rolling shutter readout fraction in [0, 1] (0: off).
@@ -131,6 +127,7 @@ class Lens:
   adr: int
   wants: int
   scale: int
+  footprint: float
   aperture_radius: float
   focus_distance: float
   rolling_shutter: float
@@ -171,6 +168,29 @@ class Cameras:
   ray_world_stride: int
 
 
+# Nine colours: the spherical-harmonic coefficients of an environment map's diffuse light.
+sh9 = wp.types.matrix(shape=(9, 3), dtype=wp.float32)
+
+
+@wp.struct
+class EnvMap:
+  """What a lookup of one environment map needs beside its textures: the SH9 coefficients of its
+  diffuse light, and the radiance of one stored unit (`EnvironmentTextures`)."""
+
+  sh: sh9
+  scale: float
+
+
+@wp.struct
+class SunDisc:
+  """A sun cut out of an environment map as a light, drawn in the background: the direction to it
+  in the map's frame, its angular radius [rad] (0: none), and its radiance."""
+
+  toward: wp.vec3
+  radius: float
+  radiance: wp.vec3
+
+
 @wp.struct
 class EnvironmentArrays:
   """Exposure, ambient and environment-map arrays, the GI probe volume and the runtime
@@ -185,16 +205,12 @@ class EnvironmentArrays:
   dfg_lut: wp.Texture2D
   env_radiance: wp.array1d[wp.Texture2D]
   env_prefiltered: wp.array1d[wp.Texture3D]
-  env_sh: wp.array2d[wp.vec3]
-  env_scale: wp.array1d[float]
+  env_maps: wp.array1d[EnvMap]
   env_id: wp.array1d[int]
   env_intensity: wp.array1d[float]
   env_yaw: wp.array1d[float]
-  # Per map: its sun cut out as a light (`EnvSuns`), drawn in the background
-  # (`background.sun_disc`): (direction towards it in the map's frame, the cut-out's angular
-  # radius [rad]; 0: none) and the disc's radiance (irradiance / solid angle).
-  env_sun: wp.array1d[wp.vec4]
-  env_sun_radiance: wp.array1d[wp.vec3]
+  # `MAX_ENV_LOBES` per map (`background.sun_disc`).
+  env_sun: wp.array1d[SunDisc]
   # Distance fog (Features.fog): linear color x exposure and (start, end, haze) per world.
   fog_color: wp.array1d[wp.vec3]
   fog_range: wp.array1d[wp.vec3]
@@ -216,13 +232,14 @@ class EnvironmentArrays:
 @wp.struct
 class OutputTable:
   """Every output buffer the kernels can write and the tables their stores read
-  (`OutputArrays.table`), in the superset layout (`output_layout`: every buffer, every float16
-  variant "<kind>16"): one struct for every output layout, so the launch parameters (and the PTX)
-  are the same whatever the outputs. A buffer is the address of its (nworld, `OutputArrays.row`)
-  contiguous elements (the planes: 3 x the row), its view built where it is stored (`vec3s`, ...:
-  the strides follow from the row and the element type; the store reads 8 bytes of the launch
-  parameters' constant bank, as a static layout's array field did); a buffer the word does not
-  write is never read (0 or a placeholder). Camera c's pixels start at `Lens.adr`."""
+  (`OutputArrays.table`), in the superset layout (`output_layout`: every buffer, float32 or
+  float16 as `OutputArrays.half` says): one struct for every output layout, so the launch
+  parameters (and the PTX) are the same whatever the outputs. A buffer is the address of its
+  (nworld, `OutputArrays.row`) contiguous elements (the planes: 3 x the row), its view built where
+  it is stored (`vec3s`, ...: the strides follow from the row and the element type; the store reads
+  8 bytes of the launch parameters' constant bank, as a static layout's array field did); a buffer
+  the word does not write is never read (0 or a placeholder). Camera c's pixels start at
+  `Lens.adr`."""
 
   # WANT_RGB | WANT_DEPTH | WANT_SEG: the outputs the Renderer writes (one word; each camera's
   # subset is its `Lens.wants`).
@@ -238,6 +255,12 @@ class OutputTable:
   semantic_id: wp.array2d[int]
   semantic_flex: int
   shadow_light: int
+  # What `post/temporal/left.py` marks and reads (addresses, 0 without TAA): the marks, each
+  # world's frame index, and the last frame's instance poses.
+  left: wp.uint64
+  frame: wp.uint64
+  before_pos: wp.uint64
+  before_rot: wp.uint64
   # The display color: packed RGBA (uint32, its alpha byte the coverage), RGB bytes (vec3ub),
   # channels-first uint8 / float16 planes at 3 x the camera address (kernels/display.py).
   rgb: wp.uint64
@@ -247,34 +270,21 @@ class OutputTable:
   # float / float16; int (seg, semantic, material); vec3 / vec3h; vec2 / vec2h; uint8 / float16
   # (luminance); uint8 (`output_layout.FlowStatus` of the motion).
   depth: wp.uint64
-  depth16: wp.uint64
   seg: wp.uint64
   semantic: wp.uint64
   hdr: wp.uint64
-  hdr16: wp.uint64
   albedo: wp.uint64
-  albedo16: wp.uint64
   normal: wp.uint64
-  normal16: wp.uint64
   position: wp.uint64
-  position16: wp.uint64
   uv: wp.uint64
-  uv16: wp.uint64
   material: wp.uint64
   roughness: wp.uint64
-  roughness16: wp.uint64
   metallic: wp.uint64
-  metallic16: wp.uint64
   emission: wp.uint64
-  emission16: wp.uint64
   direct: wp.uint64
-  direct16: wp.uint64
   indirect: wp.uint64
-  indirect16: wp.uint64
   shadow: wp.uint64
-  shadow16: wp.uint64
   luminance: wp.uint64
-  luminance16: wp.uint64
   flow_status: wp.uint64
 
 
@@ -312,7 +322,6 @@ class ParamsFields(Protocol):
   headlight_color: wp.vec3
   headlight_intensity: float
   ambient: wp.vec3
-  inv_texel_angle: float
   background_map: int
   background_scale: float
   tone_mapper: int
@@ -333,6 +342,13 @@ class ReflectParamsFields(ParamsFields, Protocol):
   reflection_max_roughness: float
   reflection_fade_roughness: float
   reflection_min_weight: float
+
+
+class FogParams(ParamsFields, Protocol):
+  """Runtime render parameters with the height fog."""
+
+  fog_height_falloff: float
+  fog_base_height: float
 
 
 class CameraFields(Protocol):
@@ -361,13 +377,11 @@ class EnvFields(Protocol):
   dfg_lut: wp.Texture2D
   env_radiance: wp.array1d[wp.Texture2D]
   env_prefiltered: wp.array1d[wp.Texture3D]
-  env_sh: wp.array2d[wp.vec3]
-  env_scale: wp.array1d[float]
+  env_maps: wp.array1d[EnvMap]
   env_id: wp.array1d[int]
   env_intensity: wp.array1d[float]
   env_yaw: wp.array1d[float]
-  env_sun: wp.array1d[wp.vec4]
-  env_sun_radiance: wp.array1d[wp.vec3]
+  env_sun: wp.array1d[SunDisc]
   view_exposure: wp.array1d[float]
   bits: int
   bits2: int
@@ -383,6 +397,18 @@ class EnvFields(Protocol):
     ...
 
 
+class FogEnvironment(EnvFields, Protocol):
+  """Environment arrays with the fog's."""
+
+  fog_color: wp.array1d[wp.vec3]
+  fog_range: wp.array1d[wp.vec3]
+
+  @property
+  def params(self) -> FogParams:
+    """Runtime render settings."""
+    ...
+
+
 class OutputTableCore(Protocol):
   """Minimal output buffer table shared by `OutputTable`, `FastOutputTable`, `RichOutputTable`."""
 
@@ -394,12 +420,9 @@ class OutputTableCore(Protocol):
   chw8: wp.uint64
   chw16: wp.uint64
   depth: wp.uint64
-  depth16: wp.uint64
   seg: wp.uint64
   hdr: wp.uint64
-  hdr16: wp.uint64
   luminance: wp.uint64
-  luminance16: wp.uint64
 
 
 class OutputTableRich(OutputTableCore, Protocol):
@@ -409,12 +432,13 @@ class OutputTableRich(OutputTableCore, Protocol):
   semantic_flex: int
   semantic: wp.uint64
   position: wp.uint64
-  position16: wp.uint64
   uv: wp.uint64
-  uv16: wp.uint64
   material: wp.uint64
   normal: wp.uint64
-  normal16: wp.uint64
+  left: wp.uint64
+  frame: wp.uint64
+  before_pos: wp.uint64
+  before_rot: wp.uint64
 
 
 class OutputCore(Protocol):
@@ -524,12 +548,12 @@ def env_lookup[E: EnvFields](
   maps beyond float16's range are stored divided by it). An out-of-range id reads the nearest map
   (reported by the per-frame validation, `core/pipeline/worlds/validator.py`).
   """
-  e = in_table(batched1d(env.env_id, worldid), env.env_scale.shape[0])
+  e = in_table(batched1d(env.env_id, worldid), env.env_maps.shape[0])
   if e < 0:
-    if env.env_scale.shape[0] <= 0:
+    if env.env_maps.shape[0] <= 0:
       return 0, batched1d(env.env_yaw, worldid), float(0.0)
     e = 0
-  return e, batched1d(env.env_yaw, worldid), batched1d(env.env_intensity, worldid) * env.env_scale[e]
+  return e, batched1d(env.env_yaw, worldid), batched1d(env.env_intensity, worldid) * env.env_maps[e].scale
 
 
 # Warp module options (`wp.set_module_options` / `wp.kernel(module_options=...)`).

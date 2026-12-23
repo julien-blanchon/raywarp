@@ -18,10 +18,6 @@ from raywarp.core.kernels.abi.features import PLANES_SOME, Features
 _PROBE_LAYERS: Final = 3
 # Opacity from which a hit is the probe ray's first solid surface (its returned distance).
 _SOLID: Final = 0.5
-# The share of a probe hit's diffuse bounce kept (its weight on the volume's irradiance there):
-# damps volume-to-volume feedback over multi-bounce bakes (median 0.87 vs Mitsuba reference).
-BOUNCE_ENERGY: Final = 0.87
-
 # Features fields the probe rays never read (camera-ray sampling, culling, headlight, glossy
 # reflections, outputs, launch options): `probe_features` resets them, so that changing one
 # never re-bakes the probes (`bake_keys.probe_key`).

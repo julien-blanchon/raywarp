@@ -193,7 +193,9 @@ def test_udim_mixed_uint8_and_float_tiles_rescale_properly(tmp_path: Path) -> No
   Image.fromarray(np.full((4, 4), 128, np.uint8), "L").save(p_u8)
   Image.fromarray(np.full((4, 4), 32768, np.uint16)).save(p_u16)
   # Float atlas (tile 0 is 16-bit -> float32): uint8 tile 128 becomes 128/255 (~0.502), not 128.0.
-  udim_f = imaging.UdimSet(template=str(tmp_path / "mix.<UDIM>.png"), tiles=(((0, 0), str(p_u16)), ((1, 0), str(p_u8))), fill=(0, 0, 0, 1))
+  udim_f = imaging.UdimSet(
+    template=str(tmp_path / "mix.<UDIM>.png"), tiles=(((0, 0), str(p_u16)), ((1, 0), str(p_u8))), fill=(0, 0, 0, 1)
+  )
   src_f = imaging.ImageSource(udim=udim_f, transfer="linear")
   info_f = imaging.probe(src_f)
   assert info_f.pixel == PixelType.F32
@@ -202,7 +204,9 @@ def test_udim_mixed_uint8_and_float_tiles_rescale_properly(tmp_path: Path) -> No
   np.testing.assert_allclose(atlas_f[:, :4, 0], 32768.0 / 65535.0, atol=1e-5)
   np.testing.assert_allclose(atlas_f[:, 4:, 0], 128.0 / 255.0, atol=1e-5)
   # Uint8 atlas (first tile is 8-bit -> uint8): float tile 0.5 becomes 128, not 0.
-  udim_u = imaging.UdimSet(template=str(tmp_path / "mix.<UDIM>.png"), tiles=(((0, 0), str(p_u8)), ((1, 0), str(p_u16))), fill=(0, 0, 0, 1))
+  udim_u = imaging.UdimSet(
+    template=str(tmp_path / "mix.<UDIM>.png"), tiles=(((0, 0), str(p_u8)), ((1, 0), str(p_u16))), fill=(0, 0, 0, 1)
+  )
   src_u = imaging.ImageSource(udim=udim_u, transfer="linear")
   info_u = imaging.probe(src_u)
   assert info_u.pixel == PixelType.U8
@@ -224,7 +228,9 @@ def test_udim_probe_decode_work_and_bilinear_resize(tmp_path: Path) -> None:
   step[:, 1] = 255
   Image.fromarray(step, "RGB").save(t1)
   single = imaging.probe(imaging.ImageSource(path=str(t0), transfer="linear"))
-  udim = imaging.UdimSet(template=str(tmp_path / "t.<UDIM>.png"), tiles=(((0, 0), str(t0)), ((1, 1), str(t1))), fill=(0, 0, 0, 1))
+  udim = imaging.UdimSet(
+    template=str(tmp_path / "t.<UDIM>.png"), tiles=(((0, 0), str(t0)), ((1, 1), str(t1))), fill=(0, 0, 0, 1)
+  )
   src = imaging.ImageSource(udim=udim, transfer="linear")
   info = imaging.probe(src)
   assert (info.width, info.height) == (8, 8)

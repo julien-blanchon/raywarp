@@ -11,7 +11,7 @@ from conftest import DOWN, render_host, required
 
 import raywarp as rw
 from raywarp._base.types import LightShape
-from raywarp.core.pipeline.upload import lights as host_lights
+from raywarp.scene.lighting import derive as host_lights
 from raywarp.scene.lighting import emissive
 from raywarp.scene.model.types import LightKind
 

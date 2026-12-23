@@ -170,7 +170,8 @@ def settings(
     stage: the stage (path or Usd.Stage).
     base: the settings the stage's keys apply to (None: the base of `rtx:rendermode`,
       the RTX look recipe of docs/settings.md when unset).
-    report: receives the keys that are ignored (`usd.settings.<key>`).
+    report: receives the keys that are ignored (`usd.settings.<key>`); without it one warning
+      names them.
   """
   from pxr import Usd  # noqa: PLC0415  # pxr on the first stage read only
 
@@ -179,7 +180,8 @@ def settings(
   if not isinstance(stage, Usd.Stage):
     stage = open_stage(stage)
   keys = authored(stage)
-  report = report if report is not None else LoadReport()
+  own = LoadReport(source="usd.settings")
+  report = own if report is None else report
   mode = str(keys.pop("rendermode", "RealTimePathTracing"))
   if base is None:
     base = RenderSettings().replace(_MODES.get(mode, _RTX_LOOK))
@@ -197,4 +199,5 @@ def settings(
       updates |= one
     except (KeyError, TypeError, ValueError):
       report.drop(f"usd.settings.{key}")
+  own.warn(stacklevel=2)
   return base.replace(**updates)

@@ -77,9 +77,7 @@ class Features:
   # IES photometric profiles (shade/lights/ies.py): some light has one (profiled area lights are
   # shaded in their point form).
   ies: bool
-  # Textured RectLights (Heitz-Hill LTC) and SpotLight gobos (`Light.tex_id >= 0`).
-  textured_lights: bool = False
-  # UsdLux 64-bit lightLink / shadowLink masks (`LightExtras.linking_active`).
+  # UsdLux 64-bit lightLink / shadowLink masks (`LightLinks.linking_active`).
   light_linking: bool = False
   shadows: bool
   shadow_samples: int
@@ -145,12 +143,6 @@ class Features:
   # Back-face culling skips the instances of `GpuScene.instance_twosided`
   # (GeometryFields.instance_twosided).
   two_sided: bool
-  # Per-world instance optics (`core/pipeline/worlds/optics.py`): every reader of the shadow
-  # transmittance, the optics rows and the two-sided / closed-pane bits takes world w's entry of
-  # world-major tables (`trace.world_entry`); off, instance gi's of the one-row tables. On only
-  # where a renderer declares `instance.material` or `material.specular_ior` per world in a scene
-  # where that choice can change them (`world_optics.switched`).
-  world_optics: bool
   # The material carrier holds the OpenPBR specular weight and the specular models
   # (`material.material_type`), for materials whose reflectance derives from them (`resolve.py`).
   specular_weight: bool
@@ -302,7 +294,6 @@ class LightFeatures(TypedDict):
   nlight: int
   has_spot: bool
   ies: bool
-  textured_lights: bool
   light_linking: bool
   culling: bool
   light_cap: int
@@ -330,7 +321,6 @@ class SurfaceFeatures(TypedDict):
 
   backface_culling: bool
   two_sided: bool
-  world_optics: bool
   vertex_normals: bool
   textures: bool
   anisotropy: int

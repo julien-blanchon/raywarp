@@ -92,6 +92,9 @@ class _Tensor:
     return self.array.numpy().tolist()
 
 
+_STREAMS = "raywarp.integrations.torch_streams"
+
+
 @pytest.fixture
 def adapter_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
   """Load only our adapter against the pinned interface, without polluting later imports."""
@@ -115,12 +118,18 @@ def adapter_module(monkeypatch: pytest.MonkeyPatch) -> Iterator[ModuleType]:
       module = ModuleType(name)
       module.__dict__.update(values)
       patch.setitem(sys.modules, name, module)
-    source = REPO / "raywarp" / "integrations" / "isaaclab" / "renderer.py"
-    spec = importlib.util.spec_from_file_location("_raywarp_isaac_api_contract", source)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    yield module
+    # Its own copy: the fake torch must not stay in the module other tests import.
+    patch.setitem(sys.modules, _STREAMS, _load(_STREAMS, "torch_streams.py"))
+    yield _load("_raywarp_isaac_api_contract", "isaaclab/renderer.py")
+
+
+def _load(name: str, path: str) -> ModuleType:
+  """A new module `name` from the integrations' source file `path`."""
+  spec = importlib.util.spec_from_file_location(name, REPO / "raywarp" / "integrations" / path)
+  assert spec is not None and spec.loader is not None
+  module = importlib.util.module_from_spec(spec)
+  spec.loader.exec_module(module)
+  return module
 
 
 def test_renderer_uses_owning_simulation(adapter_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,6 +244,7 @@ def test_real_torch_material_values_on_another_stream(
   with monkeypatch.context() as interop:
     interop.setitem(sys.modules, "torch", torch)
     interop.setattr(adapter, "torch", torch)
+    interop.setattr(sys.modules[_STREAMS], "torch", torch)
     renderer = adapter.RaywarpRenderer(fk.Config(settings=UNLIT_FAST_CHANGES), sim=_Simulation())
     with wp.ScopedDevice("cuda:0"):
       model, state = fk.boxes(2, device="cuda:0")

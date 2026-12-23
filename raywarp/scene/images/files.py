@@ -323,21 +323,6 @@ def read(path: str, limit: int | None = None) -> bytes:
       return f.read() if limit is None else f.read(limit)
 
 
-def read_stat(path: str) -> tuple[bytes, str, os.stat_result]:
-  """(the bytes of file `path`, the file on disk holding it, that file's stat): the open file's
-  fstat, or a package's stat taken before the read (an edit during it shows as a change).
-
-  Raises:
-    OSError: as `read`.
-  """
-  if is_packaged(path):
-    package = container(path)
-    st = Path(package).stat()
-    return read(path), package, st
-  with Path(path).open("rb") as f:
-    return f.read(), path, os.fstat(f.fileno())
-
-
 def size(path: str) -> int:
   """The size of file `path` [bytes] (a packaged file's uncompressed size).
 

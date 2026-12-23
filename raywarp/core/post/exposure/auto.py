@@ -5,8 +5,8 @@ no host readback, graph-capturable, per-world state.
    exposure it carries), on the centre pixels of a grid of at least METER_SAMPLES cells
    (`meter_stride`), into a 256-bin EV100 histogram, weighted by the metering mode (integer
    weights 0..64: the sums are order independent, so a frame always meters the same; pixels of
-   zero luminance, e.g. misses without an environment, carry no signal and are skipped). One block
-   of `BLOCK` threads takes `BLOCK x PIXELS_PER_THREAD` cells of one image and accumulates a
+   luminance below the histogram's range, e.g. misses without an environment, are skipped). One
+   block of `BLOCK` threads takes `BLOCK x PIXELS_PER_THREAD` cells of one image and accumulates a
    shared-memory histogram (`wp.tile_scatter_add`), then adds it to the image's global row once:
    one global atomic per bin and block, whatever the image content.
 2. `_solve`: per (world, camera), the weighted mean EV of the bins between the `low` and `high`
@@ -59,6 +59,8 @@ METER_SAMPLES: Final = 1 << 14
 WEIGHT_MAX: Final = 64
 # EV100 = log2(L x S / K) with S = 100, K = 12.5 (the reflected-light meter equation).
 _METER_SCALE: Final = 100.0 / 12.5
+# The luminance of `EV_LO`, the darkest metered.
+_LUMINANCE_LO: Final = 2.0**EV_LO / _METER_SCALE
 # The exposed luminance of the metered luminance at its own EV100: 2^-EV100 L = K / S.
 _METER_KEY: Final = 12.5 / 100.0
 # The histogram band: the fractions of the weighted pixel count below / above which pixels are
@@ -218,8 +220,9 @@ def meter(
       x = wp.min((c - cy * cols) * stride + stride // 2, width - 1)
       y = wp.min(cy * stride + stride // 2, height - 1)
       lum = color.luminance(fetch_raw(src, w, c_id, y * width + x))
-      # Pixels without finite positive light (a miss without environment or +Inf) are not metered.
-      if lum > 0.0 and wp.isfinite(lum):
+      # Pixels below the histogram's range carry no signal: black misses, and the 1e-10 tails of a
+      # light's beam, whose rounding to zero differs between devices.
+      if lum >= wp.static(_LUMINANCE_LO) and wp.isfinite(lum):
         b = ev_bin(lum)
         wgt = weight(m, x, y, width, height)
     wp.tile_scatter_add(bins, b, wgt, wgt > 0)

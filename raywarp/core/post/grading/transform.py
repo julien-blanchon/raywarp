@@ -9,14 +9,14 @@ white balance (Bradford), lift / gamma / gain (ASC CDL in LogC), saturation, ton
 
 Per-world constants: one `Look` row per world (`EnvironmentArrays.look`), prepared every frame by
 `Grading.prepare` (one launch of nworld threads) from the settings and the per-world fields
-(`PER_WORLD_FIELDS`: white balance, saturation, lift, gamma, gain and the chromatic aberration
+(`LOOK_FIELDS`: white balance, saturation, lift, gamma, gain and the chromatic aberration
 strength of the deferred display), so randomising them never recompiles.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from typing import TYPE_CHECKING, Final, Literal, cast, final, overload
+from typing import TYPE_CHECKING, Literal, cast, final, overload
 
 import warp as wp
 
@@ -35,7 +35,6 @@ if TYPE_CHECKING:
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "fast_math": True})
 
 # Per-world fields of the look (`PerWorld(env=[...])`): name -> dtype (rows: `defaults`).
-PER_WORLD_FIELDS: Final = LOOK_FIELDS
 
 # display(env, worldid, exposed) -> display-linear color (`make_display`).
 type Display = Callable[[EnvironmentArrays, int, wp.vec3], wp.vec3]
@@ -133,7 +132,7 @@ def _prepare(
 
 
 def defaults(settings: RenderSettings) -> dict[str, object]:
-  """The settings' row of each per-world field (`PER_WORLD_FIELDS`)."""
+  """The settings' row of each per-world field (`LOOK_FIELDS`)."""
   g = settings.grading
   return {
     "grading.white_balance": wp.vec2(g.kelvin, g.tint),
@@ -191,7 +190,7 @@ class Grading:
     With `per_world=False`, computes and uploads the 1-row `Look` on CPU when active so `prepare`
     launches nothing per frame.
     """
-    self.active = settings.grading.enabled or settings.deferred_display() or per_world
+    self.active = settings.grading.on or settings.deferred_display() or per_world
     self._per_world = per_world
     if per_world:
       if self.look.shape[0] != self.nworld:
@@ -222,12 +221,12 @@ class Grading:
     *,
     worlds: wp.array[int, [int]] | None = None,
   ) -> None:
-    """Writes every active world's row from the per-world `fields` (`PER_WORLD_FIELDS`, 1 or
+    """Writes every active world's row from the per-world `fields` (`LOOK_FIELDS`, 1 or
     nworld rows each); no launch when nothing reads them or when static 1-row look is already
     uploaded. Device work only (graph-capturable)."""
     if not self.active or not self._per_world:
       return
     w_arr = self._no_worlds if worlds is None else worlds
     nunit = w_arr.shape[0] or self.nworld
-    inputs = [Look(), *(fields[name] for name in PER_WORLD_FIELDS), w_arr]
+    inputs = [Look(), *(fields[name] for name in LOOK_FIELDS), w_arr]
     wp.launch(_prepare, dim=nunit, inputs=inputs, outputs=[self.look], device=self.device)

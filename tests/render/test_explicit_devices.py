@@ -149,7 +149,7 @@ def test_a_host_scene_uploads_and_renders_without_the_default_device(monkeypatch
       out = r.render()
     r.update_settings(outputs=rw.Outputs.of("rgb", "seg"))
     r.set_clip(znear=0.05)
-    r.reset_history()
+    r.reset_worlds()
     out = r.render()
   assert out.rgb is not None and out.rgb.device == CPU
   assert np.isfinite(out.rgb.numpy()).all()
