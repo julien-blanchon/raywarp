@@ -13,8 +13,10 @@ from __future__ import annotations
 import concurrent.futures
 import hashlib
 import lzma
+import re
 import tempfile
 import threading
+from collections import defaultdict
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, NamedTuple
 
@@ -52,6 +54,8 @@ _PTX_LOCK: Final = threading.Lock()
 # Held while a Warp module is defined and hashed: modules defined at the same time race on the
 # `wp.func`s they share and get other hashes than when defined alone.
 _DEFINE_LOCK: Final = threading.Lock()
+# A virtual register of NVRTC's PTX: its kind and its number.
+_REGISTER: Final = re.compile(rb"%(p|rs|rd|r|fd|f)(\d+)\b")
 
 
 def start(source: ProgramSource) -> Ptx:
@@ -122,8 +126,26 @@ def _load(module: wp.Module, name: str) -> Compiled:
 
 
 def compile_ptx(module: wp.Module) -> bytes:
-  """`module` compiled to PTX by NVRTC."""
+  """`module` compiled to PTX by NVRTC, the same text each time (`renumbered`)."""
   # The include folder differs between installs, so it is set after the module was hashed.
   wp.set_module_options({"extra_build_options": intrinsics.build_options()}, module)
   with tempfile.TemporaryDirectory(prefix="raywarp_ptx_") as folder:
-    return wp.compile_aot_module(module, arch=ARCH, module_dir=folder, use_ptx=True)[0].read_bytes()
+    return renumbered(wp.compile_aot_module(module, arch=ARCH, module_dir=folder, use_ptx=True)[0].read_bytes())
+
+
+def renumbered(ptx: bytes) -> bytes:
+  """`ptx` with each function's registers numbered in the order they appear.
+
+  NVRTC swaps the numbers of two registers at random between compiles of one source, and OptiX
+  compiles a program again when a byte of its PTX differs."""
+
+  def function(body: bytes) -> bytes:
+    numbers: defaultdict[bytes, dict[bytes, int]] = defaultdict(dict)
+
+    def name(register: re.Match[bytes]) -> bytes:
+      kind, number = register.groups()
+      return b"%%%s%d" % (kind, numbers[kind].setdefault(number, len(numbers[kind]) + 1))
+
+    return _REGISTER.sub(name, body)
+
+  return b"\n}".join(map(function, ptx.split(b"\n}")))

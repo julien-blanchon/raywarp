@@ -97,6 +97,59 @@ def test_a_failed_compile_raises_and_is_tried_again(compiled: list[str], monkeyp
   assert ptx.get(_Source(3)) == b"// ptx" and len(compiled) == 1
 
 
+# Lines of `__raygen__fast_glass`, whose registers `one` and `zero` NVRTC numbers either way.
+_GLASS = """\
+{{
+	.reg .pred 	%p<5677>;
+	.reg .f32 	%f<53111>;
+	.reg .b64 	%rd<3475>;
+
+$L__BB0_3583:
+	setp.eq.s16 	%p4652, %rs1423, 0;
+	mov.f32 	%f{one}, 0f3F800000;
+	@%p4652 bra 	$L__BB0_3648;
+
+	mov.f32 	%f{zero}, 0f00000000;
+	mov.f32 	%f{result}, %f{one};
+	ld.global.v2.u8 	{{%rs1424, %rs1425}}, [%rd871+8];
+	mov.f32 	%f{result}, %f{zero};
+	call (%r1998), _optix_get_payload_0, ();
+	mov.b32 	%r1999, %envreg3;
+}}
+"""
+_GLASS_RENUMBERED = """\
+{
+	.reg .pred 	%p<5677>;
+	.reg .f32 	%f<53111>;
+	.reg .b64 	%rd<3475>;
+
+$L__BB0_3583:
+	setp.eq.s16 	%p1, %rs1, 0;
+	mov.f32 	%f1, 0f3F800000;
+	@%p1 bra 	$L__BB0_3648;
+
+	mov.f32 	%f2, 0f00000000;
+	mov.f32 	%f3, %f1;
+	ld.global.v2.u8 	{%rs2, %rs3}, [%rd1+8];
+	mov.f32 	%f3, %f2;
+	call (%r1), _optix_get_payload_0, ();
+	mov.b32 	%r2, %envreg3;
+}
+"""
+
+
+@pytest.mark.parametrize(
+  ("one", "zero", "result"),
+  [(46208, 46209, 51852), (45283, 45284, 50905), (45393, 45394, 50868), (44468, 44469, 49921)],
+)
+def test_nvrtcs_register_numbers_do_not_change_the_ptx(one: int, zero: int, result: int) -> None:
+  """The register pairs found swapped in `fast_glass` and `fast_refl` give one text in both orders,
+  each function counts its own registers, and nothing else changes."""
+  for first, second in ((one, zero), (zero, one)):
+    text = _GLASS.format(one=first, zero=second, result=result)
+    assert ptx.renumbered(2 * text.encode()) == 2 * _GLASS_RENUMBERED.encode()
+
+
 def test_leaving_waits_for_a_running_compile(tmp_path: Path) -> None:
   """A process that ended inside NVRTC crashed in one run of three."""
   script = """
