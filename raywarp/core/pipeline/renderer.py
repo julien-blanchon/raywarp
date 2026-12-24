@@ -476,10 +476,11 @@ class Renderer[S](RendererControls[S]):
     # Also when only the contact AO or TAA changed: depth/seg ride on RGB cameras.
     self._rig.set_outputs(new.outputs, depth_with_rgb=new.depth_with_rgb())
     self._configure()
-    # Toggling GI, the environment or the glass changes the image at once: the old one must
-    # not ghost.
-    toggled = new.gi.enabled != old.gi.enabled or new.environment.enabled != old.environment.enabled
-    if toggled or new.shows_glass != old.shows_glass:
+    # These switches change the image at once: the old one must not ghost.
+    before, after = (
+      (s.gi.enabled, s.environment.enabled, s.shadows.enabled, s.reflections.enabled, s.shows_glass) for s in (old, new)
+    )
+    if after != before:
       if self._history is not None:
         self._history.reset(None)
       self._display.reset(None)

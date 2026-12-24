@@ -383,3 +383,24 @@ def test_cuda_graph_capture_with_reset_worlds_under_locked_auto_exposure() -> No
     gt0 = _u8(r_gt.outputs.rgb)[0, 0].copy()
   mae = float(np.abs(got0.astype(np.float32) - gt0.astype(np.float32)).mean())
   assert mae < 0.5, f"in-graph locked auto-exposure reset failed: MAE={mae:.2f}"
+
+
+@pytest.mark.parametrize("switch", ["gi.enabled", "shadows.enabled", "reflections.enabled"])
+def test_a_switched_feature_leaves_nothing_of_the_old_image(switch: str) -> None:
+  """After off and on again, the first image is that of a new renderer: with TAA, bright specks of
+  the image without shadows stayed for two frames."""
+  _, _, d, scene = _build_mj(1, "cpu")
+  cfg = rw.RenderSettings().replace(
+    {"aa.mode": "taa", "performance.traversal": "software", "gi.max_probes": 64, "gi.rays": 32, switch: True}
+  )
+  images = []
+  for switched in (False, True):
+    with rw.Renderer(scene, nworld=1, cameras=["main"], resolution=(48, 36), settings=cfg) as r:
+      if switched:
+        r.render(d)
+        r.update_settings({switch: False})
+        r.render(d)
+        r.update_settings({switch: True})
+      r.render(d)
+      images.append(_u8(r.outputs.rgb).copy())
+  np.testing.assert_array_equal(images[0], images[1])

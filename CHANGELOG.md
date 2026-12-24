@@ -54,6 +54,7 @@
 
 ### Fixed
 
+- With TAA, switching shadows or reflections while rendering no longer leaves bright specks of the old image for some frames.
 - Without TAA, a wall behind more see-through surfaces than `transparency.max_layers` shows: it was replaced by the sky.
 - A short script no longer crashes when it ends while an OptiX program still compiles. It waits for the compile and keeps it.
 - An edited USD scene is always converted again: also when a texture or layer keeps its size and time, and when a missing
