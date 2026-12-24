@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import re
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -23,8 +24,7 @@ def _psnr_u8(a: np.ndarray, b: np.ndarray) -> float:
 
 
 def test_fast_srgb_oetf_accuracy_and_psnr() -> None:
-  """Fast 3-`sqrt` minimax `color.srgb_oetf_fast8` matches exact IEC 61966-2-1 `color.srgb_oetf`
-  within `< 0.15/255` LSB max error and `PSNR >= 60 dB` across `[0, 1]` on CPU Warp."""
+  """The fast sRGB curve is within 0.15 of an 8-bit step of the exact one."""
   from raywarp.core.post.grading import color as grading_color
 
   @wp.kernel(enable_backward=False)
@@ -52,16 +52,22 @@ def test_fast_srgb_oetf_accuracy_and_psnr() -> None:
 
 
 @pytest.mark.slow  # one compile of a whole pixel program, up to 80 s
-@pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA")
+@pytest.mark.skipif(sys.platform == "darwin", reason="Warp without CUDA")
 @pytest.mark.parametrize("program", RICH_RAYGENS)
 def test_pixel_kernels_read_global_memory(program: str, tmp_path: Path) -> None:
   """The compiler knows that the arrays of the launch parameters are in global memory.
 
-  It loses this for every array of a kernel at once, and reads get slow: a `continue` after a
-  test that reads a table was enough."""
+  It loses this for every array of a kernel at once, and reads get slow, when it copies the
+  parameters (7 KB) to the stack: for a function of them that it calls instead of inlining, or a
+  `continue` after a test that reads a table. The compile needs no GPU."""
   wp.compile_aot_module(software_pixels.pixel_module(program, cutouts=True), arch=89, module_dir=tmp_path, use_ptx=True)
   (ptx,) = tmp_path.rglob("*.ptx")
   text = ptx.read_text(errors="replace")
+  stacks = [int(size) for size in re.findall(r"__local_depot\d+\[(\d+)\]", text)]
+  assert max(stacks) < 2048
   known = len(re.findall(r"\bld\.global", text))
   unknown = len(re.findall(r"\bld\.(?:v\d\.)?[bfsu]\d+", text))
-  assert known > 5 * unknown, f"{known} reads of global memory, {unknown} of unknown memory"
+  # The shadow program is small, and mostly reads what the pixels left behind a table of pointers:
+  # the memory of those is never known.
+  share = 3 if program == "__raygen__fast_shadow" else 5
+  assert known > share * unknown, f"{known} reads of global memory, {unknown} of unknown memory"

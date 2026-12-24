@@ -100,18 +100,6 @@ def test_stack_sizes_follow_the_sdk_formula() -> None:
   assert api.compute_stack_sizes(s, 2, 0, 0) == (0, 0, 100 + 40 + max(40, 46))
 
 
-def test_structs_keep_their_host_arrays_alive() -> None:
-  """A host array assigned to a nested pointer field lives as long as the build input."""
-  bi = api.BuildInput(type=api.BUILD_INPUT_TYPE_TRIANGLES)
-  bi.triangleArray.vertexBuffers = (api.CUdeviceptr * 1)(1234)
-  bi.triangleArray.flags = (ctypes.c_uint * 1)(api.GEOMETRY_FLAG_DISABLE_ANYHIT)
-  import gc
-
-  gc.collect()
-  assert bi.triangleArray.vertexBuffers[0] == 1234
-  assert bi.triangleArray.flags[0] == api.GEOMETRY_FLAG_DISABLE_ANYHIT
-
-
 def test_build_input_arrays_keep_their_host_arrays_alive() -> None:
   """Copying a build input into the array OptiX reads (`gas.Accel.inputs`) keeps its nested host
   arrays alive (refits read them every frame)."""

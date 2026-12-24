@@ -44,6 +44,7 @@ from raywarp.core.kernels.abi.structs import (
 )
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.pipeline.platform.device import launch_bands
+from raywarp.core.post.display.helpers import camera_launches, unit_camera
 from raywarp.core.post.grading import color
 
 if TYPE_CHECKING:
@@ -592,16 +593,6 @@ def apply_fused_display_lut(
   return wp.vec3(color.srgb_eotf(s_out[0]), color.srgb_eotf(s_out[1]), color.srgb_eotf(s_out[2]))
 
 
-@wp.func(inline=True)
-def _decode_unit_cam(row_id: int, cam: int) -> wp.vec2i:
-  """Decodes `(unit, cam_id)` from `row_id` (`cam >= 0`: single; `cam < 0`: `-cam` batched)."""
-  if cam < 0:
-    ncam = -cam
-    unit = row_id // ncam
-    return wp.vec2i(unit, row_id - unit * ncam)
-  return wp.vec2i(row_id, cam)
-
-
 @wp.kernel(enable_backward=False)
 def _apply_lut_3d_outputs(
   # In:
@@ -623,8 +614,7 @@ def _apply_lut_3d_outputs(
   p = params_arr[0]
   if p.strength <= 0.0 or p.size < 2 or p.count < 1 or p.input_space == wp.static(LUT_SPACE_LOG_HDR):
     return
-  uc = _decode_unit_cam(row_id, cam)
-  unit, c_id = uc[0], uc[1]
+  unit, c_id = unit_camera(row_id, cam)
   world = unit
   if worlds.shape[0] > 0:
     world = worlds[unit]
@@ -962,32 +952,16 @@ class Lut3DPass:
       )
     table = self.table
     nunit = worlds.shape[0] or self.nworld
-    ncam = len(self.sizes)
-    if ncam >= 2 and all(sz == self.sizes[0] for sz in self.sizes):
-      width, height = self.sizes[0]
-      npix = width * height
+    for cam, first, rows in camera_launches(self.sizes):
+      npix = math.prod(self.sizes[first])
 
-      def band_all(a: int, b: int) -> None:
+      def band(a: int, b: int, cam: int = cam, rows: int = rows, npix: int = npix) -> None:
         wp.launch(
           _apply_lut_3d_outputs,
-          dim=(nunit * ncam, b - a),
-          inputs=[table, self.world_indices, self.params, lens, worlds, -ncam, npix, a],
+          dim=(nunit * rows, b - a),
+          inputs=[table, self.world_indices, self.params, lens, worlds, cam, npix, a],
           outputs=[out],
           device=self.device,
         )
 
-      launch_bands(_apply_lut_3d_outputs.module, device=self.device, n=npix, launch=band_all, min_band=_LUT_BAND)
-    else:
-      for cam, (width, height) in enumerate(self.sizes):
-        npix = width * height
-
-        def band(a: int, b: int, cam: int = cam, npix: int = npix) -> None:
-          wp.launch(
-            _apply_lut_3d_outputs,
-            dim=(nunit, b - a),
-            inputs=[table, self.world_indices, self.params, lens, worlds, cam, npix, a],
-            outputs=[out],
-            device=self.device,
-          )
-
-        launch_bands(_apply_lut_3d_outputs.module, device=self.device, n=npix, launch=band, min_band=_LUT_BAND)
+      launch_bands(_apply_lut_3d_outputs.module, device=self.device, n=npix, launch=band, min_band=_LUT_BAND)

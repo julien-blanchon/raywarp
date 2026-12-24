@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import warp as wp
+from fixtures.poses import at
 
 import raywarp as rw
 from raywarp.core.kernels import wf_gi
@@ -16,15 +17,10 @@ _CUDA = pytest.param("cuda:0", marks=pytest.mark.skipif(not wp.is_cuda_available
 _SIDE = 15
 
 
-def _at(x: float, y: float, z: float) -> np.ndarray:
-  """The frame of a thing at (x, y, z)."""
-  return np.array([[1, 0, 0, x], [0, 1, 0, y], [0, 0, 1, z]], np.float64)
-
-
-def _irradiance(device: str, *, unsorted: bool) -> tuple[np.ndarray, int]:
-  """The probes' light in a room of _SIDE^2 lamps behind and before a wall, and the most shadow
-  rays a hit queues. `unsorted`: without the light grid, and a far
-  stronger lamp after all the others."""
+def _irradiance(device: str, *, last: str) -> tuple[np.ndarray, int]:
+  """The light of the probes in a room of _SIDE^2 lamps behind and before a wall, and the most
+  shadow rays a hit queues. `last`: a far stronger light after all the others, without the light
+  grid: a "lamp", or a "sun" that the ceiling hides."""
   b = rw.SceneBuilder()
   grey = b.add_material(rw.Material(base_color=(0.7, 0.6, 0.5)))
   for pos, size in (
@@ -36,19 +32,21 @@ def _irradiance(device: str, *, unsorted: bool) -> tuple[np.ndarray, int]:
     ((0, -4.1, 1.5), (4.2, 0.1, 1.7)),
     ((0.5, 0, 1.0), (0.1, 3, 1.0)),
   ):
-    b.add_instance("box", material=grey, size=size, xform=_at(*pos))
-  at: list[float] = np.linspace(-3.6, 3.6, _SIDE).tolist()
+    b.add_instance("box", material=grey, size=size, xform=at(pos))
+  places: list[float] = np.linspace(-3.6, 3.6, _SIDE).tolist()
   for i in range(_SIDE * _SIDE):
     b.add_light(
       rw.Light(
         kind=LightKind.SPHERE,
         radius=0.02,
-        xform=_at(at[i % _SIDE], at[i // _SIDE], 1.5 + 0.4 * (i % 3)),
+        xform=at((places[i % _SIDE], places[i // _SIDE], 1.5 + 0.4 * (i % 3))),
         intensity=1000.0 * (1 + i % 7),
       )
     )
-  if unsorted:
-    b.add_light(rw.Light(kind=LightKind.SPHERE, radius=0.02, xform=_at(2.2, 1.1, 2.4), intensity=6.0e5))
+  if last == "sun":
+    b.add_light(rw.Light(kind=LightKind.DISTANT, intensity=1.0e5))
+  elif last == "lamp":
+    b.add_light(rw.Light(kind=LightKind.SPHERE, radius=0.02, xform=at((2.2, 1.1, 2.4)), intensity=6.0e5))
   most: list[int] = []
   probe = ProbeTracer.probe
 
@@ -61,7 +59,7 @@ def _irradiance(device: str, *, unsorted: bool) -> tuple[np.ndarray, int]:
       "gi.enabled": True,
       "gi.spacing": 1.0,
       "gi.rays": 64,
-      "lighting.light_grid": not unsorted,
+      "lighting.light_grid": not last,
       "performance.traversal": "software" if device == "cpu" else "optix",
     }
   )
@@ -76,29 +74,33 @@ def _irradiance(device: str, *, unsorted: bool) -> tuple[np.ndarray, int]:
     r.render()
     gi = r._baked.gi
     assert gi is not None
-    light = gi.struct.irradiance.numpy()[..., :3].astype(np.float64)
+    cell = np.indices(gi.counts[::-1]).reshape(3, -1)[::-1].T
+    x, y, z = (np.asarray(gi.struct.origin) + cell * gi.spacing + gi.struct.offset.numpy()).T
+    inside = (np.abs(x) < 4) & (np.abs(y) < 4) & (z > 0) & (z < 3)
+    light = gi.struct.irradiance.numpy()[inside, :, :3].astype(np.float64)
   return light, max(most)
 
 
-@pytest.mark.parametrize("unsorted", [False, True])
+@pytest.mark.parametrize("last", ["", "lamp", "sun"])
 @pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_a_long_light_list_is_drawn_from_without_changing_the_light(
-  device: str, monkeypatch: pytest.MonkeyPatch, *, unsorted: bool
+  device: str, monkeypatch: pytest.MonkeyPatch, *, last: str
 ) -> None:
   """With hundreds of lamps in reach a hit traces a bounded number of shadow rays, and the probes
-  hold the same light as with a ray for every lamp."""
-  drawn, most = _irradiance(device, unsorted=unsorted)
+  hold the same light as with a ray for every lamp. A sun is always traced: drawn in place of
+  lamps, one that the ceiling hides would take their light."""
+  drawn, most = _irradiance(device, last=last)
   assert most == wf_gi.EXACT_LIGHTS < _SIDE * _SIDE
   made = (wf_gi.make_shade_layer, wf_gi._make_light_hit)
   monkeypatch.setattr(wf_gi, "EXACT_LIGHTS", _SIDE * _SIDE + 1)
   for f in made:
     f.cache_clear()
   try:
-    exact, _ = _irradiance(device, unsorted=unsorted)
+    exact, _ = _irradiance(device, last=last)
   finally:
     for f in made:
       f.cache_clear()
   assert drawn.mean() == pytest.approx(exact.mean(), rel=0.01)
   error = np.abs(drawn - exact)
-  assert error.mean() < 0.03 * exact.mean()
+  assert error.mean() < (0.006 if last else 0.03) * exact.mean()
   assert error.max() < 0.5 * exact.mean()

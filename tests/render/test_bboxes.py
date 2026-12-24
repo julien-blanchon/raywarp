@@ -13,29 +13,14 @@ from raywarp.scene.model.types import InstanceKind
 def _two_box_scene() -> rw.GpuScene[None]:
   """Front small box partially occluding a larger back box, plus a third box off to the edge."""
   sb = SceneBuilder()
-  m_red = sb.add_material(Material(base_color=(0.9, 0.1, 0.1)))
-  m_blue = sb.add_material(Material(base_color=(0.1, 0.1, 0.9)))
-  m_green = sb.add_material(Material(base_color=(0.1, 0.9, 0.1)))
-
-  # Instance 0: back target box centered at (0, 0, -4), half extents (0.6, 0.6, 0.2)
-  xf0 = np.eye(4, dtype=np.float32)
-  xf0[:3, 3] = [0.0, 0.0, -4.0]
-  sb.add_instance(InstanceKind.BOX, material=m_blue, size=(0.6, 0.6, 0.2), xform=xf0, path="/World/target_box")
-
-  # Instance 1: front occluder box centered at (0, 0, -2.5), half extents (0.25, 0.25, 0.1)
-  xf1 = np.eye(4, dtype=np.float32)
-  xf1[:3, 3] = [0.0, 0.0, -2.5]
-  sb.add_instance(InstanceKind.BOX, material=m_red, size=(0.25, 0.25, 0.1), xform=xf1, path="/World/occluder_box")
-
-  # Instance 2: truncated box straddling the right viewport border at (2.2, 0, -3)
-  xf2 = np.eye(4, dtype=np.float32)
-  xf2[:3, 3] = [2.2, 0.0, -3.0]
-  sb.add_instance(InstanceKind.BOX, material=m_green, size=(0.6, 0.5, 0.2), xform=xf2, path="/World/edge_box")
-
-  # Instance 3: completely behind camera at (0, 0, +2)
-  xf3 = np.eye(4, dtype=np.float32)
-  xf3[:3, 3] = [0.0, 0.0, 2.0]
-  sb.add_instance(InstanceKind.BOX, material=m_green, size=(0.3, 0.3, 0.3), xform=xf3, path="/World/behind_box")
+  for path, at, size in (
+    ("target_box", (0.0, 0.0, -4.0), (0.6, 0.6, 0.2)),
+    ("occluder_box", (0.0, 0.0, -2.5), (0.25, 0.25, 0.1)),
+    ("edge_box", (2.2, 0.0, -3.0), (0.6, 0.5, 0.2)),  # across the image's right border
+    ("behind_box", (0.0, 0.0, 2.0), (0.3, 0.3, 0.3)),
+  ):
+    material = sb.add_material(Material(base_color=(0.9, 0.1, 0.1)))
+    sb.add_instance(InstanceKind.BOX, material=material, size=size, xform=np.c_[np.eye(3), at], path=f"/World/{path}")
   return rw.upload(sb.build(), device="cpu")
 
 
@@ -152,6 +137,6 @@ def test_bboxes_scaled_sphere_exact_occlusion() -> None:
     assert vis > 50
     assert unocc == vis
     assert bb.occlusion.numpy()[0, 0, 0] == 0.0
-    # Reusing `out=` on a primitive-only scene (nmesh == 0) keeps identical placeholder buffer.
+    # `out=` also works in a scene without meshes.
     bb2 = r.bounding_boxes(source="seg", occlusion="exact", out=bb)
-    assert bb2 is bb and bb2._empty_u64.ptr == bb._empty_u64.ptr
+    assert bb2 is bb

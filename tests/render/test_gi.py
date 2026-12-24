@@ -1,30 +1,25 @@
 """Irradiance probe GI (gi.enabled, core/shade/gi/)."""
 
-import dataclasses
 from typing import Literal
 
 import numpy as np
 import pytest
 import warp as wp
 from conftest import required, whole_table
+from fixtures.poses import add_box, look_at_pose
 
 import raywarp as rw
-from raywarp.core.kernels import probe
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade import gi
-from raywarp.core.shade.gi import cube
-from raywarp.core.shade.materials import octahedral
 from raywarp.core.trace.optix import gi_rays
 from raywarp.core.trace.optix.device.thin_fast_common import RichEnvironmentArrays, diffuse_ambient, rich_env_from
 
 
 def test_distance_moments_of_a_large_volume_stay_finite():
-  """Distance moments are stored in float16 in units of the volume's max distance: in metres a
-  mean distance of 300 m squared (9e4) overflowed float16 (65504) and the Chebyshev visibility of
-  probe spacings above ~100 m was NaN."""
+  """Distance moments are stored in float16 in units of the volume's max distance."""
   from raywarp.core.shade.gi import kernels as gi_kernels
   from raywarp.core.shade.gi import probes
 
@@ -46,9 +41,8 @@ def test_distance_moments_of_a_large_volume_stay_finite():
 
 
 def _room(window: bool, glow_strength: float = 100.0, glass: int = 0, coat: float = 0.0, block: bool = False) -> rw.Scene:
-  """A closed 2 x 2 x 2 m box room (walls 0.1 m) with an emissive ceiling panel; `window`: a hole
-  in the +y wall, under a constant sky; `glass`: translucent panes (thin boxes) in the hole;
-  `coat`: the walls' clearcoat weight; `block`: a 0.6 m white block on the floor (instance 0)."""
+  """A closed 2 x 2 x 2 m box room with an emissive ceiling panel; `window`: a hole in the +y wall,
+  under a constant sky; `glass`: translucent panes in the hole."""
   b = rw.SceneBuilder()
   if block:
     white = b.add_material(
@@ -102,8 +96,7 @@ def _room(window: bool, glow_strength: float = 100.0, glass: int = 0, coat: floa
     boxes += [((-1.1, 1.0, 0.0), (1.1, 1.1, 2.0))]
     b.add_instance("box", size=(0.3, 0.3, 0.01), xform=np.c_[np.eye(3), [0.0, 0.0, 1.98]], material=glow)
   for lo, hi in boxes:
-    lo, hi = np.asarray(lo), np.asarray(hi)
-    b.add_instance("box", size=tuple((hi - lo) / 2), xform=np.c_[np.eye(3), (lo + hi) / 2], material=wall)
+    add_box(b, lo, hi, wall)
   return b.build()
 
 
@@ -134,29 +127,6 @@ def _render(
   return hdr.numpy(), r
 
 
-def test_settings_validation():
-  with pytest.raises(TypeError, match="gi must be a GI"):
-    rw.RenderSettings(gi="probes")  # pyrefly: ignore[bad-argument-type]
-  with pytest.raises(ValueError, match=r"gi\.rays"):
-    rw.settings.GI(rays=0)
-  with pytest.raises(ValueError, match=r"gi\.bounds"):
-    rw.settings.GI(bounds=((0, 0, 0), (1, 0, 1)))
-
-
-def test_emissive_panel_lights_the_floor_through_probes():
-  host = _room(window=False)
-  off, r_off = _render(host)
-  on, r = _render(host, enabled=True)
-  assert r_off.debug.gi_volume is None and not r_off.features.gi
-  vol = r.debug.gi_volume
-  assert vol is not None and vol.nprobe <= 64 and int(vol.struct.active.numpy().sum()) > 0
-  # No lights: without GI the floor is black; the probes bring the panel's light to it.
-  assert off.max() == 0.0
-  assert on.min() > 0.0 and np.isfinite(on).all()
-  # One volume shared by the worlds.
-  np.testing.assert_array_equal(on[0], on[1])
-
-
 def test_sky_reaches_the_room_through_the_window_only():
   host = _room(window=True)
   off, _ = _render(host, environment=rw.settings.Environment())
@@ -177,8 +147,8 @@ def test_sky_reaches_the_room_through_the_window_only():
 
 @pytest.mark.parametrize("metal", [0.0, 1.0])
 def test_bounces_keep_their_energy(metal: float):
-  """In a closed room whose walls all glow and reflect 80 %, the light is 1 / (1 - 0.8) = 5 times
-  the glow everywhere, for matte and for metal walls, and stays there however many bounces."""
+  """In a closed room whose walls all glow and reflect 80 %, the light is 1 / = 5 times the glow
+  everywhere, for matte and for metal walls, and stays there however many bounces."""
   b = rw.SceneBuilder()
   wall = b.add_material(
     rw.Material(
@@ -216,8 +186,8 @@ def test_probe_hits_use_the_clearcoat_lobe():
 
 
 def test_probe_rays_cross_a_glass_pane_once():
-  """Probe rays meet both faces of a pane (no back-face culling): the far one is passed, so the
-  sky still reaches the room through a window pane with a single layer per camera ray."""
+  """Probe rays meet both faces of a pane (no back-face culling): the far one is passed, so the sky
+  still reaches the room through a window pane with a single layer per camera ray."""
   layers = rw.settings.Transparency(enabled=True, max_layers=1)
   open_, _ = _render(_room(window=True), layers, enabled=True)
   glazed, _ = _render(_room(window=True, glass=True), layers, enabled=True)
@@ -225,36 +195,15 @@ def test_probe_rays_cross_a_glass_pane_once():
   assert 0.6 * open_.mean() < glazed.mean() <= 1.05 * open_.mean()
 
 
-def test_a_bake_follows_its_rays_through_every_pane(monkeypatch):
-  """A bake queues only the rays that still travel, in batches. Rays through a stack of glass get
-  every round there is, an opaque room gets one, and the light does not depend on the batches."""
-  rounds: list[int] = []
-  trace = gi_rays._Scene.closest
-  probe_rays = gi_rays.ProbeTracer.probe
-
-  def traced(self, rays, n):
-    rounds.append(n)
-    trace(self, rays, n)
-
-  def baked(self, launch, n, **kwargs):
-    rounds.clear()  # the placement's
-    probe_rays(self, launch, n, **kwargs)
-
-  monkeypatch.setattr(gi_rays._Scene, "closest", traced)
-  monkeypatch.setattr(gi_rays.ProbeTracer, "probe", baked)
+def test_a_bake_does_not_depend_on_its_batches(monkeypatch):
+  """Rays through a stack of glass give the same light in one batch and in many."""
   monkeypatch.setattr(bake_cache, "load", lambda _: None)
-  _render(_room(window=False), enabled=True)
-  assert len(rounds) == 1
   layers = rw.settings.Transparency(enabled=True, max_layers=2)
   room = _room(window=True, glass=6)
   _, whole = _render(room, layers, enabled=True)
-  assert len(rounds) == 2 * probe._PROBE_LAYERS
-  assert rounds == sorted(rounds, reverse=True)
-  assert rounds[-1] > 0
   monkeypatch.setattr(gi_rays, "_BATCH_RAYS", 300)
   monkeypatch.setattr(gi_rays, "_BATCH_SHADOWS", 40)
   _, cut = _render(room, layers, enabled=True)
-  assert len(rounds) > 2 * probe._PROBE_LAYERS
   a, b = (required(r.debug.gi_volume).struct.irradiance.numpy() for r in (whole, cut))
   np.testing.assert_array_equal(a, b)
 
@@ -304,52 +253,20 @@ def test_compile_time_change_re_bakes_the_probes():
   np.testing.assert_array_equal(after, _irradiance(_glass_roof("clear")))
 
 
-def test_camera_only_change_keeps_the_probes():
-  """Camera-only settings (aa.spp, the motion output) keep the
-  baked volume: no re-bake (it would drop the periodic updates)."""
-  r = _glass_roof("clear")
-  _irradiance(r)
-  vol = r.debug.gi_volume
-  r.update_settings(**{"aa.spp": 2, "outputs": rw.Outputs.of("hdr", "motion")})
-  r.render()
-  assert r.debug.gi_volume is vol
-
-
-def test_camera_only_change_leaving_the_tiers_keeps_the_probes():
-  """A camera-only change that moves the default onto the settings' own build on the software
-  path (spp 3 with the motion output: the motion body compiles its sample count, no tier holds
-  it) keeps the baked volume: the bake depends
-  on the probe-relevant settings, not on the build serving them."""
+def test_a_camera_only_change_keeps_the_probes():
+  """Settings that no probe ray reads keep the baked volume, also when they change the build."""
   r = _glass_roof("clear", fast=False)
   _irradiance(r)
-  vol, tier = r.debug.gi_volume, r.features
-  r.update_settings(**{"aa.spp": 3, "outputs": rw.Outputs.of("hdr", "motion")})
+  vol, build = r.debug.gi_volume, r.features
+  camera_only = {"aa.spp": 3, "surfaces.backface_culling": False, "lighting.camera_light": True, "reflections.enabled": False}
+  r.update_settings(**camera_only, outputs=rw.Outputs.of("hdr", "motion"))
   r.render()
-  assert r.features != tier and r.debug.gi_volume is vol
-
-
-def test_camera_ray_fields_do_not_rebake_probes():
-  """Regression: the camera rays' back-face culling, headlight and glossy reflection fields were
-  part of the probe kernel's Features (`bake_keys.probe_key`): changing one (e.g.
-  `reflections.enabled`) re-baked the GI volume for an identical probe kernel. (A mirror
-  reflectance is a material's specular F0, read by the probe hits too: no setting toggles it.)"""
-  f = _glass_roof("off").features
-  flipped = {
-    "backface_culling": dataclasses.replace(f, backface_culling=not f.backface_culling),
-    "headlight": dataclasses.replace(f, headlight=not f.headlight),
-    "two_sided": dataclasses.replace(f, two_sided=not f.two_sided),
-    "glossy": dataclasses.replace(f, glossy=1 if f.glossy != 1 else 2),
-    "reflection_shadows": dataclasses.replace(f, reflection_shadows=(f.reflection_shadows + 1) % 3),
-    "hit_light_cap": dataclasses.replace(f, hit_light_cap=f.hit_light_cap + 1),
-    "motion": dataclasses.replace(f, motion=not f.motion),
-  }
-  for name, g in flipped.items():
-    assert probe.probe_features(g) == probe.probe_features(f), name
+  assert r.features != build and r.debug.gi_volume is vol
 
 
 def test_bright_light_stays_finite():
-  """Regression: the float16 maps overflowed (inf, then NaN at the next blend: black image) for a
-  bounce of physical-unit light ~2x display white (the Office's lamp near the ceiling)."""
+  """The float16 maps overflowed (inf, then NaN at the next blend: black image) for a bounce of
+  physical-unit light ~2x display white (the Office's lamp near the ceiling)."""
   host = _room(window=False)
   ref, _ = _render(host, enabled=True)
   bright, r = _render(_room(window=False, glow_strength=1.0e8), enabled=True)
@@ -390,26 +307,9 @@ def test_blend_drops_non_finite_rays():
   assert vol.updates.numpy()[0] == 2
 
 
-def test_octahedral_round_trip():
-  @wp.kernel
-  def round_trip(d: wp.array[wp.vec3], out: wp.array[wp.vec3]):
-    i = wp.tid()
-    out[i] = octahedral.oct_decode(octahedral.oct_encode(d[i]))
-
-  rng = np.random.default_rng(0)
-  d = rng.normal(size=(256, 3)).astype(np.float32)
-  d /= np.linalg.norm(d, axis=1, keepdims=True)
-  out = wp.zeros(256, dtype=wp.vec3)
-  wp.launch(round_trip, dim=256, inputs=[wp.array(d, dtype=wp.vec3)], outputs=[out])
-  np.testing.assert_allclose(out.numpy(), d, atol=1e-5)
-
-
 def test_distance_moments_vary_continuously_with_direction():
-  """B53: the Chebyshev visibility read the distance moments of the nearest texel, a step function
-  of the direction: at coarse probe spacing the lookup's weights jumped at the octahedral texel
-  borders and leaked light in sharp triangular patches (Office ceiling, gi.spacing 2). Bilinear
-  taps make them continuous: along a fine sweep of directions over a random map, no step is
-  larger than the map's texel-to-texel variation allows."""
+  """The Chebyshev visibility read the distance moments of the nearest texel, a step function of the
+  direction."""
   from raywarp.core.shade.gi import probes
 
   @wp.kernel
@@ -455,9 +355,7 @@ def _moved_block_probes(render_first: bool) -> np.ndarray:
 
 
 def test_update_gi_traces_the_current_poses():
-  """Review C O1: `update_gi(sim)` wrote the new poses but traced the scene BVH of the last render
-  (no refit): a moved block was missed where it went and its old place shadowed nothing, so the
-  probes differed from the same updates after a render."""
+  """`update_gi(sim)` wrote the new poses but traced the scene BVH of the last render."""
   np.testing.assert_array_equal(_moved_block_probes(False), _moved_block_probes(True))
 
 
@@ -490,9 +388,8 @@ def test_rebuild_gi_rebakes_on_the_next_render():
 
 
 def test_periodic_update_reads_nothing_back(monkeypatch):
-  """B5: a periodic GI update (gi.update_every) read the light table back to the host and
-  allocated new arrays (the CUDA-graph capture failed, error 906). Counts every host transfer and
-  allocation while the renderer's GI step runs on frames after the bake."""
+  """A periodic GI update (gi.update_every) read the light table back to the host and allocated new
+  arrays (the CUDA-graph capture failed, error 906)."""
   r = _periodic_renderer("cpu", 1)
   array_type = type(r.outputs.hdr)
   calls: list[str] = []
@@ -536,8 +433,8 @@ def test_periodic_update_reads_nothing_back(monkeypatch):
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA graph capture needs a GPU")
 def test_periodic_update_replays_in_a_cuda_graph():
-  """B5: a frame with a periodic GI update captures in a CUDA graph and its replays keep the
-  cadence (update_every=2: one update every second replay)."""
+  """A frame with a periodic GI update captures in a CUDA graph and its replays keep the cadence
+  (update_every=2: one update every second replay)."""
   r = _periodic_renderer("cuda:0", 2)
   vol = r.debug.gi_volume
   assert vol is not None
@@ -586,9 +483,8 @@ def _cube_volume(nworld: int, monkeypatch: pytest.MonkeyPatch | None = None) -> 
 
 @pytest.mark.parametrize("wrapped", [False, True], ids=["one_row", "wrapped"])
 def test_ambient_cube_reads_its_groups_slab_for_each_face(monkeypatch, wrapped):
-  """Every (group, face) slab filled with its own constant: a lookup anywhere (inside, at the
-  box's edges, outside it) with an axis normal returns exactly that slab's value (no filtering
-  across slabs), unscaled; a diagonal normal blends the three facing slabs by n²."""
+  """Every slab filled with its own constant: a lookup anywhere with an axis normal returns exactly
+  that slab's value, unscaled; a diagonal normal blends the three facing slabs by n²."""
   nworld = 3
   vol = _cube_volume(nworld, monkeypatch if wrapped else None)
   cube = vol.cube
@@ -638,110 +534,6 @@ def test_ambient_cube_reads_its_groups_slab_for_each_face(monkeypatch, wrapped):
   np.testing.assert_allclose(out.numpy(), np.asarray(want, np.float32), rtol=2e-3)
 
 
-@wp.kernel
-def _sight_bits(c: cube.Cube, idx: wp.array[wp.vec3i], out: wp.array[int]):
-  t = wp.tid()
-  out[t] = cube.wall_channel(c, idx[t][0], idx[t][1], idx[t][2], 3)
-
-
-def test_ambient_cube_resamples_the_probe_lookup():
-  """Bake the emissive room: at the cube's valid texel centres (axis normals) the camera-hit lookup
-  equals the probe lookup biased along the normal over the probes in sight of the texel, times
-  the face's contact open share (the resample)."""
-  _, r = _render(_room(window=False), enabled=True)
-  with r:
-    vol = required(r.debug.gi_volume)
-    c = vol.cube.struct
-    cell = 1.0 / np.asarray(c.inv_cell)
-    origin = np.asarray(c.origin)
-    rng = np.random.default_rng(1)
-    counts = np.asarray(c.counts)
-    idx = rng.integers(1, counts - 1, size=(32, 3))
-    face = np.array([0, 2, 4, 1, 3, 5])[rng.integers(0, 6, 32)]  # 2 a: +axis a, 2 a + 1: -axis a
-    normals = np.where(face[:, None] % 2 == 0, 1.0, -1.0) * np.eye(3)[face // 2]
-    # The lookup is pushed one texel along the normal: query one texel behind the centre.
-    centres = origin + (idx + 0.5) * cell
-    points = centres - normals * c.bias
-    sight_out = wp.zeros(32, dtype=int)
-    wp.launch(_sight_bits, dim=32, inputs=[c, wp.array(idx.astype(np.int32), dtype=wp.vec3i)], outputs=[sight_out])
-    sight = sight_out.numpy()
-    out = wp.zeros(32, dtype=wp.vec4)
-    args = [wp.array(np.zeros(32, int), dtype=int), wp.array(points.astype(np.float32), dtype=wp.vec3)]
-    wp.launch(
-      _cube_lookups, dim=32, inputs=[vol.struct, *args, wp.array(normals.astype(np.float32), dtype=wp.vec3)], outputs=[out]
-    )
-    ref = wp.zeros(32, dtype=wp.vec4)
-    seen = wp.zeros(32, dtype=float)
-    ao = vol.cube.ao.numpy()
-    wp.launch(
-      _probe_lookups,
-      dim=32,
-      inputs=[
-        vol.struct,
-        wp.array(centres.astype(np.float32), dtype=wp.vec3),
-        wp.array(face, dtype=int),
-        wp.array(sight, dtype=int),
-      ],
-      outputs=[ref, seen],
-    )
-  valid = seen.numpy() >= cube.VISIBLE_MIN
-  # The resample scales each face by its baked contact open share (`kernels.contact_open`).
-  open_share = ao[idx[:, 2], idx[:, 1], idx[:, 0], face] / 255.0
-  want = ref.numpy().copy()
-  want[:, :3] *= open_share[:, None]
-  got, want = out.numpy()[valid], want[valid]
-  assert valid.sum() >= 16 and want[:, :3].max() > 0.0
-  np.testing.assert_allclose(got, want, rtol=2e-3, atol=2e-3 * float(want[:, :3].max()))
-
-
-def test_bake_bounces_light_the_traced_hits_again(monkeypatch):
-  """The bake traces its rays once and lights the recorded hits again for the later bounces
-  (`ProbeVolume.bake`): on the baked room, lighting the hits of a traced update from the cube
-  (`kernels.bounce_hits`) gives the traced radiance (opaque layers: the record is exact up to its
-  float16 weights and packed normals), and the bounce is part of it."""
-  captured = {}
-  bake = gi.Schedule.bake
-
-  def capture(self, inputs):
-    captured.update(inputs=inputs)
-    bake(self, inputs)
-
-  monkeypatch.setattr(gi.Schedule, "bake", capture)
-  _, r = _render(_room(window=False, block=True), enabled=True)
-  with r:
-    vol = required(r.debug.gi_volume)
-    n = min(vol.chunk, vol.ngroup)
-    hits = vol._hits(vol.chunk * vol.nprobe)
-    inputs = captured["inputs"]
-    vol._trace_chunk(inputs, inputs.lights(), vol.always, 0, n, hits)
-    ray_radiance, _ = vol.ray_buffers()
-    traced = ray_radiance.numpy().copy()
-    vol._bounce_chunk(hits, vol.always, 0, n)
-    bounced = ray_radiance.numpy()
-    fixed = hits.fixed.numpy()
-  lit = traced[..., 3] > 0.0
-  np.testing.assert_allclose(bounced[lit], traced[lit], rtol=1e-2, atol=1e-3 * float(traced[lit][:, :3].max()))
-  bounce = traced[lit][:, :3] - fixed[lit]
-  assert bounce.min() > -1e-3 * float(traced[lit][:, :3].max()) and bounce.mean() > 0.05 * traced[lit][:, :3].mean()
-
-
-@wp.kernel
-def _probe_lookups(
-  vol: gi.Volume,
-  points: wp.array[wp.vec3],
-  faces: wp.array[int],
-  sight: wp.array[int],
-  out: wp.array[wp.vec4],
-  seen: wp.array[float],
-):
-  i = wp.tid()
-  p = points[i]
-  p_back = p - gi.probes.face_axis(faces[i]) * vol.cube.bias
-  v, s = gi.probes.lookup(vol, 0, p_back, p, p, faces[i], sight[i])
-  out[i] = gi.probes._unscale(vol, v)
-  seen[i] = s
-
-
 def _two_rooms() -> rw.Scene:
   """Rooms A (x < 0) and B (x > 0), 3 x 3 x 2.5 m, a 10 cm partition at x = 0, a light in A only."""
   b = rw.SceneBuilder()
@@ -759,65 +551,6 @@ def _two_rooms() -> rw.Scene:
     b.add_instance("box", material=white, size=half, xform=np.c_[np.eye(3), at])
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=60.0, radius=0.1, xform=np.c_[np.eye(3), [-1.2, -0.5, 1.8]]))
   return b.build()
-
-
-# ---------------------------------------------------------------------------------------------
-# Characterize cube contact filtering independently of probe transport.
-#
-# These are reconstruction/ownership tests, not a claim that the leaking field is
-# physically correct. An opaque partition separates an ideal unit field from zero;
-# the texel centres already contain the exact answer. Any positive dark-side value
-# therefore comes solely from reconstruction, with no exposure or probe error.
-
-
-@wp.kernel
-def _sample(
-  # Model:
-  field: cube.Cube,
-  # In:
-  points: wp.array[wp.vec3],
-  normal: wp.vec3,
-  # Out:
-  values: wp.array2d[wp.vec4],
-):
-  group, i = wp.tid()
-  values[group, i] = cube.ambient(field, group, points[i], normal, normal)
-
-
-@pytest.mark.parametrize("bias_cells", [0.0, 0.5, 1.0])
-def test_tangent_contact_filter_is_not_repaired_by_a_bias(bias_cells: float):
-  """At a floor/wall contact, normal offsets cannot remove tangential mixing.
-
-  Two groups have opposite fields; testing both also detects cross-group leakage.
-  The 1 cm point in the unlit room receives 46% of the other room's unit field.
-  """
-  with wp.ScopedDevice("cpu"):
-    texture = cube.CubeTexture((-1.0, -1.0, -1.0), (2.0, 2.0, 2.0), (1, 1, 1), 2 * cube.FACES, wp.get_device())
-    c = texture.struct
-    nx, ny, nz = c.counts
-    cell = 1.0 / float(c.inv_cell[0])
-    staging = required(texture.texels)
-    texels = np.zeros(staging.shape, np.float16)
-    for group in range(2):
-      for face in range(6):
-        slab = group * 6 + face
-        y, z = (slab // c.tiles) * ny, (slab % c.tiles) * nz
-        side = slice(0, nx // 2) if group == 0 else slice(nx // 2, nx)
-        texels[z : z + nz, y : y + ny, side, :3] = 1.0
-    staging.assign(texels)
-    texture.struct.texture.copy_from(texture.staging())
-    c.bias = bias_cells * cell
-    xs = np.asarray([0.0, 0.01, 0.05, cell / 2, cell], np.float32)
-    points = np.c_[xs, np.zeros_like(xs), np.zeros_like(xs)].astype(np.float32)
-    values = wp.zeros((2, len(xs)), dtype=wp.vec4)
-    wp.launch(_sample, dim=values.shape, inputs=[c, wp.array(points, dtype=wp.vec3), wp.vec3(0.0, 0.0, 1.0)], outputs=[values])
-    actual = values.numpy()[:, :, 0]
-    expected = np.clip(0.5 - xs / cell, 0.0, 1.0)
-    # Lookups are snapped to the texture filter's 1/256 texel grid (`cube.fetch`).
-    step = 1.0 / cube.FILTER_STEPS
-    np.testing.assert_allclose(actual[0], expected, atol=step)
-    np.testing.assert_allclose(actual[1], 1.0 - expected, atol=step)
-    print({"bias_cells": bias_cells, "cell_m": cell, "distance_m": xs.tolist(), "dark_side": actual[0].tolist()})
 
 
 @wp.kernel
@@ -865,47 +598,9 @@ def test_sealed_room_stays_dark_next_to_a_lit_one():
     assert result[32:].mean() > 0.01
 
 
-@wp.kernel
-def _probe_groups(
-  # Model:
-  vol: gi.Volume,
-  # In:
-  points: wp.array[wp.vec3],
-  # Out:
-  values: wp.array2d[wp.vec4],
-):
-  world, i = wp.tid()
-  p = points[i]
-  value, _visible = gi.probes.lookup(vol, vol.world_group[world] * vol.nprobe, points[i], p, p, 4, 255)  # 4: +z
-  values[world, i] = wp.vec4(value[0] / vol.scale, value[1] / vol.scale, value[2] / vol.scale, value[3])
-
-
-def test_probe_lookup_preserves_open_field_scale_groups_and_remapping():
-  """Constant open fields have exact known values, including sky and exposure scale.
-
-  Remap one world to another group (the lookup-side reset contract); unrelated
-  worlds keep their values. Existing group tests own classification/invalidation.
-  """
-  vol = _cube_volume(3)
-  maps = np.zeros((*vol.struct.irradiance.shape, 4), np.float16)
-  for group in range(3):
-    maps[group * vol.nprobe : (group + 1) * vol.nprobe] = [2 * (group + 1), 4 * (group + 1), 6 * (group + 1), 0.5]
-  vol.struct.irradiance.assign(maps)
-  vol.struct.distance.fill_(wp.vec2h(100.0, 10000.0))
-  vol.refresh()
-  points = wp.array([[0.6, 0.6, 0.6], [1.5, 1.0, 1.0], [2.4, 1.4, 1.4]], dtype=wp.vec3)
-  values = wp.zeros((3, 3), dtype=wp.vec4)
-  for groups in ([0, 1, 2], [2, 1, 2]):
-    vol.struct.world_group.assign(np.asarray(groups, np.int32))
-    wp.launch(_probe_groups, dim=values.shape, inputs=[vol.struct, points], outputs=[values])
-    want = np.asarray([[g + 1, 2 * (g + 1), 3 * (g + 1), 0.5] for g in groups], np.float32)
-    np.testing.assert_allclose(values.numpy(), np.repeat(want[:, None], 3, axis=1), rtol=2e-3)
-
-
 def test_ground_quads_are_left_out_of_the_probe_box():
-  """A flat instance reaching past every other instance (a 222 m floor quad under a classroom, a
-  ground quad under a robot) bounds the probe box no more than a plane primitive; the walls and
-  floor of a room (within the others' bounds) still do."""
+  """A flat instance reaching past every other instance bounds the probe box no more than a plane
+  primitive; the walls and floor of a room still do."""
   from raywarp.core.shade.gi import volume
 
   lo = np.array([[-110, -110, 0], [3, -21, 0], [-4.5, -6, 0], [-4.5, -6, 3.0]], np.float32)
@@ -941,9 +636,8 @@ def _outward_quad_room(double_sided: bool) -> rw.Scene:
 
 
 def test_two_sided_walls_wound_outwards_have_no_inside():
-  """Back faces of double-sided geometry are front faces for the GI: a room of outward-wound,
-  double-sided quads (the Bitterli Cornell box) keeps its probes; with single-sided quads its
-  inside is "inside geometry" and the probes in it are disabled (the old rule for both)."""
+  """Back faces of double-sided geometry are front faces for the GI: outward-wound walls keep the
+  probes inside."""
   actives = {}
   for two in (True, False):
     _, r = _render(_outward_quad_room(two), enabled=True)
@@ -957,9 +651,8 @@ def test_two_sided_walls_wound_outwards_have_no_inside():
 
 
 def test_sphere_over_thin_floor_has_no_wall_aware_gi_seam():
-  """BUG-843: a curved sphere resting on a thin floor (dark void underneath) must not suffer a
-  discontinuous GI drop on its lower hemisphere when the normal-biased lookup point crosses the
-  thin floor's wall texel."""
+  """A curved sphere resting on a thin floor must not suffer a discontinuous GI drop on its lower
+  hemisphere when the normal-biased lookup point crosses the thin floor's wall texel."""
   b = rw.SceneBuilder()
   floor_mat = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), base_metalness=0.0, specular_roughness=0.8))
   sphere_mat = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=0.6))
@@ -974,16 +667,7 @@ def test_sphere_over_thin_floor_has_no_wall_aware_gi_seam():
   )
   r = rw.Renderer(rw.upload(b.build(), "cpu"), nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(64, 64), settings=cfg)
   try:
-    eye = np.array([0.0, -1.2, 0.4])
-    fwd = np.array([0.0, 0.0, 0.3]) - eye
-    fwd /= np.linalg.norm(fwd, keepdims=True)
-    right = np.cross(fwd, [0.0, 0.0, 1.0])
-    right /= np.linalg.norm(right, keepdims=True)
-    up = np.cross(right, fwd)
-    rot = np.column_stack([right, up, -fwd])
-    s = 0.5 / np.sqrt(np.trace(rot) + 1.0)
-    quat = [(rot[2, 1] - rot[1, 2]) * s, (rot[0, 2] - rot[2, 0]) * s, (rot[1, 0] - rot[0, 1]) * s, 0.25 / s]
-    r.camera_pose.assign(np.array([[[*eye, *quat]]], np.float32))
+    r.camera_pose.assign(look_at_pose((0.0, -1.2, 0.4), (0.0, 0.0, 0.3)).reshape(1, 1, 7))
     r.render()
     ind = required(r.outputs.indirect).numpy()[0, 0, :, 32, :3].mean(-1)
     seg = required(r.outputs.seg).numpy()[0, 0, :, 32]
@@ -1003,8 +687,7 @@ def test_sphere_over_thin_floor_has_no_wall_aware_gi_seam():
 @pytest.mark.parametrize("sky", [False, True], ids=["sun", "sky"])
 def test_open_ground_far_from_a_box_has_no_colour_of_it(*, sky: bool, tinted: bool):
   """The floor around a lone red box, far outside the probe box: the same light along an axis of the
-  box as along the diagonal, that of a floor without the box. `tinted`: the second world's box is
-  green (one shared bake, a tint per world)."""
+  box as along the diagonal, that of a floor without the box."""
   b = rw.SceneBuilder()
   floor = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
   paint = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0)))

@@ -129,7 +129,7 @@ class Sensor:
     depth: "off", "stereo" or "range".
     baseline: stereo baseline [m] (> 0; D435: 0.05).
     disparity_noise: disparity noise [pixels rms] (>= 0; D400: ~0.08).
-    disparity_step: disparity quantum [pixels] (>= 0; 0: none).
+    disparity_step: smallest step between two measured disparities [pixels] (>= 0; 0: none).
     range_noise: (sigma0 [m], z0 [m], k [1/m]) of the range model's noise (sigma0, k >= 0).
     min_depth, max_depth: valid depth range [m] (planar for "stereo", the output's for "range").
     dropout: probability that a valid pixel is dropped, in [0, 1].
@@ -137,12 +137,14 @@ class Sensor:
     edge_threshold: relative depth jump to a 4-neighbour that makes an edge pixel (> 0).
     ray_rolling_shutter: trace per-scanline camera poses via SLERP from `Temporal.prev_camera`
       instead of post-process motion-vector warping when `rolling_shutter > 0`.
-    prnu_sigma: photo-response non-uniformity (multiplicative fixed-pattern gain noise std,
-      locked across frames; 0: off).
-    dsnu_sigma: dark-signal non-uniformity (additive fixed-pattern offset noise std, locked
-      across frames; 0: off).
-    bayer: Bayer colour-filter-array mosaic + 5x5 Malvar-He-Cutler demosaic pattern ("off",
-      "rggb", "bggr", "grbg", "gbrg").
+    prnu_sigma: how much the sensitivity differs between pixels, the same in every frame
+      (photo-response non-uniformity: multiplicative fixed-pattern gain noise std, locked across
+      frames; 0: off).
+    dsnu_sigma: how much the dark level differs between pixels, the same in every frame
+      (dark-signal non-uniformity: additive fixed-pattern offset noise std, locked across frames;
+      0: off).
+    bayer: imitate a sensor with one colour per pixel, in this pattern: Bayer mosaic + 5x5
+      Malvar-He-Cutler demosaic pattern ("off", "rggb", "bggr", "grbg", "gbrg").
     jpeg_quality: batched 8x8 DCT JPEG compression quality in 1..100 (0: off).
   """
 

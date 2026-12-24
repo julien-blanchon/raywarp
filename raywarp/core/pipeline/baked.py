@@ -32,7 +32,6 @@ import warp as wp
 
 from raywarp._base.records import record_field
 from raywarp._base.types import ShapeType
-from raywarp.core.kernels.abi.features import software_view
 from raywarp.core.pipeline import bake_keys
 from raywarp.core.pipeline.derive import fields as derived_fields
 from raywarp.core.pipeline.frame import ATTRIBUTES, Frame, fields_changing, public_name
@@ -259,7 +258,7 @@ class Baked:
       pos[layout.columns] = host_copy(frame.instance_pos[:1]).reshape(-1, 3)[: len(layout.columns)]
     if layout.compact and len(layout.shared):
       pos[layout.shared] = host_copy(frame.shared_pos).reshape(-1, 3)[: len(layout.shared)]
-    f = software_view(ctx.features, ctx.effective)
+    f = ctx.features
     radius = np.asarray(scene.bound_radius, dtype=np.float32).copy()
     unbounded = host_copy(scene.instance_type)[: scene.ninstance] == int(ShapeType.PLANE)
     radius[unbounded | dynamic] = np.inf
@@ -338,7 +337,7 @@ class Baked:
     """The frame's probe work: the GI bake on the first frame, then GI's periodic updates
     (`force`: that many updates now, none on the bake's frame). A change of `probe_key` drops the
     volume first (re-baked)."""
-    f = ctx.effective  # what to bake: the settings' (the kernels: `ctx.features`)
+    f = ctx.effective
     if not f.gi and self.gi is None:
       return  # nothing baked, nothing to bake: no key to build (a per-frame host cost)
     static_state = self._static_gi_state
@@ -854,7 +853,7 @@ def _varying_cutouts(ctx: FrameContext, frame: Frame) -> np.ndarray[[int], np.dt
   n = ctx.scene.ninstance
   if not frame_structs.opacity_varies(ctx, frame):
     return np.zeros(n, bool)
-  tested = np.any(host_copy(frame_structs.alpha_cutoffs(ctx, frame)) > 0.0, axis=0)
+  tested = np.any(host_copy(frame.material_alpha_cutoff) > 0.0, axis=0)
   material = host_copy(frame.instance_material)[:, :n]
   return np.any((material >= 0) & tested[np.maximum(material, 0)], axis=0)
 

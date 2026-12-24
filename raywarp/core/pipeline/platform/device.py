@@ -73,47 +73,22 @@ def optix_fast_max_registers(arch: int, *, coated: bool) -> int:
   return 96 if coated else 80
 
 
-def optix_rich_max_registers(
-  arch: int,
-  *,
-  program: str,
-  coated: bool,
-  area_lights: bool = False,
-  light_grid: bool = False,
-  textured: bool = False,
-) -> int:
-  """Architecture-tuned OptiX register cap for lazy rich companion modules (`thin_fast_rich`).
+def optix_rich_max_registers(arch: int, *, program: str, large: bool, textured: bool) -> int:
+  """The most registers a thread of a pixel program (`thin_fast_rich`) may use.
+
+  Few registers let more threads run at once. A program with much code then waits for memory.
 
   Args:
     arch: CUDA SM version (`0` for generic default).
     program: OptiX raygen entrypoint name (`__raygen__fast_refl`, `__raygen__fast_glass`, etc.).
-    coated: Whether clearcoat materials are active.
-    area_lights: Whether LTC area lights are active.
-    light_grid: Whether the light culling grid is active.
-    textured: Whether material textures are active in the scene.
+    large: Whether it handles a feature with much code (area lights, a light grid, coats, glass).
+    textured: Whether it handles texture maps.
   """
   if program == "__raygen__fast_shadow":
     return 64
-  if program == "__raygen__fast_glass_walk":
+  if program in ("__raygen__fast_glass_bounce", "__raygen__fast_glass_walk") or large or (arch == _ADA_ARCH and textured):
     return 128
-  if program == "__raygen__fast_glass":
-    if area_lights or light_grid or coated or (arch == _ADA_ARCH and textured):
-      return 128
-    return 96
-  if program in ("__raygen__fast_refl_bounce", "__raygen__fast_glass_bounce"):
-    if area_lights or light_grid or coated or program == "__raygen__fast_glass_bounce":
-      return 128
-    if arch == _ADA_ARCH and textured:
-      return 128
-    return 96
-  # `__raygen__fast_refl` (Pass 1 primary + direct lighting):
-  if area_lights or light_grid:
-    return 128
-  if arch == _ADA_ARCH and textured:
-    return 128
-  if arch >= _BLACKWELL_RTX_ARCH and textured:
-    return 96
-  return 96 if coated else 72
+  return 96 if program == "__raygen__fast_refl_bounce" else 72
 
 
 def driver_version() -> str:
@@ -184,25 +159,6 @@ class DeviceCaps:
     """Architecture-tuned OptiX register cap for the core 1-SPP inline fast-path module."""
     return optix_fast_max_registers(self.arch if self.kind == "cuda" else 0, coated=coated)
 
-  def optix_rich_max_registers(
-    self,
-    *,
-    program: str,
-    coated: bool,
-    area_lights: bool = False,
-    light_grid: bool = False,
-    textured: bool = False,
-  ) -> int:
-    """Architecture-tuned OptiX register cap for lazy rich companion OptiX modules."""
-    return optix_rich_max_registers(
-      self.arch if self.kind == "cuda" else 0,
-      program=program,
-      coated=coated,
-      area_lights=area_lights,
-      light_grid=light_grid,
-      textured=textured,
-    )
-
   @functools.cached_property
   def optix(self) -> OptixSupport:
     """The OptiX traversal's device-level requirements (probed on first access: loads the driver's
@@ -231,11 +187,8 @@ def device_caps(device: wp.DeviceLike) -> DeviceCaps:
   return _resolve(wp.get_device(device).alias)
 
 
-# Reusable pinned D2H staging bounds for `host_copy` / `pinned_host_copy`:
-# Measured on PCIe Gen5 RTX PRO 6000: at 8.3 MB (1080p RGBA8), staging + host memcpy is 0.65x vs
-# direct pageable (page-fault + memcpy dominates), while direct `pinned_host_copy(..., out=buf)` is
-# 3.24x (52.2 GB/s). At 64 MB, staging beats pageable by 1.41x; direct pinned is 30.93x (56.3 GB/s).
-# So `host_copy` stages at >= 16 MiB; callers wanting zero-copy 50+ GB/s at any size pass `out=`.
+# The sizes `host_copy` stages through pinned memory. Measured on PCIe Gen5: at 8.3 MB the extra
+# host copy makes it 0.65x as fast as a pageable copy, at 64 MB it is 1.41x as fast.
 _PINNED_STAGE_MIN_BYTES: Final = 16 << 20
 _PINNED_STAGE_MAX_BYTES: Final = 128 << 20
 _PINNED_STAGE_LOCK: Final = threading.Lock()
@@ -261,78 +214,24 @@ def host_copy(a: wp.array) -> np.ndarray:
   current stream for the copy (`wp.ScopedStream`). The current stream is process-wide: two
   threads doing that at once can leave the null stream current for good, and every later launch
   runs there (an OptiX launch then failed). This copy names the null stream instead (`wp.copy`'s
-  `stream`): the same order (after the earlier work of the device's blocking streams). For large
-  contiguous CUDA arrays (`>= 256 KiB`), stages through a reusable page-locked (pinned) host
-  buffer so PCIe DMA runs at full pinned bandwidth (~54 GB/s on PCIe Gen5 vs ~1.8 GB/s pageable)
-  while still returning a fresh, owned NumPy array.
+  `stream`): the same order (after the earlier work of the device's blocking streams). Large
+  contiguous arrays go through a reusable page-locked buffer (`_PINNED_STAGE_MIN_BYTES`).
   """
   device = wp.get_device(a.device)
   if not device.is_cuda or not a.ptr:
     return a.numpy()
-  nbytes = int(a.capacity) if a.is_contiguous else 0
-  if a.is_contiguous and _PINNED_STAGE_MIN_BYTES <= nbytes <= _PINNED_STAGE_MAX_BYTES and not device_caps(device).capturing():
-    return pinned_host_copy(a, copy_out=True)
   out = wp.empty(a.shape, dtype=a.dtype, device="cpu")
-  wp.copy(out, a, stream=device.null_stream)
-  return out.numpy()
-
-
-def pinned_host_copy(
-  a: wp.array,
-  *,
-  out: wp.array | None = None,
-  stream: wp.Stream | None = None,
-  copy_out: bool = False,
-) -> np.ndarray:
-  """Fast page-locked (pinned) CUDA -> host DMA readback of `a` (up to ~31x faster than pageable
-  `host_copy` on PCIe Gen5: ~54 GB/s vs ~1.8 GB/s).
-
-  Args:
-    a: Source Warp array (CPU arrays return `a.numpy()` directly).
-    out: Optional caller-owned pinned CPU `wp.array` of matching shape and dtype (reused across
-      frames for zero-extra-copy full DMA bandwidth). When `None`, stages through a reusable
-      process-wide pinned buffer (chunked if `> 128 MiB`) and returns a fresh owned NumPy array.
-    stream: CUDA stream to order the D2H copy on (default: `device.null_stream`).
-    copy_out: When `out` is provided, return an owned `.copy()` instead of a view into `out`.
-  """
-  device = wp.get_device(a.device)
-  if not device.is_cuda or not a.ptr:
-    res = a.numpy()
-    return res.copy() if copy_out else res
-  s = device.null_stream if stream is None else stream
-  if out is not None:
-    wp.copy(out, a, stream=s)
-    wp.synchronize_stream(s)
-    arr = out.numpy()
-    return arr.copy() if copy_out else arr
-  if not a.is_contiguous:
-    tmp = wp.empty(a.shape, dtype=a.dtype, device="cpu", pinned=True)
-    wp.copy(tmp, a, stream=s)
-    wp.synchronize_stream(s)
-    return tmp.numpy().copy()
-  nbytes = int(a.capacity)
-  if nbytes == 0:
-    return wp.empty(a.shape, dtype=a.dtype, device="cpu").numpy()
-  # Allocate via Warp CPU array so vectors (`vec3`), matrices (`mat33`), and `@wp.struct` dtypes
-  # get their exact NumPy shape/structured dtype and byte size (`result.nbytes == a.capacity`).
-  result = wp.empty(a.shape, dtype=a.dtype, device="cpu").numpy()
-  if result.nbytes != nbytes or not result.flags["C_CONTIGUOUS"]:
-    tmp = wp.empty(a.shape, dtype=a.dtype, device="cpu", pinned=True)
-    wp.copy(tmp, a, stream=s)
-    wp.synchronize_stream(s)
-    return tmp.numpy().copy()
-  dst_u8 = result.view(np.uint8).reshape(-1)
-  src_u8 = wp.array(ptr=int(a.ptr), dtype=wp.uint8, shape=(nbytes,), device=device, copy=False)
+  nbytes = int(out.capacity)
+  if not (a.is_contiguous and _PINNED_STAGE_MIN_BYTES <= nbytes <= _PINNED_STAGE_MAX_BYTES) or device_caps(device).capturing():
+    wp.copy(out, a, stream=device.null_stream)
+    return out.numpy()
+  source = wp.array(ptr=int(a.ptr), dtype=wp.uint8, shape=(nbytes,), device=device, copy=False)
+  result = out.numpy()
   with _PINNED_STAGE_LOCK:
-    chunk = min(nbytes, _PINNED_STAGE_MAX_BYTES)
-    stage = _get_pinned_stage(chunk)
-    offset = 0
-    while offset < nbytes:
-      take = min(chunk, nbytes - offset)
-      wp.copy(stage[:take], src_u8[offset : offset + take], stream=s)
-      wp.synchronize_stream(s)
-      dst_u8[offset : offset + take] = stage[:take].numpy()
-      offset += take
+    stage = _get_pinned_stage(nbytes)[:nbytes]
+    wp.copy(stage, source, stream=device.null_stream)
+    wp.synchronize_stream(device.null_stream)
+    result.view(np.uint8).reshape(-1)[:] = stage.numpy()
   return result
 
 

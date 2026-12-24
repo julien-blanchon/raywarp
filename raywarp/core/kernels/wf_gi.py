@@ -73,10 +73,13 @@ wp.set_module_options(dict(WF_MODULE_OPTIONS))
 # The lights a probe ray's hit traces: every one of a list of at most EXACT_LIGHTS; of a longer one
 # the first LEADING_LIGHTS and DRAWN_LIGHTS for the others. So a hit queues at most EXACT_LIGHTS
 # shadow rays. A cell of the light grid lists its strongest lights first, so the others are weak and
-# each is drawn from DRAWN_FROM. A list in any other order can hide a sun: all of it is looked at.
+# each is drawn from DRAWN_FROM. A list in any other order can hide a strong one: all of it is
+# looked at, and its suns, at most MOST_SUNS, are traced too (one that a roof hides, drawn in place
+# of the lamps below it, would lose their light).
 EXACT_LIGHTS: Final = 64
 LEADING_LIGHTS: Final = 16
 DRAWN_LIGHTS: Final = 12
+MOST_SUNS: Final = EXACT_LIGHTS - LEADING_LIGHTS - DRAWN_LIGHTS
 DRAWN_FROM: Final = 4
 
 # What `LayerRays.flags` holds: whether the ray still travels, then what a placement ray found
@@ -749,7 +752,7 @@ def _make_light_hit(*, shared_shadows: bool):  # noqa: PLR0915 (one hit: its sur
   begin, light_of, remainder = source.begin_for or source.begin, source.light_of, source.remainder
 
   @wp.func
-  def light_hit(
+  def light_hit(  # noqa: PLR0915
     # Model:
     geo: WavefrontGeo,
     lit: Lights,
@@ -768,16 +771,18 @@ def _make_light_hit(*, shared_shadows: bool):  # noqa: PLR0915 (one hit: its sur
     light = emission_radiance(surf.emissive, exposure_at(env.exposure, h.world), relative)
     shadowed = (geo.rt.flags & geo.bits2 & wp.static(toggles.SHADOWS)) != 0
     slots, first, last, rest = begin(geo, lit, h.world, h.point, h.normal, surf.instance_id)  # pyrefly: ignore[bad-argument-count]
-    # A long list: its leading lights, then draws. Its other lights are cut into equal strata (of
-    # one light each where the list has no order); one light is drawn from each stratum, and one of
-    # each group of strata, by its light, stands for the group.
+    # A long list: its suns, its leading lights, then draws. Its other lights are cut into equal
+    # strata (of one light each where the list has no order); one light is drawn from each stratum,
+    # and one of each group of strata, by its light, stands for the group.
     exact = last - first
     draws = int(0)
+    searched = int(0)
     if exact > wp.static(EXACT_LIGHTS):
       exact = wp.static(LEADING_LIGHTS)
       draws = last - first - exact
       if slots == wp.static(sources.STATIC_CELL):
         draws = wp.min(draws, wp.static(DRAWN_LIGHTS * DRAWN_FROM))
+      searched = wp.where(slots == wp.static(sources.STATIC_CELL), 0, draws)
     width = float(last - first - exact) / float(wp.max(draws, 1))
     group = int(-1)
     rng = wp.rand_init(h.seed ^ 0x517CC1B7, h.stream)
@@ -786,13 +791,22 @@ def _make_light_hit(*, shared_shadows: bool):  # noqa: PLR0915 (one hit: its sur
     caster = bool(False)
     weight = float(0.0)
     total = float(0.0)
-    for k in range(exact + draws):
+    nsun = int(0)
+    last_sun = int(-1)
+    for k in range(-searched, exact + draws):
       drawn = k - exact
-      j = first + k
+      j = wp.where(k < 0, last, first) + k
       if drawn >= 0:
         j = wp.min(first + exact + int((float(drawn) + wp.randf(rng)) * width), last - 1)
       lj = light_of(lit, slots, j)
-      cj, casts = unshadowed(lit, punctual.fetch(lit, h.world, lj), lobes, frame, h.point, h.normal, -h.direction, h.nov)
+      candidate = punctual.fetch(lit, h.world, lj)
+      sun = candidate.type == wp.static(punctual.LIGHT_DIRECTIONAL)
+      if k < 0:
+        if not sun or nsun == wp.static(MOST_SUNS):
+          continue
+        nsun += 1
+        last_sun = j
+      cj, casts = unshadowed(lit, candidate, lobes, frame, h.point, h.normal, -h.direction, h.nov)
       if drawn < 0:
         li, c, caster = lj, cj, casts
       else:
@@ -800,7 +814,7 @@ def _make_light_hit(*, shared_shadows: bool):  # noqa: PLR0915 (one hit: its sur
           group = drawn * wp.static(DRAWN_LIGHTS) // draws
           total = 0.0
           c = wp.vec3(0.0)
-        own = cj[0] + cj[1] + cj[2]
+        own = wp.where(sun and j <= last_sun, 0.0, cj[0] + cj[1] + cj[2])
         total += own
         if wp.randf(rng) * total < own:
           li, c, caster, weight = lj, cj, casts, own

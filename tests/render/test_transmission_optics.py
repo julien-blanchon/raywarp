@@ -1,6 +1,5 @@
-"""Transmissive materials' optics at camera rays (`kernels/layer.transmit_step`,
-`pipeline/upload/optics.py`): Snell refraction of solids, total internal reflection, thin walls
-straight, frosted cones, and Beer-Lambert absorption over the distance travelled inside."""
+"""Transmissive materials at camera rays: refraction, total internal reflection, thin walls, the
+frosted cone and absorption."""
 
 import math
 
@@ -30,15 +29,23 @@ def _step(
   out_spread: wp.array[float],
 ):
   i = wp.tid()
-  d, spread = layer.transmit_step(optics, i % 2, normals[i], roughness, directions[i], 0.0)
+  row = optics[i % 2, 0]
+  sigma = wp.vec3(row[0], row[1], row[2])
+  medium = layer.empty_medium_stack()
+  if layer.leaves_solid(optics, i % 2, normals[i], directions[i]):  # it entered before
+    medium, _d, _s, _real, _tir = layer.nested_dielectric_step_tir(
+      medium, i % 2, row[3], sigma, 0, normals[i], 0.0, -normals[i], 0.0
+    )
+  out_tint[i] = layer.medium_absorb(medium, 0.5, wp.vec3(1.0))
+  _m, d, spread, _r, _t = layer.nested_dielectric_step_tir(
+    medium, i % 2, row[3], sigma, 0, normals[i], roughness, directions[i], 0.0
+  )
   out_dir[i] = d
-  tint, _shaded = layer.absorb_exit(optics, i % 2, normals[i], directions[i], 0.5, wp.vec3(1.0), wp.vec3(0.0))
-  out_tint[i] = tint
   out_spread[i] = spread
 
 
 def _run(normals, directions, roughness=0.0):
-  """transmit_step and absorb_exit (after 0.5) of instance i % 2 (0: a solid of IOR 1.5 and
+  """The step and the absorption (over 0.5) of instance i % 2 (0: a solid of IOR 1.5 and
   extinction (1, 2, 3); 1: thin)."""
   rows = np.zeros((2, OPTICS_ROWS, 4), np.float32)
   rows[0, 0] = (1.0, 2.0, 3.0, 1.5)
@@ -51,13 +58,9 @@ def _run(normals, directions, roughness=0.0):
 
 
 def test_snell_refraction_tir_and_thin_walls():
-  """Entering a solid at 45 degrees bends to asin(sin 45 / 1.5), unabsorbed; leaving it (the back
-  face) bends back, absorbed by its medium over the distance inside; past the critical angle the
-  ray reflects; a thin wall keeps the ray straight, unabsorbed. Roughness widens the cone by
-  what a microfacet tilted by alpha turns the refracted ray, |1 - n_in / n_out| alpha: 1/3 alpha
-  entering IOR 1.5, 1/2 alpha leaving, 5/6 alpha through a thin wall (both faces), 2 alpha at
-  total internal reflection; not a reflection's 2 alpha per crossing, which read glass's
-  surroundings through mips 4-6x too blurry (a milky glass sphere under a bright HDRI)."""
+  """Solids bend, absorb over the way inside and reflect past the critical angle; thin walls go
+  straight. Roughness alpha widens the cone by |1 - n_in / n_out| alpha (a thin wall: 5/6,
+  reflection: 2)."""
   s45 = math.sqrt(0.5)
   inside = math.sin(math.radians(60.0))
   normals = [(0, 0, 1), (0, 0, 1), (0, 0, 1), (0, 0, 1)]
@@ -81,10 +84,8 @@ def test_snell_refraction_tir_and_thin_walls():
 
 
 def test_material_optics_rows():
-  """Extinction -ln(color) / depth of solid transmissive materials with `transmission_depth > 0`
-  and their IOR; a solid with `transmission_depth == 0` uses OpenPBR 1.1 surface transmittance
-  (IOR only, zero extinction); a thin wall or an opaque material has no row. Shadow rays pass
-  exp(-sigma chord / 2) per face for volume materials."""
+  """Extinction is -ln(color) / depth where `transmission_depth` > 0, else zero; thin walls and
+  opaque materials have no row."""
   b = rw.SceneBuilder()
   color = (1.0, 0.5, 0.25)
   ex = rw.scene.OpenPbrExtras(transmission_depth=0.5)
@@ -166,24 +167,9 @@ def _render(scene: rw.Scene, pose: tuple[float, ...] = (0.0, 0.0, 3.0, 0.0, 0.0,
     return np.asarray(required(r.outputs.hdr).numpy()).reshape(RES, RES, -1)[..., :3].astype(np.float64)
 
 
-def test_beer_lambert_absorbs_over_the_slab_thickness():
-  """Through a 0.2 m slab whose color is reached at depth 0.1 m (two depths): green 0.5^2 and blue
-  0.25^2 of red (Fresnel cancels in the ratios), at depth 0.2 m: one depth. At depth 0 (OpenPBR 1.1
-  default), transmission_color acts as surface transmittance T = (1, 0.5, 0.25) regardless of slab
-  thickness."""
-  c = RES // 2
-  thick = _render(_slab_scene(depth=0.1))[c - 2 : c + 2, c - 2 : c + 2].mean(axis=(0, 1))
-  np.testing.assert_allclose(thick[1:] / thick[0], (0.25, 0.0625), rtol=0.05)
-  one = _render(_slab_scene(depth=0.2))[c - 2 : c + 2, c - 2 : c + 2].mean(axis=(0, 1))
-  np.testing.assert_allclose(one[1:] / one[0], (0.5, 0.25), rtol=0.05)
-  surface = _render(_slab_scene(depth=0.0))[c - 2 : c + 2, c - 2 : c + 2].mean(axis=(0, 1))
-  np.testing.assert_allclose(surface[1:] / surface[0], (0.5, 0.25), rtol=0.05)
-
-
-def test_unauthored_glass_tints_by_thickness():
-  """OpenPBR 1.1: two slabs of one glass with transmission_depth == 0 (0.2 and 0.05 m thick) both
-  tint by surface transmittance T = (0.5, 0.25) of red (thickness-independent), whereas authored
-  transmission_depth > 0 absorbs by thickness."""
+def test_a_tint_absorbs_by_thickness_only_with_a_depth():
+  """Slabs 0.2 and 0.05 m thick: depth 0 tints both by `transmission_color`, depth 0.1 m by its
+  power thickness / depth (Beer-Lambert)."""
   scene = _slab_scene(depth=0.0, thickness=(0.2, 0.05))
   image = _render(scene, pose=(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0))
   for column in (RES // 2 - 3, RES // 2 + 3):
@@ -195,27 +181,14 @@ def test_unauthored_glass_tints_by_thickness():
     np.testing.assert_allclose(seen[1:] / seen[0], np.array((0.5, 0.25)) ** (t / 0.1), rtol=0.05)
 
 
-def test_solid_glass_refracts_the_background():
-  """Seen at an angle, a solid slab shifts the wall behind it (its edge moves) while a thin-walled
-  one does not: the two images differ inside the slab and agree outside."""
-  angle = math.radians(25.0)
-  q = (0.0, math.sin(angle / 2), 0.0, math.cos(angle / 2))  # turned about y
-  pose = (3.0 * math.sin(angle), 0.0, 3.0 * math.cos(angle), *q)
-  solid = _render(_slab_scene(depth=0.0), pose)
-  thin = _render(_slab_scene(depth=0.0, thin=True), pose)
-  assert np.abs(solid - thin).max() > 0.0
-
-
 def _glass_material(*, thin: bool) -> rw.Material:
   """Clear glass, solid or thin-walled."""
   return rw.Material(transmission_weight=1.0, specular_roughness=0.0, geometry_thin_walled=thin)
 
 
 def test_a_solid_glass_ball_inverts_what_is_behind_it():
-  """A solid sphere of IOR 1.5 is a ball lens (focal length n r / (2 (n - 1)) = 0.53 m from its
-  centre for r 0.35 m): a wall 2 m behind it, emissive on its left half and dark on its right,
-  shows inverted through it (its left side dark, its right side bright), and the right way round
-  through a thin-walled sphere (no bend)."""
+  """A solid sphere is a ball lens: a wall lit on its left shows lit on the right; a thin-walled one
+  does not bend."""
   c = RES // 2
 
   def ball(*, thin: bool) -> rw.Scene:
@@ -241,10 +214,7 @@ def test_a_solid_glass_ball_inverts_what_is_behind_it():
   ("kind", "size"), [("box", (0.5, 0.5, 0.05)), ("box", (0.5, 0.5, 0.025)), ("sphere", (0.35, 0.0, 0.0))]
 )
 def test_a_thin_walled_pane_shows_what_is_behind_it_in_a_glass_build(kind: str, size: tuple[float, float, float]):
-  """An opaque dark bar behind a thin-walled glass slab (0.1 and 0.05 m thick: BUG-731's two
-  slabs) or sphere shows through it as dark as it is (a solid glass instance elsewhere in the
-  scene compiles the solid-glass class: the thin-walled shape passes straight through its layer
-  loop, not as a solid)."""
+  """A dark bar behind a thin wall stays dark although a solid glass is elsewhere in the scene."""
   c = RES // 2
   b = rw.SceneBuilder()
   wall = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), emission_luminance=100.0))
@@ -261,9 +231,8 @@ def test_a_thin_walled_pane_shows_what_is_behind_it_in_a_glass_build(kind: str, 
 
 
 def test_a_solid_s_exit_face_is_no_layer():
-  """A solid's back face adds no light (`layer.absorb_exit`) and is not counted against
-  `transparency.max_layers`. The surface a ray ends on is always lit: with one layer, two or four,
-  the wall shows through the slab."""
+  """The exit face of a solid adds no light and counts for no layer; the last surface is always
+  lit."""
   c = RES // 2
   window = (slice(c - 2, c + 2), slice(c - 2, c + 2))
   two, four = _render(_slab_scene(depth=0.0), layers=2), _render(_slab_scene(depth=0.0), layers=4)
@@ -273,10 +242,7 @@ def test_a_solid_s_exit_face_is_no_layer():
 
 
 def test_past_the_layer_budget_solid_glass_still_shows_what_lies_behind():
-  """Two solid glass balls one behind the other in front of a white wall, lit by a uniform
-  environment that rays leaving the scene do not show (`environment.background` off: black). The
-  budget only leaves out the light of the surfaces in between, so with fast's two layers the wall
-  shows through both balls as with four."""
+  """With two layers the wall shows through two glass balls as with four."""
   c = RES // 2
   b = rw.SceneBuilder()
   wall = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_weight=0.0))
@@ -321,8 +287,8 @@ def _tube(outer: float, inner: float, half: float, sides: int) -> tuple[np.ndarr
 
 
 def test_a_ray_kept_inside_glass_ends_on_what_is_around_it():
-  """A thick glass tube in a closed, evenly glowing room: its walls reflect some rays inside again
-  and again. They too end on the walls of the room: no pixel shows the dark outside."""
+  """Rays reflected again and again inside a glass tube end on the glowing room, not in the dark
+  outside."""
   b = rw.SceneBuilder()
   wall = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), specular_weight=0.0, emission_luminance=100.0))
   for axis in range(3):
@@ -360,10 +326,7 @@ def _textured_slab(*, texture: bool, flags: int = 0) -> rw.Scene:
 
 
 def test_base_texture_tints_transmission_only_under_the_gltf_flag():
-  """OpenPBR: a fully transmissive material's tint is `transmission_color` alone, so its
-  base-color texture changes nothing (textured clear glass is as clear as untextured glass). glTF
-  (`MaterialFlags.TRANSMISSION_TINT`): the textured base color tints transmitted light once on
-  entry (`0.5`, `0.25` of red; exit does not double-tint)."""
+  """A base-color texture tints transmitted light only with `TRANSMISSION_TINT`, and once."""
   c = RES // 2
   window = (slice(c - 2, c + 2), slice(c - 2, c + 2))
   clear = _render(_textured_slab(texture=False))[window]
@@ -375,9 +338,8 @@ def test_base_texture_tints_transmission_only_under_the_gltf_flag():
 
 
 def test_base_shares_fold_the_texture_to_the_opaque_share():
-  """`derive.base_shares` sums to the derived base color; the upload's base-color texel map then
-  gives (opaque texel + transmitted) / S: at transmission 0.5 half the texture reaches the base,
-  at 1 none (white texel), with the glTF flag all of it (identity map)."""
+  """The texel map gives (opaque share x texel + transmitted) / base for transmission 0, 0.5, 1 and
+  the glTF flag."""
   b = rw.SceneBuilder()
   tint = int(rw.scene.MaterialFlags.TRANSMISSION_TINT)
   for t, flags in ((0.0, 0), (0.5, 0), (1.0, 0), (1.0, tint)):

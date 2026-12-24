@@ -1,6 +1,4 @@
-"""Targeted regression tests for W3-5 temporal state, episode resets, hard camera cuts,
-domain randomization without motion, long-rollout precision/counters, CUDA-graph resets,
-and integration reset hooks."""
+"""Resets, camera cuts and changed worlds leave nothing of the old image."""
 
 from __future__ import annotations
 
@@ -236,8 +234,7 @@ def test_partial_world_reset_gi_and_temporal_zero_lag() -> None:
 
 
 def test_reset_worlds_api_input_types_and_mujoco_hook() -> None:
-  """`Renderer.reset_worlds` accepts None, Warp bool/int32/int64, NumPy, and int sequences, and
-  `mjr.reset_history` forwards cleanly."""
+  """Lists, Warp and NumPy arrays, masks and None; the MuJoCo adapter forwards them."""
   mjm, m, d, scene = _build_mj(4, "cpu")
   cfg = rw.RenderSettings().replace(
     outputs=rw.Outputs.of("rgb", "motion"),
@@ -347,8 +344,7 @@ def test_gi_of_one_world_follows_a_sweep_and_a_switch() -> None:
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required for graph capture")
 def test_cuda_graph_capture_with_reset_worlds_under_locked_auto_exposure() -> None:
-  """`r.capture(step_fn)` invoking `r.reset_worlds(done_mask)` under locked auto-exposure does
-  not raise `StaleBinding` and re-meters reset worlds cleanly inside the captured graph."""
+  """A reset inside a captured graph meters the reset world again."""
   device = "cuda:0"
   _, _, d, scene = _build_mj(4, device)
   pw = rw.PerWorld(light=["strength"])

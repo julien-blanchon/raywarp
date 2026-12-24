@@ -1,7 +1,4 @@
-"""Focused tests for:
-1. Batched GPU ray queries (`probe_rays`, `pick_pixel`, `sample_free_space` / `FreeSpace.sample`).
-2. Distance mip-coverage cutout preservation for 1-SPP foliage (`surfaces.foliage_mip_coverage`).
-"""
+"""Ray queries of a renderer, and cut-outs seen from afar."""
 
 from __future__ import annotations
 
@@ -61,8 +58,7 @@ def _triangle_box_scene(*, with_shared: bool) -> rw.scene.Scene:
 
 
 def test_batched_probe_rays_pick_pixel_and_free_space_zero_recompile() -> None:
-  """`probe_rays`, `pick_pixel`, `sample_free_space`, and `FreeSpace.sample` reuse the active
-  Wavefront thin tracer with zero recompiles, full multi-world isolation, and accurate clearance."""
+  """The queries compile nothing, keep the worlds apart and measure the true clearance."""
   gpu = rw.upload(_triangle_box_scene(with_shared=True), device="cpu")
   pw = rw.PerWorld(pose=["actor"])
   cfg = rw.RenderSettings(
@@ -156,8 +152,7 @@ def test_batched_probe_rays_pick_pixel_and_free_space_zero_recompile() -> None:
 
 
 def test_distance_mip_coverage_preserves_distant_cutout_and_keeps_zero_exact() -> None:
-  """`surfaces.foliage_mip_coverage=0.0` preserves exact LOD-0 alpha cutout; `> 0.0` boosts coarse
-  mip opacity at distance so fine 50%-coverage foliage doesn't vanish at 1 SPP."""
+  """Above 0 distant leaves do not vanish at one sample per pixel."""
   # 64x64 checkerboard opacity map (50% opaque, 50% transparent -> coarse mips average 0.50).
   op_tex = np.zeros((64, 64, 4), dtype=np.uint8)
   yy, xx = np.indices((64, 64))

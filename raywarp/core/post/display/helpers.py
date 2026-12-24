@@ -1,6 +1,9 @@
-"""Shared inline device helpers for post-processing kernels (`display`, `aa`)."""
+"""Helpers that the post-processing passes share: a launch's cameras and worlds, the HDR image."""
 
 from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import NamedTuple
 
 import warp as wp
 
@@ -21,6 +24,38 @@ def unit_world(
   if worlds.shape[0] == 0:
     return unit
   return worlds[unit]
+
+
+class CameraLaunch(NamedTuple):
+  """One launch over whole images: the kernels' `cam` (`unit_camera`), the first camera it covers,
+  and its rows per launch unit."""
+
+  cam: int
+  first: int
+  rows: int
+
+
+def camera_launches(sizes: Sequence[tuple[int, int]]) -> list[CameraLaunch]:
+  """The launches that cover the images of cameras of `sizes`: one for all if they are of one size,
+  else one each."""
+  ncam = len(sizes)
+  if ncam >= 2 and len(set(sizes)) == 1:
+    return [CameraLaunch(-ncam, 0, ncam)]
+  return [CameraLaunch(cam, cam, 1) for cam in range(ncam)]
+
+
+@wp.func(inline=True)
+def unit_camera(
+  # In:
+  row: int,
+  cam: int,
+) -> tuple[int, int]:
+  """(launch unit, camera) of launch row `row` (`camera_launches`): `cam` >= 0: that camera, a row
+  per unit; `cam` = -ncam: all cameras, `ncam` rows per unit."""
+  if cam >= 0:
+    return row, cam
+  unit = row // -cam
+  return unit, row + unit * cam
 
 
 @wp.func(inline=True)

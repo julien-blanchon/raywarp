@@ -44,7 +44,7 @@ def _distant(version: int | None, *, normalize: bool, angle: float, kit: bool = 
 @pytest.mark.parametrize("version", [None, 2411, 2505, 2600])
 @pytest.mark.parametrize("normalize,angle", [(True, 0.53), (False, 0.53), (False, 0.0), (False, 10.0)])
 def test_distant_version_and_normalization(version: int | None, normalize: bool, angle: float, kit: bool) -> None:
-  """A1-A3: an unnormalized distant light's intensity is a radiance scaled by its projected
+  """An unnormalized distant light's intensity is a radiance scaled by its projected
   angular area (UsdLux), except in RTX's legacy dialect (version < 2505, or a Kit layer without a
   version), where it stays lux. An authored version wins over the layer."""
   light, report = _distant(version, normalize=normalize, angle=angle, kit=kit)
@@ -110,7 +110,7 @@ def _evidence(name: str, hdr: np.ndarray[[int, int, 3], np.dtype[np.float32]], e
 
 @pytest.mark.parametrize("normalize,angle", [(True, 0.53), (False, 0.53), (False, 10.0)])
 def test_distant_lambertian_hdr(normalize: bool, angle: float) -> None:
-  """A1-A3 integration: 50% Lambertian radiance is 0.5 * illuminance / pi, within 1%."""
+  """50% Lambertian radiance is 0.5 * illuminance / pi, within 1%."""
   light, _ = _distant(2505, normalize=normalize, angle=angle)
   expected = 500.0 / math.pi if normalize else 500.0 * math.sin(math.radians(angle) / 2.0) ** 2
   with _plane(light) as renderer:
@@ -122,7 +122,7 @@ def test_distant_lambertian_hdr(normalize: bool, angle: float) -> None:
 
 
 def test_clamp_exposure_matches_hdr_and_is_independent_of_tone_mapper() -> None:
-  """A18: EV applies the same 2^-EV radiometric scale before every selected display curve."""
+  """EV applies the same 2^-EV radiometric scale before every selected display curve."""
   light, _ = _distant(2505, normalize=True, angle=0.53)
   with _plane(light) as renderer:
     for ev in (10.0, 11.0):
@@ -165,9 +165,7 @@ def test_rtx_curve_does_not_apply_a_second_exposure() -> None:
 
 
 def test_display_relative_lights_beside_a_physical_sky_warn() -> None:
-  """A display-relative sun (no illuminance: ~32 000 nits per unit at the default ev100) beside an
-  environment in nits (`envmap_intensity` 1) leaves the sky ~15 stops below it: the Sponza demo's
-  black shadows and clipped sunlit stone. `Lighting` warns; consistent units do not."""
+  """A display-relative sun beside a sky in nits leaves the sky 15 stops too dark: a warning."""
   relative_sun = rw.Light.sun((0.0, 0.0, -1.0), color=(2.4, 2.15, 1.8))
   with pytest.warns(UserWarning, match=r"lights \[0\] are display-relative .* 15\.0 stops below"):
     rw.Lighting(lights=[relative_sun], envmap="sky.hdr", envmap_intensity=1.0)

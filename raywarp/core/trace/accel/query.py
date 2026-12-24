@@ -19,7 +19,6 @@ from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_NONE
 from raywarp.core.kernels.abi.rays import (
   EVERY_GROUP,
-  AlphaTest,
   CastRay,
   GeometryFields,
   Hit,
@@ -139,8 +138,6 @@ class PlaneQueries(NamedTuple):
 def make_plane_queries(
   plane_hit: PlaneHit,
   occluder_hit: PlaneHit,
-  *,
-  switch_translucent: bool = False,
 ):
   """The `PlaneQueries` over the instances of `GeometryFields.plane_ids` (run-time data): a loop
   over the table, one plane test in the code per query (unrolled chunks of 4 cost a one-plane
@@ -151,7 +148,7 @@ def make_plane_queries(
   return PlaneQueries(
     _closest_planes(plane_hit),
     _any_plane(occluder_hit),
-    _planes_shadow(occluder_hit, switch_translucent=switch_translucent),
+    _planes_shadow(occluder_hit),
   )
 
 
@@ -243,7 +240,7 @@ def _any_plane(plane_hit: PlaneHit):
 
 
 @specialize
-def _planes_shadow(plane_hit: PlaneHit, *, switch_translucent: bool = False):
+def _planes_shadow(plane_hit: PlaneHit):
   """`PlaneQueries.shadow`."""
 
   @wp.func
@@ -264,9 +261,6 @@ def _planes_shadow(plane_hit: PlaneHit, *, switch_translucent: bool = False):
     gi = geo.plane_ids[k]
     d, _n = plane_hit(geo, worldid, gi, origin, direction)
     if d >= 0.0 and d < max_dist and blocks_light(geo, gi, links):
-      if wp.static(switch_translucent):
-        if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
-          return wp.vec3(0.0)
       pt = geo.instance_shadow_transmit[gi]
       if not see_through or wp.max(pt[0], wp.max(pt[1], pt[2])) <= 0.0:
         return wp.vec3(0.0)
@@ -327,7 +321,7 @@ def module_options(trees: Trees, *, ordered: bool = False) -> dict[str, wp.Modul
 @specialize
 def make_culls(cull_backfaces: bool, switches: int):
   """culls(flags) -> whether the software queries' rays cull back faces: compiled in
-  (`cull_backfaces`) and, a tier build's run-time switch (`toggles.BACKFACE_CULLING` among
+  (`cull_backfaces`) and, a run-time switch (`toggles.BACKFACE_CULLING` among
   `switches`), on in the launch's `Toggles.flags`."""
   on = toggles.switch(switches)
 
@@ -379,7 +373,7 @@ def make_trace(
   ordered: bool,
   trees: Trees,
   two_sided: bool,
-  alpha: AlphaTest | None = None,
+  alpha: bool = False,
   switches: int = 0,
   bound: int = 0,
 ):
@@ -393,11 +387,9 @@ def make_trace(
   `two_sided`: culling skips the instances flagged in `GeometryFields.instance_twosided`
   (Features.two_sided). `alpha`:
   every candidate surface is alpha-tested where the traversal finds it (Features.alpha_cutout:
-  `instances.make_intersect`), so the queries pass cut-out texels in one walk; None: no test.
+  `instances.make_intersect`), so the queries pass cut-out texels in one walk.
   `switches` (Features.switches): culling a run-time switch (`make_culls`). `bound`
-  (Features.bound): the structure bits it binds (`toggles.GEO_ALL`: a build compiling every
-  structure, plane loop, pose indexing and visibility table, `kernels/probe.relight_features`),
-  each read from the build word.
+  (Features.bound): the structure bits read from the build word (`toggles.GEO_ALL`).
   """
   two_sided = two_sided and cull_backfaces
   culls = make_culls(cull_backfaces, switches)
@@ -454,12 +446,12 @@ def _bvh_trees(trees: Trees) -> BvhTrees:
   return trees[0], trees[1], trees[2], trees[3]
 
 
-def _cut_away(types: tuple[int, ...], trees: Trees, alpha: AlphaTest | None, bound: int) -> CutAway | None:
-  """The candidates' alpha test of `alpha` (`cutout.make_cut_away`; `bound`: its compact poses
-  read where the build word says so), None without one."""
-  if alpha is None:
+def _cut_away(types: tuple[int, ...], trees: Trees, alpha: bool, bound: int) -> CutAway | None:
+  """The candidates' alpha test (`cutout.make_cut_away`; `bound`: its compact poses
+  read where the build word says so), None without `alpha`."""
+  if not alpha:
     return None
-  return cutout.make_cut_away(types, compact=trees[2], live_uv=alpha.live_uv, world_uv=alpha.world_uv, bound=bound)
+  return cutout.make_cut_away(types, compact=trees[2], bound=bound)
 
 
 def _planes(
@@ -470,7 +462,6 @@ def _planes(
   cut_away: CutAway | None,
   switches: int,
   bound: int,
-  switch_translucent: bool = False,
 ) -> PlaneQueries | None:
   """The planes' queries of `trees`' loop form (`Features.planes`), None: PLANES_NONE."""
   if trees[4] == PLANES_NONE:
@@ -488,7 +479,7 @@ def _planes(
     )
     for first in (False, cut_away is not None)
   ]
-  return make_plane_queries(hits[0], hits[1], switch_translucent=switch_translucent)
+  return make_plane_queries(hits[0], hits[1])
 
 
 @specialize
@@ -498,10 +489,9 @@ def make_shadow(
   trees: Trees,
   cull_backfaces: bool,
   two_sided: bool,
-  alpha: AlphaTest | None = None,
+  alpha: bool = False,
   switches: int = 0,
   bound: int = 0,
-  switch_translucent: bool = False,
 ):
   """trace_shadow(geo, worldid, origin, direction, max_dist) -> a shadow ray's RGB transmittance
   through translucent casters (0: blocked): `make_light_ray`'s for a light every instance blocks."""
@@ -513,7 +503,6 @@ def make_shadow(
     alpha=alpha,
     switches=switches,
     bound=bound,
-    switch_translucent=switch_translucent,
   )
 
   @wp.func
@@ -540,10 +529,9 @@ def make_light_ray(
   trees: Trees,
   cull_backfaces: bool,
   two_sided: bool,
-  alpha: AlphaTest | None = None,
+  alpha: bool = False,
   switches: int = 0,
   bound: int = 0,
-  switch_translucent: bool = False,
 ):
   """light_ray(geo, worldid, origin, direction, max_dist, links, see_through) -> (RGB
   transmittance, distance of the opaque blocker (-1: none; 0: a plane)) of a shadow ray to a light
@@ -561,7 +549,6 @@ def make_light_ray(
     two_sided=two_sided,
     cut_away=cut_away,
     bound=bound,
-    switch_translucent=switch_translucent,
   )
   planes = _planes(
     trees,
@@ -570,7 +557,6 @@ def make_light_ray(
     cut_away=cut_away,
     switches=switches,
     bound=bound,
-    switch_translucent=switch_translucent,
   )
   has_planes = planes is not None
   planes_shadow = planes.shadow if planes is not None else compiled_out

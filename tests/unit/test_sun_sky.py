@@ -98,9 +98,7 @@ def test_disc_covers_its_solid_angle_exactly_at_any_elevation_and_size(elevation
 
 @pytest.mark.parametrize("height", [32, 48])
 def test_small_maps_hold_the_disc_between_their_sub_samples(height):
-  """At the smallest heights the 0.27 deg disc can fall between every sub-sample of its texels:
-  the texel nearest the sun then holds its whole solid angle (no division by zero, the disc's
-  power kept) for every sun position."""
+  """A disc between all sub-samples of a small map keeps its solid angle in the nearest texel."""
   up_rows, _, _, _, _, _, row_omega, _ = _sky_grid(height)
   omega_full = texel_solid_angles(height, 2 * height)
   disc = 2.0 * math.pi * (1.0 - math.cos(SUN_RADIUS))

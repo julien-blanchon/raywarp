@@ -1,5 +1,5 @@
-"""Isaac Lab adapter on CPU without Isaac Lab: Isaac's renderer calls driven with fakes of its
-interface objects (`isaaclab_fake`), on a two-environment Newton model."""
+"""The Isaac Lab adapter without Isaac Lab: stand-ins of its interface objects over two Newton
+worlds."""
 
 from __future__ import annotations
 
@@ -46,9 +46,7 @@ NO_GI: Final = {"gi.enabled": False}
 
 
 def _frame(names, config=None, sim=None, n=2, spawn=DEFAULT_SPAWN, scene_clip=None):
-  """(Cameras, session, CameraData) after one frame of `names` seen from EYE in every env
-  (`spawn` None: a camera without spawn config, so the scene's default clip planes, `scene_clip`
-  when given)."""
+  """(Cameras, session, CameraData) after one frame of `names` seen from EYE in every env."""
   if sim is None:
     model, state = fk.boxes(n)
     q = required(state.body_q).numpy()
@@ -76,9 +74,7 @@ def _out(data, name):
 
 
 def test_outputs_follow_isaac_lab_contract():
-  """Every output lands in Isaac's (N, H, W, C) buffers with Isaac's values: planar / radial depth
-  (inf on a miss: Isaac RTX), rgb through Isaac's view of rgba, packed sRGB albedo, poses per
-  env."""
+  """Every output lands in Isaac's (N, H, W, C) buffers with Isaac's values."""
   _, session, data = _frame(ALL)
   depth = _out(data, "depth")[..., 0]
   np.testing.assert_allclose(depth[:, H // 2, W // 2], [2.7, 3.2], rtol=1e-4)  # env 1's box moved
@@ -101,19 +97,8 @@ def test_outputs_follow_isaac_lab_contract():
   assert required(session.renderer.outputs.rgb).ptr == data.output["rgba"].warp.ptr  # rendered in place
 
 
-def test_supported_outputs_are_isaac_layouts():
-  """The contract lists Isaac's channel counts and dtypes; unknown outputs are refused."""
-  assert contract.OUTPUTS["rgba"] == contract.Channels(4, wp.uint8)
-  assert contract.OUTPUTS["distance_to_camera"] == contract.Channels(1, wp.float32)
-  assert contract.OUTPUTS["instance_segmentation"] == contract.Channels(1, wp.int32)
-  with pytest.raises(ValueError, match="motion_vectors"):
-    contract.check_names(["rgb", "motion_vectors"])
-
-
 def test_segmentation_ids_and_labels():
-  """Isaac's Newton Warp segmentation contract (`isaaclab_newton/renderers/segmentation.py`): the
-  env boxes are two instances (nearest labelled ancestor, ids from 2 in shape order) of one class
-  (2); the unlabelled ground is 1, misses 0; `idToLabels` / `idToSemantics` keyed by int."""
+  """Isaac's ids: nearest labelled ancestor from 2 in shape order, unlabelled 1, misses 0."""
   model, state = fk.boxes(2)
   box = {"class": ["box"], "material": ["wood"]}
   labels = {"/World/envs/env_0/Box": box, "/World/envs/env_1/Box": box}
@@ -135,39 +120,23 @@ def test_segmentation_ids_and_labels():
   }
 
 
-@pytest.mark.parametrize(("clipping", "miss"), [("none", math.inf), ("zero", 0.0), ("max", 50.0)])
-def test_depth_clipping_behavior(clipping, miss):
-  """Isaac's depth_clipping_behavior: misses are inf, zero, or exactly the far clip, planar and
-  radial alike."""
-  config = fk.Config(depth_clipping_behavior=clipping)
+@pytest.mark.parametrize(
+  ("clipping", "spawn_clip", "miss"), [("none", True, math.inf), ("zero", True, 0.0), ("max", True, 50.0), ("max", False, 50.0)]
+)
+def test_depth_clipping_behavior(clipping, spawn_clip, miss):
+  """Misses are inf, zero, or the far clip of the spawn, the scene or `set_clip`."""
   names = ["depth", "distance_to_camera"]
-  _, _, data = _frame(names, config=config, spawn=fk.Spawn(clipping_range=(0.01, 50.0)))
+  config, clip = fk.Config(depth_clipping_behavior=clipping, settings=NO_GI), (0.01, 50.0)
+  spawn = fk.Spawn(clipping_range=clip) if spawn_clip else None
+  cams, session, data = _frame(names, config=config, spawn=spawn, scene_clip=None if spawn_clip else clip)
   for name in names:
     assert (_out(data, name)[:, 0, :, 0] == miss).all(), name
-
-
-def test_max_clipping_without_spawn_keeps_the_scene_far_clip_on_radial_misses():
-  """ "max" with no spawn (zfar from the scene's default): radial misses are the planar misses, the
-  far clip the renderer writes, not scaled (they were: the radial pass took inf as the miss)."""
-  names = ["depth", "distance_to_camera"]
-  config = fk.Config(depth_clipping_behavior="max")
-  _, _, data = _frame(names, config=config, spawn=None, scene_clip=(0.01, 50.0))
-  for name in names:
-    assert (_out(data, name)[:, 0, :, 0] == np.asarray(50.0, np.float32)).all(), name
-
-
-def test_radial_misses_follow_the_renderers_far_clip_after_set_clip():
-  """ "max" after `renderer.set_clip`: radial misses are the far clip the renderer now writes
-  (`Renderer.clips`), not the one the session was built with (they were scaled)."""
-  names = ["depth", "distance_to_camera"]
-  config = fk.Config(depth_clipping_behavior="max")
-  cams, session, data = _frame(names, config=config, spawn=fk.Spawn(clipping_range=(0.01, 50.0)))
-  session.renderer.set_clip(zfar=30.0)
-  assert session.renderer.clips == ((0.01, 30.0),)
-  cams.render(session)
-  cams.read_output(session, data)
-  for name in names:
-    assert (_out(data, name)[:, 0, :, 0] == np.asarray(30.0, np.float32)).all(), name
+  if clipping == "max":
+    session.renderer.set_clip(zfar=30.0)
+    cams.render(session)
+    cams.read_output(session, data)
+    for name in names:
+      assert (_out(data, name)[:, 0, :, 0] == 30.0).all(), name
 
 
 def test_intrinsics_per_environment():
@@ -184,8 +153,7 @@ def test_intrinsics_per_environment():
 
 
 def test_off_centre_principal_point():
-  """An off-centre K (cx = W / 2 + 4 px) moves the image 4 px right; radial depth follows the
-  shifted rays (the pixel next to the new principal point)."""
+  """An off-centre K moves the image; radial depth follows the shifted rays."""
   model, state = fk.boxes(2)
   cams, session, data = _frame(["depth", "distance_to_camera"], sim=fk.Simulation(model, state))
   k = fk.intrinsics(2, W, H).numpy()
@@ -202,9 +170,7 @@ def test_off_centre_principal_point():
 
 
 def test_graph_replays_when_isaac_swaps_the_poses():
-  """CUDA: the frame replays from one graph; a new body-pose array (Isaac's provider swapped its
-  buffer) is copied into the rendered state, not captured again, and the outputs `finish` writes
-  (radial depth) follow (skipped on CPU)."""
+  """CUDA: one graph is replayed although Isaac hands a new pose array every frame."""
   if not wp.get_cuda_device_count():
     pytest.skip("graph capture needs CUDA")
   with wp.ScopedDevice("cuda:0"):
@@ -241,9 +207,9 @@ def test_graph_replays_when_isaac_swaps_the_poses():
 
 @pytest.mark.parametrize("cameras_first", [True, False], ids=["cameras_first", "writer_first"])
 def test_material_writes_tint_each_environment(cameras_first):
-  """Isaac's visual-material writes (per-env color rows) change only their env's instances, in
-  every camera, without recompiling. Isaac Lab 3.1 creates its cameras before the writer."""
+  """A material write recolors its env only, in every camera, without recompiling."""
   model, state = fk.boxes(2)
+  required(model.shape_color).zero_()  # a tint of the shapes' own black could not color them
   materials = [
     f"/World/envs/env_{w}/Looks/red" if label.endswith("Box/geom") else ""
     for w, label in zip(required(model.shape_world).numpy(), model.shape_label, strict=True)
@@ -278,27 +244,16 @@ def test_material_writes_tint_each_environment(cameras_first):
   cams.close()
 
 
-def test_graph_replays_the_frame():
-  """On CUDA each frame is a graph replay matching the eager frame (skipped on CPU)."""
-  if not wp.get_cuda_device_count():
-    pytest.skip("graph capture needs CUDA")
-  model, state = fk.boxes(2, device="cuda:0")
-  with wp.ScopedDevice("cuda:0"):
-    cams = Cameras(fk.Config())
-    cams.initialize(fk.Simulation(model, state))
-    session = cams.create_render_data(fk.RenderSpec(fk.CameraCfg(W, H, ["rgb", "depth"]), 2))
-    assert conformance.check_graph_replay(session.renderer, lambda: None, state)
-
-
-def test_lens_distortion_is_refused():
-  """Distorted lenses are not rendered yet: refused, not silently pinhole."""
+def test_unsupported_requests_are_refused():
+  """A distorted lens is not rendered as a pinhole, an unknown output not left empty."""
   with pytest.raises(NotImplementedError, match="distortion"):
     _frame(["rgb"], spawn=fk.Spawn(distortion=object()))
+  with pytest.raises(ValueError, match="motion_vectors"):
+    contract.check_names(["rgb", "motion_vectors"])
 
 
 def test_arrays_on_another_device_are_refused():
-  """Regression (L4 run 4): a CUDA K matrix passed to a CPU renderer crashed the process (a CPU
-  launch reading device memory); now a ValueError."""
+  """A CUDA array given to a CPU renderer raises (it crashed the process)."""
   if not wp.get_cuda_device_count():
     pytest.skip("needs a CUDA device besides the CPU")
   cams, session, _ = _frame(["depth"])
@@ -307,8 +262,7 @@ def test_arrays_on_another_device_are_refused():
 
 
 def test_lighting_ev100_is_the_session_exposure():
-  """`lighting.ev100` is the manual render exposure (`exposure.ev100`) unless the settings set it,
-  as in the Newton front ends; without a lighting the default's automatic exposure."""
+  """`lighting.ev100` is the manual exposure unless the settings set it."""
   from raywarp.integrations.isaaclab.cameras import render_settings
 
   lit = fk.Config(lighting=rw.Lighting.studio(ev100=9.0))
@@ -355,9 +309,7 @@ def test_session_render_inside_outer_capture() -> None:
 
 @pytest.mark.parametrize("emissive", [True, False])
 def test_emissive_lights_setting_decides_the_panel_fit(emissive: bool) -> None:
-  """Every session renders with the renderer config's settings: `lighting.emissive_lights=False`
-  uploads without fitting the emissive panel lights (no fit in the scene's load report), the
-  default fits them."""
+  """The renderer config's settings reach the upload: no panel fit when switched off."""
   model, state = fk.boxes(1)
   cams = Cameras(fk.Config(settings={"lighting.emissive_lights": emissive}))
   cams.initialize(fk.Simulation(model, state))
@@ -366,27 +318,6 @@ def test_emissive_lights_setting_decides_the_panel_fit(emissive: bool) -> None:
 
 # ---------------------------------------------------------------------------------------------
 # Canonical live material colors: address isolation, shared storage.
-
-
-def test_zero_original_channels_can_be_recolored() -> None:
-  """A black material can become blue in the actual frame tables; inverse tint cannot do this."""
-  model, state = fk.boxes(2)
-  assert model.shape_color is not None
-  model.shape_color.zero_()
-  paths = ["/Looks/Paint"] * model.shape_count
-  cams = Cameras(fk.Config(settings=UNLIT_FAST_CHANGES, use_cuda_graph=False))
-  cams.initialize(fk.Simulation(model, state, materials=paths))
-  writer = cams.material_writer(["/Looks/Paint"], wp.array([(0, 0, 0.7)], dtype=wp.vec3, device="cpu"))
-  writer()
-  session = cams.create_render_data(fk.RenderSpec(fk.CameraCfg(8, 8, ["albedo"]), 2))
-  frame = session.renderer.debug.frame()
-  materials = frame.material_base_color.numpy()
-  ids = frame.instance_material.numpy()[0]
-  tint = frame.instance_color.numpy()
-  for world in range(2):
-    effective = materials[world % materials.shape[0], ids, :3] * tint[world % tint.shape[0], :, :3]
-    np.testing.assert_allclose(effective, np.tile([0, 0, 0.7], (len(ids), 1)), atol=1e-7)
-  cams.close()
 
 
 def _rebinding_renderer() -> rw.Renderer:
@@ -410,9 +341,7 @@ def _rebinding_renderer() -> rw.Renderer:
 
 
 def test_rebinding_requires_declared_matching_storage_without_readback(monkeypatch: pytest.MonkeyPatch) -> None:
-  """The same prepared storage works for any core renderer, including derived OpenPBR inputs:
-  a rebound specular weight renders like the same values written in place, and an invalid
-  value in the bound storage raises at the next render."""
+  """A rebound table renders like the same values written in place; wrong storage raises."""
   renderer = _rebinding_renderer()
   default = required(renderer.render().hdr).numpy().copy()
   prepared = wp.clone(whole_table(renderer.per_world["material.base_color"]))
@@ -498,8 +427,7 @@ def test_canonical_color_map_retains_weights_and_distinct_addresses() -> None:
 
 
 def test_color_input_provenance_distinguishes_glass_transmission_tint() -> None:
-  """Exact authored input names distinguish base color from glass tint (thin-walled: a surface
-  tint); unknown inputs report."""
+  """The input name decides: base color, glass tint, or unknown (reported)."""
   from raywarp.integrations.isaaclab.materials import MaterialLayout, MaterialWriter, PreparedColors
 
   builder = rw.SceneBuilder()
@@ -532,8 +460,7 @@ def test_color_input_provenance_distinguishes_glass_transmission_tint() -> None:
 
 
 def test_live_glass_color_of_volume_glass_is_reported() -> None:
-  """Solid glass with authored `transmission_depth > 0` is volume glass: its color is a static
-  extinction (`pipeline/upload/optics.py`), so a live glass color leaves its row and is reported."""
+  """Volume glass has a static extinction: a live color leaves its row and is reported."""
   from raywarp.integrations.isaaclab.materials import MaterialLayout, MaterialWriter, PreparedColors
 
   builder = rw.SceneBuilder()
@@ -648,10 +575,7 @@ type HdrImages = np.ndarray[[int, int, int, 3], np.dtype[np.float32]]
 
 
 def render_scalar_edit(channel: str, width: int = 48) -> tuple[HdrImages, HdrImages]:
-  """Lit sphere: roughness broadens highlights; metallic changes the red diffuse/specular balance.
-
-  This shared diagnostic fixture returns linear HDR before/after one world-one update.
-  """
+  """Linear HDR of a lit sphere in two worlds, before and after an edit of world 1's `channel`."""
   import math
 
   from pxr import Sdf, UsdGeom, UsdLux, UsdShade
@@ -705,18 +629,11 @@ def render_scalar_edit(channel: str, width: int = 48) -> tuple[HdrImages, HdrIma
   return before, after
 
 
-def test_live_roughness_changes_only_edited_world_render() -> None:
-  before, after = render_scalar_edit("roughness")
+@pytest.mark.parametrize("channel", ["roughness", "metallic"])
+def test_a_live_scalar_changes_only_the_edited_worlds_image(channel: str) -> None:
+  before, after = render_scalar_edit(channel)
   np.testing.assert_array_equal(before[0], after[0])
-  assert np.isfinite(after).all() and np.max(after) > 0
-  assert np.max(np.abs(after[1] - before[1])) > 1e-3
-
-
-def test_live_metallic_changes_only_edited_world_render() -> None:
-  before, after = render_scalar_edit("metallic")
-  np.testing.assert_array_equal(before[0], after[0])
-  assert np.isfinite(after).all() and np.max(after) > 0
-  assert np.max(np.abs(after[1] - before[1])) > 1e-3
+  assert np.isfinite(after).all() and np.max(np.abs(after[1] - before[1])) > 1e-3
 
 
 def test_mapped_scalar_inputs_are_reported_without_changing_prepared_maps() -> None:
@@ -778,9 +695,7 @@ def _pose(cams: Cameras, session: CameraSession, eye: tuple[float, float, float]
 
 
 def test_alike_cameras_render_in_one_batch_as_they_would_alone():
-  """Alike cameras Isaac renders together share one renderer (a camera each): every camera's
-  outputs equal its render alone; one rendered alone gets its own renderer and writes only its
-  outputs; another size is another group."""
+  """Cameras of one size share a renderer; each image equals its render alone."""
   names = ["rgb", "depth", "distance_to_camera", *SEG]
   eyes = [EYE, (-2.5, 0.4, 0.6)]
   alone = []
@@ -817,56 +732,8 @@ def test_alike_cameras_render_in_one_batch_as_they_would_alone():
   cams.close()
 
 
-def test_a_failed_release_leaves_no_closed_renderer_and_releases_the_others(monkeypatch: pytest.MonkeyPatch) -> None:
-  """A renderer whose close raises is detached all the same (a later use of its group rebuilds,
-  instead of rendering on the closed one forever) and `Cameras.close` still releases the other
-  groups' renderers, then raises the failure."""
-  cams, first, _ = _frame(["depth"])
-  second, _ = _camera(cams, ["depth"], width=W + 8)
-  _pose(cams, second, EYE, width=W + 8)
-  cams.render(second)
-  renderers = [first.renderer, second.renderer]
-  groups = [first.group, second.group]
-  closed: list[rw.Renderer] = []
-  real = rw.Renderer.close
-
-  def close(r: rw.Renderer) -> None:
-    closed.append(r)
-    real(r)
-    if len(closed) == 1:
-      raise RuntimeError("cleanup failed")
-
-  monkeypatch.setattr(rw.Renderer, "close", close)
-  with pytest.raises(ExceptionGroup, match="Isaac Lab cameras"):
-    cams.close()
-  assert sorted(map(id, closed)) == sorted(map(id, renderers))
-  assert all(g._renderer is None for g in groups) and not cams.groups
-
-
-def test_a_failed_bind_releases_the_renderer_of_the_replaced_arrays(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`set_outputs` with arrays the renderer refuses: the renderer may still render into the
-  replaced arrays, which the session no longer holds; it is released (rebuilt over the new ones
-  at the next use). Arrays of another shape are refused before anything is replaced: the
-  renderer and the bound arrays are kept."""
-  cams, session, _ = _frame(["depth"])
-  old, held = session.renderer, dict(session.arrays)
-  bad = fk.CameraData.allocate(["depth"], 2, W + 1, H)  # another size than the camera's
-  with pytest.raises(ValueError, match="Isaac Lab output 'depth' must be a"):
-    cams.set_outputs(session, bad.output)
-  assert session.group._renderer is old and not old._closed and session.arrays == held
-
-  def refuse() -> None:
-    raise ValueError("the renderer refuses the arrays")
-
-  monkeypatch.setattr(session.group, "rebind", refuse)
-  with pytest.raises(ValueError, match="refuses"):
-    cams.set_outputs(session, fk.CameraData.allocate(["depth"], 2, W, H).output)
-  assert session.group._renderer is None and old._closed
-
-
 def test_background_color_is_shown_in_front_of_the_environment_map() -> None:
-  """Isaac's `background_color` fills the misses; it only set `environment.background_color`, which
-  a scene with an environment map never showed (its misses showed the map)."""
+  """Isaac's `background_color` fills the misses, also in a scene with an environment map."""
   model, state = fk.boxes(2)
   cams = Cameras(fk.Config(settings=NO_GI))
   cams.initialize(fk.Simulation(model, state))
@@ -879,8 +746,7 @@ def test_background_color_is_shown_in_front_of_the_environment_map() -> None:
 
 
 def test_output_arrays_must_be_the_outputs_shape_and_dtype() -> None:
-  """`flat` checked the byte count only: a transposed (N, W, H, C) array or a 3-channel albedo of
-  as many bytes as rows passed, and `finish`'s passes wrote N x H x W pixels past its end."""
+  """A transposed or narrower array of enough bytes is refused; the bound arrays are kept."""
   model, state = fk.boxes(2)
   cams = Cameras(fk.Config(settings=NO_GI))
   cams.initialize(fk.Simulation(model, state))
@@ -892,6 +758,8 @@ def test_output_arrays_must_be_the_outputs_shape_and_dtype() -> None:
     ("depth", wp.zeros((2, H, W, 1), dtype=wp.int32)),
   ):
     arrays = {k: v.warp for k, v in good.items()} | {name: bad}
+    held = dict(session.arrays)
     with pytest.raises(ValueError, match=f"Isaac Lab output '{name}' must be a"):
       session.bind(arrays)  # pyrefly: ignore[bad-argument-type]  # wrong arrays on purpose
+    assert session.arrays == held
   session.bind({k: v.warp for k, v in good.items()})

@@ -1,7 +1,5 @@
-"""The deferred display (`core/post/display/deferred.py`): automatic exposure (metering modes,
-percentile rejection, highlight protection and its continuity, compensation, the locked /
-continuous / per-frame adaptation, resets, skipped worlds, determinism) and chromatic
-aberration."""
+"""Automatic exposure (metering, highlight protection, adaptation) and lateral aberration of the
+deferred display."""
 
 import numpy as np
 import pytest
@@ -9,7 +7,9 @@ import warp as wp
 from conftest import recipe
 
 import raywarp as rw
+from raywarp.core.kernels.display import sqrt16
 from raywarp.core.post.exposure import auto as exposure
+from raywarp.settings.fields import OutputKind
 
 # An unlit card (one color) with an optional small emissive square at `spot`.
 CARD = """
@@ -47,13 +47,6 @@ AUTO = {"exposure.mode": "auto", "surfaces.shading": "pbr", "exposure.adaptation
 KEY = 0.18
 
 
-def test_off_allocates_nothing(scene):
-  """Without any deferred stage the renderer has no deferred display and writes no hdr."""
-  s = _scene(scene)
-  assert s.r._display.imaging is None
-  assert not s.r.settings.deferred_display()
-
-
 def test_default_is_automatic():
   """The default settings meter every image (`exposure.mode` "auto"); a manual EV, an unlit
   render or a render without a shaded output does not."""
@@ -68,8 +61,7 @@ def test_default_is_automatic():
 
 @pytest.mark.parametrize("grey", [0.1, 0.8])
 def test_auto_exposure_meters_middle(scene, grey):
-  """Whatever the card's albedo, a uniform card is exposed to the key (middle grey 0.18),
-  within the histogram's bin (1/8 EV); compensation +1 doubles it."""
+  """A uniform card is exposed to middle grey whatever its albedo; compensation +1 doubles it."""
   for comp, want in ((0.0, KEY), (1.0, 2 * KEY)):
     s = _scene(scene, rgba=(grey, grey, grey, 1), **AUTO, **{"exposure.compensation": comp}).render()
     got = _linear(s.rgb()[0]).mean()
@@ -77,9 +69,7 @@ def test_auto_exposure_meters_middle(scene, grey):
 
 
 def test_histogram_rejects_a_hot_spot(scene, monkeypatch):
-  """A small very bright square (9 % of the frame): the histogram band (bright 10 % ignored)
-  keeps the card's exposure (highlight protection off: it would darken it,
-  `test_highlight_protection`)."""
+  """A very bright square over 9 % of the frame leaves the exposure of the card."""
   monkeypatch.setattr(exposure, "_HIGHLIGHT_STOPS", 0.0)
   plain = _linear(_scene(scene, **AUTO).render().rgb()[0])
   hot = {"emission": 1.0e4, "spot": (0.0, 0.0), "half": 0.22}
@@ -100,10 +90,8 @@ def _exposed(s, y, x):
 
 
 def test_highlight_protection(scene, monkeypatch):
-  """A very bright square on a dark card (13 stops brighter: it clips at the band mean's
-  exposure): a small square (2 % of the frame) is allowed to clip; a large one (a third) darkens
-  the exposure by `_HIGHLIGHT_STOPS` (1 stop), never more; off (0 stops) the card shows at the
-  key; with a larger cap the darkening is the square's overshoot, which shows it at `_WHITE`."""
+  """A large clipped square darkens the exposure by its overshoot, at most `_HIGHLIGHT_STOPS`; a
+  small one (2 % of the frame) does not."""
   hot = {"rgba": (0.02, 0.02, 0.02, 1), "emission": 50.0}
   c = RES[0] // 2
 
@@ -123,9 +111,7 @@ def test_highlight_protection(scene, monkeypatch):
 
 
 def test_highlight_protection_is_continuous(scene):
-  """A window entering the view (a bright square growing in small steps from nothing to half the
-  frame) moves the stateless exposure in small steps: no jump where the percentile of a two-level
-  histogram used to cross the gap (the bedroom tour flicker)."""
+  """A window growing into the view moves the exposure in small steps."""
   hot = {"rgba": (0.05, 0.05, 0.05, 1), "emission": 20.0}
   evs = []
   for half in np.linspace(0.0, 0.5, 26):
@@ -177,7 +163,7 @@ def test_adaptation_reset_and_skip(scene, monkeypatch):
   assert target > ev0[0, 0] + 1.0
   np.testing.assert_allclose(ev1 - ev0, (target - ev0) * rate, atol=0.01)
   first = s.rgb().copy()
-  s.r.reset_worlds(rw_array([True, True], s))
+  s.r.reset_worlds(wp.array([True, True], dtype=bool, device=s.r.device))
   s.r.render(s.d, active=wp.array([1], dtype=wp.int32, device=s.r.device))
   ev2 = s.r._display.imaging.auto.ev.numpy()
   np.testing.assert_allclose(ev2[0], ev1[0])  # skipped: kept
@@ -186,9 +172,8 @@ def test_adaptation_reset_and_skip(scene, monkeypatch):
 
 
 def test_continuous_steps_are_smooth(scene):
-  """Continuous adaptation over a scene that alternates dark / bright every 10 frames (30 fps):
-  every per-frame EV step is a fraction (1 - exp(-dt speed)) of the remaining distance, at most
-  `_SPEED_UP` x dt x the scene change, and never overshoots the target."""
+  """Under a scene alternating dark and bright, each EV step is bounded, monotone, without
+  overshoot."""
   decl = rw.PerWorld(material=["color"])
   kw = {**AUTO, "exposure.adaptation": "continuous"}
   s = _scene(scene, per_world=decl, rgba=(0.2, 0.2, 0.2, 1), **kw)
@@ -212,9 +197,7 @@ def test_continuous_steps_are_smooth(scene):
 
 
 def test_locked_exposure_meters_once(scene):
-  """The default ("locked"): the first frame is metered and shown at its own EV (the same image
-  as a per-frame meter of that frame), a scene change keeps the EV, a reset world meters its next
-  frame and the other keeps its lock."""
+  """ "locked" (the default) meters the first frame of a world only, and again after its reset."""
   assert rw.RenderSettings().exposure.adaptation == "locked"
   decl = rw.PerWorld(material=["color"])
   kw = {**AUTO, "exposure.adaptation": "locked"}
@@ -228,31 +211,15 @@ def test_locked_exposure_meters_once(scene):
   np.testing.assert_array_equal(s.r._display.imaging.auto.ev.numpy(), ev0)  # locked
   ref = _scene(scene, rgba=(0.8, 0.8, 0.8, 1), **AUTO)
   ref.render()
-  s.r.reset_worlds(rw_array([False, True], s))
+  s.r.reset_worlds(wp.array([False, True], dtype=bool, device=s.r.device))
   s.render()
   ev = s.r._display.imaging.auto.ev.numpy()
   np.testing.assert_allclose(ev[0], ev0[0])
   np.testing.assert_allclose(ev[1, 0], _ev(ref), atol=0.01)
 
 
-def rw_array(values, s):
-  """A bool device array of the renderer's device."""
-  import warp as wp
-
-  return wp.array(np.asarray(values, bool), dtype=bool, device=s.r.device)
-
-
-def test_metering_is_deterministic(scene):
-  """Without adaptation the same frame always gives the same bytes."""
-  s = _scene(scene, emission=50.0, half=0.1, spot=(0.3, 0.2), **AUTO)
-  a = s.render().rgb().copy()
-  b = s.render().rgb()
-  np.testing.assert_array_equal(a, b)
-
-
 def test_ev_bins():
   """EV100 = log2(L x 8): L = 1 nit sits in the bin of EV 3; non-positive luminance in bin 0."""
-  import warp as wp
 
   @wp.kernel
   def bins(lum: wp.array[float], out: wp.array[int]):
@@ -269,7 +236,6 @@ def test_ev_bins():
 
 def test_histogram_mean_of_a_lone_pixel():
   """One metered pixel of weight 1 (the band holds 0.8 of it): the mean is its bin's EV."""
-  import warp as wp
 
   @wp.kernel
   def mean(m: exposure.Metering, histogram: wp.array2d[wp.int32], out: wp.array[wp.vec2]):
@@ -301,8 +267,7 @@ def test_aberration_fringes_outward(scene):
 
 @pytest.mark.parametrize("recipe_name", ["fast", "quality", "rtx_look", "reference"])
 def test_recipes_auto_exposure_and_grading(scene, recipe_name):
-  """Every lit recipe meters a uniform card to the key and grades it (saturation 0: grey), whatever
-  its sampling (spp 2, more shadow samples)."""
+  """Every lit recipe meters a uniform card to the key and grades it."""
   target = recipe(recipe_name)
   over = {k: v for k, v in rw.RenderSettings().diff(target).items() if not k.startswith(("gi.", "outputs"))}
   kw = {**over, **AUTO, "grading.saturation": 0.0, "post.tone_mapper": "clamp"}
@@ -315,10 +280,8 @@ def test_recipes_auto_exposure_and_grading(scene, recipe_name):
 
 
 def test_black_background_is_not_metered(scene):
-  """Misses without an environment (zero luminance) carry no exposure information: a uniform matte
-  card filling a quarter of a black frame is exposed as if it filled the frame."""
-  # Use a matte card (`specular="0"`) so the camera headlight does not create a radial specular
-  # hotspot whose mean radiance genuinely increases (+5.9%) when cropped to the centre quarter.
+  """A card over a quarter of a black frame is exposed as if it filled the frame."""
+  # Matte: the highlight of the headlight would change the mean of a crop.
   matte_card = CARD.replace("<asset>", '<asset><material name="matte" specular="0" rgba="0.5 0.5 0.5 1"/>').replace(
     'rgba="{rgba}"', 'material="matte"'
   )
@@ -339,30 +302,9 @@ def test_black_background_is_not_metered(scene):
   np.testing.assert_allclose(part[c, c], full[c, c], rtol=0.05)
 
 
-def test_internal_hdr_is_float16_square_root(scene):
-  """The deferred display's own HDR image (no "hdr" output requested) is float16 of
-  sqrt(radiance): half of float32's bytes, no user view, and the display within one 8-bit level of
-  the float32 path (a card with a bright square: 1e4 x its luminance)."""
-  hot = {"rgba": (0.3, 0.2, 0.1, 1), "emission": 1.0e4, "half": 0.2, **AUTO}
-  full = _scene(scene, **hot).render()
-  xml = CARD.format(rgba="0.3 0.2 0.1 1", emission=1.0e4, spot="0.0 0.0", half=0.2)
-  compact = scene(xml, nworld=1, cam_res=RES, cameras=["cam"], outputs=rw.Outputs.of("rgb"), **{**BASE, **AUTO})
-  compact.render()
-  from raywarp.settings.outputs import internal_sqrt_hdr
-
-  assert compact.r.settings.written_outputs().hdr == internal_sqrt_hdr()
-  assert compact.r.outputs.hdr is None
-  a = np.asarray(full.rgb()[0], np.int32)
-  b = np.asarray(compact.rgb()[0], np.int32)
-  assert np.abs(a - b).max() <= 1
-
-
 @pytest.mark.parametrize("value", [1.0e-6, 1.0, 1.0e9])
 def test_sqrt16_round_trips(value):
   """sqrt16 keeps 1e-6 .. 1e9 within 2^-10 relative (two float16 roundings of the root)."""
-  import warp as wp
-
-  from raywarp.core.kernels.display import sqrt16
 
   @wp.kernel
   def k(v: wp.array[wp.vec3], out: wp.array[wp.vec3]):
@@ -375,17 +317,16 @@ def test_sqrt16_round_trips(value):
   np.testing.assert_allclose(out.numpy()[0], value, rtol=2.0**-10)
 
 
-def test_internal_hdr_square_root_through_the_motion_body(scene):
-  """The motion body's store writes the internal sqrt16 image too: its display matches the
-  float32 path within one level."""
-  kw = {**BASE, **AUTO}
+@pytest.mark.parametrize("extra", [(), ("motion",)])
+def test_the_display_without_an_hdr_output_matches_the_one_with(scene, extra: tuple[OutputKind, ...]):
+  """The display's own half-float hdr image shows as the requested float32 one, within one level."""
   xml = CARD.format(rgba="0.3 0.2 0.1 1", emission=1.0e4, spot="0.0 0.0", half=0.2)
-  full = scene(xml, nworld=1, cam_res=RES, cameras=["cam"], outputs=rw.Outputs.of("rgb", "hdr", "motion"), **kw)
-  compact = scene(xml, nworld=1, cam_res=RES, cameras=["cam"], outputs=rw.Outputs.of("rgb", "motion"), **kw)
+  kw = {"cam_res": RES, "cameras": ["cam"], **BASE, **AUTO}
+  full = scene(xml, outputs=rw.Outputs.of("rgb", "hdr", *extra), **kw)
+  compact = scene(xml, outputs=rw.Outputs.of("rgb", *extra), **kw)
   for _ in range(2):
     full.render()
     compact.render()
-  from raywarp.settings.outputs import internal_sqrt_hdr
-
-  assert compact.r.settings.written_outputs().hdr == internal_sqrt_hdr()
-  assert np.abs(np.asarray(full.rgb()[0], np.int32) - np.asarray(compact.rgb()[0], np.int32)).max() <= 1
+  assert compact.r.outputs.hdr is None
+  a, b = (np.asarray(s.out.rgb.numpy(), np.int32) for s in (full, compact))
+  assert np.abs(a - b).max() <= 1

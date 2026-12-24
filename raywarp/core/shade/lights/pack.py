@@ -286,7 +286,6 @@ class LightPack:
     self._launch = CachedLaunch()
     self._dirty = True
     self._packed_key: tuple[object, ...] | None = None
-    self.pack_version: int = 0
 
   def invalidate(self) -> None:
     """Marks the packed light table dirty so the next `pack` launches unconditionally."""
@@ -352,7 +351,6 @@ class LightPack:
     )
     self._dirty = False
     self._packed_key = key
-    self.pack_version += 1
     return grown
 
   def packed(self, frame: Frame, nenv: int, *, env_lit: bool) -> PackedLights:

@@ -49,9 +49,7 @@ def test_bands_cover_the_range_once(n: int, min_band: int, per_core: int):
 
 
 def test_bands_leave_the_default_device_alone(monkeypatch: pytest.MonkeyPatch):
-  """The band threads set no default device: Warp's is process-wide, and one `wp.ScopedDevice`
-  per band raced (the last restore could leave a CUDA process on the CPU device: the L4 suite
-  then rendered every later OptiX test of that worker in software)."""
+  """It is process-wide: a scope per band raced and left a CUDA process on the CPU."""
 
   def scoped(*_args: object) -> None:
     raise AssertionError("a band changed the process's default device")
@@ -84,8 +82,7 @@ def test_process_cores_respects_a_container_limit(tmp_path: Path, monkeypatch: p
 
 
 def test_concurrent_callers_share_the_process_cores():
-  """Worker threads baking at once share one band per core of the process (each call had its own
-  pool of a thread per core: N workers ran N x cores threads)."""
+  """Each caller had a pool of a thread per core."""
   cores = threads_lib.process_cores()
   lock = threading.Lock()
   running, peak = [0], [0]
@@ -116,8 +113,7 @@ def test_concurrent_callers_share_the_process_cores():
 
 @pytest.mark.skipif(sys.platform != "linux" or len(os.sched_getaffinity(0)) < 2, reason="needs Linux affinity, 2+ cores")
 def test_pool_follows_the_process_mask_not_the_first_caller(monkeypatch: pytest.MonkeyPatch):
-  """A worker thread pinned to one core creates the pool: the bands still get the process's core
-  count and mask (the pool was sized and pinned by the creating thread's mask)."""
+  """A first caller pinned to one core does not limit the others."""
   monkeypatch.setattr(threads_lib, "POOL", threads_lib.WorkerPool())  # a fresh pool
   process = os.sched_getaffinity(0)
   masks: list[set[int]] = []
@@ -154,8 +150,7 @@ def test_a_band_calling_launch_bands_runs_serially():
 
 
 def test_without_affinity_mask(monkeypatch: pytest.MonkeyPatch):
-  """An OS without `os.sched_getaffinity` (macOS) uses the CPU count (the light grid's CPU trace
-  called it unconditionally: AttributeError on macOS)."""
+  """macOS has no `os.sched_getaffinity`: the CPU count is used."""
   monkeypatch.setattr(sys, "platform", "darwin")
   monkeypatch.delattr(os, "sched_getaffinity", raising=False)
   assert (_visits(500, 8) == 1).all()  # (np.testing imports sysconfig, which the patched platform breaks)
@@ -185,8 +180,7 @@ def test_min_band_below_one_is_rejected(min_band: int):
 
 @pytest.mark.skipif(threads_lib.process_cores() < 2, reason="needs 2+ cores (two bands)")
 def test_a_raising_band_waits_for_the_others():
-  """When a band raises, launch_bands re-raises only after every started band ended (`Executor.map`
-  raised at once and left running ones writing the caller's arrays)."""
+  """The error comes once no band writes the caller's arrays any more."""
   done: list[int] = []
   started = threading.Event()
 

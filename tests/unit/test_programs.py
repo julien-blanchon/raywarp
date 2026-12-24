@@ -18,23 +18,24 @@ from raywarp.core.trace.rays.primary import CameraModel
 
 
 def test_every_kernel_of_raywarp_is_listed() -> None:
-  listed = set(programs.warp_modules())
+  listed = set(programs.warp_modules(software_pixels=True))
   missing = [
     name
     for name, module in warp_context.user_modules.items()
-    if module not in listed and any(k.func.__module__.startswith("raywarp.") for k in module.kernels.values())
+    # Warp's own `wp.map` (array arithmetic) makes kernels of no Python module.
+    if module not in listed and any((k.func.__module__ or "").startswith("raywarp.") for k in module.kernels.values())
   ]
   assert not missing
 
 
 def test_both_contact_ao_kernels_are_listed() -> None:
   """`raywarp warmup` builds both, so a lens model after a pinhole camera compiles nothing."""
-  listed = set(programs.warp_modules())
+  listed = set(programs.warp_modules(software_pixels=True))
   assert {contact.make_half_res_vis(curved=curved).module for curved in (False, True)} <= listed
 
 
 def test_the_motion_kernel_of_each_camera_model_is_listed() -> None:
-  listed = set(programs.warp_modules())
+  listed = set(programs.warp_modules(software_pixels=True))
   assert {rich_post.make_write_rich_motion(model).module for model in CameraModel} <= listed
 
 

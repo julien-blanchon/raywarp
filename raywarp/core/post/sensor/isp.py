@@ -15,6 +15,7 @@ import warp as wp
 
 from raywarp.core.kernels.abi.structs import WANT_RGB, Cameras, OutputArrays, skipped
 from raywarp.core.kernels.display import write_display
+from raywarp.core.post.display.helpers import unit_camera
 from raywarp.core.post.sensor.inputs import decode_display, read_alpha, srgb_decode, srgb_encode
 from raywarp.core.trace.rays import camera
 
@@ -283,13 +284,7 @@ def bayer_mosaic_flat(
   """Subsamples display-linear RGB in `out` into a single-channel Bayer CFA mosaic (`cam < 0`
   batches `-cam` uniform-resolution cameras over `(nunit * ncam, npix)`)."""
   uc, i = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c = uc - unit * ncam
-  else:
-    unit = uc
-    c = cam
+  unit, c = unit_camera(uc, cam)
   w = camera.launch_world(cams, unit)
   lens = cams.lens[c]
   if w < 0 or skipped(out, w) or (lens.wants & wp.static(WANT_RGB)) == 0:
@@ -317,13 +312,7 @@ def bayer_demosaic_flat(
   """Demosaics single-channel `cfa` with 5x5 Malvar-He-Cutler filter back into `out` (`cam < 0`
   batches `-cam` uniform-resolution cameras over `(nunit * ncam, npix)`)."""
   uc, i = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c = uc - unit * ncam
-  else:
-    unit = uc
-    c = cam
+  unit, c = unit_camera(uc, cam)
   w = camera.launch_world(cams, unit)
   lens = cams.lens[c]
   if w < 0 or skipped(out, w) or (lens.wants & wp.static(WANT_RGB)) == 0:
@@ -578,13 +567,7 @@ def jpeg_8x8_flat(
   """Batched 8x8 block DCT JPEG compression in place on camera `cam` of `out` using scratch
   `ycbcr` (1 channel at a time in 8-element registers; `cam < 0` batches `-cam` uniform cams)."""
   uc, block_id = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c = uc - unit * ncam
-  else:
-    unit = uc
-    c = cam
+  unit, c = unit_camera(uc, cam)
   w = camera.launch_world(cams, unit)
   lens = cams.lens[c]
   if w < 0 or skipped(out, w) or (lens.wants & wp.static(WANT_RGB)) == 0:

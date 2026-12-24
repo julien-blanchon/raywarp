@@ -1,6 +1,5 @@
-"""OpenEXR images (`scene/images/exr.py`, the OpenEXR package) against files written by an
-independent writer (`rw_helpers.write_exr`) and by the package itself (PIZ), and Radiance header
-checks."""
+"""OpenEXR images against an independent writer (`rw_helpers.write_exr`) and the package's own;
+Radiance headers."""
 
 from __future__ import annotations
 

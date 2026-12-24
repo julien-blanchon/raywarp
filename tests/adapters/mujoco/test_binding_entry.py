@@ -29,9 +29,7 @@ def _model(worlds: int) -> "newton.Model":
 
 
 def test_newton_binding_from_a_cached_scene(tmp_path):
-  """`rw.integrations.newton.binding(scene, model)` of a scene saved to `.rayw` and loaded back
-  renders as the binding of `rw.integrations.newton.load(model)` before the cache (the source
-  column holds each instance's shape)."""
+  """A Newton scene loaded from `.rayw` binds and renders as before the cache."""
   model = _model(3)
   host = rw.integrations.newton.load(model)
   gpu = rw.upload(host, model.device, binding=rw.integrations.newton.binding(host, model))

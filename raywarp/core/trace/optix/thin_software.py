@@ -23,10 +23,10 @@ import warp as wp
 
 from raywarp._base.identity import Same
 from raywarp._base.types import ShapeType
+from raywarp.core.build.variants import build_word
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_SOME
 from raywarp.core.kernels.abi.rays import (
-  AlphaTest,
   FlexPart,
   SoftwareGeometry,
   no_hit,
@@ -58,7 +58,7 @@ from raywarp.core.kernels.wf_common import (
 from raywarp.core.kernels.wf_common import (
   wf_atomic_add_f32 as _atomic_add_f32,
 )
-from raywarp.core.pipeline.platform.device import device_caps, launch_bands
+from raywarp.core.pipeline.platform.device import launch_bands
 from raywarp.core.shade.materials.octahedral import unpack_unit
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import deformable_bvh, nodes, packed, query
@@ -91,11 +91,6 @@ def software_thin_compile_count() -> int:
   return _SW_THIN_COMPILE_COUNT[0]
 
 
-def reset_software_thin_compile_count() -> None:
-  """Resets the software thin-trace kernel creation counter (for tests)."""
-  _SW_THIN_COMPILE_COUNT[0] = 0
-
-
 def _sw_module_options() -> dict[str, object]:
   """Warp module options for software thin-trace kernels (`block_dim=64`, direct BVH accessors)."""
   return {**WF_MODULE_OPTIONS, "block_dim": SW_THIN_BLOCK_DIM, "extra_build_options": nodes.BUILD_OPTIONS}
@@ -106,14 +101,13 @@ def _make_closest_kernel(alpha_cutout: bool) -> wp.Kernel:
   """Builds the software closest-hit batch kernel for
   `alpha_cutout` (`block_dim=64`, `cuda_max_registers=128`)."""
   _SW_THIN_COMPILE_COUNT[0] += 1
-  alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
   closest_fn, _any = query.make_trace(
     types=_ALL_SHAPE_TYPES,
     cull_backfaces=True,
     ordered=True,
     trees=_UNIVERSAL_TREES,
     two_sided=True,
-    alpha=alpha,
+    alpha=alpha_cutout,
     switches=toggles.BACKFACE_CULLING,
     bound=_UNIVERSAL_BOUND,
   )
@@ -123,7 +117,7 @@ def _make_closest_kernel(alpha_cutout: bool) -> wp.Kernel:
     ordered=True,
     trees=_UNIVERSAL_TREES,
     two_sided=False,
-    alpha=alpha,
+    alpha=alpha_cutout,
     switches=0,
     bound=_UNIVERSAL_BOUND,
   )
@@ -177,14 +171,13 @@ def _make_shadow_kernel(alpha_cutout: bool, translucent: bool) -> wp.Kernel:
   translucent)` (`block_dim=64`, `cuda_max_registers=80`). Both opaque
   `any_hit` and translucent `shadow_fn` honor runtime `BACKFACE_CULLING` (set from `THIN_CULL`)."""
   _SW_THIN_COMPILE_COUNT[0] += 1
-  alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
   _closest, any_fn = query.make_trace(
     types=_ALL_SHAPE_TYPES,
     cull_backfaces=True,
     ordered=False,
     trees=_UNIVERSAL_TREES,
     two_sided=True,
-    alpha=alpha,
+    alpha=alpha_cutout,
     switches=toggles.BACKFACE_CULLING,
     bound=_UNIVERSAL_BOUND,
   )
@@ -196,7 +189,7 @@ def _make_shadow_kernel(alpha_cutout: bool, translucent: bool) -> wp.Kernel:
         trees=_UNIVERSAL_TREES,
         cull_backfaces=True,
         two_sided=True,
-        alpha=alpha,
+        alpha=alpha_cutout,
         switches=toggles.BACKFACE_CULLING,
         bound=_UNIVERSAL_BOUND,
       )
@@ -283,15 +276,15 @@ def _build_universal_sw_geo(
   rot_trace = sw.rot_trace if sw.rot_trace is not None else frame.instance_rot
 
   geo = frame_structs._common(_LIVE_SW_GEO(), ctx, frame, live_uv=True)
-  word = (
-    (toggles.GEO_PLANES if eff.planes != 0 else 0)
-    | (toggles.GEO_WORLD if eff.world_tree and sw.bvh is not None and sw.bvh.bvh_id != 0 else 0)
-    | (toggles.GEO_SHARED if eff.shared and sw.bvh is not None and sw.bvh.shared_bvh_id != 0 else 0)
-    | (toggles.GEO_COMPACT if eff.compact_poses else 0)
-    | (toggles.GEO_VISIBLE if eff.visibility else 0)
-    | (toggles.GEO_SHARED_VISIBLE if eff.visibility and eff.shared else 0)
-    | (toggles.high(toggles.MAP_LIVE_UV) if eff.live_material_uv else 0)
+  bvh = sw.bvh
+  word = build_word.geometry_bits(
+    eff,
+    world=eff.world_tree and bvh is not None and bvh.bvh_id != 0,
+    shared=eff.shared and bvh is not None and bvh.shared_bvh_id != 0,
+    shared_visible=eff.shared,
   )
+  if eff.live_material_uv:
+    word |= toggles.high(toggles.MAP_LIVE_UV)
   toggles.store(geo, word)
 
   rt = toggles.of(eff)
@@ -335,7 +328,6 @@ class SoftwareThinTracer:
   def __init__(self, device: wp.Device) -> None:
     """Creates a universal software thin tracer executing on `device`."""
     self.device = device
-    self._is_cpu = device_caps(device).kind == "cpu"
     self._geo_cache: dict[tuple[bool, bool], tuple[tuple[object, ...], SoftwareGeometry]] = {}
     self._hidden_flex: tuple[int, wp.array[FlexPart, [int]]] | None = None
 
@@ -369,9 +361,21 @@ class SoftwareThinTracer:
     self._geo_cache[slot] = (key, sw_geo)
     return sw_geo
 
-  def _use_bands(self) -> bool:
-    """Whether to fan launches across CPU cores."""
-    return self._is_cpu
+  def _launch(self, kernel: wp.Kernel, inputs: tuple[object, ...], count: int) -> None:
+    """Launches a batch kernel over `count` rays, on every CPU core or as one CUDA launch."""
+
+    def rays(first: int, end: int) -> None:
+      wp.launch(
+        kernel,
+        dim=end - first,
+        inputs=[*inputs, first, count],
+        block_dim=SW_THIN_BLOCK_DIM,
+        device=self.device,
+      )
+
+    launch_bands(
+      kernel.module, device=self.device, n=count, launch=rays, min_band=_SW_CPU_BAND, per_core=_SW_CPU_BANDS_PER_CORE
+    )
 
   def trace_closest_batch(
     self,
@@ -393,27 +397,7 @@ class SoftwareThinTracer:
       return
     k_closest = _make_closest_kernel(alpha_cutout)
     sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
-    if self._use_bands():
-
-      def _band(a: int, b: int) -> None:
-        wp.launch(k_closest, dim=b - a, inputs=[sw_geo, cb, a, launch_n], device=self.device)
-
-      launch_bands(
-        k_closest.module,
-        device=self.device,
-        n=launch_n,
-        launch=_band,
-        min_band=_SW_CPU_BAND,
-        per_core=_SW_CPU_BANDS_PER_CORE,
-      )
-    else:
-      wp.launch(
-        k_closest,
-        dim=launch_n,
-        inputs=[sw_geo, cb, 0, launch_n],
-        block_dim=SW_THIN_BLOCK_DIM,
-        device=self.device,
-      )
+    self._launch(k_closest, (sw_geo, cb), launch_n)
 
   def trace_shadow_batch(
     self,
@@ -436,27 +420,7 @@ class SoftwareThinTracer:
       return
     k_shadow = _make_shadow_kernel(alpha_cutout, translucent)
     sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
-    if self._use_bands():
-
-      def _band(a: int, b: int) -> None:
-        wp.launch(k_shadow, dim=b - a, inputs=[sw_geo, sq, a, launch_n], device=self.device)
-
-      launch_bands(
-        k_shadow.module,
-        device=self.device,
-        n=launch_n,
-        launch=_band,
-        min_band=_SW_CPU_BAND,
-        per_core=_SW_CPU_BANDS_PER_CORE,
-      )
-    else:
-      wp.launch(
-        k_shadow,
-        dim=launch_n,
-        inputs=[sw_geo, sq, 0, launch_n],
-        block_dim=SW_THIN_BLOCK_DIM,
-        device=self.device,
-      )
+    self._launch(k_shadow, (sw_geo, sq), launch_n)
 
   def close(self) -> None:
     """Drops cached per-frame geometry references (universal kernels remain process-cached)."""

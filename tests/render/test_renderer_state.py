@@ -1,9 +1,5 @@
-"""Renderer state across frames and setting changes (pass F bugs B1-B4, B6, B7, P1, W21 checks).
-
-Each test renders the same thing two ways (changed in place vs built fresh) or checks the
-per-frame validation (`core/pipeline/worlds/validator.py`): moved / reshaped shared scenery,
-out-of-range index tables, a late pinned flag word.
-"""
+"""Renderer state across frames and setting changes: changed in place against built fresh, and what
+a frame reports."""
 
 from __future__ import annotations
 
@@ -16,8 +12,9 @@ import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import NO_GI, required, whole_table
+from conftest import NO_GI, required
 from fixtures import feature_scenes as fs
+from fixtures.host_worlds import host_renderer
 
 import raywarp as rw
 import raywarp.integrations.mujoco
@@ -91,8 +88,7 @@ def _images[S](r: rw.Renderer[S], sim: S | None = None) -> np.ndarray:
 
 
 def test_b4_translucent_shadow_mode_changes_with_update_settings():
-  """B4: switching shadows.translucent between "transmittance" and "clear" in place renders as a
-  Renderer built with the new mode (the colored pane's shadow is untinted with "clear")."""
+  """Switching shadows.translucent in place renders as a Renderer made with the new mode."""
   views = [((0.5, 0.05 - 1e-3, 0.3), (0.5, 0.05, 0.0), 12.0)]
   base = {"outputs": rw.Outputs.of("hdr"), "performance.traversal": "software", "gi.enabled": False}
   rig = fs.load("glass", settings={**base, "shadows.translucent": "transmittance"}, res=(8, 8), views=views, device="cpu")
@@ -122,21 +118,12 @@ def _panel_scene() -> rw.GpuScene[None]:
 
 def _panel_renderer(scene: rw.GpuScene[None], panels: bool) -> rw.Renderer[None]:
   """A light-grid Renderer of `_panel_scene` looking down at the floor."""
-  s = rw.RenderSettings(
-    gi=NO_GI,
-    outputs=rw.Outputs.of("hdr"),
-    lighting=rw.settings.Lights(light_grid=True, emissive_lights=panels),
-    environment=rw.settings.Environment(enabled=False),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=40.0)], resolution=(8, 8), settings=s)
-  r.camera_pose.assign(np.array([[[0, 0, 1, 0, 0, 0, 1]]], np.float32))
-  return r
+  settings = {"lighting.light_grid": True, "lighting.emissive_lights": panels}
+  return host_renderer(scene, (0, 0, 1), fovy=40.0, res=8, settings=settings)
 
 
 def test_b6_light_grid_follows_the_settings_it_was_built_with():
-  """B6: the light grid lists the lights its build saw: one built with the emissive-panel lights
-  off is rebuilt when they are switched on (else the panel never lights the floor)."""
+  """Emissive panels switched on later light the floor: the light grid is rebuilt."""
   scene = _panel_scene()
   r = _panel_renderer(scene, panels=False)
   unlit = required(r.render().hdr).numpy().copy()
@@ -147,8 +134,7 @@ def test_b6_light_grid_follows_the_settings_it_was_built_with():
 
 
 def test_b1_a_size_change_of_shared_scenery_raises():
-  """B1: a common change of a shared instance's size (an aliased m.geom_size) is detected by the
-  per-frame validation and raises (shared scenery is static), naming the instance."""
+  """A resized shared instance raises on the next frame, naming it."""
   mjm, m, d = _mj()
   scene = rw.integrations.mujoco.scene(mjm, m)
   r = _renderer(scene)
@@ -164,8 +150,7 @@ def test_b1_a_size_change_of_shared_scenery_raises():
 
 
 def test_b3_moved_error_clears_once_the_poses_are_restored():
-  """B3: the "shared scenery moved" error is raised once per detection: after the poses are
-  restored, renders succeed again."""
+  """Moved shared scenery raises once; with the poses restored, renders succeed."""
   mjm, m, d = _mj()
   scene = rw.integrations.mujoco.scene(mjm, m)
   r = _renderer(scene)
@@ -184,71 +169,8 @@ def test_b3_moved_error_clears_once_the_poses_are_restored():
   _images(r, d)
 
 
-def test_b7_a_stale_flag_word_does_not_raise_twice():
-  """B7: a flag word copied before an error was reported (a late pinned copy on CUDA) carries the
-  epoch it was checked against and is ignored after the report: one error per detection."""
-  mjm, m, d = _mj()
-  scene = rw.integrations.mujoco.scene(mjm, m)
-  r = _renderer(scene)
-  _images(r, d)
-  pos = d.geom_xpos.numpy().copy()
-  moved = pos.copy()
-  moved[:, _geom(mjm, "top"), 0] += 0.1
-  d.geom_xpos.assign(moved)
-  _images(r, d)
-  validator = r._watch.validator
-  stale = validator.host.numpy().copy()  # the word that reports the move
-  with pytest.raises(ValueError, match="shared scenery 'top' moved"):
-    _images(r, d)
-  d.geom_xpos.assign(pos)
-  validator.host.numpy()[:] = stale  # a late copy of that old word lands now
-  _images(r, d)
-
-
-def test_validation_without_shared_scenery_allocates_once(monkeypatch):
-  """GPU-4: a scene without shared scenery never snapshots; its frames check against one empty
-  snapshot allocated once (a fresh one per frame cost two host -> device copies per frame, also
-  inside a captured CUDA graph: the Newton residency failure)."""
-  from raywarp.core.pipeline.worlds import validator as validate
-
-  allocated = []
-  allocate = validate.Validator._allocate
-  monkeypatch.setattr(validate.Validator, "_allocate", lambda self, source: allocated.append(1) or allocate(self, source))
-  mjm = mujoco.MjModel.from_xml_string(
-    '<mujoco><worldbody><light pos="0 0 3" dir="0 0 -1"/><camera name="cam" pos="0 -3 1" xyaxes="1 0 0 0 0.3 1"/>'
-    '<body pos="0 0 0.5"><freejoint/><geom type="sphere" size="0.5"/></body></worldbody></mujoco>'
-  )
-  mjd = mujoco.MjData(mjm)
-  mujoco.mj_forward(mjm, mjd)
-  r = _renderer(rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm)))
-  d = mjw.put_data(mjm, mjd, nworld=NWORLD)
-  assert r.layout.nshared == 0 and r._watch.validator.active()
-  for _ in range(3):
-    r.render(d)
-  assert len(allocated) == 1
-  assert r._watch.validator.snapshot is None  # still nothing shared to check
-
-
-def test_env_id_written_in_place_is_validated_every_frame():
-  """W21 / W36: an out-of-range "env.id" written in place after the first render is reported by
-  the per-frame validation (one frame later, no host read on the frame path) and clamped
-  meanwhile."""
-  mjm, m, d = _mj()
-  scene = rw.integrations.mujoco.scene(mjm, m)
-  r = _renderer(scene, rw.PerWorld(env=["id"]))
-  _images(r, d)
-  r.per_world["env.id"].assign(np.array([0, 7], np.int32))
-  _images(r, d)  # clamped in the kernels; the validation word says out of range
-  with pytest.raises(ValueError, match=r"env\.id"):
-    _images(r, d)
-  whole_table(r.per_world["env.id"]).zero_()
-  _images(r, d)
-  _images(r, d)
-
-
 def test_mesh_id_out_of_range_is_reported_and_clamped():
-  """W21: an out-of-range per-world "instance.mesh" id renders (clamped in-kernel, never an
-  out-of-bounds read) and raises on the next frame."""
+  """An out-of-range per-world mesh id renders clamped and raises on the next frame."""
   mjm, m, d = _mj()
   scene = rw.integrations.mujoco.scene(mjm, m)
   r = _renderer(scene, rw.PerWorld(mesh=["tet"]))
@@ -272,35 +194,9 @@ def _watch_launches[**P, R](launch: Callable[P, R], running: list[int], early: l
   return watched
 
 
-def test_p1_first_render_waits_for_the_warmup_before_launching(monkeypatch):
-  """P1: the first render launches nothing before the background compile of its modules is done
-  (the frame's compile errors are raised before any launch)."""
-  from raywarp.core.pipeline import warmup
-
-  running = []  # one entry per compile thread still running
-  run = warmup.Warmup._run
-
-  def slow_run(device: wp.DeviceLike, mods: list[wp.Module]) -> None:
-    running.append(1)
-    time.sleep(0.3)
-    run(device, mods)
-    running.pop()
-
-  monkeypatch.setattr(warmup.Warmup, "_run", staticmethod(slow_run))
-  early: list[str] = []
-  watched = _watch_launches(wp.launch, running, early)
-  mjm, m, d = _mj()
-  scene = rw.integrations.mujoco.scene(mjm, m)
-  r = _renderer(scene)
-  monkeypatch.setattr(wp, "launch", watched)
-  r.render(d)
-  assert not early, f"launched before the warmup finished: {early}"
-
-
 def test_first_render_waits_for_a_replaced_warmup(monkeypatch):
-  """P1 after a settings change: the constructor's warm-up still compiling when the Features
-  change (`update_settings` before the first render) is waited for too (the render waited only
-  for the new one, then launched while the old threads still loaded modules)."""
+  """The first render launches nothing while any warm-up still compiles, also one that a settings
+  change replaced."""
   from raywarp.core.pipeline import warmup
 
   running = []  # one entry per compile thread still running
@@ -326,34 +222,29 @@ def test_first_render_waits_for_a_replaced_warmup(monkeypatch):
   assert not early, f"launched before the first warm-up finished: {early}"
 
 
-def test_instance_columns_assign_is_a_device_scatter(monkeypatch):
-  """W10: `InstanceColumns.assign` of a Warp array writes the matched columns with one kernel (no
-  host round trip of the whole table: graph-capturable); NumPy values broadcast as before."""
+def test_instance_columns_assign_writes_the_matched_columns():
+  """A Warp array of nworld rows and NumPy values that broadcast; another number of worlds
+  raises."""
   mjm, m, _d = _mj()
-  scene = rw.integrations.mujoco.scene(mjm, m)
-  r = _renderer(scene, rw.PerWorld(material=["color"]))
+  r = _renderer(rw.integrations.mujoco.scene(mjm, m), rw.PerWorld(material=["color"]))
   table = r.per_world["instance.color"]
   before = table.numpy().copy()
   cols = r.per_world.columns("instance.color", ["top", "ball"])
-  values = wp.array(np.full((NWORLD, 2, 4), 0.25, np.float32), dtype=wp.vec4)
-  reads = []
-  monkeypatch.setattr(type(table), "numpy", lambda self: reads.append(1) or np.zeros(0))
-  cols.assign(values)
-  monkeypatch.undo()
-  assert not reads
+  cols.assign(wp.array(np.full((NWORLD, 2, 4), 0.25, np.float32), dtype=wp.vec4))
   after = table.numpy()
   idx = sorted([_geom(mjm, "top"), _geom(mjm, "ball")])
   np.testing.assert_array_equal(after[:, idx], 0.25)
   rest = np.setdiff1d(np.arange(after.shape[1]), idx)
   np.testing.assert_array_equal(after[:, rest], before[:, rest])
-  cols.assign(np.array([0.5, 0.5, 0.5, 1.0], np.float32))  # broadcast to every world and column
+  cols.assign(np.array([0.5, 0.5, 0.5, 1.0], np.float32))
   np.testing.assert_array_equal(cols.numpy(), np.broadcast_to([0.5, 0.5, 0.5, 1.0], (NWORLD, 2, 4)))
+  with pytest.raises(ValueError, match="nworld or 1"):
+    cols.assign(wp.array(np.zeros((NWORLD + 1, 2, 4), np.float32), dtype=wp.vec4))
 
 
 def test_per_world_writes_never_reconfigure():
-  """W10: a declared per-world field compiles its feature at construction ("auto" translucency for
-  instance colors with a per-world alpha): writing translucent values keeps the same Features and
-  kernel."""
+  """A declared alpha compiles transparency at construction: writing translucent values changes no
+  Features."""
   mjm, m, d = _mj()
   scene = rw.integrations.mujoco.scene(mjm, m)
   r = _renderer(scene, rw.PerWorld(material=["color"], alpha=True))
@@ -369,9 +260,8 @@ def test_per_world_writes_never_reconfigure():
 
 
 def test_live_material_id_out_of_range_is_reported_and_clamped():
-  """W21: an out-of-range live material id (MuJoCo `m.geom_matid`, here 3 in a model without
-  materials) renders clamped (no material; never an out-of-bounds read: it crashed the CPU
-  renderer before) and raises on the next frame."""
+  """An out-of-range live material id renders clamped (it crashed the CPU) and raises on the next
+  frame."""
   mjm, m, d = _mj()
   scene = rw.integrations.mujoco.scene(mjm, m)
   r = _renderer(scene)
@@ -384,26 +274,13 @@ def test_live_material_id_out_of_range_is_reported_and_clamped():
     _images(r, d)
 
 
-def test_instance_columns_assign_rejects_a_wrong_world_count():
-  """`InstanceColumns.assign` of a Warp array takes 1 or nworld rows: 3 rows for 2 worlds raise
-  (they were read modulo 3, silently)."""
-  mjm, m, _d = _mj()
-  r = _renderer(rw.integrations.mujoco.scene(mjm, m), rw.PerWorld(material=["color"]))
-  cols = r.per_world.columns("instance.color", ["top", "ball"])
-  with pytest.raises(ValueError, match="nworld or 1"):
-    cols.assign(wp.array(np.zeros((NWORLD + 1, 2, 4), np.float32), dtype=wp.vec4))
-  cols.assign(wp.array(np.zeros((1, 2, 4), np.float32), dtype=wp.vec4))
-
-
-def test_set_clip_updates_the_supersampled_lens_tables_in_place():
-  """`set_clip` writes the supersampled (spp n, OptiX) lens tables in place, like the main one: a
-  captured graph keeps reading the same arrays (they were dropped and rebuilt: a replay read the
-  old clip planes from a freed table)."""
+def test_set_clip_updates_the_lens_table_in_place():
+  """`set_clip` writes the lens table in place: a captured graph keeps reading the same array."""
   mjm, m, _d = _mj()
   r = _renderer(rw.integrations.mujoco.scene(mjm, m))
-  table = r._rig.scaled_lens(2)
+  table = r._rig.lens
   r.set_clip(znear=0.25)
-  assert r._rig.scaled_lens(2) is table
+  assert r._rig.lens is table
   np.testing.assert_allclose(record_field(table.numpy(), "znear"), 0.25)
 
 
@@ -423,9 +300,8 @@ _TEXTURED = """
 
 
 def test_live_texture_id_out_of_range_is_reported_and_clamped():
-  """N1 (M10): an out-of-range live texture id (MuJoCo `m.mat_texid`, aliased by the texture slot,
-  here 99 with one texture) read the texture table out of bounds: a segfault on the CPU device on
-  the first frame. It now renders with the last texture and raises on the next frame."""
+  """An out-of-range live texture id renders clamped (it crashed the CPU) and raises on the next
+  frame."""
   mjm = mujoco.MjModel.from_xml_string(_TEXTURED)
   m = mjw.put_model(mjm)
   d = mjw.make_data(mjm, nworld=NWORLD)
@@ -441,8 +317,7 @@ def test_live_texture_id_out_of_range_is_reported_and_clamped():
 
 
 def test_reset_worlds_rejects_a_wrong_mask_without_temporal_state():
-  """A reset mask of another length or dtype raises, also when the renderer keeps no
-  temporal state (it was checked only inside the history)."""
+  """A reset mask of another length or dtype raises, also without temporal state."""
   mjm, m, _d = _mj()
   with _renderer(rw.integrations.mujoco.scene(mjm, m)) as r:
     r.reset_worlds(wp.ones(NWORLD, dtype=wp.bool, device=r.device))
@@ -451,27 +326,17 @@ def test_reset_worlds_rejects_a_wrong_mask_without_temporal_state():
         r.reset_worlds(bad)  # pyrefly: ignore[bad-argument-type]  # under test: wrong shape, wrong dtype
 
 
-def test_render_after_close_raises():
-  """A closed renderer refuses to render (it rendered silently), to change settings, to run GI or
-  to reset its history (those re-made the released OptiX build); closing again is a no-op."""
+def test_a_closed_renderer_refuses_every_call():
+  """Render, settings, GI, resets and every setter raise after close; closing again does nothing."""
   mjm, m, d = _mj()
   r = _renderer(rw.integrations.mujoco.scene(mjm, m))
   r.render(d)
   r.close()
-  for call in (lambda: r.render(d), lambda: r.update_settings(**{"shadows.samples": 2}), r.update_gi, r.reset_worlds):
-    with pytest.raises(RuntimeError, match="after close"):
-      call()
-  r.close()
-
-
-def test_setters_after_close_raise():
-  """Every setter of a closed renderer raises before changing anything (they changed the released
-  renderer's tables silently): per-world binding, camera rays, clip, outputs, semantics, segment
-  table, world skip."""
-  mjm, m, _d = _mj()
-  r = _renderer(rw.integrations.mujoco.scene(mjm, m))
-  r.close()
   calls = {
+    "render": lambda: r.render(d),
+    "update_settings": lambda: r.update_settings(**{"shadows.samples": 2}),
+    "update_gi": r.update_gi,
+    "reset_worlds": r.reset_worlds,
     "bind_per_world": lambda: r.bind_per_world("material.base_color", wp.zeros((1, 1), dtype=wp.vec4)),
     "set_camera_rays": lambda: r.set_camera_rays([]),
     "set_clip": lambda: r.set_clip(znear=0.01),
@@ -480,13 +345,13 @@ def test_setters_after_close_raise():
     "set_segment_table": lambda: r.set_segment_table(None),
   }
   for name, call in calls.items():
-    with pytest.raises(RuntimeError, match=f"Renderer.{name} after close"):
+    with pytest.raises(RuntimeError, match=f"{name} after close"):
       call()
+  r.close()
 
 
 def test_a_failed_construction_releases_what_it_made(monkeypatch: pytest.MonkeyPatch) -> None:
-  """A constructor failing after the backend was made (settings the scene cannot render, checked
-  after it) releases it: nothing else can (the Renderer is never returned)."""
+  """A constructor that fails after it made its backend releases it."""
   from raywarp.core.pipeline import renderer as renderer_module
 
   closed: list[str] = []

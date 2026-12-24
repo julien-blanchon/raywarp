@@ -2,13 +2,11 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 import numpy as np
 import warp as wp
 
 from raywarp.core.kernels.abi.tables import batched, batched1d, tile_rows
-from raywarp.core.kernels.generic import _erase, device_generic, specialize
+from raywarp.core.kernels.generic import device_generic, specialize
 
 
 @wp.kernel
@@ -58,9 +56,7 @@ def test_batched_reads_every_table_type_with_row_sharing():
 
 
 def test_table_row_reads_world_mod_rows_for_every_row_count():
-  """World w reads row w % rows of a batched table for every row count: 1 and nworld (or more)
-  rows directly (`table_row`: min(w, rows - 1), branch-free), K rows (1 < K < nworld: MuJoCo
-  Warp's domain randomisation) through their nworld-row tiling (`tile_rows`, by the adapter)."""
+  """World w reads row w % rows, for 1 < rows < `nworld` through a tiled copy."""
   nworld = 7
   for nrow in (1, 2, 3, nworld, nworld + 4):
     table = wp.array(np.arange(nrow * 3).astype(np.int32).reshape(nrow, 3) + 100, dtype=int, device="cpu")
@@ -86,19 +82,6 @@ def _read_rows(
   """`batched` reads of every (world, column) (fixture)."""
   w, i = wp.tid()
   out[w, i] = batched(table, w, i)
-
-
-def _mixed[T](a: wp.array1d[T], x: T) -> T:
-  """Generic over T only (fixture)."""
-  return x
-
-
-def test_type_parameters_become_any_and_warp_type_vars_are_kept():
-  """Our type parameters (bare and as array dtypes) become Any; wp.Scalar stays a Warp generic."""
-  hints = device_generic(_mixed).__annotations__
-  assert hints["x"] is Any and hints["return"] is Any
-  assert hints["a"].dtype is Any and hints["a"].ndim == 1
-  assert _erase(wp.Scalar) is wp.Scalar
 
 
 def _make_sum(n: int, generic: bool):
@@ -145,9 +128,7 @@ def test_factory_local_names_in_device_signatures():
 
 
 def test_specialize_keys_on_bound_arguments():
-  """One build per bound argument set: positional / keyword / default spellings share it, a tuple
-  argument does not collide with a keyword, `True` and `1` stay apart (the key was
-  `(*args, *sorted(kwargs))`: all three failed)."""
+  """One build per set of arguments, however they are spelled; True and 1 stay apart."""
   calls: list[tuple[object, object]] = []
 
   @specialize

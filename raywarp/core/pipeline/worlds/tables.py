@@ -493,7 +493,7 @@ class PerWorldTables:
     over = self.overrides.get("instance.material")
     if over is not None:
       return over
-    return self._slot_table(scene, scene.binding.slots(sim), "instance.material")
+    return scene.binding.slots(sim).get("instance.material", scene.tables.get("instance.material"))
 
   def write_colors[S](self, scene: GpuScene[S], sim: S | None, *, glass: bool) -> None:
     """The call's per-world colors with what hides instances applied: the binding's hiding
@@ -513,15 +513,6 @@ class PerWorldTables:
     if composed.keys() != self.composed.keys():
       self.composed = composed
       self._bump_version()
-
-  def _slot_table[S](self, scene: GpuScene[S], live: Slots, field: str) -> AnyDeviceArray | None:
-    """The call's table of slot `field`: the colors with the binding's hiding (`write_colors`),
-    the per-world one when declared, else the binding's `live` slot, else the scene's (None:
-    none)."""
-    over = self.composed[field] if field in self.composed else self.overrides.get(field)
-    if over is not None:
-      return over
-    return live.get(field, scene.tables.get(field))
 
   def renderer_field(self, field: str) -> AnyDeviceArray:
     """The table of field `field` a frame reads when the renderer gives its default

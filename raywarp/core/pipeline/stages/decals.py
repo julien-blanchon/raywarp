@@ -9,10 +9,9 @@ from typing import TYPE_CHECKING, cast, final
 import numpy as np
 import warp as wp
 
-from raywarp.core.kernels.abi.structs import WANT_RGB
-from raywarp.core.outputs.render_outputs import camera_view
 from raywarp.core.pipeline.cameras import conformed
 from raywarp.core.post.decals import Decal, DecalPass
+from raywarp.core.post.display.helpers import camera_launches
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray
@@ -123,9 +122,10 @@ class Decals:
     self._nworld = nworld
     self._distorted = distorted
     self._device = device
-    self._passes: list[DecalPass] = []  # one of every camera when their sizes are equal, else one each
-    self._sensor_sizes: wp.array[wp.vec2, [int]] | None = None  # per camera, for one pass of all
-    self._whole_image: wp.array[int, [int]] | None = None  # 1: `_covers_image`, for one pass of all
+    self._launches = camera_launches(rig.sizes)
+    self._passes: list[DecalPass] = []  # one for each of `_launches`
+    self._sensor_sizes: wp.array[wp.vec2, [int]] | None = None  # per camera
+    self._whole_image: wp.array[int, [int]] | None = None  # per camera, 1: `_covers_image`
 
   @property
   def active(self) -> bool:
@@ -148,12 +148,8 @@ class Decals:
 
   def _allocate(self) -> None:
     """The passes' tile lists."""
-    sizes = self._rig.sizes
-    if len(sizes) == 1 or any(size != sizes[0] for size in sizes):
-      self._passes = [DecalPass(self._device, self._nworld, w, h) for w, h in sizes]
-      return
-    ncam, (w, h) = len(sizes), sizes[0]
-    self._passes = [DecalPass(self._device, self._nworld * ncam, w, h)]
+    ncam = len(self._rig.sizes)
+    self._passes = [DecalPass(self._device, self._nworld * rows, *self._rig.sizes[first]) for _, first, rows in self._launches]
     sensors = [self._sensor_size(c) for c in range(ncam)]
     whole = [int(self._covers_image(c)) for c in range(ncam)]
     self._sensor_sizes = wp.array(sensors, dtype=wp.vec2, device=self._device)
@@ -187,8 +183,9 @@ class Decals:
     found = buffers.flat.get("roughness")
     roughness = cast("wp.array[float, [int, int]]", found) if found is not None and found.dtype == wp.float32 else None
     rig = self._rig
-    if self._sensor_sizes is not None and self._whole_image is not None:
-      self._passes[0].apply_batched_flat(
+    assert self._sensor_sizes is not None and self._whole_image is not None  # made with the passes
+    for (cam, _, _), tiles in zip(self._launches, self._passes, strict=True):
+      tiles.apply(
         self.table,
         cam_pos=rig.pos,
         cam_rot=rig.rot,
@@ -196,32 +193,12 @@ class Decals:
         lens=rig.lens,
         sensor_sizes=self._sensor_sizes,
         conservative_flags=self._whole_image,
-        ncam=len(rig.sizes),
+        cam=cam,
         position=position,
         normal=normal,
         color_buf=hdr,
         roughness_buf=roughness,
         cam_intrinsics=frame.camera_intrinsics,
-        world_skip=skip,
-        worlds=worlds,
-      )
-      return
-    for camera, tiles in enumerate(self._passes):
-      if not rig.wants[camera] & WANT_RGB:
-        continue
-      (width, height), adr = rig.sizes[camera], rig.adr[camera]
-      tiles.apply(
-        self.table,
-        cam_pos=rig.pos[:, camera],
-        cam_rot=rig.rot[:, camera],
-        cam_fovy_deg=frame.camera_fovy[:, camera],
-        position=camera_view(position, adr=adr, width=width, height=height)[:, 0],
-        normal=camera_view(normal, adr=adr, width=width, height=height)[:, 0],
-        color_buf=camera_view(hdr, adr=adr, width=width, height=height)[:, 0],
-        roughness_buf=None if roughness is None else camera_view(roughness, adr=adr, width=width, height=height)[:, 0],
-        cam_intrinsics=frame.camera_intrinsics[:, camera],
-        sensor_size=self._sensor_size(camera),
-        conservative_full=self._covers_image(camera),
         world_skip=skip,
         worlds=worlds,
       )

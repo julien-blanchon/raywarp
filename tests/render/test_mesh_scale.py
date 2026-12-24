@@ -1,6 +1,4 @@
-"""Mesh instances scaled by their pose (s R, `pipeline/upload/meshes.py`): per-world scales written
-at run time render like mesh copies scaled by hand and compile nothing; their NOCS stay in the mesh
-frame and their motion vectors follow the scale (CPU, software traversal)."""
+"""Mesh instances scaled by their pose, per world."""
 
 from __future__ import annotations
 
@@ -94,9 +92,8 @@ def _images(r: rw.Renderer[None]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def test_per_world_mesh_scale_renders_like_scaled_copies_and_compiles_nothing() -> None:
-  """World w's ball scaled by its pose (written per world, then rewritten) renders like the ball's
-  points scaled by hand: same silhouette, colours, positions; no Warp module is built for a new
-  scale (the scale is pose data)."""
+  """A ball scaled by its pose renders as its points scaled by hand; a new scale compiles
+  nothing."""
   r = _renderer(_scene(1.0), 2, per_world=rw.PerWorld(pose=["ball"]))
   _scaled(r, SCALES)
   r.render()
@@ -121,8 +118,7 @@ def test_per_world_mesh_scale_renders_like_scaled_copies_and_compiles_nothing() 
 
 
 def test_scaled_mesh_nocs_and_motion_follow_the_scale() -> None:
-  """NOCS of a scaled ball are its hits in the mesh frame (p / s over the mesh box); a scale
-  change between frames moves each hit radially in the image: the previous point p s0 / s1."""
+  """NOCS stay in the mesh frame; a scale change moves each hit from p s0 / s1."""
   r = _renderer(_scene(1.0), 2, per_world=rw.PerWorld(pose=["ball"]))
   _scaled(r, np.ones(2, np.float32))
   r.render()

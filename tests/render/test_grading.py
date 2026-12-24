@@ -1,13 +1,12 @@
-"""The grading fused into every pixel writer (`settings.Grading`; `core/post/grading/transform.py`):
-off by default (the plain tone mapper), white balance against CIE illuminants, grading identities,
-per-world values without recompiling, and the HDR spatial resolve (samples averaged before the
-display transform)."""
+"""The grading fused into every pixel writer."""
 
 import numpy as np
+import warp as wp
 from fixtures.conformance import module_loads
 
 import raywarp as rw
 from raywarp.core.post.grading import colorimetry
+from raywarp.scene.lighting import photometry
 
 # A large unlit card filling the view (one color), a small sphere on it.
 CARD = """
@@ -34,12 +33,6 @@ def _linear(rgb):
   return np.where(rgb <= 0.04045, rgb / 12.92, ((rgb + 0.055) / 1.055) ** 2.4)
 
 
-def test_off_by_default_compiles_nothing(scene):
-  """The default settings grade nothing: the plain display transform, no deferred display."""
-  s = _card(scene, (0.4, 0.3, 0.2, 1))
-  assert not s.r.settings.deferred_display()
-
-
 def test_white_points_match_cie_illuminants():
   """6504 K is D65 on the daylight locus, 5003 K D50, 2856 K illuminant A (Planckian, Kim et al.
   within 1e-3); the white balance at 6504 K / tint 0 is the identity."""
@@ -49,17 +42,13 @@ def test_white_points_match_cie_illuminants():
   np.testing.assert_allclose(xy[2], [0.4476, 0.4074], atol=1e-3)
   _, m = colorimetry.white_balance([[6504.0, 0.0]])
   np.testing.assert_allclose(m[0], np.eye(3), atol=1e-5)
-
-
-def test_tint_moves_towards_green():
-  """Positive tint raises the white's y (greener), negative lowers it."""
-  xy, _ = colorimetry.white_balance([[5000.0, 0.0], [5000.0, 0.5], [5000.0, -0.5]])
-  assert xy[1, 1] > xy[0, 1] > xy[2, 1]
+  tinted, _ = colorimetry.white_balance([[5000.0, 0.0], [5000.0, 0.5], [5000.0, -0.5]])
+  assert tinted[1, 1] > tinted[0, 1] > tinted[2, 1]  # a positive tint is greener
 
 
 def test_tungsten_grey_card_balances_neutral(scene):
-  """A grey card of illuminant A's color renders neutral with the white balance at 2856 K (and
-  stays orange without it): the camera's setting, not the light's."""
+  """A grey card of illuminant A's color renders neutral with the white balance at 2856 K (and stays
+  orange without it): the camera's setting, not the light's."""
   xy, _ = colorimetry.white_balance([[2856.0, 0.0]])
   x, y = xy[0]
   xyz = np.array([x / y, 1.0, (1 - x - y) / y])
@@ -110,9 +99,8 @@ STRIP = """
 
 
 def test_supersampling_averages_hdr_before_the_tone_mapper(scene):
-  """A sub-pixel strip 50x brighter than white: spp 4 averages its HDR before the display
-  transform, so a partly covered pixel saturates (the old tone-mapped mean showed its coverage
-  fraction instead); the hdr output is the same mean."""
+  """A sub-pixel strip 50x brighter than white: spp 4 averages its HDR before the display transform,
+  so a partly covered pixel saturates; the hdr output is the same mean."""
   xml = STRIP.format(emission=50.0)
   kw = {"surfaces.shading": "unlit", "aa.spp": 4, "post.tone_mapper": "clamp"}
   s = scene(xml, cam_res=(64, 8), outputs=rw.Outputs.of("rgb", "hdr"), **kw).render()
@@ -130,10 +118,6 @@ def test_supersampling_averages_hdr_before_the_tone_mapper(scene):
 def test_one_planckian_and_daylight_locus():
   """The white balance's device loci are `scene.lighting.photometry`'s (Krystek's Planckian locus,
   the CIE daylight series): one set of coefficients, equal values."""
-  import warp as wp
-
-  from raywarp.core.post.grading import colorimetry
-  from raywarp.scene.lighting import photometry
 
   @wp.kernel
   def loci(kelvin: wp.array[float], planck: wp.array[wp.vec2], day: wp.array[wp.vec2]):

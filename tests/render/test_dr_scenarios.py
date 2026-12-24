@@ -1,30 +1,9 @@
-"""Domain randomisation end to end, in the scenarios training pipelines randomise (CPU, small).
-
-Every scenario randomises per world through the public API (`PerWorld` tables, MuJoCo Warp's
-batched model tables, Isaac Lab's material writers) and checks:
-
-* per-world correctness: world w of the batch renders exactly what a 1-world renderer given world
-  w's values renders (no leakage between worlds, no stale cache);
-* no recompile and no module load after the first frame, whatever is written;
-* no allocation in a steady frame (writes from device arrays allocate nothing either);
-* the update cost (printed: `pytest -s`).
-
-  (a) tabletop manipulation: textures, colours, roughness / metalness, lights, a distractor, the
-      camera jittered through the model (pose and field of view);
-  (b) legged robot outdoors: environment map swap, yaw and intensity, sun direction, ground
-      texture swap and placement;
-  (c) indoor room: lamps on / off, colour, intensity and position, wall materials (host scene);
-  (d) Isaac Lab: per-environment visual-material writes through the adapter, every step;
-  (e) MuJoCo Warp: batched model tables (geom / material colours, textures, lights, cameras),
-      written every step, K-row tables tiled as world % K;
-  (f) extremes: every world different, every table randomised every step for 100 steps, edge
-      values, invalid values reported.
-"""
+"""Domain randomisation end to end: every scenario randomises per world through the public API, and
+each world renders as alone, without a compile or an allocation after the first frame."""
 
 from __future__ import annotations
 
 import re
-import time
 import warnings
 from collections.abc import Callable, Mapping
 from typing import Final
@@ -105,8 +84,8 @@ QUADRUPED: Final = """
 
 
 def _sky(zenith: tuple[float, float, float], horizon: tuple[float, float, float], sun: float) -> np.ndarray:
-  """A (16, 32, 3) equirectangular sky: a zenith-to-horizon gradient, a dark ground and a sun
-  spot of radiance `sun` (0: overcast)."""
+  """A (16, 32, 3) equirectangular sky: a zenith-to-horizon gradient, a dark ground and a sun spot
+  of radiance `sun` (0: overcast)."""
   rows = np.linspace(0.0, 1.0, 8)[:, None, None]
   sky = (1.0 - rows) * np.asarray(zenith, np.float32) + rows * np.asarray(horizon, np.float32)
   img = np.concatenate([np.broadcast_to(sky, (8, 32, 3)), np.full((8, 32, 3), 0.05, np.float32)]).astype(np.float32)
@@ -168,24 +147,17 @@ def _check_worlds_render_alone(make: Callable[[Values], np.ndarray], values: Val
   assert all(np.any(batch[a] != batch[b]) for a, b in pairs), "randomised worlds should all differ"
 
 
-def _steady(render: Callable[[], object], write: Callable[[], None], steps: int) -> tuple[list[str], list[int], float]:
-  """(modules loaded, bytes allocated by the renders, mean write time [ms]) over `steps` write +
-  render steps after a warm frame."""
+def _steady(render: Callable[[], object], write: Callable[[], None], steps: int) -> tuple[list[str], list[int]]:
+  """(modules loaded, bytes allocated by the renders) over `steps` writes and renders."""
   render()
-  loads: list[str] = []
   allocated: list[int] = []
-  spent = 0.0
-  with conformance.module_loads() as loaded:
+  with conformance.module_loads() as loads:
     for _ in range(steps):
-      t0 = time.perf_counter()
       write()
-      wp.synchronize()
-      spent += time.perf_counter() - t0
       with conformance.allocations() as sizes:
         render()
       allocated += sizes
-  loads += loaded
-  return loads, allocated, 1e3 * spent / steps
+  return loads, allocated
 
 
 # (a) Tabletop manipulation ----------------------------------------------------------------------
@@ -199,8 +171,8 @@ TABLETOP_WORLD: Final = rw.PerWorld(
 
 
 def _tabletop_values(r: rw.Renderer, m: mjw.Model, rng: np.random.Generator, nworld: int) -> dict[str, np.ndarray]:
-  """Random per-world values of every tabletop table, the camera jittered through the model
-  (scales of the scene's light strengths and exposure: `_scene_values`)."""
+  """Random per-world values of every tabletop table, the camera jittered through the model (scales
+  of the scene's light strengths and exposure: `_scene_values`)."""
   pw = r.per_world
   base = _scene_values(r)
   colors = pw["material.base_color"].numpy()
@@ -267,19 +239,9 @@ def _render_tabletop(values: Values) -> np.ndarray:
     return required(r.render(d).hdr).numpy()[:, 0, ..., :3]
 
 
-def test_tabletop_worlds_render_their_own_values() -> None:
-  """(a) Textures, colours, roughness / metalness, lights, a distractor and a jittered camera:
-  every world renders its own values, as alone."""
-  with wp.ScopedDevice("cpu"):
-    r, m, _ = _tabletop(None, NWORLD)
-    values = _tabletop_values(r, m, np.random.default_rng(0), NWORLD)
-    r.close()
-    _check_worlds_render_alone(_render_tabletop, values, worlds=(0, 3))
-
-
 def test_tabletop_randomised_every_step_never_compiles_or_allocates() -> None:
-  """(a) Every table re-randomised every step from device arrays (as a training loop writes them):
-  no module loads after the first frame, no allocation in a frame or a write."""
+  """Every table written every step from device arrays: no module load, no allocation, and each
+  world renders its values as alone."""
   with wp.ScopedDevice("cpu"):
     r, m, d = _tabletop(None, NWORLD)
     rng = np.random.default_rng(1)
@@ -296,18 +258,17 @@ def test_tabletop_randomised_every_step_never_compiles_or_allocates() -> None:
       write()
     assert not written, f"a write from device arrays allocated {written}"
     features = r.features
-    loads, allocated, ms = _steady(lambda: r.render(d), write, steps=4)
-    print(f"tabletop: {len(device)} tables written in {ms:.2f} ms per step")
+    loads, allocated = _steady(lambda: r.render(d), write, steps=4)
     assert not loads, f"modules loaded after the first frame: {loads}"
     assert not allocated, f"steady frames allocated {allocated} bytes"
     assert r.features is features
     r.close()
+    _check_worlds_render_alone(_render_tabletop, draws[0], worlds=(0, 3))
 
 
 def test_column_writes_after_the_first_frame_load_nothing_and_reuse_their_view() -> None:
-  """(a) The first `columns(...).assign` after the first frame loads no module (the warm-up loaded
-  the scatter's), and asking for the same columns again (every step) gives the same view: no new
-  device column ids, no allocation."""
+  """The first `columns.assign` after the first frame loads no module, and asking for the same
+  columns again gives the same view: no new device column ids, no allocation."""
   with wp.ScopedDevice("cpu"):
     r, _, d = _tabletop(None, 2)
     r.render(d)
@@ -324,8 +285,8 @@ def test_column_writes_after_the_first_frame_load_nothing_and_reuse_their_view()
 
 @pytest.mark.slow  # a GI bake and its relit re-bake on the CPU (~20 s)
 def test_tabletop_gi_rebake_after_randomisation_loads_no_module() -> None:
-  """(a) With GI, the first randomisation re-bakes the volume as a relit one: its modules (the
-  relight, the per-light slots, the re-bake bookkeeping) were loaded with the first frame."""
+  """With GI, the first randomisation re-bakes the volume as a relit one: its modules (the relight,
+  the per-light slots, the re-bake bookkeeping) were loaded with the first frame."""
   with wp.ScopedDevice("cpu"):
     mjm, m, d = _mujoco(TABLETOP, NWORLD)
     settings = recipe("fast").replace(outputs=rw.Outputs.of("hdr"))
@@ -407,7 +368,7 @@ def _render_outdoor(values: Values) -> np.ndarray:
 
 
 def test_outdoor_sky_sun_and_ground_per_world() -> None:
-  """(b) Environment map swap, yaw and intensity, the sun's direction (batched m.light_dir) and the
+  """Environment map swap, yaw and intensity, the sun's direction (batched m.light_dir) and the
   ground texture: every world renders its own, as alone."""
   with wp.ScopedDevice("cpu"):
     r, _ = _outdoor(None, NWORLD)
@@ -490,7 +451,7 @@ def _room_values(r: rw.Renderer, rng: np.random.Generator, nworld: int) -> dict[
 
 
 def test_indoor_room_lamps_and_walls_per_world() -> None:
-  """(c) Lamps switched, coloured, dimmed and moved, wall paper swapped and tinted per world (a host
+  """Lamps switched, coloured, dimmed and moved, wall paper swapped and tinted per world (a host
   scene, as USD loads one): every world renders its own, as alone."""
   with wp.ScopedDevice("cpu"):
     scene = rw.upload(_room())
@@ -509,8 +470,8 @@ def test_indoor_room_lamps_and_walls_per_world() -> None:
 
 @pytest.mark.slow  # two GI bakes on the CPU (~40 s)
 def test_indoor_room_gi_follows_randomisation_after_the_first_frame() -> None:
-  """(c) With GI, worlds randomised after the first frame render (from the next frame on) what
-  worlds randomised before it render: no stale probe radiance, light grid or bake."""
+  """With GI, worlds randomised after the first frame render (from the next frame on) what worlds
+  randomised before it render: no stale probe radiance, light grid or bake."""
   with wp.ScopedDevice("cpu"):
     scene = rw.upload(_room())
     late = _room_renderer(scene, NWORLD, gi=True)
@@ -532,8 +493,8 @@ def test_indoor_room_gi_follows_randomisation_after_the_first_frame() -> None:
 
 
 def test_isaaclab_material_writes_every_step_per_environment() -> None:
-  """(d) Isaac Lab's visual-material randomisation: every step a new colour per environment
-  through the adapter's writer; each environment shows its own, without recompiling."""
+  """Isaac Lab's visual-material randomisation: every step a new colour per environment through the
+  adapter's writer; each environment shows its own, without recompiling."""
   pytest.importorskip("newton")
   from fixtures import isaaclab_fake as fk
 
@@ -609,18 +570,9 @@ def _render_model(values: Values) -> np.ndarray:
     return required(r.render(d).hdr).numpy()[:, 0, ..., :3]
 
 
-def test_mujoco_warp_batched_model_tables_per_world() -> None:
-  """(e) Batched geom / material colours, textures, lights and the camera's field of view: world w
-  renders its rows of the model, as alone."""
-  with wp.ScopedDevice("cpu"):
-    mjm, m, _ = _mujoco(TABLETOP, NWORLD)
-    values = _model_values(m, mjm, np.random.default_rng(6), NWORLD)
-    _check_worlds_render_alone(_render_model, values, worlds=(0, 1, 2))
-
-
 def test_mujoco_warp_model_written_every_step_and_k_rows() -> None:
-  """(e) The batched tables written in place every step (as mjlab's reset events do) follow without
-  a compile or an allocation; a K-row table (1 < K < nworld) is read as world % K."""
+  """Model tables written in place follow without a compile or an allocation, each world as alone; a
+  K-row table is read as world % K."""
   with wp.ScopedDevice("cpu"):
     mjm, m, _ = _mujoco(TABLETOP, NWORLD)
     rng = np.random.default_rng(7)
@@ -640,20 +592,22 @@ def test_mujoco_warp_model_written_every_step_and_k_rows() -> None:
         wp.copy(getattr(m, key[2:]), arrays[k])
       mjw.forward(m, d)  # MuJoCo Warp's own temporaries are its business
 
-    loads, allocated, ms = _steady(lambda: r.render(d), write, steps=4)
-    print(f"mujoco warp: {len(sources)} model tables written in {ms:.2f} ms per step")
+    loads, allocated = _steady(lambda: r.render(d), write, steps=4)
     assert not loads, loads
     assert not allocated, f"steady frames allocated {allocated} bytes"
     # World 2 reads light row 0, world 3 row 1: the same image as a model whose rows say so.
     last = draws[(step[0] - 1) % len(draws)]
-    expected = _render_model({**last, "m.light_diffuse": last["m.light_diffuse"][:2][np.arange(NWORLD) % 2]})
-    np.testing.assert_array_equal(required(r.render(d).hdr).numpy()[:, 0, ..., :3], expected)
+    rows = {**last, "m.light_diffuse": last["m.light_diffuse"][:2][np.arange(NWORLD) % 2]}
+    image = required(r.render(d).hdr).numpy()[:, 0, ..., :3]
     r.close()
+    for w in range(NWORLD):
+      np.testing.assert_array_equal(image[w], _render_model(_row(rows, w))[0], err_msg=f"world {w}")
+    assert all(np.any(image[a] != image[b]) for a in range(NWORLD) for b in range(a))
 
 
 def test_mujoco_warp_camera_field_of_view_per_world() -> None:
-  """(e) A batched m.cam_fovy (MuJoCo Warp's camera randomisation) changes each world's view, and
-  a per-world table declared over a K-row model table starts from its rows tiled as world % K."""
+  """A batched m.cam_fovy changes each world's view, and a per-world table declared over a K-row
+  model table starts from its rows tiled as world % K."""
   with wp.ScopedDevice("cpu"):
     rgba = np.zeros((2, 5, 4), np.float32)  # K = 2 rows of geom colours
     mjm, m, d = _mujoco(TABLETOP, NWORLD, {"m.cam_fovy": np.array([[50.0], [20.0], [50.0], [20.0]], np.float32)})
@@ -681,8 +635,8 @@ def test_mujoco_warp_camera_field_of_view_per_world() -> None:
 
 
 def _shininess_hdr(shininess: np.ndarray) -> np.ndarray:
-  """(nworld, H, W, 3) HDR of the tabletop, `shininess` (nworld, nmat): a batched
-  `m.mat_shininess` when nworld > 1, else the model's own (the scene built from it)."""
+  """(nworld, H, W, 3) HDR of the tabletop, `shininess` (nworld, nmat): a batched `m.mat_shininess`
+  when nworld > 1, else the model's own (the scene built from it)."""
   mjm = mujoco.MjModel.from_xml_string(TABLETOP)
   nworld = shininess.shape[0]
   if nworld == 1:
@@ -703,9 +657,8 @@ def _shininess_hdr(shininess: np.ndarray) -> np.ndarray:
 
 
 def test_mujoco_warp_batched_shininess_is_the_roughness_per_world() -> None:
-  """(e) A batched `m.mat_shininess` (MuJoCo Warp's per-world randomisation) is read: each world
-  renders the roughness 1 - shininess of its row for the materials that leave roughness unset,
-  as a scene built with that shininess (BUG-481: it was only warned about)."""
+  """A batched `m.mat_shininess` is read: each world renders the roughness 1 - shininess of its row
+  for the materials that leave roughness unset, as a scene built with that shininess."""
   with wp.ScopedDevice("cpu"):
     nmat = mujoco.MjModel.from_xml_string(TABLETOP).nmat
     rows = np.stack([np.full(nmat, 0.5, np.float32), np.linspace(0.95, 0.05, nmat, dtype=np.float32)])
@@ -716,8 +669,8 @@ def test_mujoco_warp_batched_shininess_is_the_roughness_per_world() -> None:
 
 
 def test_a_shininess_batched_after_the_renderer_warns() -> None:
-  """(e) `m.mat_shininess` batched after the Renderer was created is not read (the roughness slot
-  is chosen at creation): warned once, naming the fix."""
+  """`m.mat_shininess` batched after the Renderer was created is not read (the roughness slot is
+  chosen at creation): warned once, naming the fix."""
   with wp.ScopedDevice("cpu"):
     mjm, m, d = _mujoco(TABLETOP, 2)
     settings = recipe("unlit_fast").replace(outputs=rw.Outputs.of("depth"))
@@ -749,9 +702,8 @@ def _edge_values(r: rw.Renderer, m: mjw.Model, rng: np.random.Generator, nworld:
 
 @pytest.mark.slow  # 100 frames on the CPU (~15 s)
 def test_every_world_every_table_every_step_for_100_steps() -> None:
-  """(f) 8 worlds, all different, every table and the camera re-randomised every step for 100
-  steps with edge values: finite images, no compile, no steady allocation, and the last step's
-  worlds still render as alone."""
+  """8 worlds, all different, every table and the camera re-randomised every step for 100 steps with
+  edge values."""
   nworld, steps = 8, 100
   with wp.ScopedDevice("cpu"):
     r, m, d = _tabletop(None, nworld)
@@ -761,20 +713,16 @@ def test_every_world_every_table_every_step_for_100_steps() -> None:
     r, m, d = _tabletop(first, nworld)  # the camera's model tables batched per world
     features = r.features
     r.render(d)
-    spent = []
     values = first
     with conformance.module_loads() as loads:
       for _ in range(steps):
         values = _edge_values(r, m, rng, nworld)
-        t0 = time.perf_counter()
         _write(r, values)
         m.cam_pos.assign(values["m.cam_pos"])
         m.cam_fovy.assign(values["m.cam_fovy"])
-        spent.append(time.perf_counter() - t0)
         mjw.forward(m, d)
         hdr = required(r.render(d).hdr).numpy()
         assert np.isfinite(hdr).all() and hdr.min() >= 0.0
-    print(f"extremes: write {1e3 * float(np.mean(np.asarray(spent))):.2f} ms per step (host values, uploads included)")
     assert not loads, loads
     assert r.features is features
     final = required(r.render(d).hdr).numpy()[:, 0, ..., :3]
@@ -794,8 +742,8 @@ def test_every_world_every_table_every_step_for_100_steps() -> None:
   ],
 )
 def test_invalid_per_world_values_raise_at_the_next_render(field: str, value: float, names: str) -> None:
-  """(f) A NaN, negative or out-of-range value in a declared table (which would render NaN or
-  negative radiance) raises at the next render, naming the field and its range."""
+  """A NaN, negative or out-of-range value in a declared table (which would render NaN or negative
+  radiance) raises at the next render, naming the field and its range."""
   with wp.ScopedDevice("cpu"):
     r, _, d = _tabletop(None, 2)
     r.render(d)
@@ -811,7 +759,7 @@ def test_invalid_per_world_values_raise_at_the_next_render(field: str, value: fl
 
 @pytest.mark.parametrize(("field", "value"), [("env.intensity", np.nan), ("env.yaw", np.inf), ("camera.fovy", 0.0)])
 def test_invalid_environment_and_camera_values_raise(field: str, value: float) -> None:
-  """(f) The environment's and the camera's per-world tables are checked too."""
+  """The environment's and the camera's per-world tables are checked too."""
   with wp.ScopedDevice("cpu"):
     mjm, m, d = _mujoco(QUADRUPED, 2)
     group, _, name = field.partition(".")

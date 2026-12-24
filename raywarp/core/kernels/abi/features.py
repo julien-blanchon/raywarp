@@ -1,10 +1,9 @@
 """The list of compile-time choices one render kernel is built for (which effects, outputs and
 scene contents it handles): the key under which compiled kernels are cached.
 
-`Features`: everything a render kernel is specialised on (the process-global kernel cache key).
-Built only by `core/build/variants/resolve.py` `resolve_features` (every field set there;
-`light_forms` from the others, `bound` and `word` by the tier routing,
-`core/build/variants/tiers.py`: 0 by default).
+`Features`: the kernels are built from a few constant ones (`wf_common.WAVEFRONT_FEATURES` and the
+pixel programs' own). `core/build/variants/resolve.py` `resolve_features` resolves those of a
+renderer's settings, which the host code reads.
 """
 
 from __future__ import annotations
@@ -12,13 +11,10 @@ from __future__ import annotations
 import dataclasses
 from typing import TYPE_CHECKING, Final, TypedDict
 
-from raywarp.core.kernels.abi import toggles
-
 if TYPE_CHECKING:
   from raywarp.core.kernels.abi.rays import Trees
 
-# Features.nlight of a scene-free build (`core/build/variants/tiers.py` SCENE_FREE): the light
-# loops' bound is the light table's count at run time (`Lights.nlight`), not a constant of the code.
+# Features.nlight of a kernel that serves any light count: the light table's (`Lights.nlight`).
 RUNTIME_LIGHTS: Final = -1
 # `Features.light_forms` values: 1..SMALL_LIGHTS_MAX the camera rays' light loop over a small table
 # (every light exact and traced, that many straight-line entries, whatever the budget and the cap:
@@ -57,8 +53,7 @@ class Features:
   shape_types: tuple[int, ...]
   traversal: str
   backface_culling: bool
-  # Samples per pixel side (aa.spp); on a supersampling backend (OptiX) 1 or 2: supersampled, the
-  # factor run-time data (`trace/optix/supersample.factor`, `Lens.scale`).
+  # Samples per pixel side (aa.spp).
   spp: int
   # A shaded output (`Outputs.shaded`): the shaded body, else the geometry-only one. Which outputs
   # and in which precision is run-time data, the output word (`kernels/abi/output_layout.py`).
@@ -67,7 +62,7 @@ class Features:
   unlit: bool
   # Distance fog and haze of the camera rays (settings.Atmosphere; shade/environment/fog.py).
   fog: bool
-  # The scene's light count (a constant loop bound), or RUNTIME_LIGHTS (a scene-free tier build).
+  # The scene's light count (a constant loop bound), or RUNTIME_LIGHTS.
   nlight: int
   has_spot: bool
   # IES photometric profiles (shade/lights/ies.py): some light has one (profiled area lights are
@@ -84,7 +79,7 @@ class Features:
   light_cap: int
   hit_light_cap: int
   # The camera rays' light-loop form (0: no shadowed loop): the small form's entry count when the
-  # scene's table fits it (no grid), else LIGHT_FORM_GENERAL (`tiers.LOOP_FORM`).
+  # scene's table fits it (no grid), else LIGHT_FORM_GENERAL.
   light_forms: int = 0
   area_lights: bool
   headlight: bool
@@ -162,7 +157,7 @@ class Features:
   # instance i is column i (MuJoCo's aliased d.geom_xpos) and a shared one reads world 0's row.
   # visibility: the per-world "instance.visible" table is read (shared and per-world instances,
   # `GeometryFields.visible_slot`).
-  # planes: whether the analytic planes' code is compiled in (`plane_form`, `tiers.PLANE_FORM`):
+  # planes: whether the analytic planes' code is compiled in (`plane_form`):
   # the planes the backend intersects beside its structures (`TraceBackend.analytic_planes`: OptiX
   # every rendered plane; software the per-world planes with shared scenery, else they are in the
   # worlds' BVH).
@@ -173,20 +168,18 @@ class Features:
   planes: int
   # Transmissive materials' translucent layers are shaded specular-only (ShadingFlag.TRANSMISSIVE).
   transmissive: bool
-  # The solid-glass feature class (`tiers.CLASSES`; taken from the scene like the other classes'
-  # fields): solid transmissive materials (an optics row: refraction index or Beer-Lambert
+  # Solid glass: solid transmissive materials (an optics row: refraction index or Beer-Lambert
   # extinction, `pipeline/upload/optics.py`) bend and absorb camera rays in the layer loop
-  # (`layer.transmit_step`, `layer.absorb_exit`). Its own class: compiled into the shared layer
-  # loop, this code cost a feature-dense room (no solid glass) 28 % in fast, 512 worlds x
-  # 512^2 on an RTX PRO 6000 (the OptiX raygen's continuation stack, 704 -> 736 B).
+  # (`layer.nested_dielectric_step_tir`, `layer.medium_absorb`). Its own class: compiled into the
+  # shared layer loop, this code cost a feature-dense room without solid glass 28 %.
   refraction: bool
-  # Solid glass on analytic primitives (spheres, boxes, capsules, ellipsoids, cylinders; the glass
-  # class; an OptiX build's word bit, `toggles.GLASS_SHAPES`): an OptiX camera ray inside a
+  # Solid glass on analytic primitives (spheres, boxes, capsules, ellipsoids, cylinders; the word
+  # bit `toggles.GLASS_SHAPES`): an OptiX camera ray inside a
   # sphere, capsule or box leaves it through its analytic exit face (OptiX's
   # curves report no hit from inside, and one trace orders a box's exit face flush with another
   # surface arbitrarily), and past the layer budget inside one sees the ambient light ahead
   # (`pixel._make_through_ambient`), not the background (both backends; the software traversal
-  # reports the exit crossings itself; its tier modules hold the bit as a literal).
+  # reports the exit crossings itself).
   glass_shapes: bool
   # The layered lobes (`LayeredMaterials`, `shade/materials/layers.py`): anisotropic GGX, the fuzz
   # (Charlie) layer with the cloth wrap, the OpenPBR coat (own IOR, color, darkening, albedo-scaled
@@ -200,31 +193,14 @@ class Features:
   layered_maps: bool
   # Normal-mapped specular fades below the geometric horizon (Filament listing 39).
   horizon_fade: bool
-  # A tier variant reading the shadows' sampling at run time (`tiers.SAMPLED`,
-  # `toggles.SOFT_SHADOWS`: the samples, the sun disc's pattern and the area-light targets the
-  # launch's where they differ).
-  run_sampling: bool = False
-  # A tier variant reading the shadow budget (its K and remainder) and the light caps at run time
-  # (`tiers.COUNTED`): `budget`, `light_cap` and `hit_light_cap` are the capacities
-  # (`toggles.COUNTS_CAPACITY`), the launch's values (`Toggles`) select below them.
-  run_counts: bool = False
-  # A tier build (`core/build/variants/tiers.py`): the `Toggles.flags` bits of the effects it
-  # compiles in and each launch switches (`toggles.on`); 0: every compiled effect is on.
+  # The `Toggles.flags` bits of the compiled effects that each launch switches (`toggles.on`); 0:
+  # every compiled effect is on.
   switches: int
-  # The bound bits (`kernels/abi/toggles.py`): what the build compiles in and reads from its build
-  # word, which an OptiX module binds (`trace/optix/device/params.bound_words`) and a software
-  # render module defines (`toggles.DEFINED`); 0: none.
+  # The bits of the build word that the programs read (`toggles.bound_on`); 0: none.
   bound: int = 0
-  # A software build's word (`tiers.word`): the bound classes its render modules compile on
-  # (the served class set, `tiers.served`). 0 on OptiX (a value per module).
-  word: int = 0
-  # A software build's output word (`output_layout.OutputLayout.word`), which its render
-  # modules define (`toggles.out_on`). 0 on OptiX (a value per module).
+  # The output word (`output_layout.OutputLayout.word`; 0 on OptiX). No kernel reads it here: a
+  # change of it starts the warm-up of the new outputs' kernels.
   out_word: int = 0
-  # A tier build resolved without the scene (`core/build/variants/tiers.py` SCENE_FREE): its OptiX
-  # programs are compiled for the geometry kinds of its shape types
-  # (`trace/optix/device/programs.scene_free_flags`).
-  scene_free: bool
 
   @property
   def trees(self) -> Trees:
@@ -241,36 +217,6 @@ class Features:
   def history(self) -> bool:
     """Whether the frame needs the temporal inputs (frame index, history, previous poses)."""
     return self.motion
-
-
-# The ray-query layout fields (`Features.trees`) and the live material UV mappings (the software
-# geometry struct's layout, `frame_structs.geometry`) an OptiX
-# tier build resolves for every scene (`tiers.BOUND_FREE`: the deformables' order is the scene's).
-_TREE_FIELDS: Final = (
-  "world_tree",
-  "shared",
-  "compact_poses",
-  "visibility",
-  "planes",
-  "flex_materials",
-  "live_material_uv",
-)
-# Their bits, and the deformables' (traced in every OptiX tier build: a flex hit is tested per hit
-# in the software kernels).
-_SCENE_BITS: Final = toggles.GEO_ALL | toggles.FLEX | toggles.FLEX_MATERIALS
-
-
-def software_view(build: Features, scene: Features) -> Features:
-  """Build `build` as the software kernels beside it are compiled (bakes, light grid, sky
-  visibility, warm-up): with the ray-query layout of `scene` (Features specialised on the scene).
-  An OptiX tier build compiles every structure, plane loop, pose indexing and visibility table
-  (`tiers.BOUND_FREE`, folded per module); the software traversal has no bound values, so its
-  helper kernels keep the scene's trees (a BVH it lacks is never traversed), deformable
-  materials and live material UV mappings, and read the other bits of the word at run
-  time (`Lights.bits`, the
-  material carrier's, `Environment.bits`)."""
-  trees = {name: getattr(scene, name) for name in _TREE_FIELDS}
-  return dataclasses.replace(build, **trees, bound=build.bound & ~_SCENE_BITS)
 
 
 class LightFeatures(TypedDict):

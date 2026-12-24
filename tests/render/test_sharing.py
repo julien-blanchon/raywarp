@@ -1,5 +1,5 @@
-"""Shared scenery (core/pipeline/worlds/sharing.py): what is shared, shared == per-world copies,
-safety checks."""
+"""Shared scenery: what the worlds share, that it renders as per-world copies, and its safety
+checks."""
 
 from __future__ import annotations
 
@@ -177,8 +177,7 @@ def _hide[S](r: rw.Renderer[S]) -> np.ndarray:
 
 
 def test_per_world_visibility_keeps_shared_instances_shared(mj):
-  """W41 (a): `PerWorld.visible` is a per-world mask on shared instances: the same pixels as the
-  same instances as per-world copies, world 0 (all shown) as without the declaration."""
+  """`PerWorld.visible` masks shared instances: the pixels of per-world copies."""
   mjm, m, d = mj
   scene = rw.integrations.mujoco.scene(mjm, m, d)
   masked = _renderer(scene, rw.PerWorld(visible=HIDE))
@@ -205,9 +204,8 @@ def test_per_world_visibility_keeps_shared_instances_shared(mj):
 
 @pytest.mark.parametrize("worlds", ["all", "one"])
 def test_moved_shared_scenery_raises(mj, worlds):
-  """Shared scenery is static: the table top moved alike in every world or in one world (MuJoCo
-  Warp computes static geom poses once, in make_data / put_data: write them) is detected one frame
-  later and raises with the declaration to add; once restored, renders go on."""
+  """Shared scenery moved in one or all worlds raises a frame later with the declaration to add; put
+  back, renders go on."""
   mjm, m, d = mj
   r = _renderer(rw.integrations.mujoco.scene(mjm, m, d))
   _out(r, d)
@@ -267,11 +265,8 @@ def _move_room(m: mjw.Model, d: mjw.Data, moves: dict[int, tuple[float, float, f
 
 
 def _same(traversal: str, a: np.ndarray, b: np.ndarray, *, cpu: bool) -> None:
-  """`_out` rows equal: exactly in software on the CPU. OptiX's per-world cell transforms round
-  hits differently from the shared IAS (about 1e-5 m; at a silhouette a pixel may flip), and so
-  does the CUDA software traversal's shared (compact) vs per-world pose path (FMA contraction:
-  2 of 768 depths 2e-5 m apart on the RTX PRO 6000): there at most 1 % of pixels differ in seg or
-  by more than 1 in rgba, depth within 1e-4 m elsewhere."""
+  """`_out` rows equal: exactly in software on the CPU, else up to float rounding (1 % of the pixels
+  at silhouettes, depth 1e-4 m)."""
   if traversal == "software" and cpu:
     np.testing.assert_array_equal(a, b)
     return

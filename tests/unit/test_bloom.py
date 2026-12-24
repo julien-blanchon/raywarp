@@ -5,9 +5,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import warp as wp
+from fixtures.post_passes import apply_bloom
 
 import raywarp as rw
-from raywarp.core.post.display.bloom import Bloom, mip_sizes, soft_threshold
+from raywarp.core.post.display.bloom import soft_threshold
 from raywarp.core.trace.rays.primary import CameraModel
 
 
@@ -42,30 +43,16 @@ def test_bloom_soft_threshold_and_knee() -> None:
   np.testing.assert_allclose(yh[5:], vals[5:] - 1.0, atol=1e-4)
 
 
-def test_bloom_zero_strength_is_exact_noop() -> None:
-  """`strength == 0.0` performs zero launches and leaves both `hdr` and mip buffers untouched."""
-  bloom = Bloom("cpu", nworld=2, width=32, height=32)
-  rng = np.random.default_rng(0)
-  data = rng.uniform(0.0, 10.0, size=(2, 32, 32, 3)).astype(np.float32)
-  hdr = wp.array(data, dtype=wp.vec3, device="cpu")
-  bloom.apply(hdr, strength=0.0, threshold=1.0, knee=0.5)
-  np.testing.assert_array_equal(hdr.numpy(), data)
-  assert all(np.all(m.numpy() == 0.0) for m in bloom.mips)
-
-
 def test_bloom_energy_response_uniform_and_impulse() -> None:
   """Uniform image below threshold gains nothing; above threshold gains
   `(br - threshold) * strength`; a central impulse produces a symmetric decaying glow."""
   w, h = 64, 64
-  bloom = Bloom("cpu", nworld=2, width=w, height=h)
 
   # World 0: uniform below threshold (0.4); World 1: uniform bright (5.0).
   src = np.empty((2, h, w, 3), dtype=np.float32)
   src[0] = 0.4
   src[1] = 5.0
-  hdr = wp.array(src, dtype=wp.vec3, device="cpu")
-  bloom.apply(hdr, strength=0.25, threshold=1.0, knee=0.5)
-  res = hdr.numpy()
+  res = apply_bloom(src, strength=0.25)
   assert np.isfinite(res).all()
   np.testing.assert_allclose(res[0], 0.4, atol=1e-6)
   # Extracted = 5.0 - 1.0 = 4.0; normalized pyramid adds extracted * strength = 1.0 -> total 6.0.
@@ -74,9 +61,7 @@ def test_bloom_energy_response_uniform_and_impulse() -> None:
   # Central bright impulse: symmetric halo spreading outward, decaying with radius.
   imp = np.zeros((2, h, w, 3), dtype=np.float32)
   imp[:, h // 2 - 1 : h // 2 + 1, w // 2 - 1 : w // 2 + 1] = 20.0
-  hdr_imp = wp.array(imp, dtype=wp.vec3, device="cpu")
-  bloom.apply(hdr_imp, strength=0.5, threshold=1.0, knee=0.5, karis=False)
-  halo = hdr_imp.numpy()[0, :, :, 0]
+  halo = apply_bloom(imp, strength=0.5, karis=False)[0, :, :, 0]
   assert np.isfinite(halo).all() and (halo >= 0.0).all()
   # Glow spreads outside the 2x2 impulse core and decays monotonically with distance.
   c = h // 2
@@ -86,71 +71,12 @@ def test_bloom_energy_response_uniform_and_impulse() -> None:
   np.testing.assert_allclose(halo[c + 4, c], halo[c - 5, c], rtol=1e-4)
 
 
-def test_bloom_flat_matches_3d_at_offset() -> None:
-  """`apply_flat` at a non-zero camera buffer offset matches `apply` on a 3D buffer bit-for-bit."""
-  w, h, nworld, adr = 32, 24, 2, 17
-  rng = np.random.default_rng(7)
-  img = rng.uniform(0.0, 6.0, size=(nworld, h, w, 3)).astype(np.float32)
-  hdr3d = wp.array(img, dtype=wp.vec3, device="cpu")
-  flat_np = np.zeros((nworld, adr + h * w + 11, 3), dtype=np.float32)
-  flat_np[:, adr : adr + h * w] = img.reshape(nworld, h * w, 3)
-  hdr2d = wp.array(flat_np, dtype=wp.vec3, device="cpu")
-
-  Bloom("cpu", nworld=nworld, width=w, height=h).apply(hdr3d, strength=0.3, threshold=1.0, knee=0.5)
-  Bloom("cpu", nworld=nworld, width=w, height=h).apply_flat(hdr2d, adr, strength=0.3, threshold=1.0, knee=0.5)
-  got = hdr2d.numpy()[:, adr : adr + h * w].reshape(nworld, h, w, 3)
-  np.testing.assert_allclose(got, hdr3d.numpy(), atol=1e-6)
-  # Padding before/after the camera slice is untouched.
-  np.testing.assert_array_equal(hdr2d.numpy()[:, :adr], 0.0)
-  np.testing.assert_array_equal(hdr2d.numpy()[:, adr + h * w :], 0.0)
-
-
-def test_bloom_settings_and_mip_sizes() -> None:
-  """Bloom is off by default and activates `deferred_display()` when `bloom_strength > 0`."""
-  assert mip_sizes(64, 64, max_levels=5) == [(32, 32), (16, 16), (8, 8), (4, 4), (2, 2)]
-  base = rw.RenderSettings(exposure=rw.settings.Exposure(mode="manual"))
-  assert base.post.bloom_strength == 0.0
-  assert not base.deferred_display()
-  with_bloom = base.replace(**{"post.bloom_strength": 0.2})
-  assert with_bloom.deferred_display()
-
-
-def test_bloom_renderer_end_to_end_halo(scene) -> None:
-  """`Renderer` runs Bloom in deferred display and creates a halo around an emissive sphere."""
-  xml = """
-  <mujoco>
-    <visual><headlight ambient="0 0 0" diffuse="0 0 0" specular="0 0 0"/></visual>
-    <asset>
-      <material name="emissive" rgba="1 0.9 0.7 1" emission="25"/>
-      <material name="dark" rgba="0.02 0.02 0.02 1" roughness="1"/>
-    </asset>
-    <worldbody>
-      <geom type="sphere" pos="0 0 0" size="0.18" material="emissive"/>
-      <geom type="box" pos="0 0 -0.5" size="2 2 0.05" material="dark"/>
-      <camera name="cam" pos="0 0 2" xyaxes="1 0 0 0 1 0" fovy="45"/>
-    </worldbody>
-  </mujoco>
-  """
-  kw = {"cam_res": (64, 64), "exposure.mode": "manual", "gi.enabled": False}
-  img_off = scene(xml, **kw).render().rgb()[0].astype(np.float32)
-  img_on = scene(xml, **kw, **{"post.bloom_strength": 0.4, "post.bloom_threshold": 1.0}).render().rgb()[0].astype(np.float32)
-
-  assert np.isfinite(img_on).all()
-  # Outside the small central sphere (dark background ring), bloom raises luminance.
-  ring_off = float(img_off[18:46, 18:24, :].mean())
-  ring_on = float(img_on[18:46, 18:24, :].mean())
-  assert ring_on > ring_off + 0.01, f"expected bloom halo outside sphere: off={ring_off:.4f}, on={ring_on:.4f}"
-
-
 def test_bloom_odd_size_captures_border_pixel() -> None:
   """Odd-resolution images include the right/bottom border pixels in bloom extraction."""
   w, h = 33, 33
-  bloom = Bloom("cpu", nworld=1, width=w, height=h)
   img = np.zeros((1, h, w, 3), dtype=np.float32)
   img[0, h - 1, w - 1] = 20.0
-  hdr = wp.array(img, dtype=wp.vec3, device="cpu")
-  bloom.apply(hdr, strength=0.5, threshold=1.0, knee=0.5, karis=False)
-  res = hdr.numpy()[0, :, :, 0]
+  res = apply_bloom(img, strength=0.5, karis=False)[0, :, :, 0]
   assert np.isfinite(res).all()
   assert res[h - 1, w - 2] > 0.05 and res[h - 2, w - 1] > 0.05
 

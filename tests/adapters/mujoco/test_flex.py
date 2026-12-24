@@ -194,9 +194,7 @@ def test_flex_hidden_by_its_material_alpha(scene):
 
 
 def test_flex_surface_refit_between_renders_matches_a_fresh_scene(scene):
-  """A soft box's surface BLAS is refit and repacked every frame: rendering it, moving its
-  vertices and rendering again gives the image of a fresh scene built where they moved to (its
-  BLAS built there, not refit)."""
+  """Moving a soft box between renders (a BLAS refit) gives the image of a scene built there."""
   box = '<flexcomp name="box" type="box" count="3 3 3" spacing="0.3 0.3 0.3" pos="{}" dim="3" rgba="0.8 0.3 0.2 1"/>'
   kw = {"cam_res": (32, 32), "outputs": rw.Outputs.of("depth")}
   live = scene(_MATERIAL_XML.format(flex=box.format("0 0 0.5")), **kw)
@@ -227,9 +225,8 @@ _TWO_TETS = """
 
 @pytest.mark.parametrize("culling", [True, False])
 def test_flex_back_face_does_not_hide_the_front_face_behind_it(scene, culling):
-  """Back-face culling skips a flex's back-facing triangles inside the query, like a mesh's: the
-  inner side of the tetrahedron around the camera is culled and the second one, behind it in the
-  same flex, is the hit (the nearest back face used to drop the whole flex)."""
+  """Culling skips the back face inside the query: the front face behind it, in the same flex, is
+  the hit."""
   s = scene(_TWO_TETS, cam_res=(16, 16), outputs=rw.Outputs.of("seg", "depth"), **{"surfaces.backface_culling": culling})
   s.render()
   assert s.seg()[0][8, 8] == s.scene.flex_segment

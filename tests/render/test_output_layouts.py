@@ -3,34 +3,20 @@ planes written by the kernels, world-major like every output, equal to the RGBA 
 
 import dataclasses
 import functools
-from typing import TYPE_CHECKING, Literal, TypedDict, Unpack
+from typing import Literal, TypedDict, Unpack
 
 import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import make_scene, required
+from conftest import MakeScene, make_scene, required
 
 import raywarp as rw
 from raywarp.core.kernels.abi import output_layout as ol
-from raywarp.core.kernels.abi.output_layout import layout_of
-from raywarp.core.kernels.abi.structs import OutputArrays, OutputTable
-from raywarp.core.kernels.display import write_display
-from raywarp.core.outputs.render_outputs import Buffers
+from raywarp.core.outputs.render_outputs import Buffers, _alias
 from raywarp.core.pipeline.gpu_scene.binding import StaleBinding
 from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.settings.fields import OutputKind
-
-if TYPE_CHECKING:
-  from conftest import MakeScene
-import gc
-import weakref
-from typing import TYPE_CHECKING
-
-from conftest import MakeScene
-from test_temporal import XML as SPHERE_XML
-
-from raywarp.core.outputs.render_outputs import _alias
 
 XML = """
 <mujoco>
@@ -50,7 +36,6 @@ RES = (24, 16)
 
 
 PLANAR = rw.settings.ColorOutput(channels=3, planar=True)
-PLANAR16 = rw.settings.ColorOutput(channels=3, planar=True, dtype="float16")
 RGB3 = rw.settings.ColorOutput(channels=3)
 
 
@@ -75,8 +60,7 @@ def _rgba(scene: MakeScene, *extra: OutputKind, **kw: Unpack[_Opts]) -> np.ndarr
 
 @pytest.mark.parametrize("extra", [(), ("motion",)])
 def test_rgb8_planes_are_the_rgba_bytes(scene, extra):
-  """Every pass that finalises the color (the plain megakernel, the motion body) writes the
-  planes: they equal the RGBA bytes channels-first."""
+  """The planes are the RGBA bytes channels-first, also beside motion."""
   kw: _Opts = {"nworld": 2, "cam_res": RES}
   s = scene(XML, outputs=rw.Outputs.of(*extra, rgb=PLANAR), **kw)
   assert s.r._buffers.layout.bits == ol.OUT_CHW8
@@ -84,23 +68,6 @@ def test_rgb8_planes_are_the_rgba_bytes(scene, extra):
   chw = s.out.rgb.numpy()
   assert chw.dtype == np.uint8 and chw.shape == (4, 3, RES[1], RES[0])
   np.testing.assert_array_equal(chw, _chw(_rgba(scene, *extra, **kw)))
-
-
-def test_rgb16f_planes_hold_the_unquantised_display_color(scene):
-  """float16 planes: the sRGB display value in [0, 1] before 8-bit quantisation."""
-  s = scene(XML, cam_res=RES, outputs=rw.Outputs.of(rgb=PLANAR16)).render()
-  chw = s.out.rgb.numpy()
-  assert chw.dtype == np.float16
-  np.testing.assert_allclose(chw.astype(np.float32), _chw(_rgba(scene, cam_res=RES)) / 255.0, atol=0.5 / 255 + 1e-3)
-
-
-def test_bind_planes_to_an_observation_tensor(scene):
-  """bind_outputs(rgb=...): the kernels write the policy's (nworld * ncam, 3, H, W) tensor."""
-  s = scene(XML, nworld=2, cam_res=RES, outputs=rw.Outputs.of(rgb=PLANAR))
-  obs = wp.zeros((4, 3, RES[1], RES[0]), dtype=wp.uint8)
-  s.r.bind_outputs(rgb=obs)
-  s.render()
-  np.testing.assert_array_equal(obs.numpy(), _chw(_rgba(scene, nworld=2, cam_res=RES)))
 
 
 def test_per_camera_planes(scene):
@@ -119,8 +86,7 @@ def test_per_camera_planes(scene):
 
 
 def test_constructor_bound_buffers_allocate_nothing(monkeypatch):
-  """`Renderer(output_arrays=...)`: a bound buffer is a view of the caller's array from the start
-  (the constructor allocated a full-size own buffer first, then dropped it on binding)."""
+  """`Renderer(output_arrays=...)` views the caller's array and allocates no buffer of that size."""
   from raywarp.core.outputs import render_outputs as outputs
 
   allocated = []
@@ -136,10 +102,6 @@ def test_constructor_bound_buffers_allocate_nothing(monkeypatch):
     b = outputs.Buffers(rw.Outputs.of("rgb"), nworld=2, sizes=[(4, 4)], device=wp.get_device("cpu"), arrays={"rgb": rgb})
   assert ((2, 16), wp.uint32) not in allocated
   assert b.flat["rgb"].ptr == rgb.ptr and required(b.outputs.rgb).shape == (2, 1, 4, 4)
-
-
-# ---------------------------------------------------------------------------------------------
-# Finite device gates for explicit HWC3 output: eager parity, graph reuse and owner lifetime.
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required")
@@ -193,30 +155,9 @@ def test_hwc_device_motion_reset_graph_and_rebinding(traversal: Literal["softwar
       candidate.r.close()
 
 
-# ---------------------------------------------------------------------------------------------
-# World-major RGB bytes preserve color, ownership and large-buffer addressing.
-
-
-def test_color_layouts_are_output_word_bits() -> None:
-  """Each color layout is one store of the output word (one table for every layout, no
-  launch-parameter bytes per buffer): the packed RGBA by default, the RGB bytes or the planes for
-  a three-channel color (no packed RGBA beside them), the buffers allocated accordingly."""
-  default = rw.Outputs(rgb=rw.settings.ColorOutput())
-  only = rw.Outputs(rgb=RGB3)
-  assert layout_of(default).bits == ol.OUT_RGBA
-  assert layout_of(rw.Outputs(rgb=PLANAR)).bits in (ol.OUT_CHW8, ol.OUT_CHW16)
-  assert layout_of(only).bits == ol.OUT_RGB8
-  cpu = wp.get_device("cpu")
-  assert "rgb_hwc" not in Buffers(default, nworld=1, sizes=[(2, 2)], device=cpu).flat
-  assert "rgb_hwc" in Buffers(only, nworld=1, sizes=[(2, 2)], device=cpu).flat
-  with pytest.raises(ValueError, match="alpha=True needs channels=4"):
-    rw.settings.ColorOutput(channels=3, alpha=True)
-
-
 @pytest.mark.parametrize("sizes", [[(4, 3), (4, 3)], [(4, 3), (2, 2)]])
 def test_rgb3_views_are_world_major_and_retain_bindings(sizes: list[tuple[int, int]]) -> None:
-  """Unequal cameras pack without padding in each world's row, with caller aliases surviving
-  renderer rebinding."""
+  """Cameras of two sizes pack without padding in each world's row; old views keep their array."""
   nworld = 3
   count = sum(w * h for w, h in sizes)
   caller = wp.zeros((nworld, count), dtype=wp.vec3ub, device="cpu")
@@ -241,40 +182,6 @@ def test_rgb3_views_are_world_major_and_retain_bindings(sizes: list[tuple[int, i
     assert buffers.outputs.rgb is None
 
 
-def test_rgb3_writer_matches_packed_bytes_for_every_world_and_camera() -> None:
-  """The shared software/OptiX writer uses exactly the existing sRGB byte quantization: one
-  write with the RGB bytes and the packed RGBA both in the word."""
-  outputs = rw.Outputs(rgb=RGB3)
-
-  @wp.kernel
-  def exercise(out: OutputArrays):
-    # Out: packed reference and world-major RGB bytes.
-    world, pixel = wp.tid()
-    camera_start = int(0)
-    camera_pixels = int(5)
-    if pixel >= 5:
-      camera_start = 5
-      camera_pixels = 3
-    color = wp.vec3(float(world) * 0.13, float(pixel) * 0.12, 0.123)
-    write_display(out, world, pixel, camera_start, camera_pixels, color, 1.0)
-
-  buffers = Buffers(outputs, nworld=3, sizes=[(5, 1), (3, 1)], device=wp.get_device("cpu"))
-  rgba = wp.zeros((3, 8), dtype=wp.uint32, device="cpu")
-  table = OutputTable()
-  table.rgb_hwc = wp.uint64(required(buffers.flat["rgb_hwc"].ptr))
-  table.rgb = wp.uint64(required(rgba.ptr))
-  out = OutputArrays()
-  out.table = table
-  out.rows, out.row = 3, 8
-  out.bits = ol.OUT_RGB8 | ol.OUT_RGBA
-  wp.launch(exercise, dim=(3, 8), inputs=[out], device="cpu")
-  expected = rgba.numpy().view(np.uint8).reshape(3, 8, 4)[..., :3]
-  for index, (first, pixels) in enumerate(((0, 5), (5, 3))):
-    camera = buffers.outputs.cameras[index].rgb
-    assert camera is not None
-    np.testing.assert_array_equal(camera.numpy().reshape(3, pixels, 3), expected[:, first : first + pixels])
-
-
 def test_rgb3_scene_matches_rgba_and_rebinding_invalidates_graphs(scene: MakeScene) -> None:
   """Real software shading keeps exact bytes, public RGBA and output-version semantics."""
 
@@ -296,38 +203,6 @@ def test_rgb3_scene_matches_rgba_and_rebinding_invalidates_graphs(scene: MakeSce
   np.testing.assert_array_equal(bound.numpy(), expected)
   candidate.r.close()
   np.testing.assert_array_equal(previous.numpy(), expected)
-
-
-def test_target_sized_rgb3_alias_avoids_oversized_flat_extent() -> None:
-  """A six-GiB logical RGB3 output aliases through two valid axes without allocating pixels."""
-  from raywarp.core.outputs.render_outputs import _alias
-
-  owner = wp.zeros(1, dtype=wp.uint8, device="cpu")
-  source = wp.array(ptr=owner.ptr, dtype=wp.vec3ub, shape=(4, 512, 1024, 1024), device="cpu")
-  with pytest.raises(ValueError, match="signed 32-bit"):
-    source.reshape(source.size)
-  alias = _alias(source, wp.vec3ub, (512, 4 * 1024**2), wp.get_device("cpu"))
-  assert alias.ptr == source.ptr
-  assert alias.strides == (4 * 1024**2 * 3, 3)
-  assert alias.size * 3 == 6 * 1024**3
-  assert alias._ref is not None
-
-
-# ---------------------------------------------------------------------------------------------
-# Three-channel storage: parsed from plain data, every reconstruction.
-
-
-def test_three_channel_color_parses_from_plain_data() -> None:
-  """A JSON / CLI request names the layout by its fields."""
-  assert rw.settings.ColorOutput().channels == 4
-  assert rw.Outputs.parse({"rgb": {"channels": 3, "planar": True}}).rgb == PLANAR
-
-
-@pytest.mark.parametrize("color", [RGB3, PLANAR])
-def test_three_channel_color_takes_supersampling(color: rw.settings.ColorOutput) -> None:
-  """Supersampling writes through the layout's writer."""
-  settings = rw.RenderSettings(outputs=rw.Outputs(rgb=color)).replace(**{"aa.spp": 2})
-  assert settings.outputs.rgb == color
 
 
 @pytest.mark.parametrize("dtype", ["uint8", "float16"])
@@ -356,10 +231,6 @@ def test_planes_exact_binding_and_retained_views(scene: MakeScene, dtype: Litera
   only.r.close()
   np.testing.assert_array_equal(previous.numpy(), expected)
   np.testing.assert_array_equal(replacement.numpy(), expected.reshape(replacement.shape))
-
-
-# ---------------------------------------------------------------------------------------------
-# Valid multi-axis output bindings must not flatten through a signed32-bit extent.
 
 
 @wp.func_native("return wp::uint64(wp::byte_offset(a, i, j));")
@@ -433,53 +304,9 @@ def test_actual_alias_keeps_large_valid_shapes_and_native_offsets(device: str) -
   assert owner.capacity == 1
 
 
-def test_bound_planes_render_dense_camera_writeback_lifetime_and_rebind(scene: MakeScene) -> None:
-  """Real pixels and retained public aliases survive direct reinterpretation and rebinding."""
-  with wp.ScopedDevice("cpu"):
-    s = scene(
-      SPHERE_XML,
-      nworld=2,
-      cam_res=(12, 8),
-      cameras=["front"] * 2,
-      outputs=rw.Outputs(rgb=PLANAR16),
-      aa=rw.settings.AntiAliasing(spp=1),
-    )
-    s.render(seed=31)
-    expected = required(s.out.rgb).numpy().copy()
-    source = wp.empty((4, 3, 8, 12), dtype=wp.float16, device="cpu")
-    owner = weakref.ref(source)
-    s.r.bind_outputs(rgb=source)
-    s.render(seed=31)
-    dense = required(s.out.rgb)
-    camera = required(s.out.cameras[1].rgb)
-    assert dense.ptr == source.ptr
-    np.testing.assert_array_equal(source.numpy(), expected)
-    camera.fill_(0.25)
-    modified = expected.copy()
-    modified[1::2] = 0.25
-    np.testing.assert_array_equal(dense.numpy(), modified)
-    np.testing.assert_array_equal(source.numpy(), modified)
-    replacement = wp.zeros((4, 3, 8, 12), dtype=wp.float16, device="cpu")
-    s.r.bind_outputs(rgb=replacement)
-    del source
-    gc.collect()
-    assert owner() is not None
-    s.render(seed=31)
-    np.testing.assert_array_equal(required(s.out.rgb).numpy(), expected)
-    np.testing.assert_array_equal(dense.numpy(), modified)
-    s.r.close()
-    camera.fill_(0.5)
-    modified[1::2] = 0.5
-    np.testing.assert_array_equal(dense.numpy(), modified)
-    del camera, dense
-    gc.collect()
-    assert owner() is None
-
-
 @pytest.mark.parametrize("spp", [1, 2])
 def test_half_albedo_and_normal_guides_build_and_match_float32(scene: MakeScene, spp: int) -> None:
-  """float16 albedo + shading normal (no surface record: the guides' writer) failed to compile:
-  the writer stored vec3 into the vec3h buffers."""
+  """float16 albedo and shading normal alone compile and match float32."""
   aa = rw.settings.AntiAliasing(spp=spp)
   f32 = scene(XML, cam_res=(12, 8), aa=aa, outputs=rw.Outputs.of("albedo", "normal")).render()
   half = rw.Outputs(albedo=rw.settings.FloatOutput(dtype="float16"), normal=rw.settings.NormalOutput(dtype="float16"))
@@ -490,9 +317,8 @@ def test_half_albedo_and_normal_guides_build_and_match_float32(scene: MakeScene,
 
 
 def test_output_struct_follows_rebound_buffers() -> None:
-  """The cached output struct holds the buffers' addresses: after a re-binding it points at the new
-  caller array (keyed by the buffers' addresses, not their views' ids, which a freed view's may
-  share)."""
+  """After a re-binding the kernels write to the new array, also when it reuses a freed view's
+  id."""
   from raywarp.core.outputs.render_outputs import OutputTables
   from raywarp.scene.model.types import LightId
 

@@ -322,16 +322,10 @@ def library_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
   _apply_defaults(monkeypatch, LIBRARY_DEFAULT)
 
 
-@pytest.fixture
-def use_library_defaults() -> None:
-  """Opt-in fixture: run this test under the library's own defaults."""
-
-
 @pytest.fixture(autouse=True)
 def _test_defaults(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
-  """Restores the library's defaults for tests marked `@pytest.mark.library_defaults` or
-  requesting `use_library_defaults`, restoring the session override after each test."""
-  if request.node.get_closest_marker("library_defaults") is not None or "use_library_defaults" in request.fixturenames:
+  """The library's defaults for tests marked `@pytest.mark.library_defaults`, for that test only."""
+  if request.node.get_closest_marker("library_defaults") is not None:
     library_defaults(monkeypatch)
 
 

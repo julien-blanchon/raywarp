@@ -1,6 +1,4 @@
-"""UsdLux as the canonical host light model (canonical_design.md §6): the blackbody port, the
-record validation, the upload derivation and the conversions (Lighting, emissive panels,
-MuJoCo)."""
+"""The UsdLux host light model: blackbody, record validation, upload derivation and conversions."""
 
 from __future__ import annotations
 
@@ -37,8 +35,7 @@ def _derive(*lights: Light) -> DerivedLights:
 
 
 def test_blackbody_port_is_bit_exact_against_pxr():
-  """`scene.lighting.blackbody` equals pxr's UsdLuxBlackbodyTemperatureAsRgb bit for bit (float32)
-  on a 1000-40000 K grid and outside the table (below 1000 K, above 10000 K)."""
+  """On a 1000-40000 K grid and outside the table."""
   usdlux = pytest.importorskip("pxr.UsdLux")
   kelvins = [*np.linspace(1000.0, 40000.0, 3901), 0.0, 500.0, 999.5, 1.0e6]
   for k in kelvins:
@@ -48,8 +45,6 @@ def test_blackbody_port_is_bit_exact_against_pxr():
 
 
 def test_blackbody_has_unit_luma_and_clamps_to_its_table():
-  """A color has the luma of white (Rec.709; below about 1300 K the spline's negative blue is
-  clamped) and the table's ends hold outside it."""
   for k in (2000.0, 3000.0, 6500.0, 9000.0):
     r, g, b = blackbody_rgb(k)
     assert 0.2126 * r + 0.7152 * g + 0.0722 * b == pytest.approx(1.0, abs=1e-6)
@@ -68,8 +63,7 @@ def test_radiance_is_color_times_intensity_times_two_to_the_exposure():
 
 
 def test_normalize_divides_by_the_world_area_in_stage_units():
-  """Formula 3: `normalize` divides by the surface area in stage units (a centimetre stage: the
-  area in cm^2); a distant light ignores it."""
+  """A distant light ignores it."""
   rect = Light(kind=rw.scene.LightKind.RECT, intensity=8.0, width=2.0, height=0.5, normalize=True, meters_per_unit=0.01)
   sun = Light(kind=rw.scene.LightKind.DISTANT, intensity=8.0, normalize=True, angle=0.0)
   d = _derive(rect, sun)
@@ -97,8 +91,7 @@ def test_environment_scale_follows_the_same_formula():
 
 
 def test_angles_cones_and_shaped_flags():
-  """Formulas 5-7: degrees -> radians; a cone narrower than the emitter's spread makes a spot
-  (SHAPED); a 90 deg cone on a rect, or none, is no cone."""
+  """Degrees become radians; a 90 deg cone on a rect, or none, is no cone."""
   spot = Light(kind=rw.scene.LightKind.SPHERE, radius=0.0, shaping=Shaping(cone_angle=30.0, cone_softness=0.2))
   rect = Light(kind=rw.scene.LightKind.RECT, shaping=Shaping(cone_angle=90.0))
   sun = Light(kind=rw.scene.LightKind.DISTANT, angle=2.0)
@@ -110,16 +103,14 @@ def test_angles_cones_and_shaped_flags():
 
 
 def test_sizes_a_kind_does_not_have_are_zero():
-  """The UsdLux defaults of sizes a kind does not have (a distant light's radius 0.5) do not
-  reach the device: only a kind's own sizes (and a distant light's angle) are kept."""
+  """A distant light's default radius 0.5 does not reach the device."""
   d = _derive(Light(kind=rw.scene.LightKind.DISTANT, angle=0.0), Light(kind=rw.scene.LightKind.RECT, width=2.0, height=3.0))
   assert (d.radius[0], d.width[0], d.length[0], d.radius[1], d.length[1], d.angle[1]) == (0.0,) * 6
   assert (d.width[1], d.height[1]) == (2.0, 3.0)
 
 
 def test_light_ext_range_and_no_falloff_reach_light_range():
-  """Formula 9: `ext.range` is the falloff window, `falloff="none"` the core's no-falloff 0;
-  otherwise no window (inf: the inverse square law at any distance)."""
+  """`ext.range` is the falloff window, `falloff="none"` 0, else inf (inverse square)."""
   base = Light(kind=rw.scene.LightKind.SPHERE, intensity=100.0, radius=0.0)
   d = _derive(base, dataclasses.replace(base, ext=LightExt(range=4.0)), dataclasses.replace(base, ext=LightExt(falloff="none")))
   slots, _ = light_arrays(d)
@@ -127,7 +118,6 @@ def test_light_ext_range_and_no_falloff_reach_light_range():
 
 
 def test_records_round_trip_through_rayw(tmp_path):
-  """The v7 light / environment columns survive a `.rayw` round trip."""
   b = rw.SceneBuilder()
   b.add_light(Light(kind=rw.scene.LightKind.SPHERE, intensity=2.5, exposure=1.5, shaping=Shaping(cone_angle=40.0), path="/L"))
   b.add_light(Light(kind=rw.scene.LightKind.DISTANT, ext=LightExt(range=3.0), body="arm", path="/S"))
@@ -168,7 +158,6 @@ def test_check_light_rejects_each_bad_field(field):
 
 
 def test_a_rect_needs_area():
-  """A rect without area is rejected."""
   with pytest.raises(ValueError, match="positive width and height"):
     check_light(Light(kind=rw.scene.LightKind.RECT, width=0.0), ninstance=0, where="test")
 
@@ -183,8 +172,7 @@ def test_a_rect_needs_area():
   softness=st.floats(0.0, 1.0),
 )
 def test_valid_lights_pass_and_derive_finite(intensity, exposure, color, kelvin, radius, cone, softness):
-  """Over the validated ranges, a record either validates and derives to finite, non-negative
-  float32 radiance, or is rejected for a radiance scale beyond float32."""
+  """A record derives to finite, non-negative float32 radiance or is rejected as beyond float32."""
   light = Light(
     kind=rw.scene.LightKind.SPHERE,
     intensity=intensity,
@@ -213,21 +201,18 @@ def test_valid_lights_pass_and_derive_finite(intensity, exposure, color, kelvin,
   ],
 )
 def test_check_light_rejects_underivable_records(light):
-  """An exposure beyond MAX_EXPOSURE stops, a radiance scale beyond float32 (it would derive to
-  inf / NaN on the device) are rejected."""
+  """An exposure beyond MAX_EXPOSURE, or a radiance scale beyond float32."""
   with pytest.raises(ValueError, match=r"exposure|float32"):
     check_light(light, ninstance=0, where="test")
 
 
 def test_environment_exposure_is_bounded():
-  """An environment's exposure is bounded as a light's."""
   with pytest.raises(ValueError, match="exposure"):
     rw.SceneBuilder().add_environment(EnvironmentLight(exposure=-200.0))
 
 
 def test_a_180_degree_spot_is_a_point_or_sphere_light():
-  """A `Light.spot` of cone angle 180 deg has no cone (UsdLux): a point light, and with a
-  bulb radius a sphere area light (LTC)."""
+  """No cone: a point light, with a bulb radius a sphere area light."""
   b = rw.SceneBuilder()
   spots = [
     rw.Light.spot((0.0, 0.0, 3.0), (-0.3, 0.4, -1.0), intensity=10.0, cone_angle=180.0),
@@ -243,7 +228,6 @@ def test_a_180_degree_spot_is_a_point_or_sphere_light():
 
 @given(value=st.floats(allow_nan=True, allow_infinity=True))
 def test_cone_angle_is_accepted_exactly_in_its_range(value):
-  """A ShapingAPI cone half angle is valid iff it is finite and in [0, 180] deg."""
   light = Light(kind=rw.scene.LightKind.SPHERE, shaping=Shaping(cone_angle=value))
   if math.isfinite(value) and 0.0 <= value <= 180.0:
     check_light(light, ninstance=0, where="test")
@@ -256,9 +240,7 @@ def test_cone_angle_is_accepted_exactly_in_its_range(value):
 
 
 def test_scene_lighting_converts_to_usdlux_exactly():
-  """`Light.sun` is a DistantLight of the given illuminance, `Light.point` / `spot` SphereLights of
-  radiance intensity / pi r^2 (a point light of `intensity` cd at r = 0): the derived peak is the
-  given intensity."""
+  """The derived peak of each light is the given illuminance or intensity."""
   lights = [
     rw.Light.sun((-0.3, 0.4, -1.0), illuminance=7.0, color=(1.0, 0.5, 0.5)),
     rw.Light.point((0.0, 0.0, 2.0), intensity=40.0),
@@ -272,8 +254,6 @@ def test_scene_lighting_converts_to_usdlux_exactly():
 
 
 def test_emissive_panel_light_radiance_is_the_panel_color():
-  """An emissive panel's RECT light has intensity 1, exposure 0: its derived radiance is the
-  panel's radiance exactly."""
   b = rw.SceneBuilder()
   glow = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), emission_color=(1.0, 0.5, 0.25), emission_luminance=8.0))
   b.add_instance("box", size=(0.5, 0.5, 0.002), xform=np.c_[np.eye(3), [0.0, 0.0, 2.0]], material=glow)
@@ -297,11 +277,8 @@ _MJCF = """
 
 
 def _usdlux(mjm, i: int, *, classic: float | None) -> Light:
-  """MuJoCo light `i` as the UsdLux record of design §6.3 (`classic`: a classic model's
-  display-relative intensity, None: photometric): directional -> DistantLight (lux); point ->
-  SphereLight of radius `bulbradius` (a point light without one or without falloff), intensity
-  cd / pi r^2; spot -> + ShapingAPI (`cutoff`, `softness`; classic: the core's inner 0.75);
-  `range` -> `LightExt.range` (0: no falloff)."""
+  """MuJoCo light `i` as a UsdLux record (`classic`: display-relative intensity, None: photometric
+  cd / pi r^2)."""
   from raywarp.scene.model import xform
 
   light_range = float(mjm.light_range[i]) if classic is None else 0.0

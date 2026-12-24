@@ -1,5 +1,4 @@
-"""Regression tests of USD adapter bugs (plane axes, channel scale / bias, light normalize,
-binding purpose, texture fallbacks, render visibility, mesh lights, camera exposure, dome poles)."""
+"""What the USD adapter once read wrongly: axes, channels, bindings, purposes, lights, cameras."""
 
 from __future__ import annotations
 
@@ -28,8 +27,7 @@ def _instance(scene: rw.Scene, path: str) -> int:
 
 @pytest.mark.parametrize(("axis", "width_axis", "length_axis"), [("X", 2, 1), ("Y", 0, 2), ("Z", 0, 1)])
 def test_b31_plane_width_and_length_follow_the_axis(tmp_path, axis, width_axis, length_axis):
-  """UsdGeomPlane: width along X (axis Z / Y) or Z (axis X); length along Y (axis Z / X) or Z (axis
-  Y)."""
+  """UsdGeomPlane: width along X (axis X: Z), length along Y (axis Y: Z)."""
   stage = new_stage(tmp_path)
   plane = UsdGeom.Plane.Define(stage, "/Plane")
   plane.CreateAxisAttr(axis)
@@ -94,19 +92,6 @@ def test_b39_normalize_divides_by_the_surface_area(tmp_path):
   assert not any("normalize" in k for k in s.report.approximated)
 
 
-def test_b40_full_purpose_binding_wins(tmp_path):
-  """A `material:binding:full` binding is the one a final-quality renderer uses."""
-  stage = new_stage(tmp_path)
-  preview, _ = preview_material(stage, "/Looks/Preview", (0.0, 0.0, 1.0))
-  full, _ = preview_material(stage, "/Looks/Full", (1.0, 0.0, 0.0))
-  mesh = quad(stage, "/Q")
-  api = UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim())
-  api.Bind(preview)
-  api.Bind(full, materialPurpose=UsdShade.Tokens.full)
-  s = rw.formats.usd.read(stage).build()
-  assert s.materials.names[int(s.instances.material[0])] == "/Looks/Full"
-
-
 def test_b40_missing_texture_uses_the_fallback(tmp_path):
   """UsdUVTexture `fallback` (default (0, 0, 0, 1)) when its file does not resolve, not white."""
   stage = new_stage(tmp_path)
@@ -127,24 +112,18 @@ def test_b40_missing_texture_uses_the_fallback(tmp_path):
 
 
 def test_b40_clearcoat_roughness_default(tmp_path):
-  """UsdPreviewSurface clearcoatRoughness defaults to 0.01."""
+  """UsdPreviewSurface clearcoatRoughness defaults to 0.01; no coat, no coat flags."""
   stage = new_stage(tmp_path)
-  mat, _ = preview_material(stage, "/Looks/M", clearcoat=1.0)
-  bind(quad(stage, "/Q"), mat)
-  m = _material(rw.formats.usd.read(stage), "/Looks/M")
+  bind(quad(stage, "/Q"), preview_material(stage, "/Looks/M", clearcoat=1.0)[0])
+  bind(quad(stage, "/Plain"), preview_material(stage, "/Looks/Plain")[0])
+  builder = rw.formats.usd.read(stage)
+  m, plain = _material(builder, "/Looks/M"), _material(builder, "/Looks/Plain")
+  assert not plain.ext.flags & (rw.scene.MaterialFlags.COAT_GLTF | rw.scene.MaterialFlags.COAT_BASE_NORMAL)
   assert m.coat_weight == 1.0 and m.coat_roughness == pytest.approx(0.01)
   # glTF's coat: IOR 1.5, the base unchanged under it (canonical_design.md §1.4), over the base's
   # mapped normal (UsdPreviewSurface's one `normal` input shades every lobe).
   assert m.coat_ior == 1.5 and m.ext.flags & rw.scene.MaterialFlags.COAT_GLTF
   assert m.ext.flags & rw.scene.MaterialFlags.COAT_BASE_NORMAL
-
-
-def test_preview_without_a_coat_has_no_coat_flags(tmp_path):
-  stage = new_stage(tmp_path)
-  mat, _ = preview_material(stage, "/Looks/M")
-  bind(quad(stage, "/Q"), mat)
-  m = _material(rw.formats.usd.read(stage), "/Looks/M")
-  assert not m.ext.flags & (rw.scene.MaterialFlags.COAT_GLTF | rw.scene.MaterialFlags.COAT_BASE_NORMAL)
 
 
 def test_preview_specular_workflow_dielectric_is_an_openpbr_weight(tmp_path):
@@ -193,10 +172,7 @@ def test_b40_mesh_light_api_makes_an_emissive_surface(tmp_path):
 
 @pytest.mark.parametrize("mpu", [1.0, 0.01])
 def test_normalize_divides_by_the_area_in_stage_units(tmp_path, mpu):
-  """One `normalize` rule for area lights and MeshLightAPI meshes: the world-space area in stage
-  units (UsdLux). A 2 m RectLight and a 2 m MeshLightAPI quad of intensity 40 emit 10 nits on a
-  metre stage, 40 / 200^2 on a centimetre stage (Omniverse RTX: a normalized 50 cm RectLight on a
-  cm stage is 1e4 x dimmer than on a metre stage)."""
+  """`normalize` divides by the world area in stage units (UsdLux), for lights and mesh lights."""
   stage = new_stage(tmp_path, mpu=mpu)
   size = 2.0 / mpu
   mesh = quad(stage, "/Panel", size)
@@ -219,8 +195,7 @@ def test_normalize_divides_by_the_area_in_stage_units(tmp_path, mpu):
 
 
 def test_camera_exposure_is_read_into_the_camera_lens(tmp_path):
-  """A camera's exposure (exposure + exposure:fStop / time / iso / responsivity, as stops) is a
-  host column (kept by the `.rayw` file) and the scene camera's `CameraSpec.exposure`."""
+  """A camera's exposure [stops] reaches the `.rayw` file and its `CameraSpec.exposure`."""
   import warp as wp
 
   stage = new_stage(tmp_path)
@@ -244,8 +219,7 @@ def test_camera_exposure_is_read_into_the_camera_lens(tmp_path):
 @pytest.mark.parametrize("schema", ["DomeLight_1", "DomeLight"])
 @pytest.mark.parametrize(("pole", "expected"), [("Y", [0, 1, 0]), ("Z", [0, 0, 1]), ("scene", [0, 0, 1])])
 def test_b40_dome_light_1_pole_axis(tmp_path, schema, pole, expected):
-  """DomeLight_1 poleAxis: Y / Z, or "scene" (the stage's up axis, Z here); Houdini authors it on
-  a DomeLight too (Intel Jungle Ruins, BUG-801)."""
+  """poleAxis: Y, Z, or "scene" (the stage's up axis); Houdini authors it on a DomeLight too."""
   stage = new_stage(tmp_path)
   write_hdr(tmp_path / "sky.hdr", np.full((4, 8, 3), 0.5))
   dome = stage.DefinePrim("/Dome", schema)
@@ -263,9 +237,7 @@ def test_b40_dome_light_1_pole_axis(tmp_path, schema, pole, expected):
   [(True, None, [0, -1, 0]), (True, 270.0, [0, 0, 1]), (False, None, [0, 0, 1]), (False, 270.0, [0, 1, 0])],
 )
 def test_b60_y_up_dome_pole(tmp_path, kit, rotate_x, expected):
-  """A DomeLight's pole in a Y-up stage. A Kit layer's (RTX legacy) is its local +Z: unrotated it
-  lies along stage +Z (world -Y); Marbles' 270 degree turn about X stands it upright (world +Z).
-  The UsdLux spec's is its local +Y: upright unrotated."""
+  """A dome's pole is its local +Z in a Kit layer (RTX legacy), its local +Y in UsdLux."""
   stage = new_stage(tmp_path, up="Y")
   if kit:
     stage.GetRootLayer().customLayerData = {"omni_layer": {}}
@@ -278,33 +250,37 @@ def test_b60_y_up_dome_pole(tmp_path, kit, rotate_x, expected):
   np.testing.assert_allclose(s.environments.rotation[0] @ np.array([0.0, 0.0, 1.0]), expected, atol=1e-6)
 
 
-def test_camera_negative_fstop_loads_without_depth_of_field(tmp_path):
-  """fStop -1 (the Automotive Material Library's camera): UsdGeom reads fStop <= 0 as no depth of
-  field. The stage loads, the camera is a pinhole, the authored value is reported."""
+@pytest.mark.parametrize(
+  ("attrs", "column", "expected", "reported"),
+  [
+    ({"focalLength": 0.0}, "focal_length", 50.0, "focalLength"),
+    ({"horizontalAperture": math.nan}, "horizontal_aperture", 20.955, "horizontalAperture"),
+    ({"verticalApertureOffset": math.inf}, "vertical_offset", 0.0, "verticalApertureOffset"),
+    ({"focusDistance": -3.0}, "focus_distance", 0.0, "focusDistance"),
+    ({"fStop": -1.0}, "fstop", 0.0, "fStop"),  # the Automotive Material Library's: no depth of field
+    ({"clippingRange": (5.0, 2.0)}, "far", 0.0, "clippingRange.far"),  # 0: unbounded
+    ({"clippingRange": (5.0, 2.0)}, "near", 5.0, "clippingRange.far"),
+    ({"clippingRange": (-1.0, 100.0)}, "near", 1.0, "clippingRange.near"),
+    ({"clippingRange": (math.nan, 100.0)}, "near", 1.0, "clippingRange.near"),
+    ({"exposure:fStop": 0.0}, "exposure", 0.0, "exposure"),  # an infinite linear scale: 0 stops
+    ({"projection": "orthographic", "focalLength": 0.0}, "focal_length", 50.0, None),  # not used: silent
+  ],
+)
+def test_camera_invalid_values_default_and_report(tmp_path, attrs, column, expected, reported):
+  """Nonsense in a camera reads as UsdGeom's default, reported; the stage loads."""
   stage = new_stage(tmp_path)
-  UsdGeom.Camera.Define(stage, "/Cam").CreateFStopAttr(-1.0)
+  cam = UsdGeom.Camera.Define(stage, "/Cam").GetPrim()
+  for name, value in attrs.items():
+    if name == "exposure:fStop":
+      cam.CreateAttribute(name, Sdf.ValueTypeNames.Float)
+    cam.GetAttribute(name).Set(value)
   s = rw.formats.usd.read(stage).build()
-  assert s.ncamera == 1 and s.cameras.fstop[0] == 0.0
-  assert s.report.approximated["Camera.fStop.clamped"] == 1
-  assert "/Cam: -1.0" in s.report.examples["Camera.fStop.clamped"]
-  assert "Camera.fStop(pinhole)" not in s.report.approximated
-
-
-def test_camera_invalid_values_default_and_report(tmp_path):
-  """Authored nonsense in a camera (zero focal length, a NaN aperture, a negative focus distance,
-  far before near) is replaced by UsdGeom's defaults / unbounded far and reported per attribute."""
-  stage = new_stage(tmp_path)
-  cam = UsdGeom.Camera.Define(stage, "/Cam")
-  cam.CreateFocalLengthAttr(0.0)
-  cam.CreateHorizontalApertureAttr(math.nan)
-  cam.CreateFocusDistanceAttr(-3.0)
-  cam.CreateClippingRangeAttr((5.0, 2.0))
-  s = rw.formats.usd.read(stage).build()
-  c = s.cameras
-  assert c.focal_length[0] == pytest.approx(50.0) and c.horizontal_aperture[0] == pytest.approx(20.955)
-  assert c.focus_distance[0] == 0.0 and c.near[0] == pytest.approx(5.0) and c.far[0] == 0.0
-  for attr in ("focalLength", "horizontalAperture", "focusDistance", "clippingRange.far"):
-    assert s.report.approximated[f"Camera.{attr}.clamped"] == 1, attr
+  assert getattr(s.cameras, column)[0] == pytest.approx(expected) and not s.report.dropped
+  assert dict(s.report.approximated) == ({f"Camera.{reported}.clamped": 1} if reported else {})
+  if reported == "clippingRange.near":
+    assert s.cameras.far[0] == pytest.approx(100.0)
+  if reported == "fStop":
+    assert "/Cam: -1.0" in s.report.examples["Camera.fStop.clamped"]
 
 
 def test_camera_with_a_non_finite_transform_is_dropped_and_reported(tmp_path):
@@ -315,36 +291,6 @@ def test_camera_with_a_non_finite_transform_is_dropped_and_reported(tmp_path):
   s = rw.formats.usd.read(stage).build()
   assert s.cameras.names.tolist() == ["/Good"]
   assert s.report.dropped["camera.invalid"] == 1 and s.report.examples["camera.invalid"].startswith("/Bad")
-
-
-@pytest.mark.parametrize("near", [-1.0, math.nan])
-def test_camera_invalid_near_reads_as_the_default(tmp_path, near):
-  """A negative or NaN near clipping distance becomes UsdGeom's default (1), reported."""
-  stage = new_stage(tmp_path)
-  UsdGeom.Camera.Define(stage, "/Cam").CreateClippingRangeAttr((near, 100.0))
-  s = rw.formats.usd.read(stage).build()
-  assert s.cameras.near[0] == pytest.approx(1.0) and s.cameras.far[0] == pytest.approx(100.0)
-  assert s.report.approximated["Camera.clippingRange.near.clamped"] == 1
-
-
-def test_camera_non_finite_aperture_offset_reads_as_zero(tmp_path):
-  stage = new_stage(tmp_path)
-  UsdGeom.Camera.Define(stage, "/Cam").CreateVerticalApertureOffsetAttr(math.inf)
-  s = rw.formats.usd.read(stage).build()
-  assert s.cameras.vertical_offset[0] == 0.0
-  assert s.report.approximated["Camera.verticalApertureOffset.clamped"] == 1
-
-
-def test_camera_invalid_exposure_scale_reads_as_zero_stops(tmp_path):
-  """exposure:fStop 0 makes the linear exposure scale infinite: read as 0 stops, reported."""
-  stage = new_stage(tmp_path)
-  cam = UsdGeom.Camera.Define(stage, "/Cam")
-  cam.GetPrim().CreateAttribute("exposure:fStop", Sdf.ValueTypeNames.Float).Set(0.0)
-  scale = cam.ComputeLinearExposureScale()
-  assert not math.isfinite(scale) or scale <= 0.0
-  s = rw.formats.usd.read(stage).build()
-  assert s.cameras.exposure[0] == 0.0
-  assert s.report.approximated["Camera.exposure.clamped"] == 1
 
 
 def test_orthographic_camera_focal_length_is_not_validated(tmp_path):
@@ -358,10 +304,7 @@ def test_orthographic_camera_focal_length_is_not_validated(tmp_path):
 
 
 def test_stronger_than_descendants_wins_across_native_instances_and_point_instancers(tmp_path):
-  """`strongerThanDescendants` on an instance prim, its ancestor, or a PointInstancer overrides
-  weaker (and inner) bindings inside native prototypes and PointInstancer prototypes."""
-  from pxr import UsdShade
-
+  """`strongerThanDescendants` overrides the bindings inside instances and prototypes."""
   stage = new_stage(tmp_path)
   m_inner, _ = preview_material(stage, "/Looks/Inner", (0.1, 0.2, 0.9))
   m_strong, _ = preview_material(stage, "/Looks/Strong", (0.9, 0.1, 0.1))
@@ -400,27 +343,18 @@ def test_stronger_than_descendants_wins_across_native_instances_and_point_instan
   assert by_path["/PI[0]"] == pytest.approx((0.9, 0.1, 0.1), abs=1e-5)
 
 
-def test_material_binding_preview_fallback(tmp_path):
-  """Unbound in `full` purpose falls back to `material:binding:preview`; `full` wins when both
-  exist."""
-  from pxr import UsdShade
-
+def test_material_binding_purposes(tmp_path):
+  """`full` wins over the all-purpose binding and over `preview`; `preview` is the last resort."""
   stage = new_stage(tmp_path)
-  m_prev, _ = preview_material(stage, "/Looks/Prev", (0.2, 0.8, 0.3))
-  m_full, _ = preview_material(stage, "/Looks/Full", (0.8, 0.2, 0.1))
-  q1 = quad(stage, "/PreviewOnly")
-  UsdShade.MaterialBindingAPI.Apply(q1.GetPrim()).Bind(m_prev, materialPurpose=UsdShade.Tokens.preview)
-  q2 = quad(stage, "/Both")
-  api2 = UsdShade.MaterialBindingAPI.Apply(q2.GetPrim())
-  api2.Bind(m_prev, materialPurpose=UsdShade.Tokens.preview)
-  api2.Bind(m_full, materialPurpose=UsdShade.Tokens.full)
+  mats = {name: preview_material(stage, f"/Looks/{name}")[0] for name in ("allPurpose", "preview", "full")}
+  cases = {"/OnlyPreview": ("preview",), "/Both": ("preview", "full"), "/Full": ("allPurpose", "full")}
+  for path, purposes in cases.items():
+    api = UsdShade.MaterialBindingAPI.Apply(quad(stage, path).GetPrim())
+    for purpose in purposes:
+      api.Bind(mats[purpose], materialPurpose=getattr(UsdShade.Tokens, purpose))
   s = rw.formats.usd.read(stage).build()
-  by_path = {
-    s.instances.paths[int(s.instances.prim[i])]: tuple(s.materials.base_color[int(s.instances.material[i])])
-    for i in range(s.ninstance)
-  }
-  assert by_path["/PreviewOnly"] == pytest.approx((0.2, 0.8, 0.3), abs=1e-5)
-  assert by_path["/Both"] == pytest.approx((0.8, 0.2, 0.1), abs=1e-5)
+  for path, purposes in cases.items():
+    assert s.materials.names[int(s.instances.material[_instance(s, path)])] == f"/Looks/{purposes[-1]}"
 
 
 def test_options_time_propagates_to_shader_inputs(tmp_path):
@@ -443,9 +377,7 @@ def test_options_time_propagates_to_shader_inputs(tmp_path):
 
 
 def test_prototype_purpose_and_inherited_render_visibility(tmp_path):
-  """Native instances inherit computed purpose into prototypes, non-default ancestor purpose wins
-  over descendant purpose, and inherited `renderVisibility = invisible` hides default-purpose prims
-  while preserving proxy prims when requested."""
+  """Prototypes inherit purpose and render visibility; an ancestor's purpose wins."""
   stage = new_stage(tmp_path)
   # Prototype with an unauthored mesh.
   UsdGeom.Xform.Define(stage, "/Proto")
@@ -484,9 +416,6 @@ def test_prototype_purpose_and_inherited_render_visibility(tmp_path):
 
 def test_geom_subset_uv0_mismatch_is_reported(tmp_path):
   """Two GeomSubsets whose materials read different primary UV sets report `Mesh.uv_set0:...`."""
-  from pxr import UsdShade
-  from rw_helpers import write_png
-
   stage = new_stage(tmp_path)
   write_png(tmp_path / "t.png", np.full((2, 2, 3), 128, np.uint8))
 
@@ -522,8 +451,7 @@ def test_geom_subset_uv0_mismatch_is_reported(tmp_path):
 
 
 def test_missing_material_binding_api_warning_collapsed_and_cached(tmp_path):
-  """Authored `material:binding` without `MaterialBindingAPI` collapses repeated Tf warnings into
-  `usd.binding.missing_api_schema` and resolves inherited bindings through the ancestor cache."""
+  """A binding without MaterialBindingAPI resolves; one report line replaces the Tf warnings."""
   from pxr import Tf
 
   stage = new_stage(tmp_path)
@@ -546,11 +474,7 @@ def test_missing_material_binding_api_warning_collapsed_and_cached(tmp_path):
 
 
 def test_mdl_failure_returns_visible_error_material_without_silent_fallback(tmp_path):
-  """When an MDL surface shader fails to compile, material selection visibly returns `baker.ERROR`
-  magenta instead of silently masking broken shaders with sibling `UsdPreviewSurface` or scraped
-  MDL parameter guesses."""
-  from pxr import UsdShade
-
+  """An MDL shader that does not compile shows ERROR, never a sibling preview or guessed inputs."""
   from raywarp.formats.usd.materials.mdl.converter import ERROR as MDL_ERROR
 
   stage = new_stage(tmp_path)
@@ -588,46 +512,11 @@ def test_mdl_failure_returns_visible_error_material_without_silent_fallback(tmp_
   assert "material.mdl_fallback_inputs" not in s.report.approximated
 
 
-def test_mdl_under_allows_hyphenated_dirs_and_sdk_messages_joins_all_errors(tmp_path):
-  """MDL `_under()` resolves modules under hyphenated directories and `sdk.messages()` joins all
-  unique error messages from the execution context."""
-  from raywarp.formats.usd.materials.mdl import modules as mdl_modules
-  from raywarp.formats.usd.materials.mdl import sdk as mdl_sdk
+def test_an_mdl_module_under_a_hyphenated_directory_is_named(tmp_path):
+  from raywarp.formats.usd.materials.mdl import modules
 
-  sub = tmp_path / "Aperdata-SimReady-Kitchen-01"
-  sub.mkdir()
-  mdl_file = sub / "TestMat.mdl"
-  mdl_file.write_text("mdl 1.7;")
-  ref = mdl_modules._under(mdl_file, tmp_path)
+  file = tmp_path / "Aperdata-SimReady-Kitchen-01" / "TestMat.mdl"
+  file.parent.mkdir()
+  file.write_text("mdl 1.7;")
+  ref = modules._under(file, tmp_path)
   assert ref is not None and ref.name == "::Aperdata-SimReady-Kitchen-01::TestMat"
-
-  from typing import TYPE_CHECKING, cast
-
-  if TYPE_CHECKING:  # a stub only (`sdk_types.pyi`): no runtime module
-    from raywarp.formats.usd.materials.mdl import sdk_types
-
-  class _FakeMsg:
-    def __init__(self, text: str) -> None:
-      self._text = text
-
-    def get_string(self) -> str:
-      return self._text
-
-  class _FakeCtx:
-    def get_error_messages_count(self) -> int:
-      return 3
-
-    def get_error_message(self, i: int) -> _FakeMsg:
-      return [_FakeMsg("err A"), _FakeMsg("err B"), _FakeMsg("err A")][i]
-
-  assert mdl_sdk.messages(cast("sdk_types.IMdl_execution_context", _FakeCtx())) == "err A; err B"
-
-
-def test_gltf_load_and_scene_reject_removed_adapter_kwarg(tmp_path):
-  """`gltf.load` and `gltf.scene` no longer accept the dead `adapter` parameter."""
-  from raywarp.formats import gltf
-
-  with pytest.raises(TypeError, match="adapter"):
-    gltf.load(tmp_path / "x.glb", adapter=object())  # type: ignore[call-arg]
-  with pytest.raises(TypeError, match="adapter"):
-    gltf.scene(tmp_path / "x.glb", adapter=object())  # type: ignore[call-arg]

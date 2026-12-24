@@ -1,7 +1,4 @@
-"""Our mesh BLAS queries (`native.mesh_closest` / `mesh_any` over packed children) against Warp's
-`mesh_query_ray` / `mesh_query_ray_anyhit` on randomized meshes: closest hits, back-face culling,
-group (flex) roots, a full traversal stack (built with a 2-entry stack), and the resumable walk of
-alpha-tested meshes (`nodes.mesh_walk_next`) against the queries on the kept faces alone."""
+"""Our closest-hit and any-hit queries of a mesh find the hits of Warp's."""
 
 from typing import Final
 

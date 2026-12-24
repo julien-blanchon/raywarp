@@ -1,7 +1,4 @@
-"""The one BSDF (`kernels/lighting.make_bsdf_eval`, `material.make_layers`, the LTC area
-evaluator and `kernels/ambient.py`): energy conservation in a white furnace over roughness x
-metalness x coat x the layered lobes, and the invariances that the duplicated evaluators broke
-(the sun-disc coat law, EON with a coat under an area light)."""
+"""The one BSDF: energy conservation in a white furnace, and its invariances between builds."""
 
 from __future__ import annotations
 
@@ -93,8 +90,8 @@ def _centers(rows: int) -> np.ndarray:
 
 
 def _furnace(rows: tuple[str, ...]) -> np.ndarray:
-  """(rows, columns) mean display-relative radiance (r, g, b averaged) of each sphere's inner disc
-  under a uniform environment of 1 (balanced, sky occlusion off: nothing occludes the sky)."""
+  """mean display-relative radiance of each sphere's inner disc under a uniform environment of
+  1."""
   b = rw.SceneBuilder()
   centers = _centers(len(rows))
   for i, name in enumerate(rows):
@@ -124,22 +121,11 @@ def _furnace(rows: tuple[str, ...]) -> np.ndarray:
   return out
 
 
-def test_white_furnace_grid_conserves_energy():
-  """White dielectric, metal, glTF-coated dielectric / metal and a rough-diffuse (EON) dielectric
-  over the specular / coat roughness range reflect 1 in a uniform unit environment (no lobe gains
-  or loses energy; the base model's build)."""
-  disc = _furnace(_BASE_ROWS)
-  print({name: [round(float(x), 4) for x in r] for name, r in zip(_BASE_ROWS, disc, strict=True)})
-  np.testing.assert_allclose(disc, 1.0, atol=0.002)
-
-
-def test_white_furnace_grid_layered_lobes():
-  """The layered build (OpenPBR coat, fuzz, anisotropy compiled in) keeps the base rows' furnace,
-  and its OpenPBR-coated white metal and white fuzz reflect 1. Anisotropic GGX keeps the isotropic
-  compensation (Filament's limitation, F1: 0.44-1.21 at a = 1): tracked within 5 % at a = 0.5."""
-  disc = _furnace(_LAYERED_ROWS)
-  print({name: [round(float(x), 4) for x in r] for name, r in zip(_LAYERED_ROWS, disc, strict=True)})
-  np.testing.assert_allclose(disc, 1.0, atol=0.002)
+@pytest.mark.parametrize("rows", [_BASE_ROWS, _LAYERED_ROWS], ids=["base", "layered"])
+def test_white_furnace_grid_conserves_energy(rows: tuple[str, ...]):
+  """White materials of any roughness reflect 1 in a uniform sky of 1, in the base and the layered
+  build."""
+  np.testing.assert_allclose(_furnace(rows), 1.0, atol=0.002)
 
 
 # The invariances, on the device functions themselves -------------------------------------------
@@ -275,10 +261,8 @@ _coated_area = area.make_eval_area_light(clearcoat=True)
 
 
 def test_eon_under_a_coat_under_an_area_light():
-  """A rough-diffuse (EON) base under a coat, under a rect light: the diffuse is EON's directional
-  albedo times the Lambert form factor (the analytic albedo ratio), scaled by the coat like every
-  other term; never negative (the old quadrature replacement subtracted the Lambert term with the
-  wrong weight). Range 0 is unbounded reach, as for punctual lights."""
+  """A rough-diffuse base under a coat, under a rect light: the diffuse is EON's directional albedo
+  times the Lambert form factor, scaled by the coat like every other term."""
   device = wp.get_device("cpu")
   lit = lights.Lights()
   lit.ltc_minv, lit.ltc_mag = ltc.ltc_textures(device)
@@ -299,8 +283,8 @@ def test_eon_under_a_coat_under_an_area_light():
 
 
 def _direct_kernel(f: Features) -> wp.Kernel:
-  """A kernel integrating `make_bsdf_eval(f)` x NoL over the hemisphere (stratified in cos theta
-  and phi) for a white surface seen at NoV `nov`: its directional albedo under direct light."""
+  """A kernel integrating `make_bsdf_eval(f)` x NoL over the hemisphere for a white surface seen at
+  NoV `nov`: its directional albedo under direct light."""
   bsdf_eval = make_bsdf_eval(f)
   lobes_of = material.lobes_of(f)
 
@@ -364,26 +348,13 @@ def _direct_albedo(
 
 @pytest.mark.parametrize("nov", [0.9, 0.5])
 def test_direct_light_furnace(nov: float):
-  """The punctual BSDF integrated over the hemisphere (a uniform dome of point lights) reflects
-  what the image-based term does: 1 for white dielectrics and metals, glTF-coated or not (the
-  coupled diffuse, the coat's albedo scaling and the
-  multiscatter compensation, consistent between direct and image-based light). Anisotropic GGX
-  keeps the isotropic compensation (Filament's limitation): at a = 0.5 a white metal reflects
-  0.99-1.10 (over-reflecting at high roughness), tracked here; at a = 1 the bitangent lobe is at
-  the alpha floor, too sharp for this quadrature (the image-based furnace cannot see it either)."""
+  """Under a dome of point lights white materials reflect 1; anisotropic metals, whose compensation
+  is the isotropic one, 0.98 to 1.12."""
   rough = [0.3, 0.5, 0.7, 1.0]
   f = _features(specular_anisotropy=True)
   iso = _direct_albedo(f, [0.0] * 4 + [1.0] * 4, rough * 2, [0.0] * 8, [0.0] * 8, nov)
   coated = _direct_albedo(f, [0.0] * 4 + [1.0] * 4, rough * 2, [0.0] * 8, [1.0] * 8, nov)
   aniso = _direct_albedo(f, [1.0] * 4, rough, [0.5] * 4, [0.0] * 4, nov)
-  print(
-    {
-      "nov": nov,
-      "isotropic": [round(float(x), 4) for x in np.ravel(iso)],
-      "coated": [round(float(x), 4) for x in np.ravel(coated)],
-    }
-  )
-  print({"anisotropic a=0.5": [round(float(x), 4) for x in np.ravel(aniso)]})
   np.testing.assert_allclose(coated, 1.0, atol=0.02)
   np.testing.assert_allclose(iso, 1.0, atol=0.02)
   assert np.all(aniso > 0.98) and np.all(aniso < 1.12)

@@ -33,9 +33,8 @@ def _reference_quat(r: np.ndarray) -> np.ndarray:
 
 
 def test_batched_quaternions_and_poses_equal_the_per_matrix_ones():
-  """Random rotations (both trace branches) and the axis flips (diagonal ties): every quaternion
-  bit-equal; `rigid` of (n, 3, 4) and (n, 4, 4) transforms with scale and shear keeps the
-  translation and the polar rotation's quaternion."""
+  """Bit-equal over random rotations and axis flips; `rigid` keeps the polar rotation of scaled,
+  sheared transforms."""
   rng = np.random.default_rng(0)
   a = rng.normal(size=(2000, 3, 3))
   r, _ = xform.polar(a)

@@ -57,7 +57,7 @@ def create(ctx: DeviceContext, code: bytes, record: ModuleRecord) -> OptixObject
   options = record_options(record)
   with lock, _progress(name):
     try:
-      if record.has_curves:
+      if not record.bound:  # the hit programs' module: a scene with curves also needs this one
         curves_module(ctx, options)
       return ctx.module(options.module, options.pipeline, code)
     except Exception as e:

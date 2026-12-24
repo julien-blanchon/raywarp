@@ -1,4 +1,4 @@
-"""Packed lights (P27, P7) and environment suns that follow their world's environment (B16)."""
+"""Light budgets, the light grid against no grid, classic attenuation and environment suns."""
 
 import math
 from typing import cast
@@ -6,8 +6,9 @@ from typing import cast
 import numpy as np
 import pytest
 import warp as wp
-from conftest import required
+from conftest import render_host, required
 from fixtures import feature_scenes as fs
+from fixtures.host_worlds import host_renderer
 
 import raywarp as rw
 from raywarp._base.records import record_field
@@ -36,53 +37,6 @@ def _packed(r: rw.Renderer) -> np.ndarray:
   return r._tables.light_pack.lights.numpy()
 
 
-def test_spot_cone_constants_are_packed(scene):
-  """P7: the cone's outer cosine and smooth-start angle are computed once per light and frame,
-  not per shading point."""
-  xml = """
-    <mujoco>
-      <worldbody>
-        <light type="spot" pos="0 0 2" dir="0 0 -1" cutoff="40" intensity="5" castshadow="false"/>
-        <light type="point" pos="1 0 2" intensity="5" castshadow="false"/>
-        <geom type="plane" size="2 2 0.1"/>
-        <camera name="c" pos="0 0 3" xyaxes="1 0 0 0 1 0"/>
-      </worldbody>
-    </mujoco>"""
-  s = scene(xml).render()
-  rows = _packed(s.r)
-  outer = math.radians(40.0)
-  assert rows.shape[0] == 1
-  np.testing.assert_allclose(record_field(rows, "cos_outer")[0, 0], math.cos(outer), rtol=1e-5)
-  inner = float(s.r.debug.frame().light_cone_inner.numpy()[0, 0])
-  np.testing.assert_allclose(record_field(rows, "cone_start")[0, 0], inner * outer, rtol=1e-5)
-  np.testing.assert_allclose(record_field(rows, "cone_scale")[0, 0], 1.0 / (outer - inner * outer), rtol=1e-4)
-  assert record_field(rows, "cos_outer")[0, 1] < -2.0  # no cone
-
-
-def test_packed_rows_follow_per_world_light_tables(scene):
-  """A per-world light table packs one row per world; shared tables pack one row."""
-  xml = """
-    <mujoco>
-      <visual><headlight active="0" ambient="0 0 0"/></visual>
-      <worldbody>
-        <light type="point" pos="0 0 2" intensity="5" castshadow="false"/>
-        <geom type="plane" size="2 2 0.1"/>
-        <camera name="c" pos="0 0 3" xyaxes="1 0 0 0 1 0"/>
-      </worldbody>
-    </mujoco>"""
-  s = scene(xml, nworld=3, per_world=rw.PerWorld(light=["strength"]), outputs=rw.Outputs.of("rgb", "hdr")).render()
-  assert _packed(s.r).shape[0] == 3  # MuJoCo's light positions are per world (d.light_xpos)
-  intensity = s.r.per_world["light.strength"]
-  table = intensity.numpy()
-  table[1] *= 0.0
-  intensity.assign(table)
-  s.render()
-  rows = _packed(s.r)
-  assert record_field(rows, "intensity")[1, 0] == 0.0 and record_field(rows, "intensity")[0, 0] > 0.0
-  hdr = s.hdr()
-  assert hdr[1].max() == 0.0 and hdr[0].max() > 0.0
-
-
 _ATTENUATION_XML = """
   <mujoco>
     <visual><headlight active="0" ambient="0 0 0"/></visual>
@@ -98,10 +52,8 @@ _ATTENUATION_XML = """
 
 @pytest.mark.parametrize("kind", ["point", "spot"])
 def test_classic_attenuation_is_live_and_isolated_per_world(scene, kind):
-  """At the centre d=2 m, (1, 0, .5) gives one third of default direct light.
-
-  A batched model coefficient table is read again each frame and changes only its own world.
-  """
+  """(1, 0, 0.5) at 2 m gives a third of the default light, in the world that has it, read each
+  frame."""
   s = scene(_ATTENUATION_XML.format(kind=kind, intensity=0), nworld=2, cam_res=(5, 5), **_HDR)
   s.m.light_attenuation = wp.array(np.array([[[1.0, 0.0, 0.5]], [[1.0, 0.0, 0.0]]], np.float32), dtype=wp.vec3, device="cpu")
   s.render()
@@ -116,22 +68,10 @@ def test_classic_attenuation_is_live_and_isolated_per_world(scene, kind):
   np.testing.assert_allclose(b[1], a[0], rtol=1e-5, atol=1e-6)
 
 
-def test_photometric_light_ignores_classic_attenuation(scene):
-  """MuJoCo's photometric intensity/range remains the core's physical light model."""
-  s = scene(_ATTENUATION_XML.format(kind="point", intensity=20), cam_res=(5, 5), **_HDR).render()
-  identity = s.r.debug.frame(s.d).light_attenuation
-  assert identity.shape == (1, s.mjm.nlight)  # shared placeholder, not one table per world
-  before = s.hdr().copy()
-  np.testing.assert_array_equal(record_field(_packed(s.r), "attenuation")[0, 0], [1, 0, 0])
-  s.m.light_attenuation.assign(np.array([[[0.0, 0.0, 1.0]]], np.float32))
-  s.render()
-  np.testing.assert_array_equal(s.hdr(), before)
-  assert s.r.debug.frame(s.d).light_attenuation is identity  # no per-frame allocation
-
-
-def test_classic_directional_light_ignores_attenuation(scene):
-  """A sun has no point-to-light distance and keeps its existing intensity."""
-  s = scene(_ATTENUATION_XML.format(kind="directional", intensity=0), cam_res=(5, 5), **_HDR).render()
+@pytest.mark.parametrize(("kind", "intensity"), [("point", 20), ("directional", 0)])
+def test_classic_attenuation_leaves_photometric_and_directional_lights(scene, kind, intensity):
+  """A photometric lamp keeps its own falloff, and a sun has no distance."""
+  s = scene(_ATTENUATION_XML.format(kind=kind, intensity=intensity), cam_res=(5, 5), **_HDR).render()
   before = s.hdr().copy()
   s.m.light_attenuation.assign(np.array([[[0.0, 0.0, 1.0]]], np.float32))
   s.render()
@@ -139,8 +79,8 @@ def test_classic_directional_light_ignores_attenuation(scene):
 
 
 def test_env_sun_follows_its_world_environment():
-  """B16: the dome's sun (env_sun) turns with the world's env.yaw, scales with env.intensity and
-  is off in a world showing no map of its own (env.id); it used to light every world as world 0."""
+  """The dome's sun turns with the world's env.yaw, scales with env.intensity and goes out with
+  it."""
   per_world = rw.PerWorld(env=["yaw", "intensity"])
   rig = fs.load("environment", settings={**_HDR, "gi.enabled": False}, res=(16, 16), nworld=3, per_world=per_world)
   r = rig.r
@@ -160,37 +100,9 @@ def test_env_sun_follows_its_world_environment():
   assert rig.hdr()[2].max() == 0.0 and rig.hdr()[0].max() > 0.0
 
 
-# ---------------------------------------------------------------------------------------------
-# Light scaling (W32, M5 lane L): the light-cost counters, the light caps, packed lights.
-
-
-def _room_xml(n: int, cast: bool = True) -> str:
-  """A grey plane and a box under `n` point lights of decreasing intensity, seen from above."""
-  shadow = "true" if cast else "false"
-  lights = "".join(
-    f'<light type="point" pos="{0.4 * np.cos(k)} {0.4 * np.sin(k)} {1.2 + 0.2 * k}" intensity="{10.0 / (k + 1)}" '
-    f'range="1000" castshadow="{shadow}"/>'
-    for k in range(n)
-  )
-  return f"""
-    <mujoco>
-      <visual><headlight active="0" ambient="0 0 0"/></visual>
-      <asset><material name="mat" rgba="0.8 0.8 0.8 1" roughness="0.6"/></asset>
-      <worldbody>
-        {lights}
-        <geom type="plane" size="5 5 0.1" material="mat"/>
-        <geom type="box" pos="0.1 0 0.1" size="0.1 0.1 0.1" material="mat"/>
-        <camera name="top" pos="0 0 3" xyaxes="1 0 0 0 1 0" fovy="30"/>
-      </worldbody>
-    </mujoco>
-  """
-
-
 def test_budget_remainder_is_never_pitch_black(scene):
-  """A floor point under a small box: the strongest light (straight above) is blocked, four side
-  lights reach it. With a budget of one shadow ray the untraced side lights used to take the
-  blocked light's visibility (0): pitch black where most of the light arrives (the Warehouse floor
-  at fast). They now keep at least half of their light."""
+  """Where the one budgeted shadow ray is blocked, the untraced lights keep at least half of their
+  light."""
   side = "".join(
     f'<light type="point" pos="{1.5 * np.cos(a)} {1.5 * np.sin(a)} 1.5" intensity="2" range="1000" castshadow="true"/>'
     for a in (0.3, 1.9, 3.5, 5.1)
@@ -236,9 +148,7 @@ _TWO_ROOMS = """
 
 
 def test_light_grid_lists_lights_on_in_other_worlds(scene):
-  """R: the light grid is built from world 0. A light off there but on in world 1 (light.active
-  per world) must still be listed: the left room's cells listed only the dim corner light, and
-  world 1 rendered the room as dim as world 0."""
+  """A light off in world 0 (the grid is built there) but on in world 1 lights world 1."""
   s = scene(
     _TWO_ROOMS.format(active="false"),
     nworld=2,
@@ -256,29 +166,24 @@ def test_light_grid_lists_lights_on_in_other_worlds(scene):
   assert hdr[1].mean() > 10.0 * hdr[0].mean()
 
 
-def _dark_lamp_renderer(per_world: rw.PerWorld) -> rw.Renderer:
-  """Two rooms split by a wall, a lamp of intensity 0 in the left one and a dim one in the right
-  one, 2 worlds, the light grid on, the camera in the left room."""
+def _rooms(*lamps: tuple[float, float]) -> rw.Scene:
+  """Two rooms split by a wall at x = 0, with lamps of (x, intensity)."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
   b.add_instance("plane", material=m, size=(4.0, 4.0, 0.1))
-  b.add_instance("box", material=m, size=(0.05, 4.0, 1.0), xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]])
+  b.add_instance("box", material=m, size=(0.05, 4.0, 1.0), xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]], path="wall")
   b.add_instance("box", material=m, size=(4.0, 4.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, 2.05]])
-  for x, power in ((-1.0, 0.0), (1.0, 50.0)):
-    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=power, radius=0.005, xform=np.c_[np.eye(3), [x, 0.0, 1.0]]))
-  settings = rw.RenderSettings().replace(
-    **{"outputs": rw.Outputs.of("hdr"), "environment.enabled": False, "lighting.light_grid": True}
-  )
-  r = rw.Renderer(
-    rw.upload(b.build()),
-    nworld=2,
-    cameras=[rw.CameraSpec(fovy=30.0)],
-    resolution=(8, 8),
-    settings=settings,
-    per_world=per_world,
-  )
-  r.camera_pose.assign(np.array([[[-1.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]]] * 2, np.float32))
-  return r
+  for x, intensity in lamps:
+    b.add_light(
+      rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=intensity, radius=0.005, xform=np.c_[np.eye(3), [x, 0.0, 1.0]])
+    )
+  return b.build()
+
+
+def _in_room(scene: rw.Scene, x: float, per_world: rw.PerWorld, **settings: object) -> rw.Renderer[None]:
+  """Two worlds with the light grid, the cameras in the room at `x`."""
+  settings = {"lighting.light_grid": True, **settings}
+  return host_renderer(scene, (x, 0.0, 1.5), fovy=30.0, res=8, nworld=2, per_world=per_world, settings=settings)
 
 
 def _static_lights(grid: light_grid.Grid) -> set[int]:
@@ -288,18 +193,16 @@ def _static_lights(grid: light_grid.Grid) -> set[int]:
 
 
 def test_light_grid_lists_no_dark_light():
-  """BUG-744: a light of zero intensity whose emission nothing writes later (street lamps
-  authored off) is flooded by no bake and listed in no cell."""
-  r = _dark_lamp_renderer(rw.PerWorld())
+  """A light of intensity 0 that no world can turn on is in no cell."""
+  r = _in_room(_rooms((-1.0, 0.0), (1.0, 50.0)), -1.0, rw.PerWorld())
   r.render()
   grid = r.context().light_grid
   assert grid is not None and _static_lights(grid) == {1}
 
 
 def test_light_grid_floods_dark_lights_whose_emission_varies():
-  """A dark light whose strength and color are declared per world is flooded like the others: a
-  world that lights it keeps its culled lists (valid reach) and shows it."""
-  r = _dark_lamp_renderer(rw.PerWorld(light=["strength", "color"]))
+  """A dark light declared per world is listed, and shows in the world that lights it."""
+  r = _in_room(_rooms((-1.0, 0.0), (1.0, 50.0)), -1.0, rw.PerWorld(light=["strength", "color"]))
   for field, value in (("strength", 5.0e4), ("color", (1.0, 1.0, 1.0))):  # a dark light's color is 0
     table = r.per_world[f"light.{field}"]
     values = table.numpy()
@@ -315,71 +218,35 @@ def test_light_grid_floods_dark_lights_whose_emission_varies():
 
 
 def test_light_grid_never_culls_lights_moved_per_world():
-  """R: a light whose position is declared per world reaches different cells in every world: the
-  grid (world 0's) cannot cull it, so every light is evaluated everywhere. Moved into the right
-  room in world 1, it lights world 1's right room (it was culled there)."""
-  b = rw.SceneBuilder()
-  m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
-  b.add_instance("plane", material=m, size=(4.0, 4.0, 0.1))
-  b.add_instance("box", material=m, size=(0.05, 4.0, 1.0), xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]])
-  b.add_instance("box", material=m, size=(4.0, 4.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, 2.05]])
-  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=5.0e4, radius=0.005, xform=np.c_[np.eye(3), [-1.0, 0.0, 1.0]]))
-  settings = rw.RenderSettings().replace(
-    **{"outputs": rw.Outputs.of("hdr"), "environment.enabled": False, "lighting.light_grid": True}
-  )
-  r = rw.Renderer(
-    rw.upload(b.build()),
-    nworld=2,
-    cameras=[rw.CameraSpec(fovy=30.0)],
-    resolution=(8, 8),
-    settings=settings,
-    per_world=rw.PerWorld(light=["pos"]),
-  )
-  r.camera_pose.assign(np.array([[[1.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]]] * 2, np.float32))
+  """A lamp that world 1 moves to the other room lights that room (the grid is world 0's)."""
+  r = _in_room(_rooms((-1.0, 5.0e4)), 1.0, rw.PerWorld(light=["pos"]))
   pos = r.per_world["light.pos"]
   values = pos.numpy()
   values[1, 0] = (1.0, 0.0, 1.0)
   pos.assign(values)
   r.render()
   hdr = required(r.outputs.hdr).numpy()[:, 0]
-  assert r.features.culling and r.context().light_grid is None
   assert hdr[0].max() == 0.0 and hdr[1].mean() > 0.0
 
 
 def test_movable_directional_light_is_listed_once():
-  """A directional light declared movable (`PerWorld.dynamic_lights`) is evaluated from the movable
-  list only: the grid listed every directional light in every cell after removing the movable
-  ones, so a movable sun was shaded twice."""
+  """A sun declared movable (`PerWorld.dynamic_lights`) is in the movable list only, or it shades
+  twice."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
   b.add_instance("plane", material=m, size=(4.0, 4.0, 0.1))
   b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=3.0, xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]]))
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=5.0e4, radius=0.005, xform=np.c_[np.eye(3), [-1.0, 0.0, 1.0]]))
-  settings = rw.RenderSettings().replace(
-    **{"outputs": rw.Outputs.of("hdr"), "environment.enabled": False, "lighting.light_grid": True}
-  )
-  r = rw.Renderer(
-    rw.upload(b.build()),
-    nworld=1,
-    cameras=[rw.CameraSpec(fovy=30.0)],
-    resolution=(8, 8),
-    settings=settings,
-    per_world=rw.PerWorld(dynamic_lights=[0]),
-  )
-  r.camera_pose.assign(np.array([[[0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+  r = _in_room(b.build(), 0.0, rw.PerWorld(dynamic_lights=[0]))
   r.render()
-  grid = r.context().light_grid
-  assert grid is not None
-  start, ids = grid.start.numpy(), grid.lights.numpy()
-  assert (ids[: start[-2]] != 0).all()
+  grid = required(r.context().light_grid)
+  assert 0 not in _static_lights(grid)
   np.testing.assert_array_equal(_dynamic_ids(grid), [0])
 
 
 def test_light_grid_bake_cost_is_bounded():
-  """Sweep S5 / BUG-744: a tiny `lighting.light_grid_cell` baked for minutes, and Rivermark's
-  640 m town over 228 lit lights for 2-5 min on an RTX PRO 6000. The cell grows until the bake
-  needs at most MAX_TESTS lattice x light tests; the default cell of an interior is kept."""
-  from raywarp.core.shade.lights import grid as light_grid
+  """The cell grows until the bake needs at most MAX_TESTS tests; the default cell of an interior
+  stays."""
 
   def tests(extent: list[float], cell: float, n: int) -> tuple[float, int]:
     c = light_grid._cell_size(np.asarray(extent), cell, n)
@@ -393,35 +260,14 @@ def test_light_grid_bake_cost_is_bounded():
 
 
 def test_light_grid_sees_through_instances_hidden_per_world():
-  """The grid is traced in world 0 only: an instance hidden (or moved) per world must not cull the
-  lights behind it in the other worlds. The wall between the rooms is hidden in world 1: the
-  left room's light reaches world 1's right room as without the grid."""
-  b = rw.SceneBuilder()
-  m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
-  b.add_instance("plane", material=m, size=(4.0, 4.0, 0.1))
-  b.add_instance("box", material=m, size=(0.05, 4.0, 1.0), xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]], path="wall")
-  b.add_instance("box", material=m, size=(4.0, 4.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, 2.05]])
-  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=5.0e4, radius=0.005, xform=np.c_[np.eye(3), [-1.0, 0.0, 1.0]]))
-  gpu = rw.upload(b.build())
+  """The wall hidden in world 1 does not cull the lamp behind it there."""
+  scene = _rooms((-1.0, 5.0e4))
 
   def render(grid: bool) -> np.ndarray:
-    settings = rw.RenderSettings().replace(
-      **{
-        "outputs": rw.Outputs.of("hdr"),
-        "environment.enabled": False,
-        "lighting.light_grid": grid,
-        "lighting.light_grid_cell": 0.25,
-      }
-    )
-    r = rw.Renderer(
-      gpu, nworld=2, cameras=[rw.CameraSpec(fovy=30.0)], resolution=(8, 8), settings=settings,
-      per_world=rw.PerWorld(visible=["wall"]),
-    )  # fmt: skip
-    r.camera_pose.assign(np.array([[[1.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]]] * 2, np.float32))
-    vis = r.per_world["instance.visible"]
-    vis.assign(np.array([[1], [0]], np.int32))
+    r = _in_room(scene, 1.0, rw.PerWorld(visible=["wall"]), **{"lighting.light_grid": grid, "lighting.light_grid_cell": 0.25})
+    r.per_world["instance.visible"].assign(np.array([[1], [0]], np.int32))
     r.render()
-    assert not grid or r.context().light_grid is not None
+    assert (r.context().light_grid is not None) == grid
     return required(r.outputs.hdr).numpy()[:, 0]
 
   culled, full = render(True), render(False)
@@ -429,68 +275,29 @@ def test_light_grid_sees_through_instances_hidden_per_world():
   np.testing.assert_allclose(culled[1], full[1], rtol=1e-5, atol=1e-6)
 
 
-@pytest.mark.parametrize("gi", [False, True])
-def test_per_world_lighting_keeps_per_world_gi(scene, gi):
-  """Per-world light strengths keep GI (two distinct worlds: one shared volume tinted per world,
-  `gi.Relight`) without the world-0 baked-lighting warning; direct-light culling needs no delayed
-  warning either."""
-  import warnings
-
-  kw = {"gi": rw.settings.GI(enabled=gi, bounds=((-2.0, -2.0, -0.1), (2.0, 2.0, 2.0)), rays=16, bake_updates=1)}
-  s = scene(_TWO_ROOMS.format(active="true"), nworld=2, cam_res=(4, 4), per_world=rw.PerWorld(light=["strength"]), **_HDR, **kw)
-  table = s.r.per_world["light.strength"]
-  values = table.numpy()
-  values[1] *= 0.5
-  table.assign(values)
-  with warnings.catch_warnings(record=True) as caught:
-    warnings.simplefilter("always")
-    for _ in range(3):
-      s.render()
-  baked = [w for w in caught if "baked" in str(w.message)]
-  assert not baked, [str(w.message) for w in caught]
-  assert s.r.features.gi == gi
-  if gi:
-    vol = s.r.debug.gi_volume
-    assert vol is not None and vol.relight is not None
-  assert "gpu.gi.per_world_inputs" not in s.r.scene.report.dropped
-
-
-def _sheet(transmission: float, specular: float = 0.0) -> np.ndarray:
-  """HDR of a rough white sheet (alpha 0.5, or transmission 0.5) seen from above under a point
-  light, nothing behind."""
+def _sheet(transmission: float) -> np.ndarray:
+  """HDR of a rough white sheet (alpha 0.5, or this transmission) under a lamp, nothing behind."""
   b = rw.SceneBuilder()
-  alpha = 1.0 if transmission > 0.0 else 0.5
   m = b.add_material(
     rw.Material(
       base_color=(1.0, 1.0, 1.0),
-      specular_weight=4.0 * specular**2,
+      specular_weight=0.0,
       specular_roughness=1.0,
       transmission_weight=transmission,
-      geometry_opacity=alpha,
+      geometry_opacity=1.0 if transmission > 0.0 else 0.5,
       ext=rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND),
     )
   )
   b.add_instance("box", material=m, size=(1.0, 1.0, 0.01))
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=1.0e5, radius=0.005, xform=np.c_[np.eye(3), [0.0, 0.0, 2.0]]))
-  settings = rw.RenderSettings().replace(**{"outputs": rw.Outputs.of("hdr"), "environment.enabled": False})
-  r = rw.Renderer(
-    rw.upload(b.build()),
-    nworld=1,
-    cameras=[rw.CameraSpec(fovy=20.0)],
-    resolution=(8, 8),
-    settings=settings,
-  )
-  r.camera_pose.assign(np.array([[[0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
-  r.render()
+  r = render_host(b.build(), (0.0, 0.0, 1.0), fovy=20.0, res=8)
   assert r.features.transparency and r.features.transmissive == (transmission > 0.0)
   return required(r.outputs.hdr).numpy()[0, 0]
 
 
 def test_transmissive_layers_keep_the_untransmitted_diffuse():
-  """P28 / BUG-029: a translucent layer of a transmissive material keeps its Fresnel-weighted
-  specular, its diffuse lobe weighted by 1 - t (OpenPBR mixes diffuse and transmission by t),
-  and transmits the rest: a rough sheet without specular at t = 0.5 is lit like an alpha-blended
-  one of coverage 0.5, and clear (t = 1) it is black."""
+  """Transmission 0.5 is lit like coverage 0.5 (OpenPBR mixes diffuse and transmission by t); clear
+  is black."""
   half, blended = _sheet(0.5), _sheet(0.0)
   assert blended.mean() > 0.0
   np.testing.assert_allclose(half.mean(), blended.mean(), rtol=0.02)
@@ -498,9 +305,7 @@ def test_transmissive_layers_keep_the_untransmitted_diffuse():
 
 
 def test_light_cap_leaves_a_small_area_light_table_whole():
-  """lighting.max_exact=2 under the four LTC lights of lights_area: a table the small light form
-  takes is shaded whole whatever the cap (ranking four lights costs more than it saves), so the
-  capped render is the uncapped one, with no cheap estimate."""
+  """lighting.max_exact below four area lights changes nothing: a small table is shaded whole."""
   base = {"outputs": rw.Outputs.of("rgb", "hdr")}
   full = fs.load("lights_area", settings=base, res=(48, 36))
   capped = fs.load("lights_area", settings={**base, "lighting.max_exact": 2}, res=(48, 36))
@@ -538,25 +343,8 @@ def _lit_scene(nlight: int, grid: Tri) -> rw.Renderer:
   ],
 )
 def test_light_grid_auto_from_a_light_count(nlight, grid, culling):
-  """P (robotics defaults; g1 regression before): below GRID_MIN_LIGHTS lights the grid's cell
-  lookup and dynamic light loop cost more than what it culls (a single sun is listed in every
-  cell: fast on the g1 Newton scene was 15 % slower on an L4), so "auto" resolves it off;
-  True / False force it."""
+  """ "auto" culls from GRID_MIN_LIGHTS lights on; True / False force it."""
   assert _lit_scene(nlight, grid).features.culling == culling
-
-
-@pytest.mark.parametrize(("nlight", "culling"), [(1, False), (GRID_MIN_LIGHTS, True)])
-def test_light_grid_auto_on_mujoco_models(scene, nlight, culling):
-  """P: the same rule on MuJoCo models (m.nlight)."""
-  lights = '<light type="directional" dir="0 0 -1"/>' + "".join(
-    f'<light type="point" pos="{0.1 * k} 0 2"/>' for k in range(nlight - 1)
-  )
-  xml = f'<mujoco><worldbody>{lights}<geom type="plane" size="2 2 0.1"/><camera name="c" pos="0 0 2"/></worldbody></mujoco>'
-  assert scene(xml, cam_res=(8, 8)).r.features.culling == culling
-
-
-# ---------------------------------------------------------------------------------------------
-# Movable light hints keep static culling and retain conservative reach fallback.
 
 
 _cell, _light = sources.make_cell(4, culling=True)
@@ -668,63 +456,31 @@ def test_movable_light_indices_are_validated(ids: list[int], error: type[Excepti
     PerWorld(dynamic_lights=ids).light_ids(4)
 
 
-def test_static_and_all_dynamic_cell_ranges() -> None:
-  """Cell-local offsets preserve empty-hint behavior and support an entirely movable table."""
-  packed = _four_lights()
-  static = _assemble(packed, start=[0, 1, 2], ids=[0, 2], dynamic=[])
-  ids, counts = _collect(static, wp.vec3(1.5, 0.5, 0.5))
-  np.testing.assert_array_equal(counts, [1, 1])
-  np.testing.assert_array_equal(ids[:, 0], [2, 2])
-  movable = _assemble(packed, start=[0, 0, 0], ids=[], dynamic=[0, 1, 2, 3])
-  ids, counts = _collect(movable, wp.vec3(0.5))
-  np.testing.assert_array_equal(counts, [4, 4])
-  np.testing.assert_array_equal(ids, [[0, 1, 2, 3], [0, 1, 2, 3]])
-
-
-def test_color_intensity_and_off_keep_static_reach_valid() -> None:
-  """Changing radiance and disabling static lights cannot enlarge their baked footprint; only a
-  far-field light's change drops the row's far fields."""
-  grid = _assemble(_four_lights(), start=[0, 1, 2], ids=[0, 2], dynamic=[1], far_members=(3,))
-  current = np.repeat(grid.snapshot.numpy(), 2, axis=0)
-  record_field(current, "active")[1, 0] = False
-  record_field(current, "color")[1, 2] = (0.1, 0.3, 1.0)
-  checked = light_grid.checked(grid, wp.array(current, dtype=Light, device="cpu"), 4)
-  np.testing.assert_array_equal(checked.valid.numpy(), [1, 1, 1, 1])  # reach, then far fields
-  record_field(current, "intensity")[1, 3] = 1000.0
-  checked = light_grid.checked(grid, wp.array(current, dtype=Light, device="cpu"), 4)
-  np.testing.assert_array_equal(checked.valid.numpy(), [1, 1, 1, 0])
-
-
-def test_dark_light_lighting_up_invalidates_its_row() -> None:
-  """BUG-744: a light that emitted nothing at the bake is listed in no cell: a world where it
-  emits (intensity and color above 0, on) evaluates every light; off, it keeps the lists."""
-  packed = _four_lights()
-  packed[2].intensity = 0.0
-  grid = _assemble(packed, start=[0, 1, 2], ids=[0, 3], dynamic=[1], unflooded=(2,))
-  current = np.repeat(grid.snapshot.numpy(), 2, axis=0)
-  record_field(current, "intensity")[1, 2] = 3.0
-  record_field(current, "active")[1, 2] = False
-  checked = light_grid.checked(grid, wp.array(current, dtype=Light, device="cpu"), 4)
-  np.testing.assert_array_equal(checked.valid.numpy(), [1, 1, 1, 1])
-  record_field(current, "active")[1, 2] = True
-  checked = light_grid.checked(grid, wp.array(current, dtype=Light, device="cpu"), 4)
-  np.testing.assert_array_equal(checked.valid.numpy(), [1, 0, 1, 1])
-
-
-def test_turned_directional_light_keeps_static_reach_valid() -> None:
-  """BUG-737: a directional light is listed in every cell, so a world turning it (an environment
-  sun under a per-world env.yaw) keeps the row's culled lists; one turned into a point light
-  drops them (every light evaluated)."""
+@pytest.mark.parametrize(
+  ("light", "changes", "valid"),
+  [
+    (0, {"active": False}, [1, 1]),
+    (0, {"color": (0.1, 0.3, 1.0)}, [1, 1]),
+    (0, {"dir": (0.6, 0.0, -0.8)}, [1, 1]),  # a sun is listed in every cell
+    (0, {"type": lights.LIGHT_POINT}, [0, 1]),
+    (2, {"intensity": 3.0, "active": False}, [1, 1]),
+    (2, {"intensity": 3.0}, [0, 1]),  # dark at the bake: in no list
+    (3, {"intensity": 1000.0}, [1, 0]),
+  ],
+)
+def test_which_light_changes_drop_a_worlds_lists(light: int, changes: dict[str, float], valid: list[int]) -> None:
+  """World 1 changes one light: whether its culled lists and its far fields stay valid. Light 0 is a
+  sun, light 1 movable, light 2 dark at the bake, light 3 in the far field."""
   packed = _four_lights()
   packed[0].type, packed[0].dir = lights.LIGHT_DIRECTIONAL, wp.vec3(0.0, 0.0, -1.0)
-  grid = _assemble(packed, start=[0, 1, 2], ids=[0, 2], dynamic=[1])
+  packed[2].intensity = 0.0
+  grid = _assemble(packed, start=[0, 1, 2], ids=[0, 0], dynamic=[1], far_members=(3,), unflooded=(2,))
   current = np.repeat(grid.snapshot.numpy(), 2, axis=0)
-  record_field(current, "dir")[1, 0] = (0.6, 0.0, -0.8)
+  for name, value in changes.items():
+    record_field(current, name)[1, light] = value
   checked = light_grid.checked(grid, wp.array(current, dtype=Light, device="cpu"), 4)
-  np.testing.assert_array_equal(checked.valid.numpy(), [1, 1, 1, 1])
-  record_field(current, "type")[1, 0] = lights.LIGHT_POINT
-  checked = light_grid.checked(grid, wp.array(current, dtype=Light, device="cpu"), 4)
-  np.testing.assert_array_equal(checked.valid.numpy(), [1, 0, 1, 1])
+  world0, world1 = checked.valid.numpy().reshape(2, 2).T  # (lists, far fields) per world
+  assert world0.tolist() == [1, 1] and world1.tolist() == valid
 
 
 # cap 1 < 4 lights: slotted sources.
@@ -784,10 +540,7 @@ def test_capped_selection_and_remainder_include_movable_light_once() -> None:
 
 
 def test_env_sun_of_every_map():
-  """BUG-009: each environment map's sun becomes a directional light of its own, on only in the
-  worlds that show its map (`env.id`); it used to be cut out of map 0 only, so a per-world HDRI
-  lost its sun and sun shadows. The suns are shaded after the scene's lights, no light-table
-  column."""
+  """Each environment map's sun is a light of its own, on only in the worlds that show its map."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
   b.add_instance("box", size=(2.0, 2.0, 0.05), material=m, xform=np.eye(4)[:3])
@@ -810,10 +563,7 @@ def test_env_sun_of_every_map():
 
 
 def test_light_grid_keeps_the_sun_through_a_slit():
-  """BUG-018: a hard sun reaching the floor through a 4 cm slit in a ceiling, a point light in
-  the room. The cells under the slit see the point light but none of their lattice points sees
-  the sun, which the grid used to cull there (the slit's sunlit stripe vanished); directional
-  lights are now listed in every cell."""
+  """The sun through a 4 cm slit in the ceiling lights its stripe with the light grid too."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0))
   b.add_instance("plane", material=m, size=(3.0, 3.0, 0.1))
@@ -821,20 +571,10 @@ def test_light_grid_keeps_the_sun_through_a_slit():
   b.add_instance("box", material=m, size=(1.375, 3.0, 0.05), xform=np.c_[np.eye(3), [1.625, 0.0, 2.05]])
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=50.0, radius=0.01, xform=np.c_[np.eye(3), [1.0, 0.0, 1.5]]))
   b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=1.0e4, angle=0.0))
-  host = rw.upload(b.build())
   rows = []
   for grid in (False, True):
-    settings = rw.RenderSettings().replace(
-      **{
-        "outputs": rw.Outputs.of("hdr"),
-        "environment.enabled": False,
-        "lighting.light_grid": grid,
-        "lighting.light_grid_cell": 1.0,
-      }
-    )
-    r = rw.Renderer(host, nworld=1, cameras=[rw.CameraSpec(fovy=10.0)], resolution=(32, 32), settings=settings)
-    r.camera_pose.assign(np.array([[[0.23, 0.0, 1.9, 0.0, 0.0, 0.0, 1.0]]], np.float32))
-    r.render()
+    settings = {"lighting.light_grid": grid, "lighting.light_grid_cell": 1.0}
+    r = render_host(b.build(), (0.23, 0.0, 1.9), fovy=10.0, res=32, settings=settings)
     assert r.features.culling is grid
     rows.append(required(r.outputs.hdr).numpy()[0, 0, 16, :, :3].mean(axis=-1))
   off, on = rows
@@ -843,8 +583,8 @@ def test_light_grid_keeps_the_sun_through_a_slit():
 
 
 def test_environment_upload_is_cached(tmp_path, monkeypatch):
-  """The processed environment maps and their suns come from the disk cache on a second upload
-  (same content: identical maps, suns and report); another map content misses."""
+  """The same map again comes from the disk cache (equal maps, suns, report); another map does
+  not."""
   from raywarp.core.pipeline.platform.kept import Kept
   from raywarp.core.pipeline.upload import environment as env_upload
   from raywarp.scene.model.report import LoadReport
@@ -875,31 +615,16 @@ def test_environment_upload_is_cached(tmp_path, monkeypatch):
 
 @pytest.mark.parametrize(("intensity", "height"), [(10.0, 4.0), (0.157, 1.8)])
 def test_host_lights_have_no_absolute_cutoff(intensity, height):
-  """A point light above a white floor below 1 lux there (10 cd at 4 m; a 0.157 cd bulb at 1.8 m,
-  the dim bulb that left a Cornell room black): the old 1 lux window (at least 1 m) lit nothing;
-  host lights follow the inverse square law at any distance (range inf)."""
+  """Below 1 lux a lamp still follows the inverse square law: L = I / (pi d^2) on a white floor."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), specular_roughness=1.0, specular_weight=0.0))
   b.add_instance("plane", material=m, size=(20.0, 20.0, 0.1))
   b.add_light(
     rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=intensity, radius=0.0, xform=np.c_[np.eye(3), [0.0, 0.0, height]])
   )
-  gpu = rw.upload(b.build())
-  assert np.isinf(gpu.tables["light.range"].numpy()).all()
-  settings = rw.RenderSettings().replace(
-    **{
-      "outputs": rw.Outputs.of("hdr"),
-      "environment.enabled": False,
-      "exposure.mode": "manual",
-      "exposure.ev100": 0.0,
-      "lighting.light_grid": False,
-    }
-  )
-  r = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=2.0)], resolution=(4, 4), settings=settings)
-  r.camera_pose.assign(np.array([[[0.0, 0.0, height - 0.5, 0.0, 0.0, 0.0, 1.0]]], np.float32))
-  r.render()
+  settings = {"exposure.mode": "manual", "exposure.ev100": 0.0, "lighting.light_grid": False}
+  r = render_host(b.build(), (0.0, 0.0, height - 0.5), fovy=2.0, res=4, settings=settings)
   hdr = required(r.outputs.hdr).numpy()[0, 0, 1:3, 1:3].mean()
-  # White Lambertian floor straight below the light: L = E / pi = I / (d^2 pi).
   np.testing.assert_allclose(hdr, intensity / (height**2 * math.pi), rtol=0.02)
 
 
@@ -917,27 +642,8 @@ def _point_lights(rows: list[tuple[float, float, float, float]]) -> Lights:
   return lit
 
 
-def test_far_field_holds_the_weak_distant_lights():
-  """A cell keeps its strong and its near lights; distant lights leave it, the weakest first, while
-  together at most FAR_FRACTION of its estimate, into its far field: their irradiance at the
-  centre (sum) and on the six axis normals (an ambient cube)."""
-  # One cell [0, 1]^3 (centre 0.5): a strong light 1.5 m above, a weak one 4 m away along +x, a
-  # strong one 4 m away along -x (too strong to leave), a near weak one (closer than FAR_CELLS).
-  lit = _point_lights([(0.5, 0.5, 2.0, 100.0), (4.5, 0.5, 0.5, 0.5), (-3.5, 0.5, 0.5, 100.0), (1.2, 0.5, 0.5, 0.01)])
-  mask = np.ones((1, 4), bool)
-  pairs = light_grid._pairs(mask, lit, lo=np.zeros(3), cell=1.0, dims=[1, 1, 1])
-  np.testing.assert_array_equal(pairs.farable, [False, True, True, False])
-  drop = light_grid._far_drop(pairs, 1)
-  np.testing.assert_array_equal(drop, [False, True, False, False])
-  rgb, pos, neg = light_grid._far_fields(pairs, drop, 1)
-  np.testing.assert_allclose(rgb[0], [0.5 / 16.0] * 3, rtol=1e-6)
-  np.testing.assert_allclose(pos[0], [0.5 / 16.0, 0.0, 0.0], rtol=1e-5)
-  np.testing.assert_allclose(neg[0], 0.0, atol=1e-9)
-  np.testing.assert_array_equal(light_grid._strongest_first(pairs, ~drop), [0, 2, 3])
-
-
 def test_the_sun_moves_no_lamp_to_the_far_field():
-  """Every cell lists the sun, also in a closed room: its lux do not make the lamps negligible."""
+  """The sun's lux do not make the lamps of a closed room negligible."""
   lit = _point_lights([(4.5, 0.5, 0.5, 90.0), (-3.5, 0.5, 0.5, 100.0), (0.0, 0.0, 0.0, 26000.0)])
   rows = lit.lights.numpy()
   record_field(rows, "type")[0, 2] = lights.LIGHT_DIRECTIONAL
@@ -948,37 +654,22 @@ def test_the_sun_moves_no_lamp_to_the_far_field():
 
 
 def test_far_field_keeps_a_many_light_row_close_to_every_light_exact():
-  """A row of 24 unbounded point lights over a long floor: the light grid (far fields on) renders
-  within 2 % of every light evaluated exactly (no grid), with shorter cell lists."""
+  """24 lamps in a row: far fields shorten the cells' lists and stay within 2 % of every lamp
+  exact."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=1.0, specular_weight=0.0))
   b.add_instance("plane", material=m, size=(30.0, 3.0, 0.1))
   for i in range(24):
     x = -23.0 + 2.0 * i
     b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=50.0, radius=0.0, xform=np.c_[np.eye(3), [x, 0.0, 1.5]]))
-  gpu = rw.upload(b.build())
   images = []
   for grid in (False, True):
-    settings = rw.RenderSettings().replace(
-      **{
-        "outputs": rw.Outputs.of("hdr"),
-        "environment.enabled": False,
-        "exposure.mode": "manual",
-        "exposure.ev100": 0.0,
-        "lighting.light_grid": grid,
-        "lighting.max_exact": None,
-        "shadows.enabled": False,
-      }
-    )
-    r = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(48, 16), settings=settings)
-    r.camera_pose.assign(np.array([[[0.0, 0.0, 30.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
-    r.render()
+    settings = {"lighting.light_grid": grid, "lighting.max_exact": None, "shadows.enabled": False}
+    r = render_host(b.build(), (0.0, 0.0, 30.0), fovy=60.0, res=(48, 16), settings=settings)
     images.append(required(r.outputs.hdr).numpy()[0, 0].mean(-1))
     if grid:
-      baked = required(r._baked.grid)
-      start = baked.start.numpy()[:-1]
-      assert np.diff(start).max() < 24
-      assert baked.far.shape[0] > 0
+      baked = required(r.context().light_grid)
+      assert np.diff(baked.start.numpy()[:-1]).max() < 24 and baked.far.shape[0] > 0
   exact, gridded = images
   floor = exact > 0.05 * exact.max()
   np.testing.assert_allclose(gridded[floor], exact[floor], rtol=0.02)

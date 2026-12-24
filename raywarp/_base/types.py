@@ -51,10 +51,6 @@ class ShapeType(enum.IntEnum):
   FLEX = 105
 
 
-# Shapes traced through a triangle-mesh BVH.
-MESH_LIKE: Final = (int(ShapeType.MESH), int(ShapeType.SDF), int(ShapeType.HFIELD))
-
-
 class LightType(enum.IntEnum):
   """Punctual light kinds (MuJoCo mjtLightType values, then the core's own).
 

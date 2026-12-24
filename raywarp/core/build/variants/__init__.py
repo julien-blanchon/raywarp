@@ -1,2 +1,2 @@
-"""Kernel variants: feature resolution, canonical keys, tiers, class sets, tuning and their
+"""Kernel variants: feature resolution, canonical keys, the build word, tuning and their
 explanations."""

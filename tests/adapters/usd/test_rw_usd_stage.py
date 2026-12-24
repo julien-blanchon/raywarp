@@ -190,10 +190,8 @@ def _usd_matrices(ms):
 
 
 def test_point_instancer_transforms_are_usds_with_unit_orientations(tmp_path):
-  """The adapter composes a PointInstancer's transforms as USD does (prototype root transform,
-  scale, orientation, position), its `quath` orientations normalised: a uniformly scaled instance
-  stays a uniform scale of a rotation (USD composes the rounded quaternion unnormalised: a stretch
-  of ~1e-3, which made each instance a mesh copy at upload), and loads without a baked copy."""
+  """Composed as USD does with normalised `quath`: a uniformly scaled instance needs no baked mesh
+  copy."""
   from pxr import Usd
 
   from raywarp.core.pipeline.upload import meshes
@@ -399,9 +397,7 @@ def test_texture_size_cap_is_checked():
 
 
 def test_time_sampled_transforms_points_and_instancers_are_reported(tmp_path):
-  """A stage's animation (time-sampled transform, visibility, mesh points, PointInstancer
-  positions) is read at one time: each animated prim is reported, never silently frozen; a static
-  stage reports nothing."""
+  """Animation is read at one time: each animated prim is reported."""
   stage = new_stage(tmp_path)
   moving = quad(stage, "/W/Moving")
   op = moving.AddTranslateOp()

@@ -1,9 +1,24 @@
 # Performance
 
-## Measure first
+## Quick wins
 
-`r.profile` renders some frames and says where the time and the memory go. Those frames run the
-same code as normal ones.
+Start with these. Only the first two change the image.
+
+| do this | because |
+| --- | --- |
+| use the preset [`rw.FAST`](settings.md#presets) | it turns off most of the costly effects |
+| render smaller images, with fewer cameras | every pixel costs time |
+| request only the [outputs](cameras.md#outputs) you use | a policy that uses only depth or labels needs no colour, and then nothing is shaded |
+| put all worlds in one renderer | many renderers with few worlds each are slower |
+| read images with `.torch()` | `.numpy()` in the loop makes the GPU wait |
+| skip finished worlds: `render(d, active=ids)` | only the listed worlds are drawn ([robotics](robotics.md#episode-resets-and-finished-worlds)) |
+| [compile for your scene](#compile-for-one-scene) | worth it for long runs on one scene |
+| run one process per GPU | each renderer uses one GPU |
+
+## See where the time goes
+
+`r.profile` renders some frames, with the same code as normal ones, and prints the time of each stage and the memory of
+each part.
 
 ```python
 import numpy as np
@@ -21,29 +36,27 @@ print(profile)
 print(profile.stages["trace"].device, profile.memory["textures"])  # ms per frame, bytes
 ```
 
-Or from the shell: `raywarp profile scene.rayw --settings fast --worlds 64 --size 256x256`.
+From the shell: `raywarp profile scene.rayw --settings fast --worlds 64 --size 256x256`.
 
-"Device" is time on the GPU. "Host" is the time Python takes to start the work.
-What each effect costs is [below](#turn-off-what-you-do-not-need).
+"Device" is time on the GPU. "Host" is the time Python takes to start the work. If the host time is the larger one,
+[capture](robotics.md#physics-and-rendering-in-one-graph) the step and the render in one graph.
 
-| stage | what it does |
-| --- | --- |
-| `prepare` | loads the programs the settings need |
-| `scene`, `cameras`, `history` | reads the simulator, poses the cameras, prepares the temporal filter |
-| `accel` | updates the structures that rays are traced against |
-| `bakes` | indirect light and the light grid, when something changed |
-| `trace` | the rays and the shading |
-| `display` | temporal filter, exposure, tone mapping |
-| `geometry` | exact depth and labels beside a temporally filtered image |
-| `sensor`, `checks` | sensor effects; checks of the inputs |
+| stage | what it does | if it is large |
+| --- | --- | --- |
+| `prepare` | loads the programs the settings need | |
+| `scene`, `cameras`, `history` | reads the simulator, poses the cameras, prepares the temporal filter | |
+| `accel` | updates the structures that rays are traced against | leave what never moves out of `PerWorld(pose=...)` ([what moving objects cost](#what-moving-objects-cost)) |
+| `bakes` | indirect light and the light grid, when something changed | if it runs in every frame: `gi.relight="on_request"`, or `gi.enabled=False` outdoors |
+| `trace` | the rays and the shading | [turn off](#turn-off-what-you-do-not-need) what you do not need |
+| `display` | temporal filter, exposure, tone mapping | |
+| `geometry` | exact depth and labels beside a temporally filtered image | |
+| `sensor`, `checks` | sensor effects; checks of the inputs | |
 
-If you time a loop yourself, call `wp.synchronize_device()` before you read the clock, and leave out the first
-frames.
+To time a loop yourself, call `wp.synchronize_device()` before you read the clock, and leave out the first frames.
 
 ## Turn off what you do not need
 
-`trace` is one number, but many effects share it. `features=True` measures each effect that your scene uses:
-it turns one off, renders, and turns it on again.
+`features=True` measures each effect that your scene uses: it turns one off, renders, and turns it on again.
 
 ```python
 costs = r.profile(features=True).features
@@ -51,54 +64,105 @@ print(costs)
 r.update_settings({"shadows.enabled": False})  # the setting of the row you choose
 ```
 
-Or `raywarp profile scene.usd --features --worlds 64`. For every effect you get the setting that turns it off, the time
-it saves, and how much the image changes: the share of pixels that look different, and the mean change of all of them.
+From the shell: `raywarp profile scene.usd --features --worlds 64`. For every effect you get the setting that turns it
+off, the time it saves, the share of pixels that look different, and the mean change of all pixels.
 
+- Measure with the number of worlds and the image size that you train with, and with nothing else on the GPU.
 - The savings overlap, so they do not add up. Turn one off, then measure again.
 - The frame is timed twice, at the start and at the end. A saving smaller than the difference means nothing.
-- Nothing else should run on the GPU meanwhile.
-- Measure with the number of worlds and the image size that you train with: the shares depend on both.
-- It renders with a second renderer beside yours, so your settings, images and temporal history stay as they are.
-  This needs the memory of a second renderer; without enough it raises `MemoryError`.
-- Automatic exposure measures every variant again, as if you had started with it. Turning off something that gives
-  light therefore changes most pixels a little.
+- With automatic exposure, turning off something that gives light changes most pixels a little.
+- Your renderer stays as it is. The measurement uses a second one, and raises `MemoryError` if the GPU has no room for it.
 
 | effect | setting | what you lose |
 | --- | --- | --- |
 | `glass` | `transparency.enabled=False` | clear glass: you see through it as if it was not there. Beakers and windows disappear, also from depth and labels. Pale liquids disappear too; strongly coloured liquids and dark glass become solids of their colour. Surfaces with plain alpha blending become opaque. To keep the glass, try `glass layers` first |
 | `glass layers` | `transparency.max_layers=1` | glass behind glass is only a tint, without its own light and reflections |
-| `glass shadows` | `shadows.translucent="off"` | glass throws a full shadow, and a lamp behind it is dark |
+| `glass shadows` | `shadows.translucent="off"` | glass throws a full shadow, and a light behind it is dark |
 | `reflections` | `reflections.enabled=False` | mirrors and polished floors show the sky and a plain blur of the surroundings, not the objects around them |
-| `shadows` | `shadows.enabled=False` | all shadows: sun and lamps shine through walls, so rooms get much too bright |
-| `shadow casters` | `shadows.max_casters=2` | weaker lamps no longer have shadows of their own |
+| `shadows` | `shadows.enabled=False` | all shadows: sun and lights shine through walls, so rooms get much too bright |
+| `shadow casters` | `shadows.max_casters=2` | weaker lights no longer have shadows of their own |
 | `shadow samples`, `shadow filter` | `shadows.samples=1`, `shadows.filter="off"` | soft edges |
-| `exact lights` | `lighting.max_exact=4` | highlights and shadows of the weaker lamps. With few lamps it can be slower: check the measured saving |
-| `area lights` | `lighting.area_lights="point"` | long highlights of tubes and panels; a surface close to a lamp gets a bright spot |
+| `exact lights` | `lighting.max_exact=4` | highlights and shadows of the weaker lights. With few lights it can be slower: check the measured saving |
+| `area lights` | `lighting.area_lights="point"` | long highlights of tubes and panels; a surface close to a light gets a bright spot |
 | `emissive lights` | `lighting.emissive_lights=False` | screens and glowing panels still glow, but light nothing directly: a hall lit by them gets dark |
-| `contact occlusion` | `lighting.contact_ao=0.0` | the soft dark area where a moving object touches something ([what it costs](settings.md#what-contact-shadows-cost)) |
+| `contact occlusion` | `lighting.contact_ao=0.0` | the soft dark area where a moving object touches something ([what it costs](#what-contact-shadows-cost)) |
 | `material layers` | `openpbr.layers=False` | brushed metal, cloth sheen, and the finer look of a clear coat |
 | `texture anisotropy` | `surfaces.anisotropy=1` | sharp textures on floors seen at a low angle |
 | `temporal filter` | `aa.mode="none"` | smooth edges |
-| `full resolution` | `aa.scale=0.67` | some sharpness, mostly in motion ([more](settings.md#what-each-group-does)) |
+| `full resolution` | `aa.scale=0.67` | some sharpness, mostly in motion ([more](settings.md#smooth-edges-aa)) |
 | `indirect light` | `gi.enabled=False` | light that bounces. Indoors this can make the image much brighter, not only darker: with an environment map the sky's light then comes through the walls, without one the shadows turn black. Best left on indoors |
 | `bloom` | `post.bloom_strength=0.0` | the glow around bright spots |
 
-`rw.FAST` turns most of these off at once.
+### What moving objects cost
 
-## Other ways to make it faster
+Declare every object that a robot could touch, not only the ones that you expect to move. The first one costs the
+most, because each ray then also looks for the world's own objects. Hundreds more add little:
 
-| if this is large | try |
-| --- | --- |
-| everything | a smaller image, or fewer cameras |
-| `bakes` in every frame | `gi.relight="on_request"`; `gi.enabled=False` outdoors |
-| `accel` | fewer objects under `PerWorld(pose=...)`: each has a copy in every world |
-| host time above device time | [capture](robotics.md#physics-and-rendering-in-one-graph) the step and the render |
-| finished worlds | `render(d, active=ids)` ([robotics](robotics.md#episode-resets-and-finished-worlds)) |
+| 64 worlds, 512 x 512 | all fixed | 10 can move | every small object can move |
+| --- | ---: | ---: | ---: |
+| Apartment | 12.2 ms | 13.3 ms | 13.9 ms |
+| Loading yard, outdoors | 21.4 ms | 23.0 ms | 24.9 ms |
+| Classroom | 25.7 ms | 28.3 ms | 35.5 ms |
+| Atelier | 31.1 ms | 34.2 ms | 39.8 ms (845 objects) |
+| Laboratory with glassware | 36.5 ms | 38.9 ms | 43.1 ms (748 objects) |
+| Kitchen | 43.3 ms | 47.9 ms | 53.1 ms |
+| Warehouse, 230 lamps | 55.4 ms | 55.0 ms | 67.6 ms |
 
-- One renderer with many worlds is faster than many renderers with few.
-- If the policy uses only depth or labels, do not request colour.
-- `.numpy()` in the loop makes the GPU wait. Use `.torch()`.
-- For several GPUs, run one process per GPU.
+A lamp that can move costs more than another object, because its light then differs between worlds. Walls and floors
+should stay fixed: only fixed objects give indirect light.
+
+### What contact shadows cost
+
+About 0.05 ms per frame, plus a part that grows with the pixels near moving objects and the number of objects that overlap
+there. Without moving objects they cost nothing.
+
+<details><summary>Measured with the default settings on an RTX PRO 6000, at commit 045a181fd</summary>
+
+| scene | worlds | image | adds | share of the frame |
+| --- | --- | --- | --- | --- |
+| robot arm | 1 | 512x512 | 0.05 ms | 8.4 % |
+| robot arm | 64 | 128x128 | 0.06 ms | 6.2 % |
+| robot arm | 64 | 512x512 | 0.16 ms | 2.5 % |
+| robot arm, lens model | 64 | 512x512 | 0.28 ms | 4.1 % |
+| robot arm | 64 | 1920x1080 | 0.69 ms | 1.8 % |
+| robot arm | 4,096 | 128x128 | 0.68 ms | 2.1 % |
+| 200 loose objects | 64 | 512x512 | 0.50 ms | 8.5 % |
+| robot arm in a detailed workshop | 64 | 512x512 | 0.12 ms | 0.2 % |
+
+</details>
+
+## Compile for one scene
+
+raywarp's ready-made programs start at once with any scene, but they carry a little code your scene may not need.
+For a training run of hours, let the driver compile the programs for your scene alone:
+
+```python
+settings = rw.RenderSettings().replace({"performance.scene_compile": True})  # give it to rw.Renderer
+```
+
+The image is the same. The first image of a new scene waits 4 to 17 seconds; the driver keeps the result on disk, so the
+next run does not wait. A feature that turns on or off, or a table that changes size, compiles again: leave it off while
+you edit a scene. It needs OptiX; the software tracer raises.
+
+| 64 worlds, 512 x 512 | ready-made | compiled for the scene |
+| --- | ---: | ---: |
+| Franka arm on a plain floor (`franka`) | 4.68 ms | 4.32 ms |
+| Unitree G1 (`unitree_g1`) | 4.58 ms | 4.11 ms |
+| Apartment (`polyhaven_apartment`) | 11.3 ms | 10.1 ms |
+| Classroom (`blender_classroom`) | 25.8 ms | 23.2 ms |
+| Atelier (`atelier`) | 33.8 ms | 29.7 ms |
+| Warehouse, 230 lamps (`mega_warehouse`) | 53.0 ms | 46.2 ms |
+
+How much you gain depends on the scene:
+
+| scene | more images per second | why |
+| --- | ---: | --- |
+| a robot on a floor, a room | 8 to 12 % | the ready-made program fits the scene nearly exactly |
+| many lights, many materials | 14 to 15 % | each pixel runs the long light and material code, with checks for kinds of light or material you do not have |
+| much glass in view | 18 to 19 % | the same, repeated at each surface the ray crosses |
+
+About half of it is code for features the scene does not use. The rest is values that the driver can only build in for
+one scene. No single feature or value stands out.
 
 ## Use less memory
 
@@ -129,7 +193,7 @@ it saves, and how much the image changes: the share of pixels that look differen
 The other sizes are listed for five of the scenes. With 4,096 worlds at 128 x 128 the images per second stay
 within 1 % of those with 512, and `franka` makes 10 % more.
 
-How it was measured:
+<details><summary>How it was measured</summary>
 
 - Every world has one camera, each at a slightly different place. The images stay on the GPU.
 - The time is the median of three intervals of about 0.4 s, each ended by waiting for the GPU.
@@ -138,6 +202,8 @@ How it was measured:
   1 world and 1.8 ms with 64 at 512 x 512. Loaded from USD and standing still, it takes 0.15 ms and 5.57 ms.
 - With more than one world, the yard, the kitchen, the laboratory and the warehouse use smaller textures.
 - The version is 0.4.1 before its release.
+
+</details>
 
 ```bash
 python -m benchmarks matrix --scene atelier franka

@@ -1,10 +1,4 @@
-"""Tests for Round-C2 upload-time preprocessing:
-1. Scalar emission without fake 1x1 white emissive texture (`TexRole.EMISSIVE == -1`, `notex`).
-2. Constant-texture folding (flat NORMAL, constant RGB, constant ORM with O >= 0.999) + pre-mip /
-   pre-BC 1x1 uniform detection in `TexturePool._build`.
-3. Vectorized CPU upload loops (`vertex_tangents`, `_corner_rows`, `gas.py` `face_mesh`) and
-   bit-exact 30-bit Morton triangle & first-use vertex reordering (`morton_reorder_table`).
-"""
+"""What an upload folds or reorders changes no image."""
 
 from __future__ import annotations
 
@@ -71,15 +65,8 @@ def _render_scene(
   return gpu, out
 
 
-# ---------------------------------------------------------------------------------------------
-# 1. Scalar emission without fake 1x1 white emissive texture
-# ---------------------------------------------------------------------------------------------
-
-
 def test_scalar_emission_leaves_emissive_slot_unbound_and_stays_notex() -> None:
-  """Untextured scalar emissive material keeps `TexRole.EMISSIVE == -1`, allocates zero extra GPU
-  textures, stays `notex` (`features.textures is False`), and emits exact `emission_color * L`
-  even when `base_color` differs from `emission_color`."""
+  """An emission without a texture makes no texture and shows its color, whatever the base color."""
   b = rw.SceneBuilder()
   mat = rw.Material(
     base_color=(0.05, 0.05, 0.05),
@@ -116,15 +103,9 @@ def test_scalar_emission_leaves_emissive_slot_unbound_and_stays_notex() -> None:
       r.close()
 
 
-# ---------------------------------------------------------------------------------------------
-# 2. Constant-texture folding (flat NORMAL, constant RGB, constant ORM) & pre-mip/pre-BC 1x1
-# ---------------------------------------------------------------------------------------------
-
-
 def test_constant_flat_normal_rgb_orm_fold_to_unbound_and_match_unfolded() -> None:
-  """Flat normal map `(128, 128, 255)` / `(0.5, 0.5, 1.0)`, constant RGB albedo (with scale/bias),
-  and constant ORM (`O >= 0.999`) fold cleanly to `texid == -1`, leave `capabilities.textures`
-  empty, and match unfolded renders to `PSNR >= 60 dB`."""
+  """Flat normal maps and constant color, roughness and metalness maps move into the material, and
+  the image stays."""
   b = rw.SceneBuilder()
   flat_nrm_f = b.add_texture(
     np.broadcast_to(np.array([[[0.5, 0.5, 1.0, 1.0]]], np.float32), (8, 8, 4)).copy(), colorspace="linear"
@@ -175,8 +156,7 @@ def test_constant_flat_normal_rgb_orm_fold_to_unbound_and_match_unfolded() -> No
 
 
 def test_non_foldable_constant_textures_stay_bound() -> None:
-  """BORDER-wrapped constant textures, non-flat constant normals, and constant ORM with `O < 0.999`
-  are NOT folded away."""
+  """Constant textures with a black border, a tilted normal or an occlusion below 1 stay."""
   b = rw.SceneBuilder()
   border_rgb = b.add_texture(np.full((8, 8, 4), 128, np.uint8), colorspace="linear", wrap=("black", "black"))
   tilted_nrm = b.add_texture(
@@ -198,8 +178,7 @@ def test_non_foldable_constant_textures_stay_bound() -> None:
 
 
 def test_pool_pre_mip_uniform_skips_bc_compression(monkeypatch: pytest.MonkeyPatch) -> None:
-  """A texture whose used channels are constant collapses to 1x1 BEFORE mip generation and BC
-  compression, preserving logical `tex_size`."""
+  """A texture constant in the channels it is read for is one texel of the size it had."""
   b = rw.SceneBuilder()
   texels = np.full((64, 32, 4), 120, np.uint8)
   texels[:32, :, 3] = 0  # an alpha the base color does not read
@@ -215,11 +194,6 @@ def test_pool_pre_mip_uniform_skips_bc_compression(monkeypatch: pytest.MonkeyPat
   assert gpu.tex_size.numpy()[tid].tolist() == [32.0, 64.0]
 
 
-# ---------------------------------------------------------------------------------------------
-# 3. Bit-exact Tier A static rigid mesh merging
-# ---------------------------------------------------------------------------------------------
-
-
 def _uv_sphere(n: int = 8) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
   th, ph = np.meshgrid(np.linspace(0.08, np.pi - 0.08, n), np.linspace(0.0, 2.0 * np.pi, 2 * n), indexing="ij")
   pts = np.stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)], -1).reshape(-1, 3).astype(np.float32)
@@ -233,13 +207,8 @@ def _uv_sphere(n: int = 8) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarr
   return pts, np.array(tris, np.int32), pts.copy(), uv
 
 
-# ---------------------------------------------------------------------------------------------
-# 4. Vectorized CPU loops + 3D Morton spatial triangle & vertex reordering
-# ---------------------------------------------------------------------------------------------
-
-
 def test_vertex_tangents_bincount_matches_add_at_bit_exact() -> None:
-  """Vectorized `np.bincount` in `vertex_tangents` matches the reference `np.add.at` loop."""
+  """The tangents are those of a loop over the corners."""
   pts, tris, nrm, uv = _uv_sphere(16)
   b = rw.SceneBuilder()
   m0 = b.add_mesh(pts, tris, normals=nrm, uvs=uv)
@@ -293,8 +262,7 @@ def test_vertex_tangents_bincount_matches_add_at_bit_exact() -> None:
 def test_morton_reorder_improves_locality_preserves_index_sharing_and_renders_bit_exact(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """30-bit Morton reordering on a shuffled >= 256-tri mesh dramatically improves triangle locality,
-  keeps `facenormal == face` and `facetexcoord == face` sharing intact, and renders bit-exact."""
+  """Triangles put in Morton order share their index buffers and draw the same image."""
   pts, tris, nrm, uv = _uv_sphere(16)  # 15 * 31 * 2 = 930 tris >= 256
   rng = np.random.default_rng(42)
   perm = rng.permutation(len(tris))

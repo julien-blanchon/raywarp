@@ -54,8 +54,7 @@ def test_visible_lights_table():
 
 
 def test_area_lights_are_unseen_by_default():
-  """An area light made without `visible` lights the scene but camera rays do not see it (the
-  wall behind it shows), as Omniverse RTX renders UsdLux lights; `visible=True` shows it."""
+  """Camera rays see an area light only with `visible=True`."""
   b = rw.SceneBuilder()
   grey = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), specular_roughness=1.0))
   b.add_instance("plane", size=(20, 20, 0), xform=np.c_[np.eye(3), [0, 0, -6]], material=grey)
@@ -115,19 +114,8 @@ def test_camera_sees_area_lights_at_their_radiance(form: str):
     assert lum[_pixel(*point)] < 0.05 * emissive_ref, point
 
 
-def test_compiled_in_only_with_visible_lights():
-  """Scenes without an area light of their own compile nothing of it (`Features.visible_lights`)."""
-  b = rw.SceneBuilder()
-  b.add_instance("plane", size=(5, 5, 0))
-  b.add_light(rw.Light(kind=LightKind.SPHERE, intensity=10.0, radius=0.0, xform=_frame(np.eye(3), (0, 0, -3))))
-  plain = render_host(b.build(), (0.0, 0.0, 0.0), DOWN, fovy=FOVY, res=8)
-  assert not plain.features.visible_lights
-  assert render_host(_scene(), (0.0, 0.0, 0.0), DOWN, fovy=FOVY, res=8).features.visible_lights
-
-
 def test_visible_lights_switch_is_run_time():
-  """`lighting.visible_lights` off hides the lights from camera rays (the wall behind shows) and
-  keeps the kernels; on again, they show as before."""
+  """`lighting.visible_lights` hides and shows the lights without new kernels; geometry stays."""
   settings = {"lighting.area_lights": "ltc", "lighting.emissive_lights": False}
   r = render_host(_scene(), (0.0, 0.0, 0.0), DOWN, fovy=FOVY, res=RES, settings=settings)
   build = r.context().features

@@ -174,9 +174,8 @@ def test_lumens_light_renders_its_flux():
 
 
 def test_photometric_dome_illuminance(tmp_path):
-  """PhotometricDomeLightAPI: the dome is scaled so that an upward-facing surface receives
-  `photometric:illuminance` lux: a 50 % Lambertian floor under a sky (bright zenith, dark
-  ground) shows 0.5 E / pi."""
+  """An upward surface receives `photometric:illuminance` lux: a 50 % Lambertian floor shows 0.5 E /
+  pi."""
   stage = new_stage(tmp_path)
   h = 64
   sky = np.ones((h, 2 * h, 3)) * np.linspace(2.0, 0.1, h)[:, None, None]

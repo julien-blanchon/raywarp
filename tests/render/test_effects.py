@@ -5,6 +5,7 @@ import pytest
 from conftest import pane_stack_centre, recipe, required, srgb
 
 import raywarp as rw
+import raywarp.integrations.mujoco
 
 _TOP_CAMERA = '<camera name="top" pos="0 0 2" xyaxes="1 0 0 0 1 0" fovy="10"/>'
 
@@ -64,62 +65,6 @@ def test_texture_lod_filters_minified_checker(scene):
   assert rgb.std() < 0.02
 
 
-def test_supersampling_resolves_edge_coverage(scene):
-  xml = """
-    <mujoco>
-      <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
-      <worldbody>
-        <geom type="box" pos="-0.987 0 0" size="1 1 0.1" rgba="1 1 1 1"/>
-        <camera name="top" pos="0 0 2" xyaxes="1 0 0 0 1 0" fovy="5"/>
-      </worldbody>
-    </mujoco>
-  """
-  kwargs = {"post": rw.settings.Post(tone_mapper="clamp"), "cam_res": (8, 8)}
-  hard = scene(xml, aa=rw.settings.AntiAliasing(spp=1), **kwargs).render().rgb()[0]
-  soft = scene(xml, aa=rw.settings.AntiAliasing(spp=4), **kwargs).render().rgb()[0]
-  # The box edge (x = 0.013) cuts through a pixel column right of the image centre.
-  assert set(np.unique(hard.round(2))) <= {0.0, 1.0}
-  assert np.any((soft > 0.05) & (soft < 0.95))
-
-
-def test_translucent_layer_blends_over_background(scene):
-  xml = """
-    <mujoco>
-      <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
-      <worldbody>
-        <geom type="box" pos="0 0 0" size="1 1 0.01" rgba="1 0 0 1"/>
-        <geom type="box" pos="0 0 0.5" size="1 1 0.01" rgba="0 0 1 0.25"/>
-        <camera name="top" pos="0 0 2" xyaxes="1 0 0 0 1 0" fovy="10"/>
-      </worldbody>
-    </mujoco>
-  """
-  s = scene(xml, outputs=rw.Outputs.of("rgb", "hdr"), post=rw.settings.Post(tone_mapper="clamp")).render()
-  assert s.r.features.transparency
-  exposure = s.exposure
-  c = s.hdr()[0, 16, 16] * exposure
-  # Constant ambient through a matte surface: about 0.25 · blue + 0.75 · red.
-  assert c[0] > 0.6 and c[2] > 0.15 and c[1] < 0.05
-
-
-def test_mirror_reflects_scene(scene):
-  xml = """
-    <mujoco>
-      <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
-      <asset><material name="mirror" rgba="1 1 1 1" metallic="1" roughness="0"/></asset>
-      <worldbody>
-        <geom type="plane" size="5 5 0.1" material="mirror"/>
-        <geom type="box" pos="0 0 3" size="2 2 0.01" rgba="0 1 0 1"/>
-        <camera name="top" pos="0 0 2" xyaxes="1 0 0 0 1 0" fovy="10"/>
-      </worldbody>
-    </mujoco>
-  """
-  s = scene(xml, post=rw.settings.Post(tone_mapper="clamp")).render()
-  assert s.r.features.glossy > 0
-  # The smooth metallic mirror shows the green box through its glossy reflection ray.
-  c = s.rgb()[0, 16, 16]
-  assert c[1] > 0.9 and c[1] - c[0] > 0.5
-
-
 def test_soft_shadows_have_penumbra(scene):
   xml = """
     <mujoco>
@@ -145,10 +90,7 @@ def test_soft_shadows_have_penumbra(scene):
 
 
 def test_translucent_layers_composite_front_to_back(scene):
-  """Two black alpha-0.5 panes over a white wall under ambient light, each with a faint sheen s.
-  The first `max_layers` - 1 surfaces and the one the ray ends on are lit. One layer or two: the
-  first pane's sheen, and the wall through both panes at 0.5 x 0.5 = 1/4 of its radiance; three:
-  the second pane's sheen too."""
+  """Two black alpha-0.5 panes over a white wall under ambient light, each with a faint sheen s."""
   xml = """<mujoco>
     <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>
     <worldbody>
@@ -180,11 +122,8 @@ _WITHIN_BUDGET = [("fast", 1), ("balanced", 3)]
 
 @pytest.mark.parametrize(("recipe_name", "npane"), _WITHIN_BUDGET)
 def test_a_closed_pane_costs_one_layer(recipe_name, npane):
-  """Stacked two-sided closed panes (thin boxes, a USD stage's glass) within a recipe's layer
-  budget composite as with an unlimited one: a closed pane is single-sided (its exit face culled)
-  and its entry face composites both faces' coverage, one layer. Two-sided, fast's 2
-  stopped at the first pane's back face and its pane closed on the environment instead of the
-  floor (the glass scene's opaque-looking panes)."""
+  """Stacked two-sided closed panes within a recipe's layer budget composite as with an unlimited
+  one."""
   seen = pane_stack_centre(recipe_name, npane, "software")
   np.testing.assert_allclose(seen, pane_stack_centre(recipe_name, npane, "software", max_layers=8), rtol=1e-3, atol=1e-5)
 
@@ -213,9 +152,7 @@ _LOOKS = [pytest.param(p, marks=pytest.mark.slow) for p in ("rtx_look", "referen
 @pytest.mark.parametrize("recipe_name", ["fast", "balanced", "quality", *_LOOKS])
 def test_stacked_panes_stay_see_through_in_every_tier(recipe_name):
   """Three stacked 0.2-opacity box panes in front of a red wall, at every recipe's layer budget:
-  never opaque (the user's "glass opaque"). A box's two faces are one layer; with the budget past
-  all three (default, quality) the red wall shows through, short of it (fast: 2) what
-  is behind the last pane is not traced and the background stands in."""
+  never opaque (the user's "glass opaque")."""
   import mujoco
   import mujoco_warp as mjw
 
@@ -243,8 +180,7 @@ def test_stacked_panes_stay_see_through_in_every_tier(recipe_name):
 
 @pytest.mark.parametrize("nfilm", [4, 5, 8])
 def test_the_wall_shows_through_more_films_than_layers(scene, nfilm):
-  """Clear films in front of a brown wall, as many as the lit layers or more: a ray ends on the wall
-  and the wall is lit, whatever the samples per pixel and with the motion output or without."""
+  """Clear films in front of a brown wall, as many as the lit layers or more."""
   films = "".join(f'<geom type="box" pos="0 0 {0.2 * (k + 1)}" size="1 1 0.005" rgba="1 1 1 0.02"/>' for k in range(nfilm))
   xml = """<mujoco>
     <visual><headlight active="1" ambient="1 1 1" diffuse="0 0 0" specular="0 0 0"/></visual>

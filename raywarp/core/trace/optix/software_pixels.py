@@ -14,14 +14,14 @@ from raywarp.core.trace import frame_structs
 from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   SOFTWARE_BLOCK,
   RichLaunchParams,
-  RichPrograms,
   SoftwareGeometry,
   SoftwareLaunchParams,
   build_rich,
   rich_materials_from,
   software_tracer,
 )
-from raywarp.core.trace.optix.thin_optix import BoundEntries, CustomGeometry, CutFn, PixelRenderer
+from raywarp.core.trace.optix.pixel_versions import RichVersion
+from raywarp.core.trace.optix.thin_optix import CustomGeometry, CutFn, PixelRenderer
 
 if TYPE_CHECKING:
   from raywarp.core.kernels.wf_common import WavefrontGeo
@@ -57,35 +57,17 @@ class SoftwarePrograms:
     self._device = device
     self._is_cpu = device_caps(device).kind == "cpu"
 
-  def create_modules(
-    self,
-    passes: Sequence[tuple[RichPrograms, int]],
-    params: RichLaunchParams,
-    bound: BoundEntries,
-    *,
-    prelink_locked_exposure: bool,
-  ) -> None:
-    """Loads the kernels of `passes`."""
-    del bound, prelink_locked_exposure
-    for source, _registers in passes:
-      pixel_module(source.program, cutouts=_has_cutouts(params)).load(self._device, block_dim=SOFTWARE_BLOCK)
+  def create_modules(self, versions: Sequence[RichVersion], params: RichLaunchParams) -> None:
+    """Loads the kernels of `versions`: a kernel handles everything."""
+    for version in versions:
+      wp.load_module(pixel_module(version.program, cutouts=_has_cutouts(params)), device=self._device)
 
-  def launch(
-    self,
-    source: RichPrograms,
-    params: RichLaunchParams,
-    count: int,
-    cut_fn: CutFn | None = None,
-    *,
-    max_registers: int,
-    bound: BoundEntries,
-    prelink_locked_exposure: bool = False,
-  ) -> None:
-    """Runs the kernel of `source` for `count` threads, in bands over the cores of a CPU."""
-    del cut_fn, max_registers, bound, prelink_locked_exposure
+  def launch(self, version: RichVersion, params: RichLaunchParams, count: int, cut_fn: CutFn | None = None) -> None:
+    """Runs the kernel of `version` for `count` threads, in bands over the cores of a CPU."""
+    del cut_fn
     if count <= 0:
       return
-    kernel = pixel_kernel(source.program, cutouts=_has_cutouts(params))
+    kernel = pixel_kernel(version.program, cutouts=_has_cutouts(params))
     if not self._is_cpu:
       wp.launch(kernel, dim=count, inputs=[params, 0], block_dim=SOFTWARE_BLOCK, device=self._device)
       return
@@ -111,7 +93,7 @@ class SoftwarePixels(PixelRenderer):
 
   def custom_geometry(self) -> CustomGeometry:
     """Nothing: the traversal intersects curves and primitives itself."""
-    return CustomGeometry(self._dummy_i, self._dummy_i2, self._dummy_i, self._dummy_i2, self._dummy_u32, None)
+    return CustomGeometry(self._dummy_i, self._dummy_i2, self._dummy_i, self._dummy_i2, self._dummy_u32)
 
   def structures(self, ctx: FrameContext) -> tuple[int, ...]:
     """The addresses of the traversal structures."""
@@ -129,8 +111,3 @@ class SoftwarePixels(PixelRenderer):
     p = SoftwareLaunchParams()
     p.geo = out
     return p
-
-  def bound_params(self, p: RichLaunchParams) -> BoundEntries:
-    """None: kernels read every parameter at run time."""
-    del p
-    return ()

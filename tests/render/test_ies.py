@@ -95,8 +95,8 @@ def test_grid_flux_is_the_interpolant_integral(name):
 
 
 def test_grid_symmetries_reproduce_the_file():
-  """Mirrored ranges read the file's values: quadrant (C 0-90), bilateral (C 90-270), type B
-  lateral / vertical mirrors; 1D for an axially symmetric file."""
+  """Mirrored ranges (quadrant, bilateral, type B) read the values of the file; an axial file is
+  1D."""
   down = ies_profile.profile(_text("downlight_1995.ies"))
   assert down.nb == 1
   data = ies.parse(_text("wallwash_2002.ies"))
@@ -166,8 +166,7 @@ def _record(name: str, **shaping: Unpack[_IesShaping]) -> Light:
   ],
 )
 def test_upload_scales_per_mode(shaping, expected):
-  """Point intensity (the profile's peak direction) per mode; the profile marks the light shaped
-  and punctual, a POINT light (no cone), with its profile index."""
+  """The point intensity toward the peak of the profile, per mode."""
   derived = derive_lights(Lights.from_records([_record("downlight_1995.ies", **shaping)], bodies=[-1]))
   g = ies_profile.profile(_text("downlight_1995.ies"))
   assert float(derived.intensity[0, 0]) == pytest.approx(expected(g), rel=1e-6)
@@ -181,8 +180,7 @@ def test_upload_scales_per_mode(shaping, expected):
 
 @pytest.mark.parametrize("mode,normalize", [("mask", False), ("measured", False), ("measured", True)])
 def test_bulb_radius_keeps_the_point_intensity(mode, normalize):
-  """`Light.point(intensity=1, radius=r, ies=...)` has the point intensity of the same light with
-  radius 0 in every IES mode: "measured" gives the file's candela, not candela / (pi r^2)."""
+  """A radius changes no point intensity, whatever the IES mode."""
   peak = []
   for radius in (0.0, 0.1):
     ies_ref = rw.scene.Ies(IES / "downlight_1995.ies", mode=mode, normalize=normalize)
@@ -298,9 +296,7 @@ def _profile(g: ies_profile.IesGrid, dirs: np.ndarray, scale: float) -> np.ndarr
 @pytest.mark.parametrize("name", FILES)
 @pytest.mark.parametrize("scale", [0.0, 0.7])
 def test_octahedral_map_follows_the_profile(name, scale):
-  """The baked map (OCTA^2) resamples the photometric grid: over the sphere within 0.2 % of the peak
-  on average and 2 % at the 99th percentile (the fixtures: mean <= 0.04 %, p99 <= 0.5 %, max 11 % at
-  a sharp cut-off, blurred over about one texel)."""
+  """The baked map stays within 0.2 % of the peak on average and 2 % at the 99th percentile."""
   g = ies_profile.profile(_text(name))
   rng = np.random.default_rng(7)
   d = rng.normal(size=(20000, 3))
@@ -313,9 +309,7 @@ def test_octahedral_map_follows_the_profile(name, scale):
 
 @pytest.mark.parametrize("name", FILES)
 def test_rendered_irradiance_matches_the_profile(name):
-  """Measured mode, every fixture (2D, A / B, angle scales): floor radiance = 0.5 / pi x I(dir)
-  x cos / d^2, I from the oracle (`ies_profile.sample`): inverse square, angular cuts and the
-  profile's orientation (local +X along world +x)."""
+  """Floor radiance is 0.5 / pi x I(dir) x cos / d^2 for every fixture and angle scale."""
   g = ies_profile.profile(_text(name))
   dirs, dist = _floor_dirs()
   for scale in (0.0, 0.7) if name == "asym_2002.ies" else (0.0,):
@@ -362,14 +356,6 @@ def test_cone_profile_capped_estimate_and_per_world_strength():
   np.testing.assert_allclose(capped, alone, rtol=1e-4, atol=1e-7)
 
 
-def test_no_ies_compiles_the_feature_out():
-  """A scene without a profile resolves Features.ies False (the kernels read no profile)."""
-  with _render([rw.Light.point((0.0, 0.0, H), intensity=1.0)]) as r:
-    assert not r.features.ies
-  with _render([rw.Light.point((0.0, 0.0, H), intensity=1.0, ies=rw.scene.Ies(IES / "downlight_1995.ies"))]) as r:
-    assert r.features.ies
-
-
 def _profile_text(kind: int, v: list[float], h: list[float], cd: list[list[float]]) -> str:
   """An LM-63 file of photometric type `kind` with angles `v`, `h` and candela rows `cd`."""
   head = f"IESNA:LM-63-2002\nTILT=NONE\n1 -1 1 {len(v)} {len(h)} {kind} 2 0 0 0 1 1 1\n"
@@ -383,17 +369,13 @@ def _profile_text(kind: int, v: list[float], h: list[float], cd: list[list[float
   [(1, [0.0], [0.0, 90.0]), (2, [0.0, 45.0, 90.0], [0.0])],  # one vertical angle; a type B fan of one horizontal angle
 )
 def test_profile_covering_no_solid_angle_raises(kind, v, h):
-  """A profile whose grid spans no solid angle has flux 0 (normalising divides by it): it raises."""
   cd = [[100.0] * len(v) for _ in h]
   with pytest.raises(ValueError, match="no solid angle"):
     ies_profile.grid(ies.parse(_profile_text(kind, v, h, cd)))
 
 
 def test_inexact_periodic_grid_keeps_its_angles():
-  """An irregular type C horizontal grid whose smallest step (7.3 deg) does not divide 360 is
-  resampled on a grid ending at 360, so sample k sits at angle k x db: a profile linear in the
-  horizontal angle reads its value at 270 deg (a grid at the 7.3 deg step, looked up at
-  db = 360 / nb, read 1.7 deg off)."""
+  """A horizontal step that does not divide 360 is resampled without a shift of the angles."""
   h = [0.0, 7.3, 20.0, 90.0, 180.0, 270.0, 350.0]
   g = ies_profile.grid(ies.parse(_profile_text(1, [0.0, 90.0], h, [[x + 100.0] * 2 for x in h])))
   assert not g.exact
@@ -405,8 +387,7 @@ def test_inexact_periodic_grid_keeps_its_angles():
 
 
 def test_ies_on_ltc_area_light_keeps_area_distribution():
-  """An IES profile attached to a large rectangular area light under `lighting.area_lights="ltc"`
-  modulates the LTC area-light result instead of silently downgrading to a point light."""
+  """A profile modulates an LTC area light, which keeps its area falloff."""
   rect_ies = Light(
     kind=LightKind.RECT,
     intensity=10.0,

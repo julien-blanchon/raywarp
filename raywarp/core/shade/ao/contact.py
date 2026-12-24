@@ -57,7 +57,7 @@ from raywarp.core.kernels.display import store_hdr
 from raywarp.core.kernels.generic import specialize
 from raywarp.core.pipeline.cameras import bundle_rays_for_lens
 from raywarp.core.pipeline.platform.device import host_copy, launch_bands
-from raywarp.core.post.display.helpers import read_hdr
+from raywarp.core.post.display.helpers import camera_launches, read_hdr, unit_camera
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.grading import color
 from raywarp.core.post.temporal.state import Temporal
@@ -180,6 +180,36 @@ class Proxies:
   ray_world_stride: int
   is_bundle: int
   curved: int
+
+
+@wp.struct
+class Instances:
+  """A frame's instances and cameras, and which instances have a proxy: number k is instance
+  `ids[k]`, its pose in column `columns[k]`, of `kinds[k]` (unless its mesh is round). A mesh has
+  the box `mesh_centre`, `mesh_half`."""
+
+  color_rule: int
+  type: wp.array[int]
+  mesh: wp.array2d[int]
+  size: wp.array2d[wp.vec3]
+  material: wp.array2d[int]
+  color: wp.array2d[wp.vec4]
+  material_base_color: wp.array2d[wp.vec4]
+  mesh_centre: wp.array[wp.vec3]
+  mesh_half: wp.array[wp.vec3]
+  mesh_round: wp.array[int]
+  use_visible: int
+  visible_slot: wp.array[int]
+  visible: wp.array2d[int]
+  pos: wp.array2d[wp.vec3]
+  rot: wp.array2d[wp.mat33]
+  camera_pos: wp.array2d[wp.vec3]
+  camera_rot: wp.array2d[wp.mat33]
+  ids: wp.array[int]
+  columns: wp.array[int]
+  kinds: wp.array[int]
+  reference: wp.array[wp.vec3]
+  reach_limits: wp.vec3
 
 
 @wp.func
@@ -330,101 +360,108 @@ def _reach_rect(
   return _screen_rect(pix, camera.frustum(pix), centre, wp.sqrt(sphere[3]), size[0], size[1])
 
 
-@wp.kernel
-def gather_kernel(
-  # Model:
-  color_rule: int,
-  instance_type: wp.array[int],
-  instance_mesh: wp.array2d[int],
-  instance_size: wp.array2d[wp.vec3],
-  instance_material: wp.array2d[int],
-  instance_color: wp.array2d[wp.vec4],
-  material_base_color: wp.array2d[wp.vec4],
-  visible_slot: wp.array[int],
-  mesh_centre: wp.array[wp.vec3],
-  mesh_half: wp.array[wp.vec3],
-  mesh_round: wp.array[int],
-  kinds: wp.array[int],
-  # Data in:
-  instance_visible: wp.array2d[int],
-  instance_pos: wp.array2d[wp.vec3],
-  instance_rot: wp.array2d[wp.mat33],
-  camera_pos: wp.array2d[wp.vec3],
-  camera_rot: wp.array2d[wp.mat33],
+@wp.func
+def _drawn(
   # In:
-  use_visible: int,
-  ids: wp.array[int],
-  columns: wp.array[int],
-  count: int,
-  reference: wp.array[wp.vec3],
-  reach_limits: wp.vec3,
-  lens: wp.array1d[Lens],
-  sizes: wp.array[wp.vec2i],
-  proxies: Proxies,
-  # Out:
-  centre_out: wp.array2d[wp.vec3],
-  centre_reach2_out: wp.array2d[wp.vec4],
-  axes_out: wp.array2d[wp.mat33],
-  half_out: wp.array2d[wp.vec3],
-  ellipsoid_r_out: wp.array2d[float],
-  kind_out: wp.array2d[int],
-  rect_out: wp.array2d[wp.vec4],
-) -> None:
-  """Proxy k of world w in camera c's view space (camera frame: x right, y up, -z forward) and its
-  kind (`kinds`, the ellipsoid of a round mesh: `mesh_round`); a hidden instance (alpha 0, hidden in
-  its world: `instance_shown`, or culled by `reach.drawn_in`) gets no extent."""
-  w, c, k = wp.tid()
-  gi = ids[k]
-  col = columns[k]
-  if col < 0 or col >= instance_pos.shape[1] or instance_pos.shape[0] <= 0 or instance_rot.shape[0] <= 0:
-    i = c * count + k
-    half_out[w, i] = wp.vec3(0.0)
-    centre_reach2_out[w, i] = wp.vec4(0.0)
-    ellipsoid_r_out[w, i] = 0.0
-    rect_out[w, i] = _NOWHERE
-    return
-  pos = instance_pos[w % instance_pos.shape[0], col]
-  frame = instance_rot[w % instance_rot.shape[0], col]  # a mesh instance's: s R (its box scaled by s)
-  size = instance_size[w % instance_size.shape[0], gi]
+  inst: Instances,
+  world: int,
+  k: int,
+) -> bool:
+  """Whether world `world` shows proxied instance `k`: not alpha 0, not hidden (`instance_shown`),
+  not culled (`reach.drawn_in`), of some size."""
+  gi, col = inst.ids[k], inst.columns[k]
+  if col < 0 or col >= inst.pos.shape[1] or inst.pos.shape[0] <= 0 or inst.rot.shape[0] <= 0:
+    return False
+  rgba, _ = instance_rgba(inst.color_rule, inst.material, inst.color, inst.material_base_color, world, gi)
+  if not instance_shown(inst.visible_slot, inst.visible, rgba, inst.use_visible != 0, world, gi):
+    return False
+  pos = inst.pos[world % inst.pos.shape[0], col]
+  frame = inst.rot[world % inst.rot.shape[0], col]
+  size = inst.size[world % inst.size.shape[0], gi]
+  return frame_scale(frame) > 1.0e-12 and reach.drawn_in(inst.reference[world], pos, frame, size, inst.reach_limits)
+
+
+@wp.func
+def _placed(
+  # In:
+  inst: Instances,
+  world: int,
+  cam: int,
+  k: int,
+) -> tuple[wp.vec3, wp.vec3, wp.mat33, int]:
+  """(centre, half extents, axes, kind) of the proxy of a `_drawn` instance in camera `cam`'s view
+  space (`Proxies`)."""
+  gi, col = inst.ids[k], inst.columns[k]
+  frame = inst.rot[world % inst.rot.shape[0], col]  # a mesh instance's: s R (its box scaled by s)
   scale = frame_scale(frame)
-  if scale > 1.0e-12:
-    rot = frame * (1.0 / scale)
-  else:
-    scale = 0.0
-    rot = wp.identity(n=3, dtype=float)
-  mesh = instance_mesh[w % instance_mesh.shape[0], gi]
-  if mesh >= mesh_half.shape[0]:
+  size = inst.size[world % inst.size.shape[0], gi]
+  mesh = inst.mesh[world % inst.mesh.shape[0], gi]
+  if mesh >= inst.mesh_half.shape[0]:
     mesh = -1
-  local, half = _local_box(instance_type[gi], size, mesh, mesh_centre, mesh_half)
-  kind = kinds[k]
-  if mesh >= 0 and (instance_type[gi] == ShapeType.MESH or instance_type[gi] == ShapeType.SDF):
-    if mesh_round[mesh] != 0:
+  gtype = inst.type[gi]
+  local, half = _local_box(gtype, size, mesh, inst.mesh_centre, inst.mesh_half)
+  kind = inst.kinds[k]
+  if mesh >= 0 and (gtype == ShapeType.MESH or gtype == ShapeType.SDF):
+    if inst.mesh_round[mesh] != 0:
       kind = wp.static(KIND_ELLIPSOID)
       half = half * wp.static(ROUND)  # the ellipsoid kind's extents (`_inside`)
-  rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
-  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi) or not reach.drawn_in(
-    reference[w], pos, frame, size, reach_limits
-  ):
-    half = wp.vec3(0.0)
-  view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
-  i = c * count + k
-  c_view = view @ (pos + frame @ local - camera_pos[w % camera_pos.shape[0], c % camera_pos.shape[1]])
-  centre_out[w, i] = c_view
+  view = wp.transpose(inst.camera_rot[world % inst.camera_rot.shape[0], cam % inst.camera_rot.shape[1]])
+  eye = inst.camera_pos[world % inst.camera_pos.shape[0], cam % inst.camera_pos.shape[1]]
+  centre = view @ (inst.pos[world % inst.pos.shape[0], col] + frame @ local - eye)
   # Rows: the instance's axes in view space.
-  axes_out[w, i] = wp.transpose(view @ rot)
-  half_scaled = half * scale
-  half_out[w, i] = half_scaled
-  reach2 = wp.static(REACH * REACH) * wp.dot(half_scaled, half_scaled)
-  sphere = wp.vec4(c_view[0], c_view[1], c_view[2], reach2)
-  centre_reach2_out[w, i] = sphere
-  rect_out[w, i] = _reach_rect(lens[c], sizes[c], proxies, w, c, sphere)
-  er = float(0.0)
+  return centre, half * scale, wp.transpose(view @ (frame * (1.0 / scale))), kind
+
+
+@wp.func
+def _store(
+  # In:
+  inst: Instances,
+  lens: Lens,
+  size: wp.vec2i,
+  world: int,
+  cam: int,
+  k: int,
+  slot: int,
+  # Out:
+  proxies: Proxies,
+) -> None:
+  """Writes the proxy of `_drawn` instance `k` to camera `cam`'s `slot`."""
+  centre, half, axes, kind = _placed(inst, world, cam, k)
+  i = cam * proxies.count + slot
+  sphere = wp.vec4(centre[0], centre[1], centre[2], wp.static(REACH * REACH) * wp.dot(half, half))
+  proxies.centre[world, i] = centre
+  proxies.centre_reach2[world, i] = sphere
+  proxies.axes[world, i] = axes
+  proxies.half[world, i] = half
+  proxies.kind[world, i] = kind
+  proxies.proxy_rects[world, i] = _reach_rect(lens, size, proxies, world, cam, sphere)
+  r = float(0.0)
   if kind == wp.static(KIND_ELLIPSOID):
-    semi = half_scaled * wp.static(1.0 / ROUND)
+    semi = half * wp.static(1.0 / ROUND)
     if semi[0] > 0.0 and semi[1] > 0.0 and semi[2] > 0.0:
-      er = wp.pow(semi[0] * semi[1] * semi[2], 1.0 / 3.0)
-  ellipsoid_r_out[w, i] = er
-  kind_out[w, i] = kind
+      r = wp.pow(semi[0] * semi[1] * semi[2], 1.0 / 3.0)
+  proxies.ellipsoid_r[world, i] = r
+
+
+@wp.kernel
+def gather_kernel(
+  # In:
+  inst: Instances,
+  lens: wp.array1d[Lens],
+  sizes: wp.array[wp.vec2i],
+  # Out:
+  proxies: Proxies,
+) -> None:
+  """Proxy k of world w in camera c's view space (camera frame: x right, y up, -z forward); an
+  instance that is not drawn gets no extent."""
+  w, c, k = wp.tid()
+  if _drawn(inst, w, k):
+    _store(inst, lens[c], sizes[c], w, c, k, k, proxies)
+  else:
+    i = c * proxies.count + k
+    proxies.half[w, i] = wp.vec3(0.0)
+    proxies.centre_reach2[w, i] = wp.vec4(0.0)
+    proxies.proxy_rects[w, i] = _NOWHERE
 
 
 @wp.func(inline=True)
@@ -445,31 +482,9 @@ def _proxy_bucket(c_view: wp.vec3, half_scaled: wp.vec3) -> int:
 
 
 @wp.kernel
-def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for large-scene top-K selection
-  # Model:
-  color_rule: int,
-  instance_type: wp.array[int],
-  instance_mesh: wp.array2d[int],
-  instance_size: wp.array2d[wp.vec3],
-  instance_material: wp.array2d[int],
-  instance_color: wp.array2d[wp.vec4],
-  material_base_color: wp.array2d[wp.vec4],
-  visible_slot: wp.array[int],
-  mesh_centre: wp.array[wp.vec3],
-  mesh_half: wp.array[wp.vec3],
-  mesh_round: wp.array[int],
-  # Data in:
-  instance_visible: wp.array2d[int],
-  instance_pos: wp.array2d[wp.vec3],
-  instance_rot: wp.array2d[wp.mat33],
-  camera_pos: wp.array2d[wp.vec3],
-  camera_rot: wp.array2d[wp.mat33],
+def score_proxies_kernel(
   # In:
-  use_visible: int,
-  ids: wp.array[int],
-  columns: wp.array[int],
-  reference: wp.array[wp.vec3],
-  reach_limits: wp.vec3,
+  inst: Instances,
   # Out:
   hist: wp.array3d[wp.int32],
   bucket: wp.array3d[wp.int32],
@@ -477,32 +492,10 @@ def score_proxies_kernel(  # noqa: PLR0913  # mirrors gather_kernel inputs for l
   """Pass 1 of top-`MAX_PROXIES` selection for `raw_count > MAX_PROXIES`: each proxy's logarithmic
   angular-size bucket (-1: not visible) and their histogram per `(world, cam)`."""
   w, c, k = wp.tid()
-  bucket[w, c, k] = -1
-  gi = ids[k]
-  col = columns[k]
-  if col < 0 or col >= instance_pos.shape[1] or instance_pos.shape[0] <= 0 or instance_rot.shape[0] <= 0:
-    return
-  pos = instance_pos[w % instance_pos.shape[0], col]
-  frame = instance_rot[w % instance_rot.shape[0], col]
-  size = instance_size[w % instance_size.shape[0], gi]
-  scale = frame_scale(frame)
-  if scale <= 1.0e-12:
-    return
-  if not reach.drawn_in(reference[w], pos, frame, size, reach_limits):
-    return
-  rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, w, gi)
-  if not instance_shown(visible_slot, instance_visible, rgba, use_visible != 0, w, gi):
-    return
-  mesh = instance_mesh[w % instance_mesh.shape[0], gi]
-  if mesh >= mesh_half.shape[0]:
-    mesh = -1
-  local, half = _local_box(instance_type[gi], size, mesh, mesh_centre, mesh_half)
-  if mesh >= 0 and (instance_type[gi] == ShapeType.MESH or instance_type[gi] == ShapeType.SDF):
-    if mesh_round[mesh] != 0:
-      half = half * wp.static(ROUND)
-  view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
-  c_view = view @ (pos + frame @ local - camera_pos[w % camera_pos.shape[0], c % camera_pos.shape[1]])
-  b = _proxy_bucket(c_view, half * scale)
+  b = -1
+  if _drawn(inst, w, k):
+    centre, half, _axes, _kind = _placed(inst, w, c, k)
+    b = _proxy_bucket(centre, half)
   bucket[w, c, k] = b
   if b >= 0:
     wp.atomic_add(hist, w, c, b, 1)
@@ -547,40 +540,18 @@ def flag_kernel(
 
 
 @wp.kernel
-def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K cutoff filter
-  # Model:
-  instance_type: wp.array[int],
-  instance_mesh: wp.array2d[int],
-  instance_size: wp.array2d[wp.vec3],
-  mesh_centre: wp.array[wp.vec3],
-  mesh_half: wp.array[wp.vec3],
-  mesh_round: wp.array[int],
-  kinds: wp.array[int],
-  # Data in:
-  instance_pos: wp.array2d[wp.vec3],
-  instance_rot: wp.array2d[wp.mat33],
-  camera_pos: wp.array2d[wp.vec3],
-  camera_rot: wp.array2d[wp.mat33],
+def gather_compact_kernel(
   # In:
-  ids: wp.array[int],
-  columns: wp.array[int],
-  cap: int,
+  inst: Instances,
   bucket: wp.array3d[wp.int32],
   cutoff: wp.array2d[wp.vec3i],
   rank: wp.array4d[wp.int32],
   lens: wp.array1d[Lens],
   sizes: wp.array[wp.vec2i],
-  proxies: Proxies,
   # Out:
-  centre_out: wp.array2d[wp.vec3],
-  centre_reach2_out: wp.array2d[wp.vec4],
-  axes_out: wp.array2d[wp.mat33],
-  half_out: wp.array2d[wp.vec3],
-  ellipsoid_r_out: wp.array2d[float],
-  kind_out: wp.array2d[int],
-  rect_out: wp.array2d[wp.vec4],
+  proxies: Proxies,
 ) -> None:
-  """Pass 4: writes the kept proxies to the slots `[0, cap)` in instance order (`rank`: the prefix
+  """Pass 4: writes the kept proxies to the first slots in instance order (`rank`: the prefix
   sums of `flag_kernel`'s flags), those of the cut bucket evenly spread over it."""
   w, c, k = wp.tid()
   cut = cutoff[w, c]
@@ -593,40 +564,7 @@ def gather_compact_kernel(  # noqa: PLR0913  # mirrors gather_kernel with top-K 
   if b == cut[0] and (before + 1) * cut[1] // cut[2] == kept:
     return
   slot = rank[0, w, c, k] - rank[0, w, c, 0] + kept
-  gi = ids[k]
-  col = columns[k]
-  pos = instance_pos[w % instance_pos.shape[0], col]
-  frame = instance_rot[w % instance_rot.shape[0], col]
-  size = instance_size[w % instance_size.shape[0], gi]
-  scale = frame_scale(frame)
-  mesh = instance_mesh[w % instance_mesh.shape[0], gi]
-  if mesh >= mesh_half.shape[0]:
-    mesh = -1
-  local, half = _local_box(instance_type[gi], size, mesh, mesh_centre, mesh_half)
-  kind = kinds[k]
-  if mesh >= 0 and (instance_type[gi] == ShapeType.MESH or instance_type[gi] == ShapeType.SDF):
-    if mesh_round[mesh] != 0:
-      kind = wp.static(KIND_ELLIPSOID)
-      half = half * wp.static(ROUND)
-  view = wp.transpose(camera_rot[w % camera_rot.shape[0], c % camera_rot.shape[1]])
-  c_view = view @ (pos + frame @ local - camera_pos[w % camera_pos.shape[0], c % camera_pos.shape[1]])
-  half_scaled = half * scale
-  rot = frame * (1.0 / scale)
-  i = c * cap + slot
-  centre_out[w, i] = c_view
-  axes_out[w, i] = wp.transpose(view @ rot)
-  half_out[w, i] = half_scaled
-  reach2 = wp.static(REACH * REACH) * wp.dot(half_scaled, half_scaled)
-  sphere = wp.vec4(c_view[0], c_view[1], c_view[2], reach2)
-  centre_reach2_out[w, i] = sphere
-  rect_out[w, i] = _reach_rect(lens[c], sizes[c], proxies, w, c, sphere)
-  er = float(0.0)
-  if kind == wp.static(KIND_ELLIPSOID):
-    semi = half_scaled * wp.static(1.0 / ROUND)
-    if semi[0] > 0.0 and semi[1] > 0.0 and semi[2] > 0.0:
-      er = wp.pow(semi[0] * semi[1] * semi[2], 1.0 / 3.0)
-  ellipsoid_r_out[w, i] = er
-  kind_out[w, i] = kind
+  _store(inst, lens[c], sizes[c], w, c, k, slot, proxies)
 
 
 @wp.func_native(
@@ -778,11 +716,14 @@ class ProxySet:
     device = scene.device
     n = max(self.count, 1)
     pad = np.zeros(1, np.int32)
-    self._ids = wp.array(ids if self.raw_count else pad, dtype=int, device=device)
-    self._columns = wp.array(pose_slots[ids] if self.raw_count else pad, dtype=int, device=device)
-    self._visible_slot = wp.array(np.asarray(layout.visible_slot, np.int32), dtype=int, device=device)
-    self._use_visible = int(layout.nvisible > 0)
-    self._scene = scene
+    inst = self._instances = Instances()
+    inst.color_rule = int(scene.color_rule)
+    inst.type = scene.instance_type
+    inst.ids = wp.array(ids if self.raw_count else pad, dtype=int, device=device)
+    inst.columns = wp.array(pose_slots[ids] if self.raw_count else pad, dtype=int, device=device)
+    inst.kinds = wp.array(_kinds(types[ids]) if self.raw_count else pad, dtype=int, device=device)
+    inst.visible_slot = wp.array(np.asarray(layout.visible_slot, np.int32), dtype=int, device=device)
+    inst.use_visible = int(layout.nvisible > 0)
     ncam = self._ncam = len(sizes)
     tiles = [(-(-w // TILE), -(-h // TILE)) for w, h in sizes]
     max_tiles = max(tx * ty for tx, ty in tiles)
@@ -793,24 +734,13 @@ class ProxySet:
     self.proxies.axes = wp.zeros((nworld, ncam * n), dtype=wp.mat33, device=device)
     self.proxies.half = wp.zeros((nworld, ncam * n), dtype=wp.vec3, device=device)
     self.proxies.ellipsoid_r = wp.zeros((nworld, ncam * n), dtype=float, device=device)
-    self._kinds = wp.array(_kinds(types[ids]) if self.raw_count else pad, dtype=int, device=device)
-    # The objects with a proxy, each the meshes of its parts: a file has one mesh, and one instance,
-    # for each material of an object. A per-world mesh choice can show any mesh, alone.
-    model = {**scene.tables, **scene.binding.slots(None)}
-    table = host_copy(model["instance.mesh"])
-    points = scene.meshes.points
-    objects: set[tuple[int, ...]] = {(m,) for m in range(len(points))}
-    if len(table) == 1 and not np.any(layout.groups["mesh"]):
-      parts: dict[tuple[str | int, bytes], list[int]] = {}
-      for i in ids[table[0, ids] >= 0].tolist():
-        key = (scene.instance_names[i] or i, scene.init_pose.pos[i].tobytes())
-        parts.setdefault(key, []).append(int(table[0, i]))
-      objects = {tuple(meshes) for meshes in parts.values()}
+    points, objects = scene.meshes.points, _objects(scene, layout, ids)
     shown = {m for meshes in objects for m in meshes}
     flags = round_meshes([p if m in shown else p[:0] for m, p in enumerate(points)])
-    self._round = wp.array(flags if len(flags) else pad, dtype=int, device=device)
     # Here, not per frame: they upload (never inside a graph capture).
-    self._mesh_boxes = (scene.meshes.local_boxes()[0], _solid_halves(scene, self._round, objects))
+    inst.mesh_round = wp.array(flags if len(flags) else pad, dtype=int, device=device)
+    inst.mesh_centre = scene.meshes.local_boxes()[0]
+    inst.mesh_half = _solid_halves(scene, inst.mesh_round, objects)
     self.proxies.kind = wp.zeros((nworld, ncam * n), dtype=int, device=device)
     self.proxies.count = self.count
     self.proxies.proxy_rects = wp.zeros((nworld, ncam * n), dtype=wp.vec4, device=device)
@@ -820,21 +750,8 @@ class ProxySet:
     self.proxies.fovy = wp.zeros((1, ncam), dtype=float, device=device)
     self.proxies.intrinsics = wp.zeros((1, ncam), dtype=wp.vec4, device=device)
     self.proxies.distortion = wp.zeros((1, ncam), dtype=lens_coefficients, device=device)
-    self._init_bundle_placeholders(device)
     self._select = _Selection(nworld, ncam, self.raw_count, device) if self.raw_count > MAX_PROXIES else None
-    self._reach_limits = reach.scene_limits(scene.bound_radius, scene.init_pose.pos, types.astype(np.int32))
-
-  def _init_bundle_placeholders(self, device: wp.Device) -> None:
-    """Initializes zero-cost placeholder ray-bundle arrays on `self.proxies` (`is_bundle = 0`)."""
-    self._bundle_dummy_vec3 = wp.zeros(1, dtype=wp.vec3, device=device)
-    self._bundle_dummy_adr = wp.zeros(1, dtype=int, device=device)
-    self._bundle_dummy_res = wp.zeros(1, dtype=wp.vec2i, device=device)
-    self.proxies.ray_origin = self._bundle_dummy_vec3
-    self.proxies.ray_direction = self._bundle_dummy_vec3
-    self.proxies.ray_adr = self._bundle_dummy_adr
-    self.proxies.ray_res = self._bundle_dummy_res
-    self.proxies.ray_world_stride = 0
-    self.proxies.is_bundle = 0
+    inst.reach_limits = reach.scene_limits(scene.bound_radius, scene.init_pose.pos, types.astype(np.int32))
 
   def gather(
     self,
@@ -858,119 +775,50 @@ class ProxySet:
     if bundle_info is not None:
       (p.ray_origin, p.ray_direction, p.ray_adr, p.ray_res, _), p.ray_world_stride = bundle_info
     if self.count:
-      scene = self._scene
-      nworld = p.centre.shape[0]
-      if self._select is not None:
-        select = self._select
-        select.hist.zero_()
-        p.half.zero_()
-        p.centre_reach2.zero_()
-        p.proxy_rects.fill_(_NOWHERE)
-        wp.launch(
-          score_proxies_kernel,
-          dim=(nworld, self._ncam, self.raw_count),
-          inputs=[
-            int(scene.color_rule),
-            scene.instance_type,
-            frame.instance_mesh,
-            frame.instance_size,
-            frame.instance_material,
-            frame.instance_color,
-            frame.material_base_color,
-            self._visible_slot,
-            *self._mesh_boxes,
-            self._round,
-            frame.instance_visible,
-            frame.instance_pos,
-            frame.instance_rot,
-            camera_pos,
-            camera_rot,
-            self._use_visible,
-            self._ids,
-            self._columns,
-            references,
-            self._reach_limits,
-          ],
-          outputs=[select.hist, select.bucket],
-          device=scene.device,
-        )
-        wp.launch(
-          select_cutoff_kernel,
-          dim=(nworld, self._ncam),
-          inputs=[select.hist, self.count],
-          outputs=[select.cutoff],
-          device=scene.device,
-        )
-        wp.launch(
-          flag_kernel,
-          dim=(nworld, self._ncam, self.raw_count),
-          inputs=[select.bucket, select.cutoff],
-          outputs=[select.flags],
-          device=scene.device,
-        )
-        wp.utils.array_scan(select.flags.flatten(), select.rank.flatten(), inclusive=False)
-        wp.launch(
-          gather_compact_kernel,
-          dim=(nworld, self._ncam, self.raw_count),
-          inputs=[
-            scene.instance_type,
-            frame.instance_mesh,
-            frame.instance_size,
-            *self._mesh_boxes,
-            self._round,
-            self._kinds,
-            frame.instance_pos,
-            frame.instance_rot,
-            camera_pos,
-            camera_rot,
-            self._ids,
-            self._columns,
-            self.count,
-            select.bucket,
-            select.cutoff,
-            select.rank,
-            lens,
-            self._sizes,
-            p,
-          ],
-          outputs=[p.centre, p.centre_reach2, p.axes, p.half, p.ellipsoid_r, p.kind, p.proxy_rects],
-          device=scene.device,
-        )
-      else:
-        wp.launch(
-          gather_kernel,
-          dim=(nworld, self._ncam, self.count),
-          inputs=[
-            int(scene.color_rule),
-            scene.instance_type,
-            frame.instance_mesh,
-            frame.instance_size,
-            frame.instance_material,
-            frame.instance_color,
-            frame.material_base_color,
-            self._visible_slot,
-            *self._mesh_boxes,
-            self._round,
-            self._kinds,
-            frame.instance_visible,
-            frame.instance_pos,
-            frame.instance_rot,
-            camera_pos,
-            camera_rot,
-            self._use_visible,
-            self._ids,
-            self._columns,
-            self.count,
-            references,
-            self._reach_limits,
-            lens,
-            self._sizes,
-            p,
-          ],
-          outputs=[p.centre, p.centre_reach2, p.axes, p.half, p.ellipsoid_r, p.kind, p.proxy_rects],
-          device=scene.device,
-        )
-    return self.proxies
+      inst = self._instances
+      inst.mesh = frame.instance_mesh
+      inst.size = frame.instance_size
+      inst.material = frame.instance_material
+      inst.color = frame.instance_color
+      inst.material_base_color = frame.material_base_color
+      inst.visible = frame.instance_visible
+      inst.pos = frame.instance_pos
+      inst.rot = frame.instance_rot
+      inst.camera_pos = camera_pos
+      inst.camera_rot = camera_rot
+      inst.reference = references
+      views = (p.centre.shape[0], self._ncam)
+      every, dev = (*views, self.raw_count), p.centre.device
+      if self._select is None:
+        wp.launch(gather_kernel, dim=every, inputs=[inst, lens, self._sizes], outputs=[p], device=dev)
+        return p
+      hist, bucket, cutoff = self._select.hist, self._select.bucket, self._select.cutoff
+      flags, rank = self._select.flags, self._select.rank
+      hist.zero_()
+      p.half.zero_()
+      p.centre_reach2.zero_()
+      p.proxy_rects.fill_(_NOWHERE)
+      wp.launch(score_proxies_kernel, dim=every, inputs=[inst], outputs=[hist, bucket], device=dev)
+      wp.launch(select_cutoff_kernel, dim=views, inputs=[hist, self.count], outputs=[cutoff], device=dev)
+      wp.launch(flag_kernel, dim=every, inputs=[bucket, cutoff], outputs=[flags], device=dev)
+      wp.utils.array_scan(flags.flatten(), rank.flatten(), inclusive=False)
+      kept = [inst, bucket, cutoff, rank, lens, self._sizes]
+      wp.launch(gather_compact_kernel, dim=every, inputs=kept, outputs=[p], device=dev)
+    return p
+
+
+def _objects(scene: GpuScene, layout: Layout, ids: np.ndarray) -> set[tuple[int, ...]]:
+  """The objects among instances `ids`, each the meshes of its parts: a file has one mesh, and one
+  instance, for each material of an object. A per-world mesh choice can show any mesh, alone."""
+  model = {**scene.tables, **scene.binding.slots(None)}
+  table = host_copy(model["instance.mesh"])
+  if len(table) != 1 or np.any(layout.groups["mesh"]):
+    return {(m,) for m in range(len(scene.meshes.points))}
+  parts: dict[tuple[str | int, bytes], list[int]] = {}
+  for i in ids[table[0, ids] >= 0].tolist():
+    key = (scene.instance_names[i] or i, scene.init_pose.pos[i].tobytes())
+    parts.setdefault(key, []).append(int(table[0, i]))
+  return {tuple(meshes) for meshes in parts.values()}
 
 
 def round_meshes(points: list[np.ndarray]) -> np.ndarray:
@@ -1834,10 +1682,7 @@ def darken_kernel(
   """Darkens the ambient light in the "hdr" image of camera `cam` (`-ncam`: all, of one size), from
   pixel `first` on; the images are taken `jitter` off the pixels' centres."""
   row, j = wp.tid()
-  unit, c_id = row, cam
-  if cam < 0:
-    unit = row // -cam
-    c_id = row + unit * cam
+  unit, c_id = unit_camera(row, cam)
   w = _unit_world(worlds, unit)
   if w < 0 or skipped(out, w) or (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
@@ -1869,16 +1714,13 @@ def darken(
   device: wp.Device,
 ) -> None:
   """Applies the contact occlusion to the "hdr" images of `out`, every pixel its own."""
-  ncam = len(sizes)
-  together = len(set(sizes)) == 1
-  for cam in (-ncam,) if together else range(ncam):
-    width, height = sizes[max(cam, 0)]
-    rows = nunit * ncam if together else nunit
+  for cam, first, rows in camera_launches(sizes):
+    width, height = sizes[first]
 
-    def band(a: int, b: int, cam: int = cam, width: int = width, height: int = height, rows: int = rows) -> None:
-      """Pixels [a, b) of the camera's image."""
+    def band(a: int, b: int, cam: int = cam, rows: int = rows, width: int = width, height: int = height) -> None:
+      """Pixels [a, b) of the image."""
       inputs = [proxies, lens, jitter, strength, cam, width, height, worlds, a]
-      wp.launch(darken_kernel, dim=(rows, b - a), inputs=inputs, outputs=[out], device=device)
+      wp.launch(darken_kernel, dim=(nunit * rows, b - a), inputs=inputs, outputs=[out], device=device)
 
     launch_bands(darken_kernel.module, device=device, n=width * height, launch=band, min_band=_BAND)
 
@@ -1924,7 +1766,6 @@ def make_half_res_vis(*, curved: bool) -> wp.Kernel:
     proxies: Proxies,
     lens: wp.array1d[Lens],
     cam: int,
-    cam_adr: int,
     half_adr: int,
     width: int,
     height: int,
@@ -1946,17 +1787,8 @@ def make_half_res_vis(*, curved: bool) -> wp.Kernel:
     The threads run tile by tile: those of a CUDA warp share a bin, so most warps end at an empty
     one and those near an object keep their threads busy."""
     uc, i = wp.tid()
-    if cam < 0:
-      ncam = -cam
-      unit = uc // ncam
-      c_id = uc - unit * ncam
-      c_adr = lens[c_id].adr
-      h_adr = c_id * (hw * hh)
-    else:
-      unit = uc
-      c_id = cam
-      c_adr = cam_adr
-      h_adr = half_adr
+    unit, c_id = unit_camera(uc, cam)
+    h_adr = wp.where(cam < 0, c_id * (hw * hh), half_adr)
     w = _unit_world(worlds, unit)
     if w < 0:
       return
@@ -1983,7 +1815,7 @@ def make_half_res_vis(*, curved: bool) -> wp.Kernel:
         lens[c_id],
         w,
         c_id,
-        c_adr,
+        lens[c_id].adr,
         fx,
         fy,
         width,
@@ -2017,7 +1849,6 @@ def run_half_res_vis(
   sizes: list[tuple[int, int]],
   half_sizes: list[tuple[int, int]],
   shown_sizes: list[tuple[int, int]],
-  adr: list[int],
   half_adr: list[int],
   worlds: wp.array[int, [int]],
   nunit: int,
@@ -2031,27 +1862,13 @@ def run_half_res_vis(
     return
   buffer.zero_()
   kernel = make_half_res_vis(curved=proxies.curved != 0)
-  ncam = len(sizes)
-  if ncam >= 2 and all(sz == sizes[0] for sz in sizes):
-    width, height = sizes[0]
-    hw, hh = half_sizes[0]
-    shown = shown_sizes[0]
+  for cam, first, rows in camera_launches(sizes):
+    hw, hh = half_sizes[first]
+    size = (*sizes[first], hw, hh, wp.vec2i(*shown_sizes[first]))
     wp.launch(
       kernel,
-      dim=(nunit * ncam, _in_blocks(hw, hh)),
-      inputs=[out, tmp, proxies, lens, -ncam, 0, 0, width, height, hw, hh, wp.vec2i(*shown), worlds],
-      outputs=[occlusion_out, occluded],
-      device=device,
-      block_dim=_VIS_BLOCK,
-    )
-    return
-  for c, ((width, height), (hw, hh), shown, c_adr, h_adr) in enumerate(
-    zip(sizes, half_sizes, shown_sizes, adr, half_adr, strict=True)
-  ):
-    wp.launch(
-      kernel,
-      dim=(nunit, _in_blocks(hw, hh)),
-      inputs=[out, tmp, proxies, lens, c, c_adr, h_adr, width, height, hw, hh, wp.vec2i(*shown), worlds],
+      dim=(nunit * rows, _in_blocks(hw, hh)),
+      inputs=[out, tmp, proxies, lens, cam, half_adr[first], *size, worlds],
       outputs=[occlusion_out, occluded],
       device=device,
       block_dim=_VIS_BLOCK,

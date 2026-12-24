@@ -1,4 +1,4 @@
-"""Reject physically invisible emitters without changing crossing/above LTC terms."""
+"""Area lights below the horizon of a surface give it no light."""
 
 from typing import Literal
 
@@ -8,10 +8,9 @@ import warp as wp
 
 from raywarp.core.shade.environment.ibl import dfg_texture
 from raywarp.core.shade.lights import area, ltc, punctual
-from raywarp.core.shade.lights.area import SHAPE_DISK, SHAPE_RECT, AreaLight, local_shape, shape_integral
+from raywarp.core.shade.lights.area import AreaLight, local_shape, shape_integral
 from raywarp.core.shade.lights.ltc import Frame
 from raywarp.core.shade.materials import material
-from raywarp.core.shade.materials.material import Lobes
 
 _frame = ltc.make_frame_func(clearcoat=True)
 _lobes = material.make_shading_lobes(clearcoat=True, specular_layers=False)
@@ -30,68 +29,6 @@ def form_factor(
 ) -> float:
   """Clamped-cosine integral of the light through the LTC M^-1 `m` (local frame `fr`)."""
   return shape_integral(local_shape(light, point, fr), m)
-
-
-# Frozen production bodies from core/shade/lights/area.py at
-# dd65770ea868b79bdd394b50196a85917f9364cd. Only function names/call targets
-# change; the factory-local coat body is dedented. Retain guards and operation order.
-@wp.func(inline=True)
-def _old_range_window(
-  # Model:
-  light: AreaLight,
-  # In:
-  point: wp.vec3,
-) -> float:
-  """The squared range window of the light at `point` (the punctual lights' window at the distance
-  to the centre: light-grid consistent); 0 behind a one-sided emitter (rect, disk)."""
-  if light.shape == wp.static(SHAPE_RECT) or light.shape == wp.static(SHAPE_DISK):
-    if wp.dot(point - light.center, light.normal) <= 0.0:
-      return 0.0
-  d2 = wp.length_sq(light.center - point)
-  r = wp.max(light.range, 1.0e-6)
-  factor = d2 / (r * r)
-  window = wp.clamp(1.0 - factor * factor, 0.0, 1.0)
-  return window * window
-
-
-@wp.func
-def _old_eval_area_light(
-  # Model:
-  light: AreaLight,
-  # In:
-  fr: Frame,
-  lobes: Lobes,
-  point: wp.vec3,
-) -> wp.vec3:
-  """Unshadowed radiance of an area light at `point` towards the frame's view."""
-  window = _old_range_window(light, point)
-  if window <= 0.0:
-    return wp.vec3(0.0)
-  out = fr.spec * form_factor(light, point, fr.minv, fr)
-  # No diffuse lobe (metals, specular-only translucent layers): no diffuse form factor.
-  if wp.length_sq(lobes.diffuse_color) > 0.0:
-    out = lobes.diffuse_color * form_factor(light, point, wp.identity(3, dtype=float), fr) + out
-  return wp.cw_mul(out, light.radiance) * window
-
-
-@wp.func
-def _old_eval_coated(
-  # Model:
-  light: AreaLight,
-  # In:
-  fr: Frame,
-  lobes: Lobes,
-  point: wp.vec3,
-) -> wp.vec3:
-  """`eval_area_light` plus the clearcoat lobe's LTC term (the base attenuated by the coat's
-  albedo)."""
-  out = _old_eval_area_light(light, fr, lobes, point)
-  if lobes.coat > 0.0:
-    window = _old_range_window(light, point)
-    if window > 0.0:
-      coat = fr.coat_spec * form_factor(light, point, fr.coat_minv, fr) * window
-      out = out * (1.0 - lobes.coat_albedo) + light.radiance * coat
-  return out
 
 
 @wp.kernel
@@ -133,14 +70,10 @@ def _evaluate(
   view = wp.vec3(wp.sqrt(1.0 - nov * nov), 0.0, nov)
   fr = _frame(lit, lobes, n, view, nov)
   p = wp.vec3(0.0)
-  previous = _old_eval_area_light(a, fr, lobes, p)
-  previous_coat = _old_eval_coated(a, fr, lobes, p)
   diffuse = form_factor(a, p, wp.identity(3, dtype=float), fr)
   out[i, 0] = _plain(a, fr, lobes, p)[0]
-  out[i, 1] = previous[0]
-  out[i, 2] = _coated(a, fr, lobes, p)[0]
-  out[i, 3] = previous_coat[0]
-  out[i, 4] = diffuse
+  out[i, 1] = _coated(a, fr, lobes, p)[0]
+  out[i, 2] = diffuse
 
 
 def _emitter(shape: int, z: float, vertical: bool = True) -> area.AreaLight:
@@ -190,41 +123,26 @@ def test_shape_support_below_tangent_crossing(device: wp.Device) -> None:
   np.testing.assert_array_equal(result.numpy(), expected)
 
 
-def _values(emitters: list[area.AreaLight], device: wp.Device) -> np.ndarray[tuple[int, Literal[5]], np.dtype[np.float32]]:
+def _values(emitters: list[area.AreaLight], device: wp.Device) -> np.ndarray[tuple[int, Literal[3]], np.dtype[np.float32]]:
   lit = punctual.Lights()
   lit.ltc_minv, lit.ltc_mag = ltc.ltc_textures(device)
-  result: wp.array[wp.float32, [int, 5]] = wp.zeros((len(emitters), 5), dtype=wp.float32, device=device)
+  result: wp.array[wp.float32, [int, 3]] = wp.zeros((len(emitters), 3), dtype=wp.float32, device=device)
   wp.launch(
     _evaluate,
     len(emitters),
     inputs=[lit, dfg_texture(device), wp.array(emitters, dtype=area.AreaLight, device=device), 0.25, 1.0 / 17.0, result],
     device=device,
   )
-  return np.asarray(result.numpy(), dtype=np.float32).reshape((-1, 5))
+  return np.asarray(result.numpy(), dtype=np.float32).reshape((-1, 3))
 
 
-def test_actual_lut_below_horizon_specular_and_coat(device: wp.Device) -> None:
-  emitters = [_emitter(area.SHAPE_RECT, -0.1, False), _emitter(area.SHAPE_DISK, -0.1, False)]
-  values = _values(emitters, device)
-  assert np.all(values[:, 1] > 0.0), "Original fitted LTC must expose the below-horizon leakage"
-  assert np.all(values[:, 3] > 0.0), "Coat shares the same transformed-horizon issue"
-  np.testing.assert_array_equal(values[:, [0, 2, 4]], 0.0)
-  # The curved-shape support guards also reach both actual evaluator lobes. Their old LTC
-  # silhouette approximations need not leak in this particular case; physical zero is decisive.
-  curved = _values([_emitter(shape, -0.625) for shape in (area.SHAPE_SPHERE, area.SHAPE_TUBE)], device)
-  np.testing.assert_array_equal(curved[:, [0, 2]], 0.0)
-
-
-def test_crossing_and_above_keep_existing_ltc(device: wp.Device) -> None:
-  emitters = [
-    _emitter(shape, z)
-    for shape in (area.SHAPE_RECT, area.SHAPE_DISK, area.SHAPE_SPHERE, area.SHAPE_TUBE)
-    for z in (-0.125, 1.0)
-  ]
-  values = _values(emitters, device)
-  assert np.all(np.isfinite(values))
-  assert np.all(values[:, 1] > 0.0)
-  # The same arithmetic as the old evaluator, compiled apart: CUDA's fused multiply-adds may round
-  # the two differently (2 ulp seen on L4); the CPU build is exact.
-  np.testing.assert_array_max_ulp(values[:, 0], values[:, 1], maxulp=4)
-  np.testing.assert_array_max_ulp(values[:, 2], values[:, 3], maxulp=4)
+def test_a_light_below_the_horizon_gives_nothing(device: wp.Device) -> None:
+  """The fitted lobes reach below the horizon: without the test of the shape, a glossy or coated
+  surface shows the light. The same lights above it do light the surface."""
+  below = [_emitter(area.SHAPE_RECT, -0.1, False), _emitter(area.SHAPE_DISK, -0.1, False)]
+  below += [_emitter(shape, -0.625) for shape in (area.SHAPE_SPHERE, area.SHAPE_TUBE)]
+  above = [_emitter(shape, 1.0) for shape in (area.SHAPE_RECT, area.SHAPE_DISK, area.SHAPE_SPHERE, area.SHAPE_TUBE)]
+  values = _values(below + above, device)
+  np.testing.assert_array_equal(values[: len(below), :2], 0.0)
+  np.testing.assert_array_equal(values[:2, 2], 0.0)
+  assert (values[len(below) :] > 0.0).all()

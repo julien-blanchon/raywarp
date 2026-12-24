@@ -1,11 +1,5 @@
-"""GI of replicated Newton worlds (Warp CPU device): the scenery every world holds alike is shared,
-so the GI probes see it and world 0 renders the same with 1 or 4 worlds.
-
-A room (white floor, ceiling and back wall, a red and a green side wall, a ceiling lamp) as the
-static scenery of a USD stage (`load_usd`) or as static shapes of the replicated Newton builder
-(`load`), and a body's cube per world. The probes trace the static scenery only: counted as per
-world, the room was hidden from them and GI added nothing with more than one world.
-"""
+"""GI of replicated Newton worlds: the scenery the worlds share is traced by the probes, so world 0
+renders the same with 1 or 4 worlds."""
 
 from pathlib import Path
 

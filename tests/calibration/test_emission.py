@@ -3,8 +3,7 @@
 * physical (host scenes: UsdPreviewSurface / OpenPBR emission in nits): the HDR radiance is the
   authored luminance x colour at any exposure;
 * display-relative (MuJoCo's emission): the HDR is emission x colour / exposure, so the exposed
-  value (what the display transform receives) is emission x colour at any `exposure.ev100`. That is
-  Filament's exposure-compensated emissive with a fixed compensation of 3 + log2(1.2) EV.
+  value (what the display transform receives) is emission x colour at any `exposure.ev100`.
 """
 
 from __future__ import annotations

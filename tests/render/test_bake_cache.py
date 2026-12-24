@@ -1,8 +1,9 @@
-"""Bake disk caches (W7, `core/pipeline/platform/bake_cache.py`): a warm build loads the light grid,
-the GI volume, the sky visibility and the environment prefilter / SH from disk without recomputing
-them, and renders bit-identical images to an uncached build; a changed input misses."""
+"""Bake disk caches: a warm start loads every bake and renders the same image; a changed input
+misses."""
 
 from __future__ import annotations
+
+import dataclasses
 
 import numpy as np
 import pytest
@@ -11,9 +12,12 @@ from conftest import recipe, required
 
 import raywarp as rw
 from raywarp._base.records import record_field
+from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.lights import grid
+from raywarp.core.shade.lights.pack import LightHot
+from raywarp.core.shade.lights.punctual import Light
 from raywarp.core.trace.software_backend import SoftwareBackend
 from raywarp.scene.images import latlong
 
@@ -41,8 +45,8 @@ _GI_UPDATES = {"gi": rw.settings.GI(enabled=True, max_probes=64, rays=32, bake_u
 
 
 def _render(scene, **settings) -> np.ndarray:
-  """The HDR images of two frames of the scene with the light grid on and `settings` (the
-  second one after a periodic GI update when they have them)."""
+  """The HDR images of two frames of the scene with the light grid on and `settings` (the second one
+  after a periodic GI update when they have them)."""
   s = scene(
     _XML,
     cam_res=(24, 16),
@@ -61,9 +65,8 @@ def _traversal(scene) -> str:
 
 
 def _forbid(monkeypatch: pytest.MonkeyPatch, *, bvh: bool) -> None:
-  """Makes every bake computation raise (a warm cache must not run one); with `bvh`, also the
-  software BVH builds of the bake rays (the keys are looked up before them: a warm start of a
-  frozen bake builds none)."""
+  """Makes every bake computation raise; with `bvh`, also the software BVH builds of the bake
+  rays."""
 
   def boom(*_args: object, **_kw: object) -> None:
     """A recomputation."""
@@ -166,8 +169,7 @@ def _mjcf_scene(xml: str, nworld: int) -> tuple[rw.GpuScene, object]:
 
 def test_warm_leaves_a_renderer_nothing_to_compile_or_bake(monkeypatch, tmp_path):
   """`Renderer.warm` with the constructor's arguments prepares that renderer: a second warm and a
-  renderer constructed after it compile no Warp module and run no bake; the second warm's frame
-  adds no cache entry."""
+  renderer constructed after it compile no Warp module and run no bake."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
   gpu, d = _mjcf_scene(_XML, 2)
   settings = recipe("fast").replace(lighting=rw.settings.Lights(light_grid=True), **_GI)
@@ -204,11 +206,9 @@ def test_concurrent_warms_share_their_work(monkeypatch, tmp_path):
 
 
 def test_concurrent_saves_of_one_bake_never_collide(monkeypatch, tmp_path):
-  """Threads storing the same bake at once (CPU workers rendering one scene) each write their own
-  temporary file: every save succeeds, the stored file is complete, no temporary file is left."""
+  """Threads storing the same bake at once each write their own temporary file: every save succeeds,
+  the stored file is complete, no temporary file is left."""
   import threading
-
-  from raywarp.core.pipeline.platform import bake_cache
 
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
   key = bake_cache.key("test", wp.get_device("cpu"), host=("concurrent",))
@@ -241,12 +241,8 @@ def test_concurrent_saves_of_one_bake_never_collide(monkeypatch, tmp_path):
 
 
 def test_bake_keys_ignore_struct_padding():
-  """Struct records equal field by field hash alike whatever their padding bytes hold (a kernel
-  storing a local struct, e.g. the packed lights, copies its stack there): the light-grid key
-  missed at random before."""
-
-  from raywarp.core.pipeline.platform import bake_cache
-  from raywarp.core.shade.lights.punctual import Light
+  """Struct records equal field by field hash alike whatever their padding bytes hold: the
+  light-grid key missed at random before."""
 
   records = wp.zeros(3, dtype=Light, device="cpu").numpy()
   record_field(records, "active")[...] = True
@@ -267,88 +263,52 @@ def test_bake_keys_ignore_struct_padding():
   assert digest(records) != digest(garbage)
 
 
+@dataclasses.dataclass(frozen=True)
+class _Holder:
+  values: np.ndarray
+
+
+def _digest(*host: object) -> str | None:
+  """The key of a bake reading only `host` (None: not cached)."""
+  key = bake_cache.key("test", wp.get_device("cpu"), host=host)
+  return None if key is None else key.hexdigest()
+
+
 def test_bake_keys_hash_values_not_addresses(monkeypatch, tmp_path):
-  """A bake key hashes Warp matrices by their entries (their repr is an object address: two
-  different matrices could share a key, equal ones never did), refuses a value with no value repr
-  (no key: caching off for that bake) and changes with the Warp version (its code generation)."""
-
-  from raywarp.core.pipeline.platform import bake_cache
-
+  """Equal values share a key, different ones (also deep in a large array) do not, nor do Warp
+  versions."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
-  cpu = wp.get_device("cpu")
-
-  def digest(*host: object) -> str | None:
-    """The key of a bake reading only `host`."""
-    key = bake_cache.key("test", cpu, host=host)
-    return None if key is None else key.hexdigest()
-
   one, other = wp.mat33(*range(9)), wp.mat33(*range(1, 10))
-  assert digest(one) == digest(wp.mat33(*range(9)))
-  assert digest(one) != digest(other)
-  with pytest.warns(RuntimeWarning, match="the test bake is not cached"):
-    assert digest(object()) is None
-  # Arrays inside a tuple are hashed by content (a large array's repr elides its middle).
   a, b = np.zeros(4096, np.float32), np.zeros(4096, np.float32)
-  b[2048] = 1.0
-  assert digest((a, 1)) != digest((b, 1))
-  assert digest((one,)) != digest((other,))
-  before = digest(1.0)
+  b[2048] = 1.0  # a large array's repr leaves its middle out
+  for left, right in (
+    (one, other),
+    ((one,), (other,)),
+    ((a, 1), (b, 1)),
+    (_Holder(a), _Holder(b)),
+    ({"v": a}, {"v": b}),
+    ({"x": 1, "y": 2}, {"x": 2, "y": 1}),
+  ):
+    assert _digest(left) != _digest(right)
+  assert _digest(one) == _digest(wp.mat33(*range(9)))
+  assert _digest({"x": 1, "y": 2}) == _digest({"y": 2, "x": 1})
+  empty = [bake_cache.Digest("x", None).array(wp.zeros((1, 0), dtype=LightHot, device="cpu")) for _ in range(2)]
+  assert empty[0].hexdigest() == empty[1].hexdigest()
+  before = _digest(1.0)
   monkeypatch.setattr(wp.config, "version", "0.0.0")
-  assert digest(1.0) != before
+  assert _digest(1.0) != before
 
 
-def test_bake_keys_refuse_functions_and_hash_containers_by_value(monkeypatch, tmp_path):
-  """A function's repr is its address too (`<function f at 0x...>`: no key; it was hashed); a
-  dataclass is hashed field by field (its repr elides a large array's middle: two values shared a
-  key); a dict item by item, in an order independent of insertion (equal dicts share a key)."""
-  import dataclasses
-
-  from raywarp.core.pipeline.platform import bake_cache
-
+@pytest.mark.parametrize("value", [object(), lambda: 0], ids=["object", "function"])
+def test_a_bake_that_reads_a_value_without_a_key_is_not_cached(monkeypatch, tmp_path, value):
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
-
-  def digest(*host: object) -> str | None:
-    """The key of a bake reading only `host`."""
-    key = bake_cache.key("test", wp.get_device("cpu"), host=host)
-    return None if key is None else key.hexdigest()
-
-  def shade() -> None:
-    """A function (no value repr)."""
-
   with pytest.warns(RuntimeWarning, match="the test bake is not cached"):
-    assert digest(shade) is None
-    assert digest(lambda: 0) is None
-
-  @dataclasses.dataclass(frozen=True)
-  class Holder:
-    values: np.ndarray
-
-  a, b = np.zeros(4096, np.float32), np.zeros(4096, np.float32)
-  b[2048] = 1.0
-  assert digest(Holder(a)) != digest(Holder(b))
-  assert digest({"v": a}) != digest({"v": b})
-  assert digest({"x": 1, "y": 2}) == digest({"y": 2, "x": 1})
-  assert digest({"x": 1, "y": 2}) != digest({"x": 2, "y": 1})
-
-
-def test_empty_struct_arrays_have_a_key():
-  """An empty array of a Warp struct is hashed by its type's name (its repr is an address: the light
-  grid's key, whose world-0 light struct holds an empty hot-record table, had none, so the grid was
-  traced again on every start)."""
-
-  from raywarp.core.pipeline.platform import bake_cache
-  from raywarp.core.shade.lights.pack import LightHot
-
-  empty = wp.zeros((1, 0), dtype=LightHot, device="cpu")
-  assert (
-    bake_cache.Digest("x", None).array(empty).hexdigest()
-    == bake_cache.Digest("x", None).array(wp.zeros((1, 0), dtype=LightHot, device="cpu")).hexdigest()
-  )
+    assert _digest(value) is None
 
 
 def test_bake_keys_of_sets_are_the_same_in_every_process():
-  """A set's repr follows the per-process string hash (PYTHONHASHSEED): its key did too, so a
-  warm cache missed in the next process. Sets are hashed in a fixed order."""
+  """A set's repr follows the per-process string hash (PYTHONHASHSEED): its key did too, so a warm
+  cache missed in the next process."""
   import os
   import subprocess
   import sys
@@ -365,31 +325,6 @@ def test_bake_keys_of_sets_are_the_same_in_every_process():
     run = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
     out.add(run.stdout.strip().splitlines()[-1])
   assert len(out) == 1, out
-
-
-def test_probe_geometry_builds_the_mesh_blases_only_for_software_traversal(scene):
-  """`Baked._probe_geometry(traverse=False)` (hardware GI rays, no relight kernel: they read the
-  geometry's colors and the scene BVH's boxes only) builds no software mesh BLAS; `traverse`
-  builds them."""
-  s = scene(_XML, cam_res=(8, 8), envmap=_SKY, outputs=rw.Outputs.of("hdr"), **_GI)
-  s.render()
-  r = s.r
-  calls: list[str] = []
-
-  class Spy:
-    """A backend recording the software structure builds."""
-
-    def software_bvh(self, ctx: object, frame: object) -> None:
-      calls.append("bvh")
-
-    def software_meshes(self, ctx: object) -> None:
-      calls.append("meshes")
-
-  ctx, frame = r.context(), r._frame(s.d)
-  r._baked._probe_geometry(ctx, frame, Spy(), traverse=False, refit=False)
-  assert "meshes" not in calls
-  r._baked._probe_geometry(ctx, frame, Spy(), traverse=True)
-  assert calls[-2:] == ["bvh", "meshes"]
 
 
 @pytest.mark.parametrize(("setting", "kind"), [("gi.enabled", "gi"), ("lighting.light_grid", "light_grid")])

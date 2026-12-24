@@ -32,8 +32,8 @@ def _sphere(material: rw.Material) -> rw.Scene:
   return _uniform_sky(b.build())
 
 
-def _inner_disc(settings: rw.RenderSettings, material: rw.Material) -> np.ndarray:
-  """(n, 3) display-relative linear radiance of the pixels of the sphere's inner disc."""
+def _disc(settings: rw.RenderSettings, material: rw.Material, radius: float) -> np.ndarray:
+  """(n, 3) display-relative radiance of the sphere within `radius` pixels of its centre."""
   settings = settings.replace(outputs=rw.Outputs.of("hdr"))
   r = rw.Renderer(
     rw.upload(_sphere(material), "cpu"),
@@ -46,7 +46,7 @@ def _inner_disc(settings: rw.RenderSettings, material: rw.Material) -> np.ndarra
   hdr = r.render().hdr
   assert hdr is not None
   yy, xx = np.mgrid[:_RES, :_RES] + 0.5 - 0.5 * _RES
-  inside = yy * yy + xx * xx < _INNER_PX * _INNER_PX
+  inside = yy * yy + xx * xx < radius * radius
   return hdr.numpy()[0, 0][inside] * exposure_from_ev100(settings.exposure.render_ev100())
 
 
@@ -62,19 +62,18 @@ _RECIPES = {
 
 @pytest.mark.parametrize("recipe_name", sorted(_RECIPES))
 def test_white_furnace_diffuse_sphere(recipe_name: str):
-  """A grey-white rough dielectric under a uniform sky shows about its albedo everywhere (diffuse
-  plus a few % of specular), with GI probes and without: not black (probes inside it)."""
+  """A light rough sphere under a uniform sky shows about its albedo, with GI probes and without."""
   material = rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=0.5)
-  disc = _inner_disc(_RECIPES[recipe_name], material)
+  disc = _disc(_RECIPES[recipe_name], material, _INNER_PX)
   assert disc.min() > 0.76 and disc.max() < 0.86, (disc.min(), disc.max())
   assert np.ptp(disc) < 0.03
 
 
 @pytest.mark.parametrize("recipe_name", sorted(_RECIPES))
 def test_white_furnace_metal_sphere(recipe_name: str):
-  """A smooth gold sphere under a uniform sky shows F0 x E (E ~ 1 at NoV ~ 1, DFG table)."""
+  """A smooth gold sphere under a uniform sky shows its F0."""
   material = rw.Material(base_color=_GOLD, base_metalness=1.0, specular_roughness=0.1)
-  disc = _inner_disc(_RECIPES[recipe_name], material)
+  disc = _disc(_RECIPES[recipe_name], material, _INNER_PX)
   np.testing.assert_allclose(disc, np.broadcast_to(_GOLD, disc.shape), atol=0.04)
 
 
@@ -105,39 +104,18 @@ def _active_probes(scene: rw.Scene, settings: rw.RenderSettings) -> np.ndarray:
 
 
 def test_probe_grid_covers_the_space_above_a_small_table():
-  """The default's 1 m probe grid (GI opt-in) over a table smaller than the spacing has active
-  probes above the table top (one cell per axis put its 2 probes under the top: the robotics-fit
-  review's bug)."""
+  """A probe grid coarser than a table still has active probes above its top."""
   pos = _active_probes(_table(), _BALANCED_GI)
   above = (pos[:, 2] > _TABLE_TOP_M) & (np.abs(pos[:, 0]) < 1.0) & (np.abs(pos[:, 1]) < 1.0)
   assert above.any(), pos
 
 
 def test_probe_grid_surrounds_a_lone_sphere():
-  """A 1 m sphere under balanced's 1 m grid gets active probes on every side of it (one cell put
-  the only probe at its centre: inactive, the sphere rendered black)."""
+  """A sphere of the size of one probe cell has active probes on every side."""
   pos = _active_probes(_sphere(rw.Material(base_color=(1.0, 1.0, 1.0), specular_roughness=1.0)), _BALANCED_GI)
   assert len(pos) and np.all(np.linalg.norm(pos, axis=1) > 0.5)
   for axis in range(3):
     assert pos[:, axis].min() < 0.0 < pos[:, axis].max(), pos
-
-
-def _full_sphere_disc(settings: rw.RenderSettings, material: rw.Material) -> np.ndarray:
-  """(n, 3) display-relative linear radiance across the entire sphere disc (inner + grazing rim)."""
-  settings = settings.replace(outputs=rw.Outputs.of("hdr"))
-  r = rw.Renderer(
-    rw.upload(_sphere(material), "cpu"),
-    nworld=1,
-    cameras=[rw.CameraSpec(fovy=_FOVY_DEG)],
-    resolution=(_RES, _RES),
-    settings=settings,
-  )
-  r.camera_pose.fill_(wp.transformf((0.0, -3.0, 0.0), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 0.5 * np.pi)))
-  hdr = r.render().hdr
-  assert hdr is not None
-  yy, xx = np.mgrid[:_RES, :_RES] + 0.5 - 0.5 * _RES
-  inside = yy * yy + xx * xx < 13.5 * 13.5
-  return hdr.numpy()[0, 0][inside] * exposure_from_ev100(settings.exposure.render_ev100())
 
 
 @wp.kernel
@@ -177,9 +155,8 @@ def _eval_openpbr_metal_furnace(
 
 
 def test_white_furnace_rough_metals_openpbr_multiscatter_conservation():
-  """Adobe OpenPBR 1.1 multi-scattering LUT: rough white metals (`r=0.3..1.0`) achieve < 0.5%
-  white-furnace energy loss under both direct-light quadrature and IBL, and colored rough metals
-  (`F0=0.5`) match exact Kulla-Conty / OpenPBR 1.1 piecewise-linear hemispherical energy."""
+  """Rough white metals lose < 0.5 % by quadrature and by the table; a coloured one follows
+  Kulla-Conty."""
   # 1. Exact piecewise-linear hemispherical average check at alpha = 1.0.
   ms_lut = ibl.dfg_multiscatter_table()
   mu_hi = np.linspace(1.0e-7, 1.0, 50000)
@@ -226,8 +203,7 @@ def test_white_furnace_rough_metals_openpbr_multiscatter_conservation():
 
 @pytest.mark.parametrize(("ior", "roughness"), [(1.5, 0.3), (1.5, 0.7), (2.0, 0.5), (2.5, 0.8)])
 def test_white_furnace_rough_solid_glass_conservation(ior: float, roughness: float):
-  """Lossless rough solid refractive glass (`r=0.3..0.8`, `IOR=1.5..2.5`) under a uniform white
-  sky achieves < 0.5% white-furnace energy loss across the entire sphere (inner and grazing rim)."""
+  """Rough solid glass under a white sky loses < 0.5 % over the whole sphere."""
   settings = rw.RenderSettings(
     gi=rw.settings.GI(enabled=False),
     transparency=rw.settings.Transparency(enabled=True, max_layers=4),
@@ -239,5 +215,5 @@ def test_white_furnace_rough_solid_glass_conservation(ior: float, roughness: flo
     specular_roughness=roughness,
     specular_ior=ior,
   )
-  disc = _full_sphere_disc(settings, glass)
+  disc = _disc(settings, glass, 13.5)
   assert disc.min() > 0.995 and disc.max() < 1.005, (ior, roughness, float(disc.min()), float(disc.max()))

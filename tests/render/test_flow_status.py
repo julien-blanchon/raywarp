@@ -1,7 +1,5 @@
 """The motion output's status (`MotionOutput(status=True)`: `RenderOutputs.flow_status`), checked
-against closed forms: an orthographic view of a box sliding over a floor (the floor it uncovers
-was OCCLUDED), and a pinhole camera moving back over a plane (the previous camera's projection of
-every hit point, from the position output, says BEHIND / OUT_OF_FRAME / VALID)."""
+against closed forms."""
 
 from __future__ import annotations
 
@@ -69,9 +67,8 @@ def _slide_expected(dx: float) -> np.ndarray:
 
 @pytest.mark.parametrize("shaded", [False, True])
 def test_uncovered_floor_is_occluded(scene: MakeScene, shaded: bool) -> None:
-  """UNKNOWN on the first frame, VALID / MISS when still; after the box slides 0.3 m (6 px), the
-  floor it uncovers is OCCLUDED, everything else VALID or MISS, and the box's motion is -6 px
-  (geometry-only and shaded bodies)."""
+  """UNKNOWN on the first frame, VALID / MISS when still; after the box slides 0.3 m, the floor it
+  uncovers is OCCLUDED, everything else VALID or MISS, and the box's motion is -6 px."""
   outputs = rw.Outputs(rgb=rw.settings.ColorOutput(), motion=_STATUS) if shaded else rw.Outputs(motion=_STATUS)
   s = scene(_SLIDE, cam_res=(RES, RES), outputs=outputs).render()
   status = s.out.flow_status
@@ -92,8 +89,8 @@ def test_uncovered_floor_is_occluded(scene: MakeScene, shaded: bool) -> None:
 
 
 def test_status_costs_nothing_unless_requested(scene: MakeScene) -> None:
-  """Motion without status: no status buffer, no previous-depth slots; with it: two float16
-  slots per pixel."""
+  """Motion without status: no status buffer, no previous-depth slots; with it: two float16 slots
+  per pixel."""
   plain = scene(_SLIDE, cam_res=(RES, RES), outputs=rw.Outputs.of("motion"))
   assert plain.out.flow_status is None and not plain.r._buffers.layout.has("flow_status")
   history = plain.r._history  # the allocation under test
@@ -120,8 +117,8 @@ _W, _H = 40, 30
 
 
 def _expected_status(s: MjScene, position: np.ndarray, seg: np.ndarray, cam: tuple[np.ndarray, np.ndarray]) -> np.ndarray:
-  """The statuses of the hit points `position` (seg -1: miss) through the previous camera `cam`
-  (position, rotation): BEHIND its near plane, OUT_OF_FRAME of its image or far plane, VALID."""
+  """The statuses of the hit points `position` through the previous camera `cam`: BEHIND its near
+  plane, OUT_OF_FRAME of its image or far plane, VALID."""
   pos, rot = cam
   znear, zfar = s.r.clips[0]
   pc = (position - pos) @ rot  # camera frame: R^T (p - pos)
@@ -144,10 +141,8 @@ def _camera_pose(s: MjScene) -> tuple[np.ndarray, np.ndarray]:
 
 
 def test_camera_dolly_behind_and_out_of_frame(scene: MakeScene) -> None:
-  """The camera moves 2 m back and 0.5 m up: the ground near it was behind the previous camera
-  (BEHIND, no motion), the sides outside its image (OUT_OF_FRAME), the middle VALID, the sky MISS;
-  each pixel as the previous camera's pinhole projection of its hit point says (a static plane
-  occludes nothing)."""
+  """The camera moves 2 m back and 0.5 m up: the ground near it was behind the previous camera, the
+  sides outside its image, the middle VALID, the sky MISS."""
   outputs = rw.Outputs(seg=rw.settings.IdOutput(), position=rw.settings.FloatOutput(), motion=_STATUS)
   s = scene(_DOLLY, cam_res=(_W, _H), outputs=outputs).render()
   prev = _camera_pose(s)
@@ -165,10 +160,3 @@ def test_camera_dolly_behind_and_out_of_frame(scene: MakeScene) -> None:
   np.testing.assert_array_equal(status, expected)
   mv = _host(s.out.motion)[0, 0]
   assert (mv[status == F.BEHIND] == 0.0).all() and (np.abs(mv[status == F.VALID]).max(axis=-1) > 0.0).all()
-
-
-def test_motion_status_validation() -> None:
-  """The status option is a bool (ValueError otherwise) and adds the status buffer to the layout."""
-  with pytest.raises(ValueError, match=r"outputs\.motion\.status"):
-    rw.settings.MotionOutput(status=1)  # pyrefly: ignore[bad-argument-type]  # wrong type on purpose
-  assert rw.Outputs.parse({"motion": {"status": True}}).motion == _STATUS

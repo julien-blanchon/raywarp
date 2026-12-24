@@ -1,11 +1,8 @@
-"""Camera projection: the image window a pinhole / orthographic / intrinsics camera sees and the
-ray through each pixel.
+"""Camera projection: the image window a pinhole / orthographic / intrinsics camera sees.
 
-Vendored from MuJoCo Warp (google-deepmind/mujoco_warp@6c33934b3cc0); the image window is
-factored out of `compute_ray` (`camera_window`) so that the inverse projection (`camera.project`,
-temporal reprojection) uses the same one. The one arithmetic deviation: an orthographic ray's x is
-left + (right - left) u with right = left + sensor width, where upstream multiplies u by the
-sensor width directly (equal up to one rounding).
+Vendored from MuJoCo Warp (google-deepmind/mujoco_warp@6c33934b3cc0), whose `compute_ray` holds
+both the window and the ray through a pixel. Here the window is its own function, shared by the
+rays (`camera.camera_frame_ray`) and their inverse (`camera.project`, temporal reprojection).
 """
 
 from __future__ import annotations
@@ -72,37 +69,3 @@ def camera_window(
   half_height = znear * wp.tan(0.5 * fovy_rad)
   half_width = half_height * aspect
   return wp.vec4(-half_width, half_width, half_height, -half_height)
-
-
-@wp.func
-def compute_ray(
-  # In:
-  projection: int,
-  fovy: float,
-  sensorsize: wp.vec2,
-  intrinsic: wp.vec4,
-  img_w: int,
-  img_h: int,
-  px: int,
-  py: int,
-  znear: float,
-) -> tuple[wp.vec3, wp.vec3]:
-  """(direction, origin offset) in the camera frame of the ray through the centre of pixel
-  (px, py) of an img_w x img_h image, through the window of `camera_window`.
-
-  The offset from the camera's centre is non-zero for orthographic cameras only.
-  """
-  window = camera_window(projection, fovy, sensorsize, intrinsic, img_w, img_h, znear)
-  left = window[0]
-  right = window[1]
-  top = window[2]
-  bottom = window[3]
-  u = (float(px) + 0.5) / float(img_w)
-  v = (float(py) + 0.5) * (1.0 / float(img_h))
-  x = left + (right - left) * u
-  y = top + (bottom - top) * v
-  if projection == ProjectionType.ORTHOGRAPHIC:
-    # Always pointing forward; the ray is offset from the camera's center.
-    return wp.vec3(0.0, 0.0, -1.0), wp.vec3(x, y, 0.0)
-  # Ray offset from center not used for perspective cameras
-  return wp.normalize(wp.vec3(x, y, -znear)), wp.vec3(0.0, 0.0, 0.0)

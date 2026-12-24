@@ -4,17 +4,21 @@ an encoder or an extra would be needed."""
 from __future__ import annotations
 
 import argparse
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
 import pytest
 import warp as wp
 
+import raywarp as rw
+import raywarp.video
 from raywarp import cli
 from raywarp.cache import prune
 from raywarp.cache.paths import cache_dir
-from raywarp.cli import convert, record, warmup
+from raywarp.cli import common, convert, record, warmup
 from raywarp.core.build import programs
+from raywarp.viewer import scenes
 
 
 def test_every_command_parses() -> None:
@@ -60,7 +64,7 @@ def test_warmup_compiles_every_program_once_and_again_after_an_edit(
   def force_load(*, modules: list[wp.Module], **_options: object) -> None:
     for module in modules:
       loaded.append(module.name)
-      (tmp_path / "warp" / module.get_module_identifier()).mkdir(parents=True, exist_ok=True)
+      (tmp_path / "warp" / module.get_module_identifier(1)).mkdir(parents=True, exist_ok=True)
 
   def warmup_loads() -> list[str]:
     loaded.clear()
@@ -70,7 +74,7 @@ def test_warmup_compiles_every_program_once_and_again_after_an_edit(
   wp.init()  # it sets the cache folder: started later, it would undo the one below
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path / "raywarp"))
   monkeypatch.setattr(wp.config, "kernel_cache_dir", str(tmp_path / "warp"))
-  monkeypatch.setattr(programs, "warp_modules", lambda: [wp.Module("one", None), wp.Module("two", None)])
+  monkeypatch.setattr(programs, "warp_modules", lambda *, software_pixels: [wp.Module("one", None), wp.Module("two", None)])
   monkeypatch.setattr(wp, "force_load", force_load)
   assert warmup_loads() == ["one", "two"] and "2 programs ready" in capsys.readouterr().out
   assert warmup_loads() == [] and "every program is ready" in capsys.readouterr().out
@@ -119,190 +123,100 @@ def test_orbit_turns_the_eye_about_the_target() -> None:
   np.testing.assert_allclose(half[:3], [-2.0, 0.0, 1.0], atol=1e-6)
 
 
-def test_record_renders_and_writes_each_frame(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-  """`record` on the CPU with fake scene loading, renderer and recorder: one pose, render and write
-  per frame, a mosaic for several worlds."""
-  import raywarp as rw
-  import raywarp.video
-  from raywarp.viewer import scenes
+class _FakeRenderer:
+  """A renderer whose images are black."""
 
-  seen: dict[str, object] = {"poses": [], "writes": 0}
+  def __init__(
+    self, gpu: object, *, nworld: int, cameras: list[rw.CameraSpec], resolution: tuple[int, int], settings: rw.RenderSettings
+  ) -> None:
+    del gpu
+    self.made = (nworld, resolution, cameras[0].fovy)
+    self.settings = settings
+    self.poses: list[tuple[int, ...]] = []
+    self.closed = False
+    self.camera_pose = self
+    self.outputs = argparse.Namespace(rgb=wp.zeros((nworld, 1, resolution[1], resolution[0]), dtype=wp.vec4ub, device="cpu"))
 
-  class FakeRenderer:
-    def __init__(
-      self, gpu: object, *, nworld: int, cameras: list[rw.CameraSpec], resolution: tuple[int, int], settings: object
-    ) -> None:
-      seen["renderer"] = (nworld, resolution, cameras[0].fovy)
-      self.camera_pose = self
-      self.outputs = argparse.Namespace(rgb=wp.zeros((nworld, 1, resolution[1], resolution[0]), dtype=wp.vec4ub, device="cpu"))
+  def assign(self, pose: np.ndarray) -> None:
+    self.poses.append(pose.shape)
 
-    def assign(self, pose: np.ndarray) -> None:
-      seen["poses"].append(pose.shape)  # pyrefly: ignore[missing-attribute]
+  def render(self, sim: object) -> None:
+    del sim
 
-    def render(self, sim: object) -> None:
-      del sim
-
-    def close(self) -> None:
-      seen["closed"] = True
-
-  class FakeRecorder:
-    stats = "stats"
-
-    def __enter__(self) -> FakeRecorder:
-      return self
-
-    def __exit__(self, *exc: object) -> None:
-      del exc
-
-    def write(self, rgb: object) -> None:
-      seen["writes"] = int(seen["writes"]) + 1  # pyrefly: ignore[bad-argument-type]
-
-  def fake_recorder(path: Path, shape: tuple[int, int, int, int], **kw: object) -> FakeRecorder:
-    seen["recorder"] = (shape, kw["layout"], kw["fps"])
-    return FakeRecorder()
-
-  loaded = scenes.Loaded(scenes.Entry("x", "x", "files"), None, None, ((2.0, 0.0, 1.0), (0.0, 0.0, 1.0), 40.0), 1.0)  # pyrefly: ignore[bad-argument-type]
-  monkeypatch.setattr(scenes, "file_entry", lambda path: loaded.entry)
-  monkeypatch.setattr(scenes, "load", lambda entry, device, *, nworld=1: loaded)
-  monkeypatch.setattr(rw, "Renderer", FakeRenderer)
-  monkeypatch.setattr(raywarp.video, "recorder", fake_recorder)
-  assert (
-    cli.main(
-      ["record", "s.rayw", str(tmp_path / "o.mp4"), "--frames", "3", "--worlds", "2", "--size", "64x32", "--device", "cpu"]
-    )
-    == 0
-  )
-  assert seen["renderer"] == (2, (64, 32), 40.0) and seen["recorder"] == ((2, 1, 32, 64), "mosaic", 30)
-  assert seen["poses"] == [(2, 1, 7)] * 3 and seen["writes"] == 3 and seen["closed"]
+  def close(self) -> None:
+    self.closed = True
 
 
-def test_record_validates_fps_and_closes_renderer_on_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-  """`record` rejects `--fps < 1` and closes the renderer even when recording raises mid-run."""
-  import raywarp as rw
-  import raywarp.video
-  from raywarp.viewer import scenes
+class _FakeRecorder:
+  """A recorder that counts what it is given."""
 
-  with pytest.raises(SystemExit, match="--fps"):
-    cli.main(["record", "s.rayw", str(tmp_path / "o.mp4"), "--fps", "0", "--device", "cpu"])
-  with pytest.raises(SystemExit, match="--fps"):
-    cli.main(["record", "s.rayw", str(tmp_path / "o.mp4"), "--fps", "-5", "--device", "cpu"])
+  stats = "stats"
 
-  closed = False
+  def __init__(self, path: Path, shape: tuple[int, int, int, int], **options: object) -> None:
+    del path
+    self.shape, self.options, self.writes = shape, options, 0
 
-  class FakeRenderer:
-    def __init__(
-      self, gpu: object, *, nworld: int, cameras: list[rw.CameraSpec], resolution: tuple[int, int], settings: object
-    ) -> None:
-      del gpu, cameras, settings
-      self.camera_pose = self
-      self.outputs = argparse.Namespace(rgb=wp.zeros((nworld, 1, resolution[1], resolution[0]), dtype=wp.vec4ub, device="cpu"))
+  def __enter__(self) -> _FakeRecorder:
+    return self
 
-    def assign(self, pose: np.ndarray) -> None:
-      del pose
+  def __exit__(self, *exc: object) -> None:
+    del exc
 
-    def render(self, sim: object) -> None:
-      del sim
-      raise RuntimeError("render boom")
+  def write(self, rgb: object) -> None:
+    del rgb
+    self.writes += 1
 
-    def close(self) -> None:
-      nonlocal closed
-      closed = True
 
-  class FakeRecorder:
-    stats = "stats"
+@pytest.fixture
+def recording(monkeypatch: pytest.MonkeyPatch) -> tuple[list[_FakeRenderer], list[_FakeRecorder]]:
+  """The renderers and recorders that `record` makes, all fakes, for any scene file."""
+  renderers: list[_FakeRenderer] = []
+  recorders: list[_FakeRecorder] = []
 
-    def __enter__(self) -> FakeRecorder:
-      return self
+  def keep[**P, T](made: list[T], make: Callable[P, T]) -> Callable[P, T]:
+    def call(*args: P.args, **kw: P.kwargs) -> T:
+      made.append(make(*args, **kw))
+      return made[-1]
 
-    def __exit__(self, *exc: object) -> None:
-      del exc
-
-    def write(self, rgb: object) -> None:
-      del rgb
+    return call
 
   loaded = scenes.Loaded(scenes.Entry("x", "x", "files"), None, None, ((2.0, 0.0, 1.0), (0.0, 0.0, 1.0), 40.0), 1.0)  # pyrefly: ignore[bad-argument-type]
   monkeypatch.setattr(scenes, "file_entry", lambda path: loaded.entry)
   monkeypatch.setattr(scenes, "load", lambda entry, device, *, nworld=1: loaded)
-  monkeypatch.setattr(rw, "Renderer", FakeRenderer)
-  monkeypatch.setattr(raywarp.video, "recorder", lambda *a, **kw: FakeRecorder())
+  monkeypatch.setattr(rw, "Renderer", keep(renderers, _FakeRenderer))
+  monkeypatch.setattr(raywarp.video, "recorder", keep(recorders, _FakeRecorder))
+  return renderers, recorders
 
+
+def _record(tmp_path: Path, options: str) -> int:
+  return cli.main(["record", "s.rayw", str(tmp_path / "o.mp4"), "--device", "cpu", *options.split()])
+
+
+def test_record_renders_and_writes_each_frame(
+  tmp_path: Path, recording: tuple[list[_FakeRenderer], list[_FakeRecorder]]
+) -> None:
+  """One pose, render and write per frame, a mosaic for several worlds, the codec and preset."""
+  assert _record(tmp_path, "--frames 3 --worlds 2 --size 64x32 --codec hevc --settings quality") == 0
+  (renderer,), (recorder,) = recording
+  assert renderer.made == (2, (64, 32), 40.0) and recorder.shape == (2, 1, 32, 64)
+  assert (recorder.options["layout"], recorder.options["fps"], recorder.options["codec"]) == ("mosaic", 30, "hevc")
+  assert renderer.poses == [(2, 1, 7)] * 3 and recorder.writes == 3 and renderer.closed
+  assert common.settings("quality") == rw.RenderSettings().replace(rw.QUALITY) and renderer.settings.aa.mode == "taa"
+
+
+def test_record_closes_the_renderer_on_an_error(
+  tmp_path: Path, monkeypatch: pytest.MonkeyPatch, recording: tuple[list[_FakeRenderer], list[_FakeRecorder]]
+) -> None:
+  def fail(self: _FakeRenderer, sim: object) -> None:
+    raise RuntimeError("render boom")
+
+  monkeypatch.setattr(_FakeRenderer, "render", fail)
   with pytest.raises(RuntimeError, match="render boom"):
-    cli.main(["record", "s.rayw", str(tmp_path / "o.mp4"), "--frames", "2", "--size", "32x16", "--device", "cpu"])
-  assert closed
+    _record(tmp_path, "--frames 2 --size 32x16")
+  assert recording[0][0].closed
 
 
-def test_cli_record_codec_and_quality_settings_preset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-  """`raywarp record` forwards `--codec {h264,hevc}` and `cli/common.py` supports
-  `--settings quality`."""
-  import raywarp as rw
-  import raywarp.video
-  from raywarp.cli import common
-  from raywarp.viewer import scenes
-
-  assert common.settings("quality") == rw.RenderSettings().replace(rw.QUALITY)
-
-  captured: dict[str, object] = {}
-
-  class FakeRenderer:
-    def __init__(self, gpu, *, nworld, cameras, resolution, settings) -> None:
-      del gpu, cameras
-      captured["settings"] = settings
-      self.camera_pose = self
-      self.outputs = argparse.Namespace(rgb=wp.zeros((nworld, 1, resolution[1], resolution[0]), dtype=wp.vec4ub, device="cpu"))
-
-    def assign(self, pose: np.ndarray) -> None:
-      del pose
-
-    def render(self, sim: object) -> None:
-      del sim
-
-    def close(self) -> None:
-      pass
-
-  class FakeRecorder:
-    stats = "stats"
-
-    def __enter__(self) -> FakeRecorder:
-      return self
-
-    def __exit__(self, *exc: object) -> None:
-      del exc
-
-    def write(self, rgb: object) -> None:
-      del rgb
-
-  def fake_recorder(*args: object, **kwargs: object) -> FakeRecorder:
-    del args
-    captured["codec"] = kwargs.get("codec")
-    return FakeRecorder()
-
-  loaded = scenes.Loaded(scenes.Entry("x", "x", "files"), None, None, ((2.0, 0.0, 1.0), (0.0, 0.0, 1.0), 40.0), 1.0)  # pyrefly: ignore[bad-argument-type]
-  monkeypatch.setattr(scenes, "file_entry", lambda path: loaded.entry)
-  monkeypatch.setattr(scenes, "load", lambda entry, device, *, nworld=1: loaded)
-  monkeypatch.setattr(rw, "Renderer", FakeRenderer)
-  monkeypatch.setattr(raywarp.video, "recorder", fake_recorder)
-
-  assert (
-    cli.main(
-      [
-        "record",
-        "s.rayw",
-        str(tmp_path / "o.mp4"),
-        "--frames",
-        "1",
-        "--size",
-        "32x16",
-        "--device",
-        "cpu",
-        "--codec",
-        "hevc",
-        "--settings",
-        "quality",
-      ]
-    )
-    == 0
-  )
-  assert captured["codec"] == "hevc"
-  settings = captured["settings"]
-  assert isinstance(settings, rw.RenderSettings)
-  assert settings.aa.mode == "taa"
+@pytest.mark.parametrize("fps", [0, -5])
+def test_record_refuses_a_rate_below_one(tmp_path: Path, fps: int) -> None:
+  with pytest.raises(SystemExit, match="--fps"):
+    _record(tmp_path, f"--fps {fps}")

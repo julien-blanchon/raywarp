@@ -1,9 +1,4 @@
-"""A glossy floor reflects emissive panels that are also lights (`reflections.panel_light`): the
-reflection ray skips a panel's emission because the shading point's light term integrates the
-panel; a panel whose light the light cap (`lighting.max_exact`) leaves to the diffuse remainder
-reflected black (balanced: black rectangles under the panels): the reflection hit now skips the
-emission only of a panel whose light the shading point shaded exactly
-(`light_sources.make_exact_test`). CPU."""
+"""A glossy floor reflects emissive panels that are also lights, each once."""
 
 from __future__ import annotations
 
@@ -45,8 +40,7 @@ def test_panels_reflect_when_every_light_is_exact():
 
 
 def test_capped_out_panels_still_reflect():
-  """With one light shaded exactly, the panels whose lights are capped out still reflect (about
-  their glow), not black (measured 0.146 vs 3.46)."""
+  """Panels whose lights `lighting.max_exact` leaves out still reflect at about their glow."""
   np.testing.assert_allclose(
     _reflections({"lighting.max_exact": 1}), _reflections({"lighting.emissive_lights": False}), rtol=0.25
   )
@@ -66,8 +60,7 @@ def _quad_glow(eye_z: float, quat: tuple[float, float, float, float], flags: int
 
 
 def test_single_sided_emitters_emit_from_their_front_only():
-  """A single-sided emissive quad glows seen from its front and is dark from behind (USD /
-  Mitsuba: its panel light lights only the front side too); a double-sided one glows both ways."""
+  """A single-sided emissive quad is dark from behind; a double-sided one glows both ways."""
   up = (1.0, 0.0, 0.0, 0.0)  # the camera turned half a turn about x: looking along +z
   single = int(rw.scene.InstanceFlags.DEFAULT)
   double = single | int(rw.scene.InstanceFlags.DOUBLE_SIDED)
@@ -96,10 +89,7 @@ def _back_reflection(settings: dict[str, object]) -> float:
 
 
 def test_a_double_sided_panel_reflects_from_behind_its_light():
-  """USD panels are double-sided (both faces glow) with a one-sided panel light: a floor behind
-  that light sees the panel's back in its mirror image at the panel's glow (the light term covers
-  nothing there, so the reflection keeps the emission), not black (balanced: black floor
-  rectangles under the reflections scene's panels)."""
+  """A floor behind a panel's one-sided light still reflects the panel's glowing back."""
   glow = _back_reflection({"lighting.emissive_lights": False})
   assert glow > 0.0
   np.testing.assert_allclose(_back_reflection({}), glow, rtol=0.15)

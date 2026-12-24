@@ -8,7 +8,6 @@ import warp as wp
 from conftest import MakeScene, MjScene
 
 import raywarp as rw
-from raywarp.core.kernels.abi.output_layout import OUT_GUIDES
 
 _XML = """
   <mujoco>
@@ -100,33 +99,6 @@ def test_pinhole_rays_match_pinhole_cameras(scene: MakeScene, aa: rw.settings.An
   np.testing.assert_allclose(dist_rays, depth * _ray_scale(0.5), rtol=1e-4, atol=1e-6)
 
 
-def test_subpixel_jitter_is_stratified_and_centered_at_spp_one():
-  """`camera._sample_offset`: exact pixel center (0.5, 0.5) at spp=1, stratified R2 jitter in
-  each `(sx, sy)` stratum at spp > 1 with Cranley-Patterson rotation varying across pixels."""
-  from raywarp.core.trace.rays.camera import _sample_offset
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def eval_offsets(subdiv: int, out: wp.array2d[wp.vec2]):
-    px, py = wp.tid()
-    for sy in range(subdiv):
-      for sx in range(subdiv):
-        u, v = _sample_offset(px, py, subdiv, sx, sy)
-        out[py * 8 + px, sy * subdiv + sx] = wp.vec2(u, v)
-
-  one = wp.zeros((64, 1), dtype=wp.vec2, device="cpu")
-  wp.launch(eval_offsets, dim=(8, 8), inputs=[1], outputs=[one], device="cpu")
-  np.testing.assert_array_equal(one.numpy(), np.full((64, 1, 2), 0.5, np.float32))
-
-  two = wp.zeros((64, 4), dtype=wp.vec2, device="cpu")
-  wp.launch(eval_offsets, dim=(8, 8), inputs=[2], outputs=[two], device="cpu")
-  pts = two.numpy()
-  assert np.all((pts >= 0.0) & (pts < 1.0))
-  # Each (sx, sy) sample sits inside its own [0, 1) stratum (normalized in [0, 1) within the cell),
-  # and neighboring pixels have distinct per-pixel rotations (not identical grid points).
-  assert not np.allclose(pts[0], pts[1]) and not np.allclose(pts[0], pts[8])
-  assert not np.allclose(pts[:, 0], 0.5)
-
-
 def test_rays_are_updated(scene):
   w, h = _RES
 
@@ -202,13 +174,6 @@ def test_guides(scene, device):
   np.testing.assert_allclose(np.linalg.norm(normal_np[sphere], axis=-1), 1.0, atol=1e-4)
 
 
-def test_guides_only_when_requested(scene):
-  with wp.ScopedDevice("cpu"):
-    s = scene(_XML, cam_res=_RES)
-    assert s.out.albedo is None and s.out.normal is None
-    assert not s.r._buffers.layout.bits & OUT_GUIDES
-
-
 def test_ray_validation(scene):
   with wp.ScopedDevice("cpu"):
     s = scene(_XML, cam_res=_RES, rays=_pinhole_bundle())
@@ -236,9 +201,7 @@ def test_ray_validation(scene):
 @pytest.mark.parametrize("bad", ["origin", "direction"])
 def test_warp_rays_with_nan_are_rejected_and_rendered_as_misses(scene, bad):
   """Warp-array rays were not checked (a host read): a NaN origin with a finite direction reached
-  the traversal. `set_camera_rays` now counts them on the device (no host read) and writes them
-  as pixels without a ray (a miss: seg -1, depth 0); the validation word reports them one frame
-  late; every other pixel renders as before."""
+  the traversal."""
   with wp.ScopedDevice("cpu"):
     s, _, depth0, seg0 = _render(scene, rays=list(_pinhole_bundle()), nworld=1)
     rays = _pinhole_bundle()

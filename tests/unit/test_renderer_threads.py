@@ -1,13 +1,4 @@
-"""Renderers built, warmed, rendered and closed on several threads at once (stress test).
-
-Each thread uploads its own scene (different lights, materials, GI on or off), builds a Renderer,
-renders and closes it, several rounds, while another thread reads device arrays back with
-Warp's `array.numpy()` (which makes the device's null stream current for a moment: a launch of
-the renderers meanwhile goes to the null stream). Checks: no error, every image equal to the
-same scene rendered alone, Warp's default device and current stream unchanged. Then: raywarp
-never changes the process-wide stream or device itself, and Warp's module loads are safe
-against a concurrent change of the module (`module_lock`).
-"""
+"""Renderers built, warmed, rendered and closed on several threads at once."""
 
 from __future__ import annotations
 
@@ -260,11 +251,8 @@ assert [ref() for ref in run()] == [None, None]
 
 
 def test_probe_lights_read_the_grid_current_when_called(monkeypatch) -> None:
-  """The probes' light factory (`Baked._current_lights`, kept by the probe inputs a warm makes)
-  reads the light grid when the probe rays run, not when it was made: a grid rebuilt between the
-  warm and the frame is the one the relight uses (a stale grid wrote a bake under another key).
-  It holds the owner weakly: the inputs `Baked` keeps make no reference cycle, and a released
-  owner raises instead of lighting with released tables."""
+  """A light grid rebuilt after the warm-up is the one the probes use, and a released
+  owner raises."""
   from raywarp.core.pipeline import baked as baked_lib  # the module under test
 
   class Static:
@@ -298,14 +286,11 @@ def test_probe_lights_read_the_grid_current_when_called(monkeypatch) -> None:
     lights()
 
 
-def test_a_gi_build_with_the_settings_gi_off_lists_no_relight_kernel() -> None:
-  """An OptiX tier build compiles GI in whatever the settings (`Features.gi`); with GI off in the
-  settings there is no relight build (`FrameContext.relight` None): a renderer of per-world light
-  colours (relit inputs) listed the relight kernel and raised at construction (Isaac Lab on RTX).
-  Here the tier build's GI is set on a CPU renderer's context."""
-  import dataclasses
-
+def test_a_renderer_without_gi_lists_no_relight_kernel() -> None:
+  """Per-world light colours are inputs of the GI re-light: with GI off, the warm-up lists none of
+  its kernels."""
   from raywarp.core.pipeline import warmup
+  from raywarp.core.shade.gi import relight
 
   scene = rw.upload(_scene("sun", (0.8, 0.2, 0.1)), "cpu")
   settings = recipe("fast").replace(**{"gi.enabled": False})
@@ -313,7 +298,5 @@ def test_a_gi_build_with_the_settings_gi_off_lists_no_relight_kernel() -> None:
   with rw.Renderer(
     scene, nworld=2, cameras=[rw.CameraSpec(fovy=50.0)], resolution=SIZE, settings=settings, per_world=per_world
   ) as r:
-    ctx = r.context()
-    assert ctx.relight is None
-    tier = dataclasses.replace(ctx, features=dataclasses.replace(ctx.features, gi=True))
-    warmup.first_frame(tier, r._backend)
+    names = {module.name for module in warmup.first_frame(r.context(), r._backend)}
+  assert not [name for name in names if name.startswith(relight.__name__)]

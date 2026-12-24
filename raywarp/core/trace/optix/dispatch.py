@@ -10,7 +10,7 @@ from typing import TYPE_CHECKING, Final, Literal, NamedTuple
 import numpy as np
 import warp as wp
 
-from raywarp.core.build.variants import tiers
+from raywarp.core.build.variants import build_word
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
   OUT_FIRST,
@@ -36,7 +36,6 @@ from raywarp.core.kernels.wf_common import (
   THIN_TWO_SIDED,
   THIN_WORLD,
   THIN_WORLD_UV,
-  WAVEFRONT_FEATURES,
   ClosestBatch,
   VisBuffer,
   WavefrontGeo,
@@ -49,7 +48,7 @@ from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials, Materials
 from raywarp.core.trace import frame_structs
-from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs, thin_programs
+from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs
 from raywarp.core.trace.rays import primary
 
 if TYPE_CHECKING:
@@ -213,21 +212,14 @@ def _dummy_int2d(device_str: str) -> wp.array2d[int]:
 
 
 def _wavefront_word(ctx: FrameContext, scene_flags: SceneFlags | None) -> int:
-  """Full runtime build word for `WAVEFRONT_FEATURES` matching `ctx.effective` and `scene_flags`."""
+  """The build word of a frame over the structures of `scene_flags` (None: the software BVH)."""
   eff = ctx.effective
+  word = build_word.word(eff) | toggles.high(toggles.SOFT_SHADOWS | toggles.ANISOTROPY)
   if scene_flags is not None:
-    word = thin_programs.build_word(WAVEFRONT_FEATURES, eff, scene_flags)
+    world, shared, shared_visible = scene_flags.has_instances, scene_flags.has_shared, scene_flags.shared_visible
   else:
-    geo = (
-      (toggles.GEO_PLANES if eff.planes != 0 else 0)
-      | (toggles.GEO_WORLD if eff.world_tree else 0)
-      | (toggles.GEO_SHARED if eff.shared else 0)
-      | (toggles.GEO_COMPACT if eff.compact_poses else 0)
-      | (toggles.GEO_VISIBLE if eff.visibility else 0)
-      | (toggles.GEO_SHARED_VISIBLE if eff.visibility and eff.shared else 0)
-    )
-    word = tiers.word(WAVEFRONT_FEATURES, eff) | (geo & WAVEFRONT_FEATURES.bound)
-  word |= toggles.high(toggles.SOFT_SHADOWS | toggles.ANISOTROPY)
+    world, shared, shared_visible = eff.world_tree, eff.shared, eff.shared
+  word |= build_word.geometry_bits(eff, world=world, shared=shared, shared_visible=shared_visible)
   if ctx.tables.surface_ext is not None:
     word |= toggles.high(toggles.SURF_EXT)
   return word
@@ -535,7 +527,7 @@ def build_wavefront_structs(
   mats.tex_layout = ctx.scene.tex_layout
   mats.mesh_facecolor = meshes.facecolor
   mats.mesh_color = meshes.color
-  mats.material_alpha_cutoff = frame_structs.alpha_cutoffs(ctx, frame)
+  mats.material_alpha_cutoff = frame.material_alpha_cutoff
   mats.material_uv_mapping, mats.mesh_uv_second = frame_structs._uv_mappings(ctx)
   mats.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   mats.instance_optics = tables.optics

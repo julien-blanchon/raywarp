@@ -14,7 +14,7 @@
   spheres; hardware-intersected on Blackwell RT cores), a capsule being one segment along its
   axis and a sphere a zero-length segment. World-space, refitted every frame.
 - Ellipsoids and cylinders: a custom-primitive GAS (world-space boxes, refitted every frame) whose
-  intersection programs run MuJoCo Warp's `ray_*` functions (`hits.make_intersection`).
+  intersection programs run MuJoCo Warp's `ray_*` functions (`hits.primitive_hit`).
 - Planes are not instanced (intersected analytically, `trace.py`).
 
 Two `InstanceGroup`s hold the instances, each an IAS over its mesh and box instances plus one
@@ -213,15 +213,6 @@ class OptixScene:
     self.shared_bounds_members = bool(shared_ids)
     self.shared_bounds_ids = device_ids(shared_ids, device)
     self.shared_bounds_cols = device_ids([int(slots[g]) for g in shared_ids], device)
-    self._init_translucent_aabb(
-      scene,
-      len(instance_type),
-      per_world_ids,
-      shared_ids,
-      cols,
-      slots,
-      translucent_shadows=translucent_shadows,
-    )
     total_world_members = len(self.worlds.tri_ids) + len(self.worlds.curve_ids) + len(self.worlds.prim_ids)
     self._can_fuse_world_setup = (
       not self.worlds.empty
@@ -230,34 +221,6 @@ class OptixScene:
       and total_world_members <= ops.FUSED_SETUP_MAX_WORLD_INSTANCES
       and self.nworld <= ops.FUSED_SETUP_MAX_WORLDS
     )
-
-  def _init_translucent_aabb(
-    self,
-    scene: GpuScene,
-    ninst: int,
-    per_world_ids: list[InstanceId],
-    shared_ids: list[InstanceId],
-    cols: Ids[int],
-    slots: Ids[int],
-    *,
-    translucent_shadows: bool,
-  ) -> None:
-    """Prepares the boxes around the translucent casters: shadow rays that miss them skip those."""
-    sh_free = shadow_free(scene) if ninst else np.zeros(0, bool)
-    clear_caster = self.clear[:ninst] & ~sh_free[:ninst] if ninst else np.zeros(0, bool)
-    tw_ids = [g for g in per_world_ids if clear_caster[g]]
-    ts_ids = [g for g in shared_ids if clear_caster[g]]
-    dev = self.device
-    self._trans_world_ids = device_ids(tw_ids, dev) if tw_ids else None
-    self._trans_world_cols = device_ids([int(cols[g]) for g in tw_ids], dev) if tw_ids else None
-    self._trans_shared_ids = device_ids(ts_ids, dev) if ts_ids else None
-    self._trans_shared_cols = device_ids([int(slots[g]) for g in ts_ids], dev) if ts_ids else None
-    self.translucent_aabb: wp.array1d[wp.vec3] | None = None
-    if translucent_shadows and self.deformables is None:
-      ta_init = np.empty((self.nworld * 2 + 2, 3), dtype=np.float32)
-      ta_init[0::2] = ops.BIG
-      ta_init[1::2] = -ops.BIG
-      self.translucent_aabb = wp.array(ta_init, dtype=wp.vec3, device=dev)
 
   def _tables(
     self,
@@ -427,16 +390,6 @@ class OptixScene:
       self.hfields.meshes.hfield_revision if self._shared_has_hfield else 0,
     )
 
-  def invalidate_shared(self) -> None:
-    """Forces the shared group's records and IAS to be rewritten and rebuilt on the next frame."""
-    self._shared_written_key = None
-    self._shared_needs_build = True
-
-  def invalidate_worlds(self) -> None:
-    """Forces the per-world records and IAS to be rewritten and rebuilt on the next frame."""
-    self._worlds_written_key = None
-    self._worlds_needs_build = True
-
   def _worlds_tables_static(self, f: Frame, *, visibility: bool) -> bool:
     """Whether every non-pose table read by per-world `write(f)` is an immutable static buffer."""
     if visibility and f.instance_visible.size > 0:
@@ -514,29 +467,6 @@ class OptixScene:
         block_dim=ops.BOUNDS_BLOCK,
         device=self.device,
       )
-    if self.translucent_aabb is not None and self._trans_shared_ids is not None and self._trans_shared_cols is not None:
-      m = self.tables.meshes
-      wp.launch(
-        ops.shared_translucent_bounds,
-        dim=1,
-        inputs=[
-          self.tables.instance_type,
-          f.instance_mesh,
-          m.lower,
-          m.upper,
-          m.frame_t,
-          self.tables.hfield_half,
-          f.instance_size,
-          shared_pos,
-          shared_rot,
-          self._trans_shared_ids,
-          self._trans_shared_cols,
-          self.nworld * 2,
-        ],
-        outputs=[self.translucent_aabb],
-        block_dim=ops.BOUNDS_BLOCK,
-        device=self.device,
-      )
 
   def write(self, f: Frame, *, visibility: bool, poses_unchanged: bool = False) -> None:
     """Writes the cell and both groups' build inputs from frame `f` (Warp kernels).
@@ -572,31 +502,6 @@ class OptixScene:
     if can_skip_worlds:
       self._worlds_needs_build = False
       return
-    if self.translucent_aabb is not None and self._trans_world_ids is not None and self._trans_world_cols is not None:
-      m_t = self.tables.meshes
-      wp.launch(
-        ops.world_translucent_bounds,
-        dim=self.nworld,
-        inputs=[
-          self.tables.instance_type,
-          f.instance_mesh,
-          m_t.lower,
-          m_t.upper,
-          m_t.frame_t,
-          self.tables.hfield_half,
-          f.instance_size,
-          f.instance_pos,
-          f.instance_rot,
-          f.instance_visible,
-          self.tables.visible_slot,
-          visibility,
-          self._trans_world_ids,
-          self._trans_world_cols,
-        ],
-        outputs=[self.translucent_aabb],
-        block_dim=ops.BOUNDS_BLOCK,
-        device=self.device,
-      )
     m, flex = self.tables.meshes, self.deformables
     if self._can_fuse_world_setup:
       t = self.tables

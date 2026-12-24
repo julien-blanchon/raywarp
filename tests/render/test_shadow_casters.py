@@ -1,8 +1,4 @@
-"""The shadow budget compares its cap with the lights that can cast, not with the light count.
-
-A budget covering every potential caster (active and castshadow in some world) traces each of them
-and only adds its selection: resolve turns it off. Per-world declared tables count as on.
-"""
+"""`shadows.max_casters` counts the lights that can cast, not all lights."""
 
 from __future__ import annotations
 
@@ -66,8 +62,7 @@ def _renderer(
 
 @pytest.mark.parametrize(("kind", "budget"), [("three", 2), ("inactive", 2), ("no_cast", 0)])
 def test_budget_counts_potential_casters(kind: str, budget: int, monkeypatch: pytest.MonkeyPatch) -> None:
-  """Cap 2: a budget with three casting lights, also when one is inactive (it can be turned on
-  without a host call); none with a non-casting third light."""
+  """An inactive caster counts (it can be turned on), a light that does not cast does not."""
   monkeypatch.setattr(rw.Renderer, "_start_compiles", lambda self: None)  # Features only
   with wp.ScopedDevice("cpu"):
     r, _ = _renderer(kind, 2)
@@ -76,8 +71,6 @@ def test_budget_counts_potential_casters(kind: str, budget: int, monkeypatch: py
 
 
 def test_declared_cast_shadow_counts_as_on(monkeypatch: pytest.MonkeyPatch) -> None:
-  """A per-world light.cast_shadow table can turn the third light's shadow on in any world: budget
-  kept."""
   monkeypatch.setattr(rw.Renderer, "_start_compiles", lambda self: None)  # Features only
   with wp.ScopedDevice("cpu"):
     r, _ = _renderer("no_cast", 2, per_world=rw.PerWorld(light=("cast_shadow",)))
@@ -144,9 +137,8 @@ def test_light_turned_on_later_keeps_the_budget() -> None:
 
 @pytest.mark.parametrize("nworld", [1, 2])
 def test_shared_light_turned_on_later_re_bakes_gi(nworld: int) -> None:
-  """GI on: a light of the model's one shared m.light_active row turned on after the bake; a frame
-  later the image is that of a Renderer made with the light on (its bounce light re-baked): the
-  inputs every world shares are checked against the bake's every frame (`gi.Groups.track`)."""
+  """A shared light turned on after the bake: the bounce light of a Renderer made with it, a frame
+  later."""
   with wp.ScopedDevice("cpu"):
     r, mjm = _renderer("inactive", 2, nworld=nworld, gi=True)
     m = _model(r)
@@ -160,8 +152,7 @@ def test_shared_light_turned_on_later_re_bakes_gi(nworld: int) -> None:
 
 
 def test_shadow_turned_on_later_re_resolves_the_budget() -> None:
-  """m.light_castshadow written on for the third light: the next frame's validation flags it, the
-  frame after re-resolves the Features with the budget (the image of a Renderer made with it)."""
+  """`m.light_castshadow` turned on: after a checked frame the image of a Renderer made with it."""
   with wp.ScopedDevice("cpu"):
     r, mjm = _renderer("no_cast", 2)
     assert r.features.budget == 0 and r._watch.validator.casters is not None

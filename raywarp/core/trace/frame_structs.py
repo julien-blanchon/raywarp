@@ -19,8 +19,7 @@ import warp as wp
 
 from raywarp._base.types import MaterialUvMapping
 from raywarp._warp_private import struct_vars
-from raywarp.core.build.variants import tiers
-from raywarp.core.kernels.abi import rays, toggles
+from raywarp.core.kernels.abi import rays
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.pipeline.frame import ATTRIBUTES
 from raywarp.core.shade.environment import ibl
@@ -71,12 +70,11 @@ def fill(struct: object, f: Frame) -> None:
 def _common[G: rays.GeometryFields](
   geo: G, ctx: FrameContext, f: Frame, *, live_uv: bool = False, cut: material.MaterialTables | None = None
 ) -> G:
-  """`geo` with the fields every backend reads (`rays.GeometryFields`; its build word copy
-  `word`, the OptiX launch adds the structures' bits); `cut`: the alpha test's tables when they
+  """`geo` with the fields every backend reads (`rays.GeometryFields`, without the build
+  word, which the launches store); `cut`: the alpha test's tables when they
   are a material carrier (else the frame's `cutout_struct`, of the layout `live_uv` selects:
   `geo`'s)."""
   scene = ctx.scene
-  toggles.store(geo, word(ctx))
   fill(geo, f)
   geo.instance_type = scene.instance_type
   geo.color_rule = int(scene.color_rule)
@@ -96,8 +94,6 @@ def _common[G: rays.GeometryFields](
 
 def geometry(ctx: FrameContext, f: Frame) -> rays.SoftwareFields:
   """The software kernels' geometry struct of the frame (traversal fields from `ctx.software`)."""
-  # The software kernels' layout: the scene's live UV mappings (an OptiX tier build compiles them
-  # in for every scene, its software helper kernels the scene's: `features.software_view`).
   live = ctx.effective.live_material_uv
   return fill_software(rays.software_geometry_type(live_uv=live)(), ctx, f, live_uv=live)
 
@@ -134,20 +130,10 @@ def fill_software[G: rays.SoftwareFields](
   return geo
 
 
-def optix_geometry(ctx: FrameContext, f: Frame, *, shaded: bool = False) -> rays.OptixFields:
-  """The OptiX programs' geometry struct of the frame, without the build's handles
-  (`OptixRenderer._fill`). A shaded build's alpha-test tables are its material carrier
-  (`params.ParamsLayout.shaded`: the programs shade with `geo.cut`)."""
-  features = ctx.features
-  if not shaded:
-    live = features.live_material_uv
-    return _common(rays.optix_geometry_type(live_uv=live)(), ctx, f, live_uv=live)
-  # The carrier's Warp struct as the launch parameters' (`params._fields`): `materials` builds it.
-  carrier = material.material_type(
-    diffuse_roughness=features.diffuse_roughness, specular_weight=features.specular_weight, layered=features.layered
-  )
-  geometry = rays.optix_geometry_type(live_uv=features.live_material_uv, carrier=carrier)
-  return _common(geometry(), ctx, f, cut=materials(ctx, f))
+def optix_geometry(ctx: FrameContext, f: Frame) -> rays.OptixFields:
+  """The OptiX geometry struct of the frame, without the handles of the acceleration structures."""
+  live = ctx.features.live_material_uv
+  return _common(rays.optix_geometry_type(live_uv=live)(), ctx, f, live_uv=live)
 
 
 def cutout_struct(ctx: FrameContext, f: Frame, *, live_uv: bool) -> rays.Cutout | rays.LiveUvCutout:
@@ -162,7 +148,7 @@ def cutout_struct(ctx: FrameContext, f: Frame, *, live_uv: bool) -> rays.Cutout 
   else:
     cut = rays.Cutout()
   fill(cut, f)
-  cut.material_alpha_cutoff = alpha_cutoffs(ctx, f)
+  cut.material_alpha_cutoff = f.material_alpha_cutoff
   cut.mesh_adr = meshes.adr
   cut.mesh_facetexcoord = meshes.facetexcoord
   cut.mesh_texcoord = meshes.texcoord
@@ -184,7 +170,6 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   meshes = ctx.scene.meshes
   mats = _carrier(ctx, f)
   fill(mats, f)
-  mats.bits = word(ctx) & toggles.HALF  # the first half (`GeometryFields.bits2` the second)
   mats.mesh_adr = meshes.adr
   mats.mesh_vert = meshes.vert
   mats.mesh_normal = meshes.normal
@@ -201,7 +186,7 @@ def materials(ctx: FrameContext, f: Frame) -> material.MaterialTables:
   # Read only by kernels compiled with vertex_colors.
   mats.mesh_facecolor, mats.mesh_color = meshes.facecolor, meshes.color
   # The alpha test's tables (read through the carrier as an OptiX shaded build's `geo.cut`).
-  mats.material_alpha_cutoff = alpha_cutoffs(ctx, f)
+  mats.material_alpha_cutoff = f.material_alpha_cutoff
   mats.material_uv_mapping, mats.mesh_uv_second = _uv_mappings(ctx)
   mats.mip_coverage = float(ctx.settings.surfaces.foliage_mip_coverage)
   mats.instance_optics = ctx.tables.optics
@@ -225,26 +210,9 @@ def opacity_varies[S, NWorld: IntVar, NColumn: IntVar](ctx: FrameContext[S], fra
   return any(name in ctx.per_world_fields or values.shape[0] > 1 for name, values in fields)
 
 
-def alpha_cutoffs(ctx: FrameContext, f: Frame) -> wp.array2d[float]:
-  """The alpha test's cutoffs (1 or nworld, nmat): the frame's, or zeros (no material tested) where
-  the build compiles the alpha test and the configuration has none (`Features.alpha_cutout` off:
-  textures off on a cut-out scene, `tiers.differences`), so that the build renders as one without
-  it."""
-  if not ctx.features.alpha_cutout or ctx.effective.alpha_cutout:
-    return f.material_alpha_cutoff
-  return _no_cutoffs(str(wp.get_device(ctx.scene.device)), f.material_alpha_cutoff.shape[1])
-
-
-@functools.cache
-def _no_cutoffs(device: str, nmat: int) -> wp.array2d[float]:
-  """(1, nmat) zero cutoffs on `device` (`alpha_cutoffs`)."""
-  return wp.zeros((1, nmat), dtype=float, device=device)
-
-
 def _uv_mappings(ctx: FrameContext) -> tuple[wp.array[MaterialUvMapping, [int]], wp.array[wp.vec2i, [int]]]:
   """(material UV mappings, second mesh UV sets) of the configuration's Features.live_material_uv,
-  else empty (an OptiX tier build compiles them in, read where its word has them:
-  `toggles.MAP_LIVE_UV`)."""
+  else empty."""
   if not ctx.effective.live_material_uv:
     return _no_uv_mappings(str(wp.get_device(ctx.scene.device)))
   tables = ctx.scene.material_uv
@@ -286,13 +254,6 @@ def _layered(ctx: FrameContext, f: Frame) -> material.LayeredMaterials:
   return mats
 
 
-def word(ctx: FrameContext) -> int:
-  """The frame's build word in its copies (`GeometryFields.bits`, `Lights.bits`, the material
-  carrier's `bits`, `Environment.bits`): `tiers.word`; the OptiX geometry copy adds the structures'
-  bits (`trace/optix/device/programs.build_word`)."""
-  return tiers.word(ctx.features, ctx.effective)
-
-
 def lights_struct(ctx: FrameContext, grid: Grid | None) -> punctual.Lights:
   """The light struct of the frame: the packed lights (`shade/lights/pack.py`, packed by the
   Renderer before any reader) over the light grid `grid` (None: one cell holding every light)."""
@@ -307,7 +268,6 @@ def lights_struct(ctx: FrameContext, grid: Grid | None) -> punctual.Lights:
   show_visible = ctx.settings.lighting.visible_lights and ctx.effective.visible_lights
   lit.nvisible = ctx.tables.light_pack.nvisible if show_visible else 0
   lit.links = ctx.tables.light_links
-  toggles.store(lit, word(ctx))
   if grid is not None:
     light_grid.wire(lit, grid)
   else:
@@ -321,7 +281,6 @@ def environment(ctx: FrameContext, f: Frame) -> kernel_structs.EnvironmentArrays
   maps = ctx.scene.environment.maps
   env = kernel_structs.EnvironmentArrays()
   fill(env, f)
-  toggles.store(env, word(ctx))
   env.ambient_radiance = f.ambient
   env.background = ctx.background
   env.dfg_lut = ctx.tables.dfg

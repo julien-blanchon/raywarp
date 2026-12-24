@@ -13,9 +13,8 @@ def test_coverage_table_names_every_input():
 
 
 def test_clamp_material_covers_every_input():
-  """`clamp_material` brings every float / color input of `Material` and `OpenPbrExtras` into its
-  range (a non-positive IOR to its default) and the `ext` fractions into theirs, each reported;
-  an in-range material is returned as is."""
+  """Every float / color input comes into its range, reported; an in-range material is returned as
+  is."""
   floats, colors = checks.MATERIAL_INPUTS
   x_floats, x_colors = checks.EXTRAS_INPUTS
 

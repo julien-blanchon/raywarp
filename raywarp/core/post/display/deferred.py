@@ -22,6 +22,7 @@ capturable), and nothing is read back to the host.
 from __future__ import annotations
 
 import dataclasses
+import math
 from typing import TYPE_CHECKING, Final, cast, final
 
 import warp as wp
@@ -40,6 +41,7 @@ from raywarp.core.pipeline.platform.device import launch_bands
 from raywarp.core.post.aa import taa as taa_lib
 from raywarp.core.post.display import bloom as bloom_lib
 from raywarp.core.post.display import lens
+from raywarp.core.post.display.helpers import camera_launches, unit_camera
 from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.exposure import auto as exposure_lib
 from raywarp.core.post.exposure import source as exposure_source
@@ -202,13 +204,7 @@ def deferred_display(
   `first`: the launch's first pixel, `Imaging.run`'s bands; pass `cam = -ncam` to batch `ncam`
   uniform-resolution cameras over `(nunit * ncam, b - a)`)."""
   row_id, j = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = row_id // ncam
-    c_id = row_id - unit * ncam
-  else:
-    unit = row_id
-    c_id = cam
+  unit, c_id = unit_camera(row_id, cam)
   i = first + j
   world = exposure_source.unit_world(src, unit)
   if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
@@ -714,16 +710,6 @@ def source_kind(layout: OutputLayout) -> int:
   return exposure_source.HDR16 if layout.is_half("hdr") else exposure_source.HDR
 
 
-# Every source `source_kind` returns: the render's "hdr" image (its dtype is the output word's:
-# one more output or dtype changes the source, not the kernels).
-SOURCE_KINDS: Final = (
-  exposure_source.HDR,
-  exposure_source.HDR16,
-  exposure_source.HDR_SQRT16,
-  exposure_source.HDR_TAA_SQRT16,
-)
-
-
 def can_fuse_taa(
   settings: RenderSettings,
   *,
@@ -796,14 +782,11 @@ class Imaging:
     self._no_intrinsics: wp.array[wp.vec4, [int, int]] = wp.zeros((1, max(len(sizes), 1)), dtype=wp.vec4, device=device)
     self._no_exposed: wp.array[wp.vec3, [int, int]] = wp.zeros((0, 0), dtype=wp.vec3, device=device)
     self.exposed: wp.array[wp.vec3, [int, int]] = self._no_exposed
-    self._bloom: list[bloom_lib.Bloom] | None = None
-    self._bloom_batched: bloom_lib.Bloom | None = None
-    self._uniform_cams = len(self.sizes) >= 2 and all(sz == self.sizes[0] for sz in self.sizes)
-    self.handoff: DeferredHandoff | None = None
+    self._launches = camera_launches(self.sizes)
+    self._bloom: list[bloom_lib.Bloom] = []  # one for each of `_launches`, while the bloom is on
     self._ao_half_sizes: list[tuple[int, int]] = [(max(1, (w + 1) // 2), max(1, (h + 1) // 2)) for w, h in self.traced_sizes]
     self._ao_half_adr: list[int] = [sum(w * h for w, h in self._ao_half_sizes[:c]) for c in range(len(self._ao_half_sizes))]
     self._ao_half_total = sum(w * h for w, h in self._ao_half_sizes)
-    self._ao_adr: list[int] = [sum(w * h for w, h in self.traced_sizes[:c]) for c in range(len(self.sizes))]
     self._ao: _HalfOcclusion | None = None
     self.settings: RenderSettings | None = None
 
@@ -821,19 +804,10 @@ class Imaging:
         self.exposed = wp.zeros((self.nworld, self.total), dtype=wp.vec3, device=self.device)
     else:
       self.exposed = self._no_exposed
-    if settings.post.bloom_strength > 0.0:
-      if self._uniform_cams:
-        if self._bloom_batched is None:
-          w0, h0 = self.sizes[0]
-          self._bloom_batched = bloom_lib.Bloom(self.device, self.nworld * len(self.sizes), w0, h0)
-        self._bloom = None
-      else:
-        if self._bloom is None:
-          self._bloom = [bloom_lib.Bloom(self.device, self.nworld, w, h) for w, h in self.sizes]
-        self._bloom_batched = None
-    else:
-      self._bloom = None
-      self._bloom_batched = None
+    if settings.post.bloom_strength <= 0.0:
+      self._bloom = []
+    elif not self._bloom:
+      self._bloom = [bloom_lib.Bloom(self.device, self.nworld * rows, *self.sizes[first]) for _, first, rows in self._launches]
     if settings.contact_ao() > 0.0 and settings.taa_enabled():
       self._ao = self._ao or self._new_occlusion()
     else:
@@ -858,7 +832,7 @@ class Imaging:
     if self.auto is not None:
       self.auto.reset(worlds)
 
-  def run(  # noqa: C901, PLR0913, PLR0915 (deferred display pipeline orchestrator)
+  def run(
     self,
     src: Source,
     env: EnvironmentArrays,
@@ -896,130 +870,29 @@ class Imaging:
       lut_table = self.placeholders.lut_table
       lut_indices = self.placeholders.lut_indices
       lut_params = self.placeholders.lut_params
-    ncam = len(self.sizes)
+    luts: list[object] = [lut_table, lut_indices, lut_params, graded_flag]
     if fused_taa is not None:
-      return self._run_fused_taa(
-        src,
-        env,
-        scale,
-        out,
-        ao,
-        fused_taa=fused_taa,
-        lut_table=lut_table,
-        lut_indices=lut_indices,
-        lut_params=lut_params,
-        graded_flag=graded_flag,
-        nunit=nunit,
-        handoff_lut=handoff_lut,
-      )
-    if ao is not None:
-      contact.bin_proxies(ao[1], self._traced_sizes, self.device)
-      offsets = self._no_jitter if jitter is None else jitter
-      contact.darken(traced, ao[1], ao[0], src.lens, self.traced_sizes, offsets, src.worlds, nunit, self.device)
-    if pre_display is not None:
-      src = pre_display()
-    cam_intrinsics = intrinsics if intrinsics is not None else self._no_intrinsics
-    ncam = len(self.sizes)
-    bloom_active = s.post.bloom_strength > 0.0 and (self._bloom_batched is not None or self._bloom is not None)
-    bloom_batched_mip: wp.array[wp.vec4h, [int, int, int]] | None = None
-    bloom_mips: list[wp.array[wp.vec4h, [int, int, int]]] = []
-    if bloom_active:
-      if self._bloom_batched is not None and self._uniform_cams:
-        bloom_batched_mip = self._bloom_batched.extract_source(
-          src,
-          self.sizes[0],
-          scale,
-          -ncam,
-          nunit,
-          threshold=s.post.bloom_threshold,
-          knee=s.post.bloom_knee,
-        )
-      elif self._bloom is not None:
-        for cam, _size in enumerate(self.sizes):
-          bloom_mips.append(
-            self._bloom[cam].extract_source(
-              src,
-              self.sizes[cam],
-              scale,
-              cam,
-              nunit,
-              threshold=s.post.bloom_threshold,
-              knee=s.post.bloom_knee,
-            )
-          )
-    if self._uniform_cams and (not bloom_active or bloom_batched_mip is not None):
-      width, height = self.sizes[0]
-      if bloom_active and bloom_batched_mip is not None and self._bloom_batched is not None:
-        bmip = bloom_batched_mip
-        bscale = float(s.post.bloom_strength) / float(self._bloom_batched.levels)
-      else:
-        bmip = self.placeholders.bloom
-        bscale = 0.0
-
-      def band_all(a: int, b: int) -> None:
-        """Pixels [a, b) across all `ncam` uniform-resolution cameras in one launch."""
-        inputs = [
-          src,
-          env,
-          scale,
-          cam_intrinsics,
-          bmip,
-          bscale,
-          lut_table,
-          lut_indices,
-          lut_params,
-          graded_flag,
-          -ncam,
-          width,
-          height,
-          a,
-        ]
-        wp.launch(deferred_display, dim=(nunit * ncam, b - a), inputs=inputs, outputs=[out, self.exposed], device=self.device)
-
-      launch_bands(deferred_display.module, device=self.device, n=width * height, launch=band_all, min_band=DISPLAY_BAND)
+      self._run_fused_taa(src, env, scale, out, ao, fused_taa, luts, nunit)
     else:
-      for cam, (width, height) in enumerate(self.sizes):
-        if bloom_active and self._bloom is not None:
-          bmip = bloom_mips[cam]
-          bscale = float(s.post.bloom_strength) / float(self._bloom[cam].levels)
-        else:
-          bmip = self.placeholders.bloom
-          bscale = 0.0
+      if ao is not None:
+        contact.bin_proxies(ao[1], self._traced_sizes, self.device)
+        offsets = self._no_jitter if jitter is None else jitter
+        contact.darken(traced, ao[1], ao[0], src.lens, self.traced_sizes, offsets, src.worlds, nunit, self.device)
+      if pre_display is not None:
+        src = pre_display()
+      common = [src, env, scale, self._no_intrinsics if intrinsics is None else intrinsics]
+      mips = self._bloom_mips(src, self.sizes, scale, nunit)
+      for (cam, first, rows), bloom in zip(self._launches, mips, strict=True):
+        size = self.sizes[first]
+        inputs: list[object] = [*common, *bloom, *luts, cam, *size]
 
-        def band(
-          a: int,
-          b: int,
-          cam: int = cam,
-          width: int = width,
-          height: int = height,
-          bmip: wp.array[wp.vec4h, [int, int, int]] = bmip,
-          bscale: float = bscale,
-          graded_flag: int = graded_flag,
-          lut_table: wp.array[wp.vec3, [int, int]] = lut_table,
-          lut_indices: wp.array[int, [int]] = lut_indices,
-          lut_params: wp.array[lut_lib.Lut3DParams, [1]] = lut_params,
-        ) -> None:
-          """Pixels [a, b) of camera `cam`."""
-          inputs = [
-            src,
-            env,
-            scale,
-            cam_intrinsics,
-            bmip,
-            bscale,
-            lut_table,
-            lut_indices,
-            lut_params,
-            graded_flag,
-            cam,
-            width,
-            height,
-            a,
-          ]
-          wp.launch(deferred_display, dim=(nunit, b - a), inputs=inputs, outputs=[out, self.exposed], device=self.device)
+        def band(a: int, b: int, inputs: list[object] = inputs, rows: int = rows) -> None:
+          """Pixels [a, b) of the image."""
+          outputs = [out, self.exposed]
+          wp.launch(deferred_display, dim=(nunit * rows, b - a), inputs=[*inputs, a], outputs=outputs, device=self.device)
 
-        launch_bands(deferred_display.module, device=self.device, n=width * height, launch=band, min_band=DISPLAY_BAND)
-    handoff = DeferredHandoff(
+        launch_bands(deferred_display.module, device=self.device, n=math.prod(size), launch=band, min_band=DISPLAY_BAND)
+    return DeferredHandoff(
       exposed=self.exposed,
       exposure=src.exposure,
       scale=scale,
@@ -1027,8 +900,23 @@ class Imaging:
       graded=bool(graded_flag),
       lut=handoff_lut,
     )
-    self.handoff = handoff
-    return handoff
+
+  def _bloom_mips(
+    self, src: Source, sizes: list[tuple[int, int]], scale: wp.array[float, [int, int]], nunit: int
+  ) -> list[tuple[wp.array[wp.vec4h, [int, int, int]], float]]:
+    """For each of `_launches`: the bloom of the images `src` of `sizes`, and the factor the display
+    adds it with (0: no bloom)."""
+    assert self.settings is not None
+    if not self._bloom:
+      return [(self.placeholders.bloom, 0.0)] * len(self._launches)
+    post = self.settings.post
+    return [
+      (
+        bloom.extract_source(src, sizes[first], scale, cam, nunit, threshold=post.bloom_threshold, knee=post.bloom_knee),
+        float(post.bloom_strength) / float(bloom.levels),
+      )
+      for bloom, (cam, first, _) in zip(self._bloom, self._launches, strict=True)
+    ]
 
   def _launch_fused_taa_pass(
     self,
@@ -1069,165 +957,51 @@ class Imaging:
       device=self.device,
     )
 
-  def _run_fused_taa(  # noqa: PLR0913  # fused TAA + half-res AO + pre-TAA Bloom + display
+  def _run_fused_taa(
     self,
     src: Source,
     env: EnvironmentArrays,
     scale: wp.array[float, [int, int]],
     out: OutputArrays,
     ao: tuple[float, contact.Proxies] | None,
-    *,
-    fused_taa: FusedTaa,
-    lut_table: wp.array[wp.vec3, [int, int]],
-    lut_indices: wp.array[int, [int]],
-    lut_params: wp.array[lut_lib.Lut3DParams, [1]],
-    graded_flag: int,
+    fused: FusedTaa,
+    luts: list[object],
     nunit: int,
-    handoff_lut: lut_lib.Lut3DPass | None,
-  ) -> DeferredHandoff:
-    """Runs decoupled half-res Contact AO (when active) + pre-TAA Bloom extract (when active) +
-    16x16 smem-tiled `deferred_taa_display` (skips `taa_write_back` and `deferred_display`)."""
-    s = self.settings
-    assert s is not None
-    taa_pass, tmp, traced, shown_lens = fused_taa.taa, fused_taa.temporal, fused_taa.traced, fused_taa.shown_lens
-    ncam = len(self.sizes)
-    # 1. Decoupled half-res Contact AO visibility pass (4x fewer AO evals, 0 spills in TAA).
+  ) -> None:
+    """The contact AO at half resolution and the bloom of the traced image, then one pass that
+    averages over time and displays (`luts`: its LUT and grading inputs)."""
+    traced = fused.traced
     ao_active = ao is not None and ao[0] > 0.0 and ao[1].count > 0
     if ao_active and ao is not None:
       half = self._ao = self._ao or self._new_occlusion()
-      ao_occlusion, ao_occluded = half.occlusion, half.occluded
       contact.bin_proxies(ao[1], self._traced_sizes, self.device)
       contact.run_half_res_vis(
         traced,
-        tmp,
+        fused.temporal,
         ao[1],
         src.lens,
         self.traced_sizes,
         self._ao_half_sizes,
         self.sizes,
-        self._ao_adr,
         self._ao_half_adr,
         src.worlds,
         nunit,
         half.buffer,
-        ao_occlusion,
-        ao_occluded,
+        half.occlusion,
+        half.occluded,
         self.device,
       )
-      ao_strength = float(ao[0])
+      ao_inputs: list[object] = [half.occlusion, half.occluded, float(ao[0])]
     else:
-      ao_occlusion, ao_occluded = self.placeholders.u16_2d, self.placeholders.int_3d
-      ao_strength = 0.0
-
-    # 2. Pre-TAA Bloom extraction on raw `out.hdr` (already Karis-firefly-filtered & L2-hot),
-    # keeping `can_fuse_taa() == True` and eliminating the extra `post_deferred_display` pass!
-    bloom_active = s.post.bloom_strength > 0.0 and (self._bloom_batched is not None or self._bloom is not None)
-    bloom_batched_mip: wp.array[wp.vec4h, [int, int, int]] | None = None
-    bloom_mips: list[wp.array[wp.vec4h, [int, int, int]]] = []
-    if bloom_active:
-      if self._bloom_batched is not None and self._uniform_cams:
-        bloom_batched_mip = self._bloom_batched.extract_source(
-          src,
-          self.traced_sizes[0],
-          scale,
-          -ncam,
-          nunit,
-          threshold=s.post.bloom_threshold,
-          knee=s.post.bloom_knee,
-        )
-      elif self._bloom is not None:
-        for cam, _size in enumerate(self.sizes):
-          bloom_mips.append(
-            self._bloom[cam].extract_source(
-              src,
-              self.traced_sizes[cam],
-              scale,
-              cam,
-              nunit,
-              threshold=s.post.bloom_threshold,
-              knee=s.post.bloom_knee,
-            )
-          )
-
-    # 3. 16x16 shared-memory-tiled (GPU) or row-banded (CPU) fused TAA + AO + Bloom + Display.
-    taa_outputs: list[object] = [out, self.exposed, taa_pass.history, taa_pass.record, taa_pass.left]
-    if self._uniform_cams and (not bloom_active or bloom_batched_mip is not None):
-      width, height = self.sizes[0]
-      hw, hh = self._ao_half_sizes[0]
-      if bloom_active and bloom_batched_mip is not None and self._bloom_batched is not None:
-        bmip = bloom_batched_mip
-        bscale = float(s.post.bloom_strength) / float(self._bloom_batched.levels)
-      else:
-        bmip = self.placeholders.bloom
-        bscale = 0.0
-      inputs_base: list[object] = [
-        src,
-        shown_lens,
-        env,
-        scale,
-        traced,
-        tmp,
-        ao_occlusion,
-        ao_occluded,
-        ao_strength,
-        hw,
-        hh,
-        0,
-        bmip,
-        bscale,
-        lut_table,
-        lut_indices,
-        lut_params,
-        graded_flag,
-        -ncam,
-        wp.vec2i(*self.traced_sizes[0]),
-        wp.vec2i(width, height),
-      ]
-      self._launch_fused_taa_pass(nunit * ncam, width, height, inputs_base, taa_outputs)
-    else:
-      for cam, (width, height) in enumerate(self.sizes):
-        hw, hh = self._ao_half_sizes[cam]
-        ao_adr = self._ao_half_adr[cam] if ao_active else 0
-        if bloom_active and self._bloom is not None:
-          bmip = bloom_mips[cam]
-          bscale = float(s.post.bloom_strength) / float(self._bloom[cam].levels)
-        else:
-          bmip = self.placeholders.bloom
-          bscale = 0.0
-        inputs_cam: list[object] = [
-          src,
-          shown_lens,
-          env,
-          scale,
-          traced,
-          tmp,
-          ao_occlusion,
-          ao_occluded,
-          ao_strength,
-          hw,
-          hh,
-          ao_adr,
-          bmip,
-          bscale,
-          lut_table,
-          lut_indices,
-          lut_params,
-          graded_flag,
-          cam,
-          wp.vec2i(*self.traced_sizes[cam]),
-          wp.vec2i(width, height),
-        ]
-        self._launch_fused_taa_pass(nunit, width, height, inputs_cam, taa_outputs)
-    handoff = DeferredHandoff(
-      exposed=self.exposed,
-      exposure=src.exposure,
-      scale=scale,
-      env=env,
-      graded=bool(graded_flag),
-      lut=handoff_lut,
-    )
-    self.handoff = handoff
-    return handoff
+      ao_inputs = [self.placeholders.u16_2d, self.placeholders.int_3d, 0.0]
+    common = [src, fused.shown_lens, env, scale, traced, fused.temporal, *ao_inputs]
+    outputs: list[object] = [out, self.exposed, fused.taa.history, fused.taa.record, fused.taa.left]
+    mips = self._bloom_mips(src, self.traced_sizes, scale, nunit)
+    for (cam, first, rows), bloom in zip(self._launches, mips, strict=True):
+      size, traced_size = self.sizes[first], self.traced_sizes[first]
+      ao_at = (*self._ao_half_sizes[first], self._ao_half_adr[first] if ao_active else 0)
+      inputs = [*common, *ao_at, *bloom, *luts, cam, wp.vec2i(*traced_size), wp.vec2i(*size)]
+      self._launch_fused_taa_pass(nunit * rows, *size, inputs, outputs)
 
 
 def _half_view(hdr: AnyDeviceArray) -> wp.array[wp.vec3h, [int, int]]:
@@ -1274,8 +1048,6 @@ class Placeholders:
     """The placeholders on `device`."""
     self.vec3: wp.array[wp.vec3, [int, int]] = wp.zeros((1, 1), dtype=wp.vec3, device=device)
     self.vec3h: wp.array[wp.vec3h, [int, int]] = wp.zeros((1, 1), dtype=wp.vec3h, device=device)
-    self.vec3h_3d: wp.array[wp.vec3h, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec3h, device=device)
-    self.vec4h_3d: wp.array[wp.vec4h, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec4h, device=device)
     self.u32_3d: wp.array[wp.uint32, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.uint32, device=device)
     self.u16_2d: wp.array[wp.uint16, [int, int]] = wp.zeros((1, 1), dtype=wp.uint16, device=device)
     self.int_3d: wp.array[int, [int, int, int]] = wp.zeros((1, 1, 1), dtype=int, device=device)

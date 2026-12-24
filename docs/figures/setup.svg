@@ -1,5 +1,5 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1000 300" width="1000" height="300" font-family="Inter, -apple-system, Segoe UI, Helvetica, Arial, sans-serif" role="img">
-  <title>One-time setup: raywarp warmup compiles every program once and stores it on disk; later runs load it</title>
+  <title>One-time setup: raywarp warmup compiles the programs for this GPU once and stores them on disk; later runs load them</title>
   <style>
     .bg { fill: #ffffff; }
     .given { fill: #eef1f5; stroke: #8a94a6; }
@@ -47,7 +47,7 @@
   <text class="s" x="130" y="106.5" text-anchor="middle">programs written in Python</text>
   <rect class="main" x="280" y="56" width="200" height="72" rx="8"/>
   <text class="t" x="380" y="88.5" text-anchor="middle">raywarp warmup</text>
-  <text class="s" x="380" y="106.5" text-anchor="middle">compiles all of them</text>
+  <text class="s" x="380" y="106.5" text-anchor="middle">compiles them for this GPU</text>
   <rect class="store" x="530" y="56" width="440" height="72" rx="8"/>
   <text class="t" x="750" y="88.5" text-anchor="middle">Cache folders</text>
   <text class="s" x="750" y="106.5" text-anchor="middle">~/.cache/raywarp and ~/.cache/warp</text>
@@ -67,6 +67,7 @@
   <rect class="out" x="770" y="200" width="200" height="72" rx="8"/>
   <text class="t" x="870" y="232.5" text-anchor="middle">Every other frame</text>
   <text class="s" x="870" y="250.5" text-anchor="middle">only renders</text>
+  <text class="s" x="380" y="290" text-anchor="middle">with scene_compile it also compiles for the scene</text>
   <path class="e" d="M230 236 H278"/>
   <path class="e" d="M480 236 H528"/>
   <path class="e" d="M730 236 H768"/>

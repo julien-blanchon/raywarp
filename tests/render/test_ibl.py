@@ -107,9 +107,7 @@ _SKY = """
 
 
 def test_b56_skybox_is_background_only(scene):
-  """B56: MuJoCo's skybox lights nothing (its renderers draw it as the background only): a white
-  sphere under a white skybox and a black light stays black, the background is the skybox's white
-  (a black light: a model without any light shows MuJoCo's no-light ambient)."""
+  """MuJoCo's skybox is the background and lights nothing."""
   black = '<light pos="0 -3 0" dir="0 1 0" diffuse="0 0 0" specular="0 0 0" castshadow="false"/>'
   s = scene(_SKY.format(light=black, fovy=25), post=rw.settings.Post(tone_mapper="clamp")).render()
   rgb = s.rgb()[0]
@@ -119,9 +117,7 @@ def test_b56_skybox_is_background_only(scene):
 
 
 def test_b38_image_light_lights_the_scene_scaled_by_its_intensity(scene):
-  """B38: <light type="image" texture=...> lights the scene with its texture, radiance = texel x
-  intensity [nits] (Filament's IndirectLight): a white sphere in a uniform white environment of
-  radiance L reflects L (the white furnace)."""
+  """An image light of radiance L shows a white sphere at L."""
   intensity = 2000.0
   light = f'<light type="image" texture="sky" intensity="{intensity}"/>'
   s = scene(_SKY.format(light=light, fovy=5), outputs=rw.Outputs.of("rgb", "hdr")).render()
@@ -130,9 +126,7 @@ def test_b38_image_light_lights_the_scene_scaled_by_its_intensity(scene):
 
 
 def test_skybox_beside_an_image_light_is_the_background_only(scene):
-  """A skybox beside an image light of another texture (the MuJoCo gallery's house_of_cards,
-  arch/*, flex/mechanisms): the image light's texture lights the scene, the skybox shows behind
-  it (two maps; the skybox one display-relative and not prefiltered)."""
+  """The image light lights the scene, the skybox shows behind it."""
   intensity = 2000.0
   xml = _SKY.format(light=f'<light type="image" texture="env" intensity="{intensity}"/>', fovy=5)
   xml = xml.replace(
@@ -148,11 +142,7 @@ def test_skybox_beside_an_image_light_is_the_background_only(scene):
 
 
 def test_latlong_layout_is_blenders():
-  """B10: u = 1/2 - atan2(y, x) / 2 pi (centre column +x, u = 0.25 is +y, row 0 the zenith).
-
-  The old layout (u = 1/2 + atan2(y, x) / 2 pi) showed every panorama mirrored compared with
-  Blender, three.js and Omniverse (once its half turn is applied).
-  """
+  """u = 1/2 - atan2(y, x) / 2 pi, row 0 the zenith, on the device and in NumPy."""
   from raywarp.core.shade.environment import latlong as device_latlong
   from raywarp.scene.images import latlong
 
@@ -216,15 +206,8 @@ def test_aces_rtx_is_narkowicz_at_rtx_exposure():
 
 
 def test_shipped_dfg_table_is_the_generator_output():
-  """raywarp/data/dfg_lut.npz is what tools/make_dfg_lut.py computes (rerun it after a
-  BRDF change).
-
-  Equal to a few ulps, not bit-exact: Warp's CPU kernels call the platform's libm (pow, sin, cos,
-  sqrt round differently on macOS arm64 and Linux x86-64), measured <= 2 ulps (1.2e-7) on 1.2 %
-  of the texels. A stale table differs by far more: half the samples moves it by 1.5e-2, a BRDF
-  change by more still. Every 16th roughness row (from the smoothest, the mirror-like corner, to
-  the roughest): a stale table moves them all, and the whole table is 1e9 samples on one core.
-  """
+  """raywarp/data/dfg_lut.npz is what tools/make_dfg_lut.py computes (every 16th row; to a few ulps
+  across math libraries). Rerun the tool after a BRDF change."""
   import make_dfg_lut
 
   rows = [*range(0, ibl.DFG_LUT_SIZE, 16), ibl.DFG_LUT_SIZE - 1]

@@ -398,7 +398,6 @@ class NewtonBinding(Binding[NewtonState]):
     # them in per-world `columns` (e.g. `PerWorld(pose=["*"])`).
     self._world_ids = np.flatnonzero(np.any(tables.world >= 0, axis=0) & ~dyn)
     self._world_rows = np.ascontiguousarray(tables.world[:, self._world_ids])
-    self._unmoved_owned = bool(len(self._world_ids))
     self._no_world = wp.zeros(1, dtype=wp.int32, device=self.device)
     self._no_offsets = wp.zeros(1, dtype=wp.vec3, device=self.device)
     self._no_bodies = wp.zeros(1, dtype=wp.transformf, device=self.device)

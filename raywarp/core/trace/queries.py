@@ -347,13 +347,12 @@ def _to_vec3_array(
 def _to_int_array(
   values: int | np.integer | wp.array | np.ndarray | Sequence[int] | None,
   n: int,
-  default: int,
   device: wp.Device,
   name: str,
 ) -> wp.array[wp.int32, [int]]:
-  """Converts a scalar, None, or `(N,)` int sequence/array to a `(N,)` int32 array on `device`."""
+  """A scalar, None (zeros) or `(N,)` int sequence/array as a `(N,)` int32 array on `device`."""
   if values is None:
-    return wp.full(n, default, dtype=wp.int32, device=device)
+    return wp.zeros(n, dtype=wp.int32, device=device)
   if isinstance(values, (int, np.integer)) and not isinstance(values, bool):
     return wp.full(n, int(np.asarray(values, dtype=np.int64).reshape(-1)[0]), dtype=wp.int32, device=device)
   if isinstance(values, wp.array):
@@ -476,7 +475,7 @@ def probe_rays_batched(
     raise ValueError(f"origins ({n}) and directions ({d_arr.shape[0]}) must have the same length")
   if n == 0:
     return _empty_hits(dev)
-  w_arr = _to_int_array(world_ids, n, 0, dev, "world_ids")
+  w_arr = _to_int_array(world_ids, n, dev, "world_ids")
   m_arr = _to_float_array(max_dist, n, DEFAULT_MAX_DIST, dev, "max_dist")
   cb = _alloc_closest_batch(n, dev)
   rflags = 0 if cull else CL_FLAG_UNCULLED
@@ -525,10 +524,10 @@ def pick_pixel_batched(
   if n == 0:
     return _empty_hits(dev)
 
-  px_arr = _to_int_array(px, n, 0, dev, "px")
-  py_arr = _to_int_array(py, n, 0, dev, "py")
-  cam_arr = _to_int_array(camera, n, 0, dev, "camera")
-  w_arr = _to_int_array(world_ids, n, 0, dev, "world_ids")
+  px_arr = _to_int_array(px, n, dev, "px")
+  py_arr = _to_int_array(py, n, dev, "py")
+  cam_arr = _to_int_array(camera, n, dev, "camera")
+  w_arr = _to_int_array(world_ids, n, dev, "world_ids")
   cams = ctx.camera_struct(frame)
   cb = _alloc_closest_batch(n, dev)
   k_pack = _make_pick_pack_kernel(ctx.camera_model)
@@ -591,7 +590,7 @@ def sample_free_space_batched(
       is_free=wp.zeros(0, dtype=wp.bool, device=dev),
     )
 
-  w_arr = _to_int_array(world_ids, m, 0, dev, "world_ids")
+  w_arr = _to_int_array(world_ids, m, dev, "world_ids")
   c_arr = _to_float_array(clearance, m, 0.0, dev, "clearance")
   dirs = wp.array(fibonacci_sphere(n_directions), dtype=wp.vec3, device=dev)
   total_rays = m * n_directions

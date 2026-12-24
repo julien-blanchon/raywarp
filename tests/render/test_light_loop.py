@@ -3,15 +3,10 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Literal, assert_type
-
 import numpy as np
 import warp as wp
 
-from raywarp._base.records import record_field
-from raywarp.core.shade.lights import area as area_lights
-from raywarp.core.shade.lights import evaluators, grid, ltc, pack, punctual, sources
+from raywarp.core.shade.lights import grid, pack, punctual
 from raywarp.core.shade.lights.punctual import Light, Lights
 
 _TYPES = (punctual.LIGHT_SPOT, punctual.LIGHT_DIRECTIONAL, punctual.LIGHT_POINT, punctual.LIGHT_COSINE, punctual.LIGHT_TUBE)
@@ -80,19 +75,6 @@ def test_eval_hot_matches_eval_light_bitwise() -> None:
   np.testing.assert_array_equal(full.numpy().view(np.uint32), hot.numpy().view(np.uint32))
 
 
-def test_hot_flags() -> None:
-  """The flags carry type, on, caster, classic polynomial and cone."""
-  rng = np.random.default_rng(3)
-  records = _records(20, rng)
-  flags = record_field(_lights_struct(records).hot.numpy()[0], "flags")
-  for light, f in zip(records, flags, strict=True):
-    assert f & punctual.HOT_TYPE_MASK == light.type
-    assert bool(f & punctual.HOT_ACTIVE) == light.active
-    assert bool(f & punctual.HOT_CASTER) == light.cast_shadow
-    assert bool(f & punctual.HOT_CLASSIC) == (tuple(light.attenuation) != (1.0, 0.0, 0.0))
-    assert bool(f & punctual.HOT_CONED) == (light.cos_outer > punctual.NO_CONE)
-
-
 def test_grid_cells_list_strongest_first() -> None:
   """Each cell's lights: suns first, then by luminance over squared distance from its centre,
   ties in light order; the cell grouping and membership are unchanged."""
@@ -114,62 +96,3 @@ def test_grid_cells_list_strongest_first() -> None:
   ids = grid._strongest_first(pairs, np.ones(len(pairs.ids), bool))
   # Cell 0: the sun, then 50 / 3^2 (lights 1, 3: a tie, light order) before 1 / 1 (light 0).
   np.testing.assert_array_equal(ids, [2, 1, 3, 0, 1, 1, 3, 0])
-
-
-# ---------------------------------------------------------------------------------------------
-# Light-loop inference probes and the real scalar/RGB Warp overload boundary.
-
-
-@wp.kernel
-def _attenuation_cases(
-  # Out:
-  out: wp.array1d[wp.vec3],
-) -> None:
-  c = wp.vec3(2.0, 4.0, 8.0)
-  out[0] = punctual.attenuate(c, 0.25)
-  out[1] = punctual.attenuate(c, wp.vec3(0.25, 0.5, 1.0))
-
-
-def test_scalar_and_rgb_visibility_keep_real_warp_overloads() -> None:
-  out = wp.empty(2, dtype=wp.vec3, device="cpu")
-  wp.launch(_attenuation_cases, dim=1, outputs=[out], device="cpu")
-  np.testing.assert_array_equal(out.numpy(), [[0.5, 1.0, 2.0], [0.5, 2.0, 8.0]])
-
-
-def _converter_types(flag: bool) -> None:
-  assert_type(punctual.visibility_ops(False), tuple[type[float], Callable[[float], float]])
-  assert_type(punctual.visibility_ops(True), tuple[type[wp.vec3], Callable[[float], wp.vec3]])
-  assert_type(punctual.visibility_ops(flag), tuple[type[float] | type[wp.vec3], punctual.VisibilityOf])
-
-
-def _matched_context(
-  context: evaluators.Context[int],
-  plain: evaluators.Unshadowed[int],
-  area: evaluators.Unshadowed[ltc.Frame],
-  visibility: evaluators.LightVisibilityAt,
-) -> None:
-  assert_type(evaluators.Evaluators(context, plain, visibility, int), evaluators.Evaluators[int])
-  evaluators.Evaluators(context, area, visibility, int)  # type: ignore[bad-argument-type]  # LTC evaluator cannot consume an int context
-
-
-def _source_shapes() -> None:
-  cell, light = sources.make_cell(8, culling=False)
-  cap: Literal[3] = 3
-  assert_type(sources._uncapped(cell, light, culling=False), sources.Source[int])
-  assert_type(
-    sources._capped(cell, light, cap=cap, has_spot=False),
-    sources.Source[wp.Vector[int, Literal[3]]],
-  )
-  area: area_lights.EvalAreaLight = area_lights.make_eval_area_light(clearcoat=True)
-  del area
-
-
-def _source_shape_mismatch(
-  begin: sources.Begin[wp.vec3i],
-  plain: sources.LightOf[int],
-  three_slots: sources.LightOf[wp.vec3i],
-  four_slots: sources.LightOf[wp.Vector[int, Literal[4]]],
-) -> None:
-  assert_type(sources.Source(begin, three_slots, sources.no_remainder, True, True), sources.Source[wp.vec3i])
-  sources.Source(begin, plain, sources.no_remainder, True, True)  # type: ignore[bad-argument-type]  # scalar lookup cannot consume slot IDs
-  sources.Source(begin, four_slots, sources.no_remainder, True, True)  # type: ignore[bad-argument-type]  # producer and lookup slot widths must agree

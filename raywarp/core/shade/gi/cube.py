@@ -10,12 +10,11 @@ normal. One slab of (nz, ny, nx) texels per (group, axis direction), rgb = E / p
 `Volume.scale`, a = sky visibility; three fetches (`ambient`).
 
 Leaks (bright corners and edges) are kept out by three parts:
-1. Wall-aware filtering (`wall_aware`): a static texture of each texel's free distance along the
-   six axes (`walls`, traced once at placement: `kernels.walls_kernel`). Per axis, the lookup
-   point moves onto a texel centre when a wall lies between it and the other texel of its
-   trilinear footprint (or between it and the nearest texel), so hardware filtering never mixes
-   in a texel on the other side of a wall, whatever the wall's thickness; a point on a wall's plane
-   (a crease) reads the texel on its open side.
+1. Wall-aware filtering (SVOPP): the walls texture holds each texel's free distance along the six
+   axes (traced once at placement: `kernels.walls_kernel`). From it `build_svopp` stores, per cell
+   between 8 texel centres, which of them no wall separates and the plane that parts the others;
+   a lookup (`svopp_prepare`) stops before a wall on its way along the normal and blends only the
+   texels on its own side, whatever the wall's thickness.
 2. Validity: a texel face none of whose probes sees it (visible weight below `VISIBLE_MIN`: inside
    geometry, behind furniture, a closet without probes) is invalid instead of a renormalised
    average of occluded probes; invalid faces take the mean of their valid neighbours that no wall
@@ -103,6 +102,10 @@ SIGHT_MASK: Final = (1 << INSIDE_BIT) - 1
 SOLID_SHIFT: Final = 9
 FILLED_BIT: Final = SOLID_SHIFT
 COMPACT_BIT: Final = 15
+
+
+# A value per edge of a dual cell (`_svopp_edge`).
+_Cuts = wp.types.vector(length=12, dtype=float)
 
 
 class Stage(enum.IntEnum):
@@ -230,55 +233,6 @@ def sighted(
   return (int(wp.round(walls[3] * 65535.0)) & wp.static(SIGHT_MASK)) != 0
 
 
-@wp.func
-def wall_aware(
-  # Model:
-  cube: Cube,
-  # In:
-  q: wp.vec3,
-) -> wp.vec3:
-  """Texel coordinates `q` clamped to the box, moved per axis onto a texel centre where a wall
-  separates them from a texel of their trilinear footprint (one walls fetch, two on a crease).
-
-  Along axis a the footprint holds the texel c containing q and its neighbour on q's side. With
-  the free distance d from c's centre towards q (texels): d >= 1, nothing in between: q stays;
-  |q - c| <= d, the wall lies beyond q: q moves onto c's centre; else the wall lies between c and
-  q (c is behind it): q moves onto the neighbour's centre. A q on the wall itself (within the
-  stored distances' rounding: a receiver at the edge of a perpendicular wall, a crease) stays on
-  c's side, unless no probe is in sight of c's centre and one is of the neighbour's: c then lies
-  inside the wall and holds a dilated value (possibly the other side's light), the neighbour the
-  open side's.
-  """
-  out = wp.vec3(0.0)
-  cell = wp.vec3(0.0)
-  for a in range(3):
-    n = float(cube.counts[a])
-    out[a] = wp.clamp(q[a], 0.5, n - 0.5)
-    cell[a] = wp.min(wp.floor(out[a]), n - 1.0) + 0.5
-  walls = tex3d_f4(cube.walls, cell[0], cell[1], cell[2])
-  bits = int(wp.round(walls[3] * 65535.0))
-  # c inside a compact solid holds the nearest values of the space around it (`dilate`): nothing
-  # to keep apart.
-  inside = (bits >> wp.static(COMPACT_BIT)) & 1 != 0
-  for a in range(3):
-    s = out[a] - cell[a]
-    d = free_distance(int(wp.round(walls[a] * 65535.0)), s >= 0.0)
-    # The texel beyond the wall on q's side holds this space's values when it lies inside a compact
-    # solid (`SOLID_SHIFT`): no snap (smooth filtering around objects, at curved and slanted
-    # surfaces, and where the offset point entered one).
-    ahead = (bits >> (wp.static(SOLID_SHIFT) + 2 * a + wp.where(s >= 0.0, 0, 1))) & 1 != 0
-    if d < 1.0 and not inside and not ahead:
-      # The stored distances are rounded down by at most one step: within two of q, q is on the
-      # wall.
-      beyond = wp.abs(s) - d
-      across = cell[a] + wp.where(s >= 0.0, 1.0, -1.0)
-      move = beyond >= wp.static(2.0 / float(WALL_STEPS))
-      if not move and beyond > -wp.static(2.0 / float(WALL_STEPS)) and (bits & wp.static(SIGHT_MASK)) == 0:
-        move = sighted(cube, cell, a, across)
-      out[a] = wp.where(move, across, cell[a])
-  return out
-
-
 @wp.func(inline=True)
 def _fetch_tex(
   tex: wp.Texture3D,
@@ -381,8 +335,98 @@ def _svopp_edge_t(d_pos: float, d_neg: float) -> float:
   return 1.0 - d_neg
 
 
+@wp.func(inline=True)
+def _corner(m: int) -> wp.vec3:
+  """Corner `m` of the unit dual cell: bit a of `m` is its coordinate on axis a."""
+  return wp.vec3(float(m & 1), float((m >> 1) & 1), float((m >> 2) & 1))
+
+
+@wp.func(inline=True)
+def _svopp_edge(e: int) -> tuple[int, int]:
+  """(axis, lower corner) of dual-cell edge `e`: edges 0-3 along x, 4-7 along y, 8-11 along z."""
+  axis, side = e // 4, e % 4
+  if axis == 0:
+    return axis, side << 1
+  if axis == 1:
+    return axis, (side & 1) | ((side & 2) << 1)
+  return axis, side
+
+
+@wp.func(inline=True)
+def _svopp_crossing(cuts: _Cuts, e: int) -> wp.vec3:
+  """Where the wall crosses blocked edge `e`, `cuts[e]` along it."""
+  axis, corner = _svopp_edge(e)
+  p = _corner(corner)
+  p[axis] = cuts[e]
+  return p
+
+
+@wp.func
+def _svopp_parts(q_oct: int, q_d: int, e12: int, comp_b: int, cuts: _Cuts) -> bool:
+  """Whether the quantised plane fits the crossings of the blocked edges and parts the corners
+  `comp_b` from the others exactly."""
+  half = wp.vec3(0.5)
+  n_q = _svopp_decode_oct(q_oct)
+  d_q = _svopp_decode_d(q_d)
+  for e in range(12):
+    if ((e12 >> e) & 1) == 0 and wp.abs(wp.dot(n_q, _svopp_crossing(cuts, e) - half) - d_q) > 0.16:
+      return False
+  for m in range(8):
+    s = wp.dot(n_q, _corner(m) - half) - d_q
+    in_b = ((comp_b >> m) & 1) != 0
+    if (in_b and s <= 0.002) or (not in_b and s >= -0.002):
+      return False
+  return True
+
+
+@wp.func
+def _svopp_plane(e12: int, comp_b: int, cuts: _Cuts) -> int:
+  """The plane that parts the corners `comp_b` from the others, fitted through the crossings of the
+  blocked edges: 7 bits of offset over 12 bits of normal; -1 when a plane does not fit or does not
+  part them exactly."""
+  normal = wp.vec3(0.0)  # rough, from the other corners to `comp_b`
+  for m in range(8):
+    normal += wp.where(((comp_b >> m) & 1) != 0, _corner(m), -_corner(m))
+  if wp.length_sq(normal) < 1.0e-6:
+    return -1
+  normal = wp.normalize(normal)
+
+  total = wp.vec3(0.0)
+  count = float(0.0)
+  for e in range(12):
+    if ((e12 >> e) & 1) == 0:
+      total += _svopp_crossing(cuts, e)
+      count += 1.0
+  if count < 2.5:
+    return -1
+  mean = total / count
+  spread = wp.mat33(0.0)
+  for e in range(12):
+    if ((e12 >> e) & 1) == 0:
+      q = _svopp_crossing(cuts, e) - mean
+      spread += wp.outer(q, q)
+
+  # The smallest eigenvector of `spread` is the largest of trace * I - spread: power iteration.
+  trace = wp.trace(spread)
+  fitted = normal
+  if trace > 1.0e-6:
+    flipped = trace * wp.identity(n=3, dtype=float) - spread
+    for _it in range(8):
+      v = flipped @ fitted
+      if wp.length(v) > 1.0e-8:
+        fitted = v / wp.length(v)
+  if wp.dot(fitted, normal) < 0.0:
+    fitted = -fitted
+
+  q_oct = _svopp_encode_oct(fitted)
+  q_d = _svopp_encode_d(wp.dot(fitted, mean - wp.vec3(0.5)))
+  if not _svopp_parts(q_oct, q_d, e12, comp_b, cuts):
+    return -1
+  return (q_d << 12) | q_oct
+
+
 @wp.kernel
-def build_svopp(  # noqa: C901, PLR0915 (unrolled 12-edge dual-cell plane fitter)
+def build_svopp(
   # Data in:
   walls: wp.array4d[wp.uint16],
   # Out:
@@ -390,291 +434,31 @@ def build_svopp(  # noqa: C901, PLR0915 (unrolled 12-edge dual-cell plane fitter
 ):
   """Builds the 4-byte SVOPP descriptor for dual cell `(i0, j0, k0)` from `walls` (0 RT rays)."""
   k0, j0, i0 = wp.tid()
-  nz = walls.shape[0]
-  ny = walls.shape[1]
-  nx = walls.shape[2]
-  i1 = wp.min(i0 + 1, nx - 1)
-  j1 = wp.min(j0 + 1, ny - 1)
-  k1 = wp.min(k0 + 1, nz - 1)
-
-  # Compact bits at the 8 dual-cell corners.
-  c0 = (int(walls[k0, j0, i0, 3]) >> wp.static(COMPACT_BIT)) & 1
-  c1 = (int(walls[k0, j0, i1, 3]) >> wp.static(COMPACT_BIT)) & 1
-  c2 = (int(walls[k0, j1, i0, 3]) >> wp.static(COMPACT_BIT)) & 1
-  c3 = (int(walls[k0, j1, i1, 3]) >> wp.static(COMPACT_BIT)) & 1
-  c4 = (int(walls[k1, j0, i0, 3]) >> wp.static(COMPACT_BIT)) & 1
-  c5 = (int(walls[k1, j0, i1, 3]) >> wp.static(COMPACT_BIT)) & 1
-  c6 = (int(walls[k1, j1, i0, 3]) >> wp.static(COMPACT_BIT)) & 1
-  c7 = (int(walls[k1, j1, i1, 3]) >> wp.static(COMPACT_BIT)) & 1
-
-  e12 = int(0)
-  # 4 X-edges (bits 0..3)
-  tx0 = float(0.5)
-  tx1 = float(0.5)
-  tx2 = float(0.5)
-  tx3 = float(0.5)
-  if i0 == i1:
-    e12 = e12 | 0x00F
-  else:
-    dp = free_distance(int(walls[k0, j0, i0, 0]), True)
-    dn = free_distance(int(walls[k0, j0, i1, 0]), False)
-    if _svopp_edge_open(dp, dn, c0, c1):
-      e12 = e12 | 1
-    else:
-      tx0 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k0, j1, i0, 0]), True)
-    dn = free_distance(int(walls[k0, j1, i1, 0]), False)
-    if _svopp_edge_open(dp, dn, c2, c3):
-      e12 = e12 | 2
-    else:
-      tx1 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k1, j0, i0, 0]), True)
-    dn = free_distance(int(walls[k1, j0, i1, 0]), False)
-    if _svopp_edge_open(dp, dn, c4, c5):
-      e12 = e12 | 4
-    else:
-      tx2 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k1, j1, i0, 0]), True)
-    dn = free_distance(int(walls[k1, j1, i1, 0]), False)
-    if _svopp_edge_open(dp, dn, c6, c7):
-      e12 = e12 | 8
-    else:
-      tx3 = _svopp_edge_t(dp, dn)
-
-  # 4 Y-edges (bits 4..7)
-  ty0 = float(0.5)
-  ty1 = float(0.5)
-  ty2 = float(0.5)
-  ty3 = float(0.5)
-  if j0 == j1:
-    e12 = e12 | 0x0F0
-  else:
-    dp = free_distance(int(walls[k0, j0, i0, 1]), True)
-    dn = free_distance(int(walls[k0, j1, i0, 1]), False)
-    if _svopp_edge_open(dp, dn, c0, c2):
-      e12 = e12 | 16
-    else:
-      ty0 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k0, j0, i1, 1]), True)
-    dn = free_distance(int(walls[k0, j1, i1, 1]), False)
-    if _svopp_edge_open(dp, dn, c1, c3):
-      e12 = e12 | 32
-    else:
-      ty1 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k1, j0, i0, 1]), True)
-    dn = free_distance(int(walls[k1, j1, i0, 1]), False)
-    if _svopp_edge_open(dp, dn, c4, c6):
-      e12 = e12 | 64
-    else:
-      ty2 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k1, j0, i1, 1]), True)
-    dn = free_distance(int(walls[k1, j1, i1, 1]), False)
-    if _svopp_edge_open(dp, dn, c5, c7):
-      e12 = e12 | 128
-    else:
-      ty3 = _svopp_edge_t(dp, dn)
-
-  # 4 Z-edges (bits 8..11)
-  tz0 = float(0.5)
-  tz1 = float(0.5)
-  tz2 = float(0.5)
-  tz3 = float(0.5)
-  if k0 == k1:
-    e12 = e12 | 0xF00
-  else:
-    dp = free_distance(int(walls[k0, j0, i0, 2]), True)
-    dn = free_distance(int(walls[k1, j0, i0, 2]), False)
-    if _svopp_edge_open(dp, dn, c0, c4):
-      e12 = e12 | 256
-    else:
-      tz0 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k0, j0, i1, 2]), True)
-    dn = free_distance(int(walls[k1, j0, i1, 2]), False)
-    if _svopp_edge_open(dp, dn, c1, c5):
-      e12 = e12 | 512
-    else:
-      tz1 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k0, j1, i0, 2]), True)
-    dn = free_distance(int(walls[k1, j1, i0, 2]), False)
-    if _svopp_edge_open(dp, dn, c2, c6):
-      e12 = e12 | 1024
-    else:
-      tz2 = _svopp_edge_t(dp, dn)
-    dp = free_distance(int(walls[k0, j1, i1, 2]), True)
-    dn = free_distance(int(walls[k1, j1, i1, 2]), False)
-    if _svopp_edge_open(dp, dn, c3, c7):
-      e12 = e12 | 2048
-    else:
-      tz3 = _svopp_edge_t(dp, dn)
-
-  if e12 == 0xFFF:
-    svopp[k0, j0, i0] = wp.uint32(0x00000FFF)
-    return
-
-  # Check if `e12` cleanly bipartitions the 8 corners into two connected components A and B.
-  comp_a = _svopp_bfs(1, e12)
-  comp_b = 0xFF ^ comp_a
-  if comp_b == 0:
-    svopp[k0, j0, i0] = wp.uint32(e12)
-    return
-  seed_b = comp_b & (-comp_b)
-  if _svopp_bfs(seed_b, e12) != comp_b:
-    svopp[k0, j0, i0] = wp.uint32(e12)
-    return
-
-  # Oriented rough normal pointing strictly from A to B.
-  n0 = wp.vec3(0.0)
-  for m in range(8):
-    cm = wp.vec3(float(m & 1), float((m >> 1) & 1), float((m >> 2) & 1))
-    if ((comp_b >> m) & 1) != 0:
-      n0 += cm
-    else:
-      n0 -= cm
-  if wp.length_sq(n0) < 1.0e-6:
-    svopp[k0, j0, i0] = wp.uint32(e12)
-    return
-  n0 = wp.normalize(n0)
-
-  # Collect crossing points on blocked edges connecting A and B (centroid + 3x3 covariance).
-  p_sum = wp.vec3(0.0)
-  p_cnt = float(0.0)
+  base = wp.vec3i(i0, j0, k0)
+  last = wp.vec3i(walls.shape[2] - 1, walls.shape[1] - 1, walls.shape[0] - 1)
+  e12 = int(0)  # the open edges
+  cuts = _Cuts()
   for e in range(12):
-    if ((e12 >> e) & 1) != 0:
-      continue
-    p = wp.vec3(0.0)
-    if e < 4:
-      p = wp.vec3(
-        wp.where(e == 0, tx0, wp.where(e == 1, tx1, wp.where(e == 2, tx2, tx3))),
-        float(e & 1),
-        float((e >> 1) & 1),
-      )
-    elif e < 8:
-      ee = e - 4
-      p = wp.vec3(
-        float(ee & 1),
-        wp.where(ee == 0, ty0, wp.where(ee == 1, ty1, wp.where(ee == 2, ty2, ty3))),
-        float((ee >> 1) & 1),
-      )
+    axis, corner = _svopp_edge(e)
+    c = wp.min(base + wp.vec3i(corner & 1, (corner >> 1) & 1, (corner >> 2) & 1), last)
+    n = wp.vec3i(c[0], c[1], c[2])
+    n[axis] = wp.min(c[axis] + 1, last[axis])
+    d_pos = free_distance(int(walls[c[2], c[1], c[0], axis]), True)
+    d_neg = free_distance(int(walls[n[2], n[1], n[0], axis]), False)
+    c_compact = (int(walls[c[2], c[1], c[0], 3]) >> wp.static(COMPACT_BIT)) & 1
+    n_compact = (int(walls[n[2], n[1], n[0], 3]) >> wp.static(COMPACT_BIT)) & 1
+    if n[axis] == c[axis] or _svopp_edge_open(d_pos, d_neg, c_compact, n_compact):
+      e12 = e12 | (1 << e)
     else:
-      ee = e - 8
-      p = wp.vec3(
-        float(ee & 1),
-        float((ee >> 1) & 1),
-        wp.where(ee == 0, tz0, wp.where(ee == 1, tz1, wp.where(ee == 2, tz2, tz3))),
-      )
-    p_sum += p
-    p_cnt += 1.0
-  if p_cnt < 2.5:
-    svopp[k0, j0, i0] = wp.uint32(e12)
-    return
-  p_bar = p_sum / p_cnt
-
-  c00 = float(0.0)
-  c01 = float(0.0)
-  c02 = float(0.0)
-  c11 = float(0.0)
-  c12 = float(0.0)
-  c22 = float(0.0)
-  for e in range(12):
-    if ((e12 >> e) & 1) != 0:
-      continue
-    p = wp.vec3(0.0)
-    if e < 4:
-      p = wp.vec3(
-        wp.where(e == 0, tx0, wp.where(e == 1, tx1, wp.where(e == 2, tx2, tx3))),
-        float(e & 1),
-        float((e >> 1) & 1),
-      )
-    elif e < 8:
-      ee = e - 4
-      p = wp.vec3(
-        float(ee & 1),
-        wp.where(ee == 0, ty0, wp.where(ee == 1, ty1, wp.where(ee == 2, ty2, ty3))),
-        float((ee >> 1) & 1),
-      )
-    else:
-      ee = e - 8
-      p = wp.vec3(
-        float(ee & 1),
-        float((ee >> 1) & 1),
-        wp.where(ee == 0, tz0, wp.where(ee == 1, tz1, wp.where(ee == 2, tz2, tz3))),
-      )
-    q = p - p_bar
-    c00 += q[0] * q[0]
-    c01 += q[0] * q[1]
-    c02 += q[0] * q[2]
-    c11 += q[1] * q[1]
-    c12 += q[1] * q[2]
-    c22 += q[2] * q[2]
-
-  # Smallest eigenvector of C = largest eigenvector of (tr * I - C), seeded at `n0`.
-  tr = c00 + c11 + c22
-  np_vec = n0
-  if tr > 1.0e-6:
-    m00 = tr - c00
-    m11 = tr - c11
-    m22 = tr - c22
-    v = n0
-    for _it in range(8):
-      w = wp.vec3(
-        m00 * v[0] - c01 * v[1] - c02 * v[2],
-        -c01 * v[0] + m11 * v[1] - c12 * v[2],
-        -c02 * v[0] - c12 * v[1] + m22 * v[2],
-      )
-      wl = wp.length(w)
-      if wl > 1.0e-8:
-        v = w / wl
-    np_vec = v
-  if wp.dot(np_vec, n0) < 0.0:
-    np_vec = -np_vec
-  dp_val = wp.dot(np_vec, p_bar - wp.vec3(0.5, 0.5, 0.5))
-
-  q_oct = _svopp_encode_oct(np_vec)
-  q_d = _svopp_encode_d(dp_val)
-  n_q = _svopp_decode_oct(q_oct)
-  d_q = _svopp_decode_d(q_d)
-
-  # Validate planarity residual AND exact topological separation of A vs B.
-  ok = int(1)
-  for e in range(12):
-    if ((e12 >> e) & 1) != 0:
-      continue
-    p = wp.vec3(0.0)
-    if e < 4:
-      p = wp.vec3(
-        wp.where(e == 0, tx0, wp.where(e == 1, tx1, wp.where(e == 2, tx2, tx3))),
-        float(e & 1),
-        float((e >> 1) & 1),
-      )
-    elif e < 8:
-      ee = e - 4
-      p = wp.vec3(
-        float(ee & 1),
-        wp.where(ee == 0, ty0, wp.where(ee == 1, ty1, wp.where(ee == 2, ty2, ty3))),
-        float((ee >> 1) & 1),
-      )
-    else:
-      ee = e - 8
-      p = wp.vec3(
-        float(ee & 1),
-        float((ee >> 1) & 1),
-        wp.where(ee == 0, tz0, wp.where(ee == 1, tz1, wp.where(ee == 2, tz2, tz3))),
-      )
-    if wp.abs(wp.dot(n_q, p - wp.vec3(0.5, 0.5, 0.5)) - d_q) > 0.16:
-      ok = int(0)
-  if ok != 0:
-    for m in range(8):
-      cm = wp.vec3(float(m & 1) - 0.5, float((m >> 1) & 1) - 0.5, float((m >> 2) & 1) - 0.5)
-      s = wp.dot(n_q, cm) - d_q
-      in_b = ((comp_b >> m) & 1) != 0
-      if (in_b and s <= 0.002) or (not in_b and s >= -0.002):
-        ok = int(0)
-  if ok != 0:
-    svopp[k0, j0, i0] = (
-      (wp.uint32(1) << wp.uint32(31)) | (wp.uint32(q_d) << wp.uint32(24)) | (wp.uint32(q_oct) << wp.uint32(12)) | wp.uint32(e12)
-    )
-  else:
-    svopp[k0, j0, i0] = wp.uint32(e12)
+      cuts[e] = _svopp_edge_t(d_pos, d_neg)
+  desc = wp.uint32(e12)
+  # A plane, if the walls part the corners into two connected sets.
+  comp_b = 0xFF ^ _svopp_bfs(1, e12)
+  if comp_b != 0 and _svopp_bfs(comp_b & (-comp_b), e12) == comp_b:
+    plane = _svopp_plane(e12, comp_b, cuts)
+    if plane >= 0:
+      desc = (wp.uint32(1) << wp.uint32(31)) | (wp.uint32(plane) << wp.uint32(12)) | desc
+  svopp[k0, j0, i0] = desc
 
 
 @wp.kernel

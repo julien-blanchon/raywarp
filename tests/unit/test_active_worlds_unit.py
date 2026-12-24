@@ -59,8 +59,7 @@ def test_active_worlds_rejects_negative_ids_other_than_minus_one() -> None:
 
 
 def test_active_worlds_rejects_shape_change_during_capture(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Changing the active list length or toggling active on/off during CUDA graph capture raises
-  loudly instead of allocating inside capture; keeping the same shape succeeds."""
+  """It would allocate inside the captured graph."""
   dev = wp.get_device("cpu")
   none = wp.zeros(1, dtype=bool, device=dev)
   active = ActiveWorlds(4, none)
@@ -90,9 +89,7 @@ def test_active_worlds_rejects_shape_change_during_capture(monkeypatch: pytest.M
 def test_renderer_switching_active_to_none_drains_and_clears_invalid(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """When `active` switches back to `None` before validation polls `a.invalid` (e.g. with
-  `validate_every > 1`), `_use_active` drains and raises the pending invalid-id error and clears
-  `a.invalid` so subsequent valid `active` renders do not suffer a stale false positive."""
+  """A pending invalid id raises when `active` is dropped, and not again in a later valid render."""
   monkeypatch.setattr(tuning, "current", lambda: tuning.Tuning(validate_every=4))
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(_tiny_scene())

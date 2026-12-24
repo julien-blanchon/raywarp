@@ -514,20 +514,38 @@ def apply_layout(
   """The four read channels of a texel sampled from a texture of texel layout `layout`
   (`types.TEX_LAYOUT_*`: stored channel or 1 per read channel, plus BC5 XY->Z normal reconstruction
   when `TEX_LAYOUT_BC5_NORMAL` is set)."""
+  if (layout & wp.static(TEX_LAYOUT_BC5_NORMAL)) != 0:
+    return bc5_normal(texel)
+  return stored_channels(texel, layout)
+
+
+@wp.func
+def bc5_normal(
+  # In:
+  texel: wp.vec4,
+) -> wp.vec4:
+  """A normal map's texel stored as its x and y alone (`TEX_LAYOUT_BC5_NORMAL`), with z."""
+  nx = texel[0] * 2.0 - 1.0
+  ny = texel[1] * 2.0 - 1.0
+  nz = wp.sqrt(wp.max(1.0 - nx * nx - ny * ny, 0.0))
+  return wp.vec4(texel[0], texel[1], nz * 0.5 + 0.5, 1.0)
+
+
+@wp.func
+def stored_channels(
+  # In:
+  texel: wp.vec4,
+  layout: int,
+) -> wp.vec4:
+  """The stored channel or 1 that each channel read by `layout` takes (not for a BC5 normal)."""
   if layout == wp.static(TEX_LAYOUT_IDENTITY):
     return texel
-  if (layout & wp.static(TEX_LAYOUT_BC5_NORMAL)) != 0:
-    nx = texel[0] * 2.0 - 1.0
-    ny = texel[1] * 2.0 - 1.0
-    nz = wp.sqrt(wp.max(1.0 - nx * nx - ny * ny, 0.0))
-    return wp.vec4(texel[0], texel[1], nz * 0.5 + 0.5, 1.0)
-  out = wp.vec4(
+  return wp.vec4(
     _read_channel(texel, layout & 7),
     _read_channel(texel, (layout >> 3) & 7),
     _read_channel(texel, (layout >> 6) & 7),
     _read_channel(texel, (layout >> 9) & 7),
   )
-  return out
 
 
 @wp.func

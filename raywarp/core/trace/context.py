@@ -161,8 +161,8 @@ class RendererTables:
   layers: tuple[wp.array[LayerConstants, [int]], wp.array[wp.uint32, [int]], wp.Texture2D] | None = None
 
   def prepare_layers[S](self, scene: GpuScene[S], *, enabled: bool) -> None:
-    """Uploads the layered lobes' static tables once while `enabled` (Features.layered of the
-    build or its relight carrier); drops them otherwise."""
+    """Uploads the layered lobes' static tables once while `enabled` (Features.layered);
+    drops them otherwise."""
     if not enabled:
       self.layers = None
       return
@@ -298,9 +298,8 @@ class FrameContext[S]:
   Attributes:
     scene, layout: the GpuScene and the shared-scenery layout.
     settings, features, params, effective: the settings and their resolution
-      (`resolve.Resolution`: `features` what the kernels compile, `effective` what the settings
-      resolve to, which the host's decisions read); `relight` the GI relight kernel's build
-      (`resolve.relight_build`; None without GI); `camera_model` the cameras' model (the program
+      (`resolve.Resolution`; `features` is `effective` with the output word of the buffers that
+      decals write); `camera_model` the cameras' model (the program
       the render launches, `resolve.camera_model`).
     nworld: worlds; `cameras` the camera rig (resolution, poses, bundles).
     buffers: the output buffers; `history` the temporal state (None without one); `left` the
@@ -341,7 +340,6 @@ class FrameContext[S]:
   features: Features
   params: Params
   effective: Features
-  relight: Features | None
   camera_model: CameraModel
   nworld: int
   cameras: CameraRig

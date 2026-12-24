@@ -50,9 +50,7 @@ class OptixBackend:
 
   name: ClassVar[str] = "optix"
   mesh_frames: ClassVar[bool] = False
-  supersamples: ClassVar[bool] = True
   # Every shape (height fields, SDFs as triangles); deformables are added by the scene (`resolve`).
-  shape_types: ClassVar[tuple[int, ...]] = tuple(int(t) for t in ShapeType if t != ShapeType.FLEX)
 
   def __init__(self) -> None:
     """No build yet (`prepare` makes it)."""

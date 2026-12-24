@@ -56,8 +56,8 @@ def _cutout_scene(alpha_mode=AlphaMode.MASK, cutoff=0.5, opacity=1.0, textured=T
 
 
 def test_alpha_cutout_camera_and_shadow_rays():
-  """MASK: the opaque half of the quad is seen and shadows the floor; the 0.3-alpha half is cut
-  away for camera and shadow rays (the floor under it is fully lit), with no blending."""
+  """MASK: the cut-away half is gone for camera and shadow rays; the other half is seen and
+  casts."""
   _, seg, r = _render(_cutout_scene())
   assert r.features.alpha_cutout and not r.features.transparency
   left, right = seg[:, 2 : RES // 2 - 2], seg[:, RES // 2 + 2 : -2]
@@ -70,8 +70,7 @@ def test_alpha_cutout_camera_and_shadow_rays():
 
 
 def test_alpha_cutout_shadow_behind_an_opaque_occluder():
-  """Shadow rays through the cut-away half still stop at an opaque instance above it (blocked at
-  once by its any hit), and the cut-out half alone keeps its alpha-tested shadow."""
+  """A shadow ray through the cut-away half still stops at an opaque box above it."""
   b = rw.SceneBuilder()
   floor = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=1.0))
   leaf = rw.Material(base_color=(0.2, 0.6, 0.2), ext=rw.scene.RaywarpExt(alpha_mode=AlphaMode.MASK, alpha_cutoff=0.5))
@@ -110,8 +109,7 @@ def test_alpha_cutout_factor_scales_the_texel():
 
 
 def test_double_sided_instances_are_not_culled():
-  """A quad seen from behind: culled when single-sided, seen (shaded from its back) when the
-  instance is doubleSided."""
+  """A quad seen from behind is culled unless its instance is double-sided."""
   for flags, want in ((InstanceFlags.DEFAULT, 0), (InstanceFlags.DEFAULT | InstanceFlags.DOUBLE_SIDED, 1)):
     b = rw.SceneBuilder()
     m = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), base_metalness=0.0, specular_roughness=1.0))
@@ -144,9 +142,8 @@ def test_ior_maps_to_the_dielectric_f0():
 
 @pytest.mark.parametrize("area_lights", ["point", "ltc"])
 def test_rect_light_is_a_lambertian_emitter(area_lights):
-  """A small 0.2 m rect light (radiance L, facing down) 2 m above the floor: the illuminance 2 m
-  to the side (45 degrees off its axis) is L A cos^2(45) / d^2, its point-light form included
-  (intensity L A cos(theta), not L A in every direction)."""
+  """45 degrees off the axis of a small rect light the illuminance is L A cos^2 / d^2, in both light
+  forms."""
   b = rw.SceneBuilder()
   floor = b.add_material(
     rw.Material(base_color=(1.0, 1.0, 1.0), base_metalness=0.0, specular_weight=0.0, specular_roughness=1.0)
@@ -168,8 +165,7 @@ def test_rect_light_is_a_lambertian_emitter(area_lights):
 
 @pytest.mark.parametrize("bits", [8, 16])
 def test_grey_png_decodes(tmp_path, bits):
-  """Grey PNGs (roughness / height maps) decode (an "L" image was a 2D array: decode failed, mid
-  grey); 16-bit ones keep their full range (Pillow's convert("L") clips at 255)."""
+  """Grey PNGs decode, 16-bit ones in full range."""
   from PIL import Image
 
   ramp = np.linspace(0, 255, 16).reshape(4, 4)
@@ -188,9 +184,8 @@ def test_grey_png_decodes(tmp_path, bits):
 
 
 def test_transmission_of_an_opaque_mode_material_is_translucent():
-  """glTF / OmniGlass transmissive materials are alphaMode OPAQUE: still a thin translucent layer
-  (was reset to opaque after the transmission scaled it, while reported as approximated); shadow
-  rays pass its see-through part times what its surface Fresnel lets through, 1 - E_F(ior)."""
+  """A transmissive material of alphaMode OPAQUE is translucent; shadow rays pass 1 - E_F(ior) of
+  the light."""
   b = rw.SceneBuilder()
   glass = b.add_material(
     rw.Material(
@@ -210,8 +205,8 @@ def test_transmission_of_an_opaque_mode_material_is_translucent():
 
 
 def test_specular_workflow_constants_convert_to_metallic():
-  """UsdPreviewSurface useSpecularWorkflow: a gold specularColor over a black diffuse is a gold
-  metal (was a black plastic of F0 0.04); a black specularColor is a dielectric without F0."""
+  """UsdPreviewSurface `useSpecularWorkflow`: a gold specular over black is a gold metal, F0 0.04 a
+  dielectric."""
   from raywarp.formats.usd.materials.preview import specular_to_metallic
 
   metallic, base = specular_to_metallic((0.02, 0.02, 0.02), (1.0, 0.77, 0.34))

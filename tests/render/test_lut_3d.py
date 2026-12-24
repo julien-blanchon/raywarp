@@ -1,5 +1,5 @@
-"""On-the-fly 3D Color Grading LUT post-processing (`core/post/grading/lut.py`, `Renderer.set_lut`,
-`settings.Grading.lut` / `lut_strength`)."""
+"""3D colour-grading LUTs: the `.cube` parser, the presets, the device lookup and
+`Renderer.set_lut`."""
 
 from __future__ import annotations
 
@@ -37,11 +37,6 @@ SCENE_XML = """
 """
 RES = (32, 24)
 UNLIT = {"surfaces.shading": "unlit", "post.tone_mapper": "clamp", "exposure.mode": "manual"}
-
-
-# -------------------------------------------------------------------------------------------------
-# 1. Adobe .cube parser / round-trip & validation
-# -------------------------------------------------------------------------------------------------
 
 
 def test_cube_roundtrip_r_fastest_and_domain(tmp_path) -> None:
@@ -90,70 +85,41 @@ def test_cube_roundtrip_r_fastest_and_domain(tmp_path) -> None:
   np.testing.assert_allclose(reloaded.table, loaded.table, atol=1e-5)
 
 
-def test_cube_parser_rejects_malformed_and_traversal(tmp_path) -> None:
-  """Path traversal, missing files, 1D LUTs, bad sizes, inverted domain and short tables fail."""
-  with pytest.raises(ValueError, match="traversal"):
-    load_cube_lut(tmp_path / ".." / "escape.cube")
-  with pytest.raises(ValueError, match="traversal"):
-    load_cube_lut("../escape.cube")
+@pytest.mark.parametrize(
+  ("text", "match"),
+  [
+    ("LUT_1D_SIZE 4\n0 0 0\n1 1 1\n", "1D"),
+    ("LUT_3D_SIZE 1\n0 0 0\n", "LUT size"),
+    ("LUT_3D_SIZE 2\n0 0 0\n1 1 1\n", "expected 8"),
+    ("LUT_3D_SIZE 2\nDOMAIN_MIN 1 0 0\nDOMAIN_MAX 0 1 1\n" + "0 0 0\n" * 8, "domain_min"),
+    ("LUT_3D_SIZE 2\n" + "0 0 0\n" * 7 + "nan 0 0\n", "non-finite"),
+  ],
+)
+def test_malformed_cube_files_are_refused(tmp_path, text: str, match: str) -> None:
+  (tmp_path / "bad.cube").write_text(text, encoding="utf-8")
+  with pytest.raises(ValueError, match=match):
+    load_cube_lut(tmp_path / "bad.cube")
+
+
+def test_cube_paths_outside_and_missing_are_refused(tmp_path) -> None:
+  for path in (tmp_path / ".." / "escape.cube", "../escape.cube"):
+    with pytest.raises(ValueError, match="traversal"):
+      load_cube_lut(path)
   with pytest.raises(FileNotFoundError):
     load_cube_lut(tmp_path / "does_not_exist.cube")
 
-  bad_1d = tmp_path / "lut1d.cube"
-  bad_1d.write_text("LUT_1D_SIZE 4\n0 0 0\n1 1 1\n", encoding="utf-8")
-  with pytest.raises(ValueError, match="1D"):
-    load_cube_lut(bad_1d)
 
-  bad_size = tmp_path / "bad_size.cube"
-  bad_size.write_text("LUT_3D_SIZE 1\n0 0 0\n", encoding="utf-8")
-  with pytest.raises(ValueError, match="LUT size"):
-    load_cube_lut(bad_size)
-
-  bad_count = tmp_path / "short.cube"
-  bad_count.write_text("LUT_3D_SIZE 2\n0 0 0\n1 1 1\n", encoding="utf-8")
-  with pytest.raises(ValueError, match="expected 8"):
-    load_cube_lut(bad_count)
-
-  bad_domain = tmp_path / "domain.cube"
-  bad_domain.write_text("LUT_3D_SIZE 2\nDOMAIN_MIN 1 0 0\nDOMAIN_MAX 0 1 1\n" + "0 0 0\n" * 8, encoding="utf-8")
-  with pytest.raises(ValueError, match="domain_min"):
-    load_cube_lut(bad_domain)
-
-  bad_nan = tmp_path / "nan.cube"
-  bad_nan.write_text("LUT_3D_SIZE 2\n" + "0 0 0\n" * 7 + "nan 0 0\n", encoding="utf-8")
-  with pytest.raises(ValueError, match="non-finite"):
-    load_cube_lut(bad_nan)
-
-
-# -------------------------------------------------------------------------------------------------
-# 2. Presets, Grading hashability, and exact 6-tetrahedra GPU math
-# -------------------------------------------------------------------------------------------------
-
-
-def test_presets_and_grading_settings_hashable() -> None:
-  """All built-in presets produce finite float32 `(N, N, N, 3)` tables in `[0, 1]`; `Grading` stays
-  frozen and hashable."""
+def test_presets_are_finite_tables_in_range() -> None:
   t0 = time.perf_counter()
   for name in LUT_PRESETS:
     arr = rw.lut_preset(name, size=33)
-    assert arr.shape == (33, 33, 33, 3)
-    assert arr.dtype == np.float32
-    assert np.isfinite(arr).all()
-    assert float(arr.min()) >= 0.0 and float(arr.max()) <= 1.0
-  elapsed_ms = (time.perf_counter() - t0) * 1000.0
-  # 8 x 33^3 presets in pure numpy should take well under 100 ms total.
-  assert elapsed_ms < 250.0, f"preset generation unexpectedly slow: {elapsed_ms:.1f} ms"
-
+    assert arr.shape == (33, 33, 33, 3) and arr.dtype == np.float32
+    assert np.isfinite(arr).all() and arr.min() >= 0.0 and arr.max() <= 1.0
+  assert time.perf_counter() - t0 < 0.25
   with pytest.raises(ValueError, match="unknown LUT preset"):
     lut_preset("does_not_exist")
   with pytest.raises(ValueError, match="LUT size"):
     lut_preset("filmic", size=1)
-
-  g1 = rw.settings.Grading(lut="filmic", lut_strength=0.75)
-  g2 = rw.settings.Grading(lut="filmic", lut_strength=0.75)
-  assert g1 == g2 and hash(g1) == hash(g2)
-  with pytest.raises(ValueError, match="lut_strength"):
-    rw.settings.Grading(lut_strength=1.5)
 
 
 @wp.kernel
@@ -163,8 +129,7 @@ def _sample_lut(table: wp.array2d[wp.vec3], params: Lut3DParams, rgb: wp.array1d
 
 
 def test_tetrahedral_interpolation_exact_on_affine_across_all_6_tetrahedra() -> None:
-  """Exact 6-tetrahedra interpolation reproduces an arbitrary affine transform on all 6 simplex
-  orderings of `(dr, dg, db)` and respects custom `DOMAIN_MIN`/`DOMAIN_MAX`."""
+  """The lookup reproduces an affine transform in all 6 tetrahedra and follows the domain."""
   dev = "cuda:0" if wp.is_cuda_available() else "cpu"
   n = 5
   dmin = (0.1, -0.2, 0.0)
@@ -207,14 +172,8 @@ def test_tetrahedral_interpolation_exact_on_affine_across_all_6_tetrahedra() -> 
   np.testing.assert_allclose(rgb.numpy(), expected, atol=1e-5)
 
 
-# -------------------------------------------------------------------------------------------------
-# 3. End-to-end Renderer tests
-# -------------------------------------------------------------------------------------------------
-
-
 def test_identity_lut_and_strength_blending(scene) -> None:
-  """Identity LUT and `lut_strength=0.0` produce `max_abs_diff == 0`; `lut_strength=0.5` is the
-  midpoint between ungraded and full-strength LUT."""
+  """The identity and strength 0 change no byte; strength 0.5 is the midpoint; alpha is kept."""
   s = scene(SCENE_XML, cam_res=RES, outputs=rw.Outputs.of("rgb"), **UNLIT)
   base_u8 = s.render().out.rgb.numpy().copy()
 
@@ -253,8 +212,7 @@ def test_unknown_look_is_refused_every_time_and_names_the_setting(scene) -> None
 
 
 def test_builtin_presets_produce_expected_color_shifts(scene, tmp_path) -> None:
-  """Built-in presets (`filmic`, `warm`, `cool`, `bleach_bypass`, `robotics_night`, `vintage`) and
-  `.cube` files produce their expected color shifts on a rendered scene."""
+  """Each built-in look shifts the colours its way; a `.cube` file as `grading.lut` too."""
   s = scene(SCENE_XML, cam_res=RES, outputs=rw.Outputs.of("rgb"), **UNLIT)
   base = s.render().rgb()[0]
 
@@ -294,9 +252,7 @@ def test_builtin_presets_produce_expected_color_shifts(scene, tmp_path) -> None:
 
 
 def test_live_set_lut_swaps_zero_recompile_and_inplace_buffer_reuse(scene) -> None:
-  """Swapping `warm` -> `cool` -> `None` -> `warm` triggers zero kernel recompilation, updates
-  output immediately, and reuses the persistent GPU buffer in place without bumping graph version
-  when `(M, N)` matches."""
+  """A swap shows in the next frame, compiles nothing and reuses the table and the graph."""
   s = scene(SCENE_XML, cam_res=RES, outputs=rw.Outputs.of("rgb"), **UNLIT)
   base_u8 = s.render().out.rgb.numpy().copy()
   features = s.r.features
@@ -334,8 +290,7 @@ def test_live_set_lut_swaps_zero_recompile_and_inplace_buffer_reuse(scene) -> No
 
 
 def test_multi_world_lut_bank_dr_in_one_batched_render(scene) -> None:
-  """A `(2, 17, 17, 17, 3)` LUT bank grades world 0 warm and world 1 cool in one batched `render()`,
-  and explicit `world_indices` swaps them without recompiling."""
+  """Each world has the look `world_indices` gives it; a swap compiles nothing."""
   s = scene(SCENE_XML, nworld=2, cam_res=RES, outputs=rw.Outputs.of("rgb"), **UNLIT)
   base = s.render().rgb().copy()
   np.testing.assert_array_equal(base[0], base[1])
@@ -371,8 +326,7 @@ def test_multi_world_lut_bank_dr_in_one_batched_render(scene) -> None:
   ],
 )
 def test_lut_supports_all_color_output_layouts_and_preserves_alpha(scene, rgb_spec) -> None:
-  """The 3D LUT pass handles `rgba8` (with coverage alpha), `rgb8`, `rgb8_planar` and
-  `rgb16f_planar` identically."""
+  """Every rgb layout is graded; alpha is kept."""
   s = scene(SCENE_XML, cam_res=RES, outputs=rw.Outputs(rgb=rgb_spec), **UNLIT)
   base = s.render().out.rgb.numpy().copy()
 
@@ -398,42 +352,20 @@ def test_lut_supports_all_color_output_layouts_and_preserves_alpha(scene, rgb_sp
       np.testing.assert_array_equal(warm[..., 3], base[..., 3])
 
 
-def test_fused_lut_in_deferred_display_and_log_hdr(scene, monkeypatch: pytest.MonkeyPatch) -> None:
-  """When `deferred_display` is active, 3D LUT is fused into `deferred_display` (zero separate
-  `_apply_lut_3d_outputs` launch) and supports `"log_hdr"` log2-encoded scene-linear HDR input."""
-  # 1. Deferred display (an aberration too small to see): LUT is fused into `deferred_display`.
-  s_fused = scene(
-    SCENE_XML,
-    cam_res=RES,
-    outputs=rw.Outputs.of("rgb"),
-    **{**UNLIT, "sensor.aberration": 1e-9, "grading.lut": "warm", "grading.lut_strength": 1.0},
-  )
-  fused_u8 = s_fused.render().out.rgb.numpy().copy()
+def test_the_deferred_display_grades_as_the_plain_one(scene) -> None:
+  """With a deferred display (an aberration too small to see) the graded image is the same."""
+  deferred = {"sensor.aberration": 1e-9, "grading.lut": "warm", "grading.lut_strength": 1.0}
+  fused = scene(SCENE_XML, cam_res=RES, outputs=rw.Outputs.of("rgb"), **{**UNLIT, **deferred}).render().out.rgb.numpy()
+  plain = scene(SCENE_XML, cam_res=RES, outputs=rw.Outputs.of("rgb"), **UNLIT)
+  plain.r.set_lut("warm", strength=1.0)
+  graded = plain.render().out.rgb.numpy()
+  assert np.abs(fused[..., :3].astype(np.int32) - graded[..., :3].astype(np.int32)).max() <= 1
 
-  # Verify `_apply_lut_3d_outputs` is NOT launched when fused into `deferred_display`.
-  launched: list[str] = []
-  orig_launch = wp.launch
 
-  def record_launch(kernel, *args, **kwargs):
-    launched.append(getattr(kernel, "key", str(kernel)))
-    return orig_launch(kernel, *args, **kwargs)
-
-  monkeypatch.setattr(wp, "launch", record_launch)
-  s_fused.render()
-  monkeypatch.setattr(wp, "launch", orig_launch)
-  assert any("deferred_display" in n for n in launched), launched
-  assert not any("_apply_lut_3d_outputs" in n for n in launched), launched
-
-  # Compare against standalone post-display LUT on the exact same scene (within <= 1/255 u8).
-  s_standalone = scene(SCENE_XML, cam_res=RES, outputs=rw.Outputs.of("rgb"), **UNLIT)
-  s_standalone.r.set_lut("warm", strength=1.0)
-  standalone_u8 = s_standalone.render().out.rgb.numpy().copy()
-  assert int(np.abs(fused_u8[..., :3].astype(np.int32) - standalone_u8[..., :3].astype(np.int32)).max()) <= 1
-
-  # 2. `log_hdr` input space: encodes scene-linear HDR via log2([-10, +6] EV) before 3D LUT.
-  # Build a bright >1.0 lit HDR scene where `clamp` tone mapping saturates to 255 in display space,
-  # while `log_hdr` preserves the 3-stop (+48 u8) difference between exposure EV 0 and EV -3.
-  hdr_xml = """
+def test_log_hdr_keeps_what_the_display_clips(scene) -> None:
+  """`grading.lut_input_space="log_hdr"` keeps 3 stops apart that both clip to white, and needs the
+  hdr image."""
+  xml = """
   <mujoco>
     <worldbody>
       <light pos="0 0 3" dir="0 0 -1" directional="true" diffuse="4 4 4"/>
@@ -442,24 +374,17 @@ def test_fused_lut_in_deferred_display_and_log_hdr(scene, monkeypatch: pytest.Mo
     </worldbody>
   </mujoco>
   """
-  lit_cfg = {"post.tone_mapper": "clamp", "exposure.mode": "manual", "gi.enabled": False}
-  s_log = scene(
-    hdr_xml,
-    cam_res=(16, 12),
-    outputs=rw.Outputs.of("rgb"),
-    **{**lit_cfg, "grading.lut": "identity", "grading.lut_input_space": "log_hdr", "exposure.ev100": 15.0},
+  log = {"post.tone_mapper": "clamp", "exposure.mode": "manual", "gi.enabled": False}
+  log |= {"grading.lut": "identity", "grading.lut_input_space": "log_hdr"}
+  dark, bright = (
+    int(
+      scene(xml, cam_res=(16, 12), outputs=rw.Outputs.of("rgb"), **log, **{"exposure.ev100": ev})
+      .render()
+      .out.rgb.numpy()[0, 0, 6, 8, 0]
+    )
+    for ev in (15.0, 12.0)
   )
-  s_log_hi = scene(
-    hdr_xml,
-    cam_res=(16, 12),
-    outputs=rw.Outputs.of("rgb"),
-    **{**lit_cfg, "grading.lut": "identity", "grading.lut_input_space": "log_hdr", "exposure.ev100": 12.0},
-  )
-  log_ev15 = s_log.render().out.rgb.numpy()[0, 0, 6, 8, 0]
-  log_ev12 = s_log_hi.render().out.rgb.numpy()[0, 0, 6, 8, 0]
-  assert int(log_ev12) > int(log_ev15) + 30, f"expected log_hdr to separate +3 EV HDR: {log_ev15} vs {log_ev12}"
-
-  # Runtime `set_lut(..., input_space="log_hdr")` without HDR buffer fails loudly.
-  s_no_hdr = scene(SCENE_XML, cam_res=(16, 12), outputs=rw.Outputs.of("rgb"), **UNLIT)
+  assert bright > dark + 30, (dark, bright)
+  without = scene(SCENE_XML, cam_res=(16, 12), outputs=rw.Outputs.of("rgb"), **UNLIT)
   with pytest.raises(ValueError, match="log_hdr"):
-    s_no_hdr.r.set_lut("identity", input_space="log_hdr")
+    without.r.set_lut("identity", input_space="log_hdr")

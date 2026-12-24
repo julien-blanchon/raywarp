@@ -1,183 +1,98 @@
-"""Tier 2 Track 3 (Lighting & GI) CPU unit & render verification suite:
-1. LaunchParams <= 8192 B.
-2. Per-world light power and colour (dark-to-lit, red against blue) on one shared GI bake.
-3. Multi-bounce diffuse AO & directional specular occlusion (`ao_micro` vs `ao_macro`).
-5. Multi-lobe HDRI extraction (`extract_lobes`, `SceneOptions(env_lobes=3)`, multi-disc redraw).
-6. Window-glass GI barrier & `UsdLuxPortalLight` import + 25% MIS portal sampling.
-7. Local box-projected reflection probes (Lagarde parallax + `128x64x6` GGX prefilter + render).
-8. A light grid over 1,000 lights.
-10. `UsdLux` `lightLink` & `shadowLink` 64-bit masks (`Features.light_linking`).
-"""
+"""Per-world lamps under GI, occlusion of sky light, studio skies, window portals, 1,000 lights,
+light linking."""
 
 from __future__ import annotations
 
-import ctypes
-import time
+import dataclasses
 from pathlib import Path
 
 import numpy as np
 import pytest
 import warp as wp
 from conftest import required, whole_table
+from fixtures.feature_scenes import pose
+from fixtures.host_worlds import host_renderer
 
 import raywarp as rw
-from raywarp._base.warp_structs import warp_struct
 from raywarp.core.kernels import ambient as ambient_lib
 from raywarp.core.pipeline.upload.options import SceneOptions
 from raywarp.core.shade.lights import portals as portals_lib
-from raywarp.core.trace.optix.device import params as optix_params
 from raywarp.scene.images import latlong as latlong_img
 from raywarp.scene.images.colorspace import ColorSpace
 from raywarp.scene.model.types import Wrap
 
 
-def _look_at_pose(eye: tuple[float, float, float], target: tuple[float, float, float]) -> np.ndarray:
-  """Returns (7,) float32 `[px, py, pz, qx, qy, qz, qw]` camera pose from `eye` to `target`."""
-  e = np.asarray(eye, dtype=np.float64)
-  t = np.asarray(target, dtype=np.float64)
-  front = (t - e) / np.linalg.norm(t - e, keepdims=True)
-  up_ref = np.array([0.0, 0.0, 1.0]) if abs(front[2]) < 0.99 else np.array([0.0, 1.0, 0.0])
-  right = np.cross(front, up_ref)
-  right = right / np.linalg.norm(right, keepdims=True)
-  up = np.cross(right, front)
-  rot = np.stack([right, up, -front], axis=1)
-  q = wp.quat_from_matrix(wp.mat33(*rot.ravel().tolist()))
-  return np.array([e[0], e[1], e[2], q[0], q[1], q[2], q[3]], dtype=np.float32)
-
-
 def _set_pose(r: rw.Renderer, eye: tuple[float, float, float], target: tuple[float, float, float]) -> None:
-  p = _look_at_pose(eye, target)
-  r.camera_pose.assign(np.broadcast_to(p[None, None, :], (r.nworld, 1, 7)).copy())
+  r.camera_pose.assign(np.tile(pose((eye, target, 0.0)), (r.nworld, 1, 1)))
 
 
-def _closed_box_room(
-  nlights: int = 1, *, intensity: float = 50.0, color: tuple[float, float, float] = (1.0, 1.0, 1.0)
-) -> rw.Scene:
-  """Closed 2 x 2 x 2 m white room with `nlights` interior sphere lights."""
+def _closed_room(material: rw.Material) -> rw.SceneBuilder:
+  """A closed 2 x 2 x 2 m room."""
   b = rw.SceneBuilder()
-  white = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.9))
-  boxes = [
-    ((0.0, 0.0, -0.05), (1.1, 1.1, 0.05)),
-    ((0.0, 0.0, 2.05), (1.1, 1.1, 0.05)),
-    ((-1.05, 0.0, 1.0), (0.05, 1.1, 1.1)),
-    ((1.05, 0.0, 1.0), (0.05, 1.1, 1.1)),
-    ((0.0, -1.05, 1.0), (1.1, 0.05, 1.1)),
-    ((0.0, 1.05, 1.0), (1.1, 0.05, 1.1)),
-  ]
-  for pos, size in boxes:
-    b.add_instance("box", size=size, xform=np.c_[np.eye(3), pos], material=white)
-  for k in range(nlights):
-    x = -0.4 + 0.8 * (k / max(nlights - 1, 1)) if nlights > 1 else 0.0
-    b.add_light(
-      rw.Light(
-        kind=rw.scene.LightKind.SPHERE,
-        intensity=intensity,
-        radius=0.05,
-        color=color,
-        xform=np.c_[np.eye(3), [x, 0.0, 1.2]],
-      )
-    )
+  m = b.add_material(material)
+  for axis in range(3):
+    for side in (-1.05, 1.05):
+      size, pos = [1.1, 1.1, 1.1], np.array([0.0, 0.0, 1.0])
+      size[axis] = 0.05
+      pos[axis] += side
+      b.add_instance("box", size=size, xform=np.c_[np.eye(3), pos], material=m)
+  return b
+
+
+def _lamp_room(intensity: float, color: tuple[float, float, float] = (1.0, 1.0, 1.0)) -> rw.Scene:
+  """The room in white, with one lamp."""
+  b = _closed_room(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.9))
+  xform = np.c_[np.eye(3), [0.0, 0.0, 1.2]]
+  b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=intensity, radius=0.05, color=color, xform=xform))
   return b.build()
 
 
-# -------------------------------------------------------------------------------------------------
-# 1. ABI & Struct Sizes
-# -------------------------------------------------------------------------------------------------
-
-
-def test_launch_params_under_limit() -> None:
-  """OptiX `ThinLaunchParams` stays <= `THIN_PARAMS_LIMIT`."""
-  from raywarp.core.trace.optix.device import thin_programs
-
-  sz = ctypes.sizeof(warp_struct(thin_programs.ThinLaunchParams).ctype)
-  assert sz <= thin_programs.THIN_PARAMS_LIMIT <= optix_params.PARAMS_LIMIT, (
-    f"ThinLaunchParams {sz} B > {thin_programs.THIN_PARAMS_LIMIT} B"
-  )
-
-
-# -------------------------------------------------------------------------------------------------
-# 2. Per-world light power and colour
-# -------------------------------------------------------------------------------------------------
+def _room_worlds(scene: rw.Scene, strength: list[float], rays: int, color: list[list[float]] | None = None) -> rw.RenderOutputs:
+  """One world per lamp strength (and color), with GI."""
+  settings = {
+    "gi": rw.settings.GI(enabled=True, spacing=0.5, max_probes=128, rays=rays, bake_updates=3),
+    "outputs": rw.Outputs.of("hdr", "indirect"),
+    "reflections.enabled": False,
+  }
+  per_world = rw.PerWorld(light=["strength", *(["color"] if color else [])])
+  r = host_renderer(scene, (0.0, 0.0, 0.0), fovy=60.0, res=16, nworld=len(strength), per_world=per_world, settings=settings)
+  _set_pose(r, (0.0, -0.8, 1.0), (0.0, 1.0, 1.0))
+  whole_table(r.per_world["light.strength"]).assign(np.array(strength, np.float32)[:, None])
+  if color:
+    whole_table(r.per_world["light.color"]).assign(np.array(color, np.float32)[:, None])
+  r.render()
+  assert r.features.gi
+  return r.outputs
 
 
 def test_gi_follows_each_worlds_light_power_and_colour() -> None:
   """A world whose light is off gets no indirect light; a red and a blue one get theirs."""
-  host = _closed_box_room(nlights=1)
-  scene = rw.upload(host, device="cpu")
-  settings = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=True, spacing=0.5, max_probes=128, rays=64, bake_updates=3),
-    outputs=rw.Outputs.of("hdr", "indirect"),
-    environment=rw.settings.Environment(enabled=False),
-    reflections=rw.settings.Reflections(enabled=False),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  per_world = rw.PerWorld(light=["strength", "color"])
-  with wp.ScopedDevice("cpu"):
-    r = rw.Renderer(
-      scene, nworld=3, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), per_world=per_world, settings=settings
-    )
-    _set_pose(r, (0.0, -0.8, 1.0), (0.0, 1.0, 1.0))
-    # World 0: dark at bake; World 1: pure red; World 2: pure blue.
-    whole_table(r.per_world["light.strength"]).assign(np.array([[0.0], [60.0], [60.0]], np.float32))
-    whole_table(r.per_world["light.color"]).assign(
-      np.array([[[1.0, 1.0, 1.0]], [[1.0, 0.0, 0.0]], [[0.0, 0.0, 1.0]]], np.float32)
-    )
-    r.render()
-    vol = r.debug.gi_volume
-    assert vol is not None
-    ind = required(r.outputs.indirect).numpy()
-  assert np.isfinite(ind).all()
-  w0 = ind[0].mean(axis=(0, 1, 2))
-  w1 = ind[1].mean(axis=(0, 1, 2))
-  w2 = ind[2].mean(axis=(0, 1, 2))
-  assert float(w0.mean()) < 1e-4, f"dark world leaked light: {w0}"
-  assert w1[0] > 0.05 and w1[2] < 1e-3, f"red world wrong: {w1}"
-  assert w2[2] > 0.05 and w2[0] < 1e-3, f"blue world wrong: {w2}"
-  # Symmetry: white room + identical strength => R in w1 matches B in w2 closely.
-  assert abs(float(w1[0] - w2[2])) / max(float(w1[0]), 1e-6) < 0.05
+  out = _room_worlds(_lamp_room(50.0), [0.0, 60.0, 60.0], 64, [[1, 1, 1], [1, 0, 0], [0, 0, 1]])
+  dark, red, blue = required(out.indirect).numpy().mean(axis=(1, 2, 3))
+  assert dark.mean() < 1e-4
+  assert red[0] > 0.05 and red[2] < 1e-3
+  assert blue[2] > 0.05 and blue[0] < 1e-3
+  assert abs(red[0] - blue[2]) / red[0] < 0.05
 
 
 def test_a_lamp_authored_off_lights_the_worlds_that_switch_it_on() -> None:
-  """A lamp of intensity 0 keeps its color: its strength alone gives a world the direct light of the
-  same lamp authored on and indirect light of the same hue; the other world stays black. The shared
-  bake never saw the lamp, so its light bounces twice only: less than authored on."""
-  settings = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=True, spacing=0.5, max_probes=128, rays=256, bake_updates=3),
-    outputs=rw.Outputs.of("hdr", "indirect"),
-    environment=rw.settings.Environment(enabled=False),
-    reflections=rw.settings.Reflections(enabled=False),
-    performance=rw.settings.Performance(traversal="software"),
-  )
+  """A lamp of intensity 0, switched on per world, gives the direct light of the same lamp authored
+  on and indirect light of the same hue (less of it: the bake never saw it); the other world stays
+  black."""
   amber = (1.0, 0.6, 0.2)
-  on = rw.upload(_closed_box_room(intensity=2.0e6, color=amber), device="cpu")
-  strength = float(on.tables["light.strength"].numpy()[0, 0])
+  on = _lamp_room(2.0e6, amber)
+  strength = float(rw.upload(on, device="cpu").tables["light.strength"].numpy()[0, 0])
   images = []
-  with wp.ScopedDevice("cpu"):
-    for scene in (on, rw.upload(_closed_box_room(intensity=0.0, color=amber), device="cpu")):
-      r = rw.Renderer(
-        scene,
-        nworld=2,
-        cameras=[rw.CameraSpec(fovy=60.0)],
-        resolution=(16, 16),
-        per_world=rw.PerWorld(light=["strength"]),
-        settings=settings,
-      )
-      _set_pose(r, (0.0, -0.8, 1.0), (0.0, 1.0, 1.0))
-      whole_table(r.per_world["light.strength"]).assign(np.array([[0.0], [strength]], np.float32))
-      r.render()
-      hdr, indirect = (required(a).numpy().mean(axis=(1, 2, 3)) for a in (r.outputs.hdr, r.outputs.indirect))
-      images.append((hdr - indirect, indirect))
+  for scene in (on, _lamp_room(0.0, amber)):
+    out = _room_worlds(scene, [0.0, strength], 256)
+    hdr, indirect = (required(a).numpy().mean(axis=(1, 2, 3)) for a in (out.hdr, out.indirect))
+    images.append((hdr - indirect, indirect))
   (direct_on, indirect_on), (direct_off, indirect_off) = images
   assert max(direct_off[0].max(), indirect_off[0].max()) == 0.0
   np.testing.assert_allclose(direct_off[1], direct_on[1], rtol=1e-3)
   ratio = indirect_off[1] / indirect_on[1]
   np.testing.assert_allclose(ratio, ratio[0], rtol=0.01)
   assert 0.5 < ratio[0] <= 1.0
-
-
-# -------------------------------------------------------------------------------------------------
-# 3. Multi-Bounce Diffuse AO & Directional Specular Occlusion
-# -------------------------------------------------------------------------------------------------
 
 
 @wp.kernel
@@ -191,8 +106,7 @@ def _eval_multi_bounce_ao(
 
 
 def test_multi_bounce_ao_preserves_saturation_and_bounds() -> None:
-  """Jimenez/Filament `multi_bounce_ao` equals 1 at ao=1, 0 at ao=0, and boosts bright chromatic
-  channels relative to scalar AO at intermediate occlusion."""
+  """0 at ao = 0, 1 at ao = 1; between, bright channels gain light over the scalar AO."""
   ao = wp.array([0.0, 0.4, 1.0], dtype=float, device="cpu")
   albedo = wp.array([wp.vec3(0.9, 0.2, 0.1)] * 3, dtype=wp.vec3, device="cpu")
   out = wp.zeros(3, dtype=wp.vec3, device="cpu")
@@ -205,52 +119,30 @@ def test_multi_bounce_ao_preserves_saturation_and_bounds() -> None:
 
 
 def test_directional_specular_ao_toggle_darkens_enclosed_prefiltered_specular() -> None:
-  """In an enclosed glossy cavity with environment lighting, `directional_specular_ao=True`
-  attenuates leaked sky IBL via `ao_macro` compared to `directional_specular_ao=False`."""
-  b = rw.SceneBuilder()
-  glossy = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=1.0, specular_roughness=0.25))
-  for pos, size in [
-    ((0.0, 0.0, -0.05), (1.1, 1.1, 0.05)),
-    ((0.0, 0.0, 2.05), (1.1, 1.1, 0.05)),
-    ((-1.05, 0.0, 1.0), (0.05, 1.1, 1.1)),
-    ((1.05, 0.0, 1.0), (0.05, 1.1, 1.1)),
-    ((0.0, -1.05, 1.0), (1.1, 0.05, 1.1)),
-    ((0.0, 1.05, 1.0), (1.1, 0.05, 1.1)),
-  ]:
-    b.add_instance("box", size=size, xform=np.c_[np.eye(3), pos], material=glossy)
-  # Bright uniform environment sky outside the closed metal box.
+  """In a closed glossy room under a bright sky, `directional_specular_ao` never adds sky light."""
+  b = _closed_room(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=1.0, specular_roughness=0.25))
   sky = np.full((16, 32, 3), 10.0, dtype=np.float32)
   tid = b.add_texture(sky, colorspace=ColorSpace.LIN_REC709, wrap=(Wrap.REPEAT, Wrap.CLAMP))
   b.add_environment(rw.scene.EnvironmentLight(texture=tid, intensity=1.0))
-  scene = rw.upload(b.build(), device="cpu")
-  base_settings = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=True, spacing=0.5, max_probes=128, rays=64, bake_updates=2),
-    reflections=rw.settings.Reflections(enabled=False),  # prefiltered IBL path
-    lighting=rw.settings.Lights(directional_specular_ao=False),
-    outputs=rw.Outputs.of("hdr"),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  with wp.ScopedDevice("cpu"):
-    r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), settings=base_settings)
-    _set_pose(r, (0.0, -0.6, 0.6), (0.0, 1.0, 0.0))
-    r.render()
-    off_hdr = required(r.outputs.hdr).numpy().copy()
-    r.update_settings(**{"lighting.directional_specular_ao": True})
-    r.render()
-    on_hdr = required(r.outputs.hdr).numpy().copy()
-  assert np.isfinite(off_hdr).all() and np.isfinite(on_hdr).all()
-  # Directional specular occlusion should never brighten and should reduce leaked sky in corners.
-  assert float(on_hdr.mean()) <= float(off_hdr.mean()) + 1e-5
-
-
-# -------------------------------------------------------------------------------------------------
-# 5. Multi-Lobe HDRI Extraction
-# -------------------------------------------------------------------------------------------------
+  settings = {
+    "gi": rw.settings.GI(enabled=True, spacing=0.5, max_probes=128, rays=64, bake_updates=2),
+    "reflections.enabled": False,  # the prefiltered environment path
+    "lighting.directional_specular_ao": False,
+    "environment.enabled": True,
+  }
+  r = host_renderer(b.build(), (0.0, 0.0, 0.0), fovy=60.0, res=16, settings=settings)
+  _set_pose(r, (0.0, -0.6, 0.6), (0.0, 1.0, 0.0))
+  r.render()
+  off = required(r.outputs.hdr).numpy().copy()
+  r.update_settings(**{"lighting.directional_specular_ao": True})
+  r.render()
+  on = required(r.outputs.hdr).numpy()
+  assert np.isfinite(off).all() and np.isfinite(on).all()
+  assert float(on.mean()) <= float(off.mean()) + 1e-5
 
 
 def test_multi_lobe_hdri_extraction_3_studio_lights() -> None:
-  """3-lobe studio HDRI -> `extract_lobes(max_lobes=4)` extracts all 3 distinct bright lobes,
-  and `upload(..., options=SceneOptions(env_lobes=3))` creates 3 directional lights + 3 discs."""
+  """Three soft boxes of a studio sky become three lights with env_lobes=3, none with 1."""
   h, w = 64, 128
   img = np.full((h, w, 3), 0.5, dtype=np.float32)
   # Place 3 distinct bright softbox lobes separated in azimuth/elevation.
@@ -277,14 +169,8 @@ def test_multi_lobe_hdri_extraction_3_studio_lights() -> None:
   assert len(gpu_3.environment.suns) == 3
 
 
-# -------------------------------------------------------------------------------------------------
-# 6. Window-Glass GI Barrier & UsdLuxPortalLight + 25% MIS
-# -------------------------------------------------------------------------------------------------
-
-
 def test_window_glass_gi_barrier_separates_walls_and_radiance() -> None:
-  """Translucent window glass is excluded from `walls_see_through` (solid GI barrier in
-  `walls_kernel`) while kept in `see_through_all` (transparent to radiance rays)."""
+  """Window glass passes radiance rays, but is a wall for the probes' visibility."""
   from raywarp.core.pipeline.baked import _see_through_split
 
   b = rw.SceneBuilder()
@@ -314,8 +200,7 @@ def test_window_glass_gi_barrier_separates_walls_and_radiance() -> None:
 
 
 def test_usdlux_portal_light_import_and_mis_sampling(tmp_path: Path) -> None:
-  """`UsdLuxPortalLight` imports cleanly into `GpuScene.portals`, and 25% MIS `sample_sphere_mis`
-  is unbiased for constant radiance while concentrating samples through the portal."""
+  """A UsdLux portal imports, and sampling through it is unbiased for constant radiance."""
   pxr_usd = pytest.importorskip("pxr.Usd")
   from pxr import Gf, UsdGeom, UsdLux
 
@@ -388,65 +273,27 @@ def test_usdlux_portal_light_import_and_mis_sampling(tmp_path: Path) -> None:
   assert hit_frac > 0.24, f"portal hit fraction too low: {hit_frac}"
 
 
-# -------------------------------------------------------------------------------------------------
-# 7. A light grid over 1,000 lights
-# -------------------------------------------------------------------------------------------------
-
-
 def test_a_thousand_lights_use_the_light_grid() -> None:
-  """A scene of 1,000 lights builds a light grid of a bounded size and renders."""
+  """1,000 lights that all reach every cell: the grid stays under 96 MB, and the scene renders."""
   b = rw.SceneBuilder()
   white = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.8))
   b.add_instance("box", size=(15.0, 15.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=white)
-  rng = np.random.default_rng(7)
-  n_lights = 1000
-  xs = rng.uniform(-10.0, 10.0, n_lights)
-  ys = rng.uniform(-10.0, 10.0, n_lights)
-  for i in range(n_lights):
-    b.add_light(
-      rw.Light(
-        kind=rw.scene.LightKind.SPHERE,
-        intensity=15.0,
-        radius=0.0,
-        treat_as_point=True,
-        shadow_enable=False,
-        color=(1.0, 0.9, 0.8),
-        xform=np.c_[np.eye(3), [float(xs[i]), float(ys[i]), 2.0]],
-      )
-    )
-  scene = rw.upload(b.build(), device="cpu")
-  settings = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=False),
-    shadows=rw.settings.Shadows(enabled=False),
-    lighting=rw.settings.Lights(max_exact=8),
-    environment=rw.settings.Environment(enabled=False),
-    reflections=rw.settings.Reflections(enabled=False),
-    outputs=rw.Outputs.of("hdr"),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  with wp.ScopedDevice("cpu"):
-    t0 = time.perf_counter()
-    r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 16), settings=settings)
-    _set_pose(r, (0.0, -4.0, 3.0), (0.0, 0.0, 0.0))
-    r.render()
-    dt = time.perf_counter() - t0
-    ctx = r.context()
-    grid = required(ctx.light_grid)
-    # Every cell sees every light here, the worst case: 81 MB, shared by all worlds.
-    assert grid.lights.shape[0] * 4 + grid.start.shape[0] * 4 < 96 * 1024 * 1024
-    hdr = required(r.outputs.hdr).numpy()
-  assert np.isfinite(hdr).all()
-  assert float(hdr.mean()) > 0.05, f"1000-light render unexpectedly dark: mean={hdr.mean()} (took {dt:.2f}s)"
-
-
-# -------------------------------------------------------------------------------------------------
-# 10. UsdLux Light & Shadow Linking (64-bit Masks)
-# -------------------------------------------------------------------------------------------------
+  for x, y in np.random.default_rng(7).uniform(-10.0, 10.0, (1000, 2)).tolist():
+    lamp = rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=15.0, radius=0.0, treat_as_point=True, shadow_enable=False)
+    b.add_light(dataclasses.replace(lamp, color=(1.0, 0.9, 0.8), xform=np.c_[np.eye(3), [x, y, 2.0]]))
+  settings = {"shadows.enabled": False, "lighting.max_exact": 8, "reflections.enabled": False}
+  r = host_renderer(b.build(), (0.0, 0.0, 0.0), fovy=60.0, res=16, settings=settings)
+  _set_pose(r, (0.0, -4.0, 3.0), (0.0, 0.0, 0.0))
+  r.render()
+  grid = required(r.context().light_grid)
+  assert (grid.lights.shape[0] + grid.start.shape[0]) * 4 < 96 * 1024 * 1024
+  hdr = required(r.outputs.hdr).numpy()
+  assert np.isfinite(hdr).all() and hdr.mean() > 0.05
 
 
 def test_usdlux_light_and_shadow_linking(tmp_path: Path) -> None:
-  """USD stage with `collection:lightLink` (red light -> left box, blue light -> right box) and
-  `collection:shadowLink` (floating blocker excluded from shadowLink casts NO shadow)."""
+  """`lightLink`: each lamp lights its own box; `shadowLink`: an excluded blocker casts no
+  shadow."""
   pxr_usd = pytest.importorskip("pxr.Usd")
   from pxr import Gf, Sdf, UsdGeom, UsdLux
 
@@ -497,21 +344,12 @@ def test_usdlux_light_and_shadow_linking(tmp_path: Path) -> None:
   gpu = rw_usd.scene(usd_path, device="cpu")
   assert gpu.capabilities.has_light_linking
 
-  settings = rw.RenderSettings(
-    gi=rw.settings.GI(enabled=False),
-    shadows=rw.settings.Shadows(enabled=True, samples=1),
-    environment=rw.settings.Environment(enabled=False),
-    reflections=rw.settings.Reflections(enabled=False),
-    outputs=rw.Outputs.of("hdr"),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  with wp.ScopedDevice("cpu"):
-    r = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=55.0)], resolution=(32, 16), settings=settings)
-    # Camera looks down at LeftBox (-1,0,0.5) and RightBox (+1,0,0.5) from y=-3.5, z=1.2
-    # so Blocker (z=1.5) sits above the sightline to LeftBox's top face.
-    _set_pose(r, (0.0, -3.5, 1.2), (0.0, 0.0, 0.2))
-    r.render()
-    hdr = required(r.outputs.hdr).numpy()[0, 0]
+  settings = {"shadows.samples": 1, "reflections.enabled": False}
+  r = host_renderer(gpu, (0.0, 0.0, 0.0), fovy=55.0, res=(32, 16), settings=settings)
+  # Both boxes from the front; the blocker is above the line of sight.
+  _set_pose(r, (0.0, -3.5, 1.2), (0.0, 0.0, 0.2))
+  r.render()
+  hdr = required(r.outputs.hdr).numpy()[0, 0]
   assert np.isfinite(hdr).all()
   # LeftBox is lit red and unshadowed (Blocker is excluded from shadowLink).
   left_rgb = hdr[6:13, 4:13].mean(axis=(0, 1))

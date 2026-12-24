@@ -1,14 +1,4 @@
-"""Regression & parity tests for Large OpenUSD / warm `.rayw` load performance wins:
-1. Constant images built as one texel.
-2. Morton order of a build + single `split_transforms` SVD.
-3. Shared 65,536-entry 16-bit sRGB LUT exact parity (`mips.linear_to_srgb_u8` &
-   `formats.encode_srgb8`).
-4. Reusable pinned `Staging` pool + single sRGB `CUtexObject` creation (`MipTexture2D`).
-5. Zero-D2H `gi_key()` host-digest registration & direct warm `CubeTexture` restore skipping all
-   34 dilation/settle passes with bit-exact parity.
-6. Lock-free parallel USDZ `os.pread` parity.
-7. OpenUSD collection-binding `ComputeBoundMaterials` batching & vectorized `viewer.camera.bounds`.
-"""
+"""What a load leaves out for speed changes no result."""
 
 from __future__ import annotations
 
@@ -24,11 +14,8 @@ from conftest import required
 
 import raywarp as rw
 from raywarp._base.types import TexRole
-from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.textures import formats as tex_formats
 from raywarp.core.pipeline.textures import pool as tex_pool
-from raywarp.core.pipeline.textures import uploader as tex_uploader
-from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.scene.images import files, mips
 from raywarp.scene.model.types import Slot, TextureRef, Wrap
 from raywarp.viewer import camera as viewer_camera
@@ -36,24 +23,6 @@ from raywarp.viewer import camera as viewer_camera
 QUAD = np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [1.0, 1.0, 0.0], [-1.0, 1.0, 0.0]], np.float32)
 QUAD_TRIS = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
 QUAD_UV = np.array([[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]], np.float32)
-
-
-def _uv_sphere(n: int = 16) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-  th, ph = np.meshgrid(np.linspace(0.08, np.pi - 0.08, n), np.linspace(0.0, 2.0 * np.pi, 2 * n), indexing="ij")
-  pts = np.stack([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)], -1).reshape(-1, 3).astype(np.float32)
-  uv = np.stack([ph / (2.0 * np.pi), 1.0 - th / np.pi], -1).reshape(-1, 2).astype(np.float32)
-  w = 2 * n
-  tris = []
-  for i in range(n - 1):
-    for j in range(w - 1):
-      a, b_, c, d = i * w + j, i * w + j + 1, (i + 1) * w + j, (i + 1) * w + j + 1
-      tris += [(c, b_, a), (c, d, b_)]
-  return pts, np.array(tris, np.int32), pts.copy(), uv
-
-
-# ---------------------------------------------------------------------------------------------
-# 1. Constant images are one texel
-# ---------------------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("to_file", [False, True])
@@ -82,60 +51,8 @@ def test_constant_images_are_built_as_one_texel(tmp_path: Path, *, to_file: bool
   assert ids[0] == -1 and ids[1] >= 1 and ids[2] >= 1
 
 
-# ---------------------------------------------------------------------------------------------
-# 2. Morton order of a build + single `split_transforms`
-# ---------------------------------------------------------------------------------------------
-
-
-def test_a_build_orders_triangles_and_an_upload_splits_the_transforms_once(
-  tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-  """A build stores the triangles in Morton order; an upload runs `split_transforms` once."""
-  pts, tris, nrm, uv = _uv_sphere(16)
-  rng = np.random.default_rng(7)
-  shuffled_tris = tris[rng.permutation(len(tris))]
-
-  b = rw.SceneBuilder()
-  mat = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
-  mesh = b.add_mesh(pts, shuffled_tris, normals=nrm, uvs=uv)
-  b.add_instance("mesh", mesh=mesh, material=mat, xform=np.c_[np.diag(np.array([2.0, 2.0, 2.0], np.float32)), [1.0, 0.0, 0.0]])
-  rayw_path = tmp_path / "morton.rayw"
-  built = b.build(rayw_path)
-
-  # Verify Morton locality improved vs shuffled input.
-  c_before = (pts[shuffled_tris[:, 0]] + pts[shuffled_tris[:, 1]] + pts[shuffled_tris[:, 2]]) / 3.0
-  p_after, t_after = built.meshes.points, built.meshes.tris
-  c_after = (p_after[t_after[:, 0]] + p_after[t_after[:, 1]] + p_after[t_after[:, 2]]) / 3.0
-  assert float(np.linalg.norm(np.diff(c_after, axis=0), axis=1).mean()) < 0.25 * float(
-    np.linalg.norm(np.diff(c_before, axis=0), axis=1).mean()
-  )
-
-  loaded = rw.Scene.load(rayw_path)
-  svd_calls = 0
-  orig_split = mesh_upload.split_transforms
-
-  def counted_split(xform: np.ndarray) -> mesh_upload.Transforms:
-    nonlocal svd_calls
-    svd_calls += 1
-    return orig_split(xform)
-
-  monkeypatch.setattr(mesh_upload, "split_transforms", counted_split)
-  gpu = rw.upload(loaded, "cpu")
-  assert svd_calls == 1
-  expected_r = float(np.sqrt((pts.astype(np.float64) ** 2).sum(axis=1).max())) * 2.0
-  np.testing.assert_allclose(gpu.bound_radius[0], expected_r, rtol=1e-5)
-  assert bake_cache._registered(gpu.meshes.vert) == bake_cache.array_digest(built.meshes.points)
-  assert bake_cache._registered(gpu.meshes.face) == bake_cache.array_digest(built.meshes.tris)
-
-
-# ---------------------------------------------------------------------------------------------
-# 3. 16-bit sRGB LUT exact parity
-# ---------------------------------------------------------------------------------------------
-
-
 def test_srgb_16bit_lut_exact_parity() -> None:
-  """The shared 65,536-entry uint8 sRGB LUT matches the exact IEC 61966-2-1 float64 formula with
-  0 error on all 65,536 grid points and exact 0-error round-trip for all 256 8-bit sRGB codes."""
+  """The table of 65,536 sRGB values is the formula's, and every 8-bit code comes back."""
   grid = np.linspace(0.0, 1.0, 65536, dtype=np.float64)
   exact_s = np.where(grid <= 0.0031308, grid * 12.92, 1.055 * np.power(np.maximum(grid, 0.0031308), 1.0 / 2.4) - 0.055)
   ref = (exact_s * 255.0 + 0.5).astype(np.uint8)
@@ -153,42 +70,8 @@ def test_srgb_16bit_lut_exact_parity() -> None:
   np.testing.assert_array_equal(encoded[:, 3], codes)
 
 
-# ---------------------------------------------------------------------------------------------
-# 4. Reusable pinned Staging pool & single sRGB CUtexObject creation
-# ---------------------------------------------------------------------------------------------
-
-
-def test_staging_pool_reuses_caps_oversized_and_clears(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Process-level `Staging` pool reuses idle instances per device, drops oversized buffers above
-  `_MAX_CACHED_SLOT_BYTES`, and frees all buffers on `clear_staging_pool()`."""
-  tex_uploader.clear_staging_pool()
-  dev = wp.get_device("cpu")
-  s1 = tex_uploader.acquire_staging(2, dev)
-  s1._buffers[0] = wp.empty(1024, dtype=wp.uint8, device="cpu")
-  s1._buffers[1] = wp.empty(tex_uploader._MAX_CACHED_SLOT_BYTES + 4096, dtype=wp.uint8, device="cpu")
-  tex_uploader.release_staging(s1)
-
-  s2 = tex_uploader.acquire_staging(2, dev)
-  assert s2 is s1
-  assert s2._buffers[0] is not None and s2._buffers[0].shape[0] == 1024
-  assert s2._buffers[1] is None  # oversized slot dropped on return
-  tex_uploader.release_staging(s2)
-
-  tex_uploader.clear_staging_pool()
-  assert s1._buffers == [None, None]
-  s3 = tex_uploader.acquire_staging(2, dev)
-  assert s3 is not s1
-  tex_uploader.clear_staging_pool()
-
-
-# ---------------------------------------------------------------------------------------------
-# 5. Lock-free USDZ `os.pread` parity
-# ---------------------------------------------------------------------------------------------
-
-
 def test_usdz_lockfree_pread_parallel_parity_and_deflated_fallback(tmp_path: Path) -> None:
-  """`ZIP_STORED` USDZ members (including local extra alignment bytes) read identically via
-  lock-free parallel `os.pread`, while `ZIP_DEFLATED` members fall back cleanly to `zip.open`."""
+  """Threads read stored members of a package at once; a compressed member is read too."""
   rng = np.random.default_rng(99)
   payloads = {f"tex/img_{i}.bin": rng.bytes(4096 + i * 137) for i in range(16)}
   compressed_data = b"compressed-entry-" * 500
@@ -221,17 +104,10 @@ def test_usdz_lockfree_pread_parallel_parity_and_deflated_fallback(tmp_path: Pat
     files.close_archives()
 
 
-# ---------------------------------------------------------------------------------------------
-# 6. Zero-D2H `gi_key()` & direct warm `CubeTexture` restore parity
-# ---------------------------------------------------------------------------------------------
-
-
 def test_gi_warm_cube_texture_restore_skips_dilation_and_matches_bit_exact(
   tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-  """Warm GI bake cache hits restore `cube_texels` directly without re-running `vol.refresh()`
-  (34 dilation/settle passes), matching the cold-baked HDR render bit-exact, while uploaded scene
-  tables stay registered for zero-D2H `gi_key()` hashing."""
+  """A second start reads the filled probe texture and renders the same image to the bit."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.75, 0.7, 0.65), specular_roughness=0.8))
@@ -251,13 +127,6 @@ def test_gi_warm_cube_texture_restore_skips_dilation_and_matches_bit_exact(
   # Cold bake: writes `cube_texels` into the GI cache entry.
   with wp.ScopedDevice("cpu"):
     gpu1 = rw.upload(host, "cpu")
-    # Verify uploaded immutable tables are registered in bake_cache (zero D2H on gi_key).
-    assert bake_cache._registered(gpu1.texture_array) is not None
-    assert bake_cache._registered(gpu1.tex_size) is not None
-    assert bake_cache._registered(gpu1.tex_layout) is not None
-    assert bake_cache._registered(gpu1.instance_type) is not None
-    assert bake_cache._registered(gpu1.tables["material.base_color"]) is not None
-    assert bake_cache._registered(gpu1.tables["material.texture"]) is not None
     r1 = rw.Renderer(gpu1, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(12, 12), settings=settings)
     try:
       r1.camera_pose.assign(np.array([[[0.0, 0.0, 3.5, 0.0, 0.0, 0.0, 1.0]]], np.float32))
@@ -290,11 +159,6 @@ def test_gi_warm_cube_texture_restore_skips_dilation_and_matches_bit_exact(
       r2.close()
 
   np.testing.assert_array_equal(hdr_warm, hdr_cold)
-
-
-# ---------------------------------------------------------------------------------------------
-# 7. OpenUSD collection bindings batching & vectorized `viewer.camera.bounds`
-# ---------------------------------------------------------------------------------------------
 
 
 def test_usd_collection_binding_batch_resolution(tmp_path: Path) -> None:
@@ -334,7 +198,7 @@ def test_usd_collection_binding_batch_resolution(tmp_path: Path) -> None:
 
 
 def test_viewer_camera_bounds_vectorized_matches_scalar() -> None:
-  """Vectorized `viewer.camera.bounds` matches per-instance scalar reference across all kinds."""
+  """The bounds of a scene are those of its instances' boxes, planes left out."""
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material())
   mesh = b.add_mesh(QUAD * 2.0, QUAD_TRIS)

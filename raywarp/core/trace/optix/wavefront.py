@@ -248,7 +248,6 @@ class WavefrontRenderer:
       reflections=eff.any_rgb and not eff.unlit and eff.glossy > 0 and has_reflective,
       glass=has_glass,
       has_primary_glass=has_primary_glass,
-      area_lights=eff.any_rgb and not eff.unlit and eff.area_lights,
       cam_model=_rich_cam_model_id(ctx),
       centred_first=centred_first,
       has_flex=ctx.scene.deformables.count > 0,

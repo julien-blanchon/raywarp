@@ -37,7 +37,11 @@ FILES = {
 # Column where the meaning starts in the mapping table of `raywarp.integrations.mujoco.materials`'
 # docstring.
 _MEANING: Final = 27
-_REBUILDS: Final = {"gi": "bakes the indirect light again", "light_grid": "builds the light grid again"}
+_REBUILDS: Final = {
+  "gi": "bakes the indirect light again",
+  "light_grid": "builds the light grid again",
+  "all": "bakes the indirect light and builds the light grid again",
+}
 
 
 # Meanings for the fields whose docstring does not open with a short sentence of its own.
@@ -68,7 +72,7 @@ _MEANINGS: Final = {
   "gi.bounds": "the box that the probes cover, two corners; `None`: the fixed scenery",
   "gi.update_every": "0: baked once; N: one more update every N renders",
   "gi.relight": "when a world whose lights or materials changed is baked again",
-  "openpbr.diffuse_roughness": "rough diffuse surfaces (EON) instead of Lambert; `'auto'`: when a material asks for it",
+  "openpbr.diffuse_roughness": "rough matte surfaces, such as plaster, look flatter; `'auto'`: when a material asks for it",
   "openpbr.layers": "anisotropy, fuzz, coat and detail normals; `'auto'`: the ones that a material uses",
   "surfaces.anisotropy": "texture samples at grazing angles, at most",
   "surfaces.shading": "`'pbr'`, or `'unlit'`: the base colour as it is",
@@ -94,7 +98,7 @@ _MEANINGS: Final = {
   "sensor.min_depth": "nearest valid depth [m]",
   "sensor.max_depth": "farthest valid depth [m]",
   "sensor.ray_rolling_shutter": "trace each row from its own camera pose instead of warping the image",
-  "performance.traversal": "Warp's own tracer, or OptiX; `'auto'`: OptiX on GPUs with RT cores",
+  "performance.traversal": "raywarp's software tracer, or OptiX; `'auto'`: OptiX on GPUs with RT cores",
 }
 
 

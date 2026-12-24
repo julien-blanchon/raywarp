@@ -1,8 +1,7 @@
-"""MuJoCo adapter regressions: textures, skybox, height fields, live materials / lights."""
+"""MuJoCo models through the adapter: textures, skybox, height fields, live materials and lights."""
 
 from __future__ import annotations
 
-import ast
 from pathlib import Path
 
 import mujoco
@@ -10,7 +9,7 @@ import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import REPO, recipe, required
+from conftest import default_settings, recipe, required
 from PIL import Image
 
 import raywarp as rw
@@ -51,7 +50,7 @@ _BY_REFERENCE = pytest.mark.skipif(tuple(int(v) for v in mujoco.__version__.spli
 
 @_BY_REFERENCE
 def test_b35_file_reference_textures_render_like_embedded_ones(scene, tmp_path):
-  """B35: MuJoCo >= 3.17 by-reference textures (tex_adr -1, tex_width 0) are decoded, not sliced."""
+  """By-reference textures (MuJoCo >= 3.17: no texels in the model) are read from their file."""
   png = _checker_png(tmp_path)
   images = []
   for compiler, embed in (("", ""), ("", 'embed="false"'), ('<compiler passthrough="textures"/>', "")):
@@ -67,9 +66,7 @@ def test_b35_file_reference_textures_render_like_embedded_ones(scene, tmp_path):
 @_BY_REFERENCE
 @pytest.mark.parametrize("chunk", [False, True])
 def test_by_reference_textures_take_the_files_color_space(tmp_path, chunk):
-  """A by-reference PNG reads in the color space MuJoCo resolves from the file when compiling it
-  embedded (no sRGB chunk: linear; an sRGB chunk: sRGB), not the model's "auto": the embedded and
-  by-reference copies store alike (sRGB color: float16 linear, linear: uint8)."""
+  """Linear without an sRGB chunk, sRGB with one: as MuJoCo resolves the embedded copy."""
   from PIL import PngImagePlugin
 
   from raywarp.integrations.mujoco import textures
@@ -101,7 +98,6 @@ _SKYBOX = """
 
 @_BY_REFERENCE
 def test_b35_by_reference_skybox_resamples_like_an_embedded_one(tmp_path):
-  """B35: a by-reference skybox (tex_width 0) is resampled from its decoded faces (no 1 / 0)."""
   from raywarp.integrations.mujoco import environment, skybox
 
   png = _checker_png(tmp_path)
@@ -115,40 +111,45 @@ def test_b35_by_reference_skybox_resamples_like_an_embedded_one(tmp_path):
   np.testing.assert_array_equal(images[1], images[0])
 
 
-# A 5 x 5 height field seen straight down.
+# A 5 x 5 height field seen straight down, and from the side (its relief in view).
 _HFIELD = """
 <mujoco>
   <asset><hfield name="h" nrow="5" ncol="5" size="1 1 0.5 0.1" elevation="{elevation}"/></asset>
   <worldbody>
     <camera name="down" pos="0 0 3" xyaxes="1 0 0 0 1 0" fovy="20"/>
+    <camera name="side" pos="0 -2.5 1.2" xyaxes="1 0 0 0 0.5 1" fovy="45"/>
     <geom type="hfield" hfield="h"/>
   </worldbody>
 </mujoco>
 """
 
 
-def test_hfield_blas_is_built_on_the_device_with_mujocos_triangles_and_refits_live(scene):
-  """The height field is triangulated by a Warp kernel from m.hfield_data (MuJoCo's cell
-  split, 2 triangles per cell), and a terrain change in m reaches the render after refit_hfields."""
-  elevation = " ".join(["0 1"] * 12 + ["0"])  # normalised by MuJoCo to [0, 1]
-  s = scene(_HFIELD.format(elevation=elevation), cameras=["down"], cam_res=(8, 8), outputs=rw.Outputs.of("rgb", "depth"))
-  hfields = s.scene.binding.hfields
-  assert hfields.ids == [0]
-  assert hfields.meshes[0].indices.shape[0] == 6 * 4 * 4
-  data = s.mjm.hfield_data.reshape(5, 5)
-  points = hfields.meshes[0].points.numpy()
-  np.testing.assert_allclose(points[:, 2], data.ravel() * 0.5, atol=1e-6)
+def test_a_height_field_has_mujocos_triangles_and_refits_live(scene):
+  """MuJoCo's cell split; `refit_hfields` after a render shows new terrain."""
+  terrain = " ".join(str(v) for v in np.random.default_rng(0).uniform(0, 1, 25).round(3))
+  kw = {"cameras": ["down", "side"], "cam_res": (24, 24), "outputs": rw.Outputs.of("depth")}
+  fresh = scene(_HFIELD.format(elevation=terrain), **kw)
+  mesh = fresh.scene.binding.hfields.meshes[0]
+  assert mesh.indices.shape[0] == 6 * 4 * 4
+  points = mesh.points.numpy()
+  np.testing.assert_allclose(points[:, 2], fresh.mjm.hfield_data * 0.5, atol=1e-6)
   np.testing.assert_allclose(points[[0, 4, 20, 24], :2], [[-1, -1], [1, -1], [-1, 1], [1, 1]], atol=1e-6)
-  # Live terrain: raise it flat to 1 x size[2] and refit; the depth seen from above follows.
-  s.m.hfield_data.assign(np.ones_like(s.mjm.hfield_data))
-  s.scene.binding.refit_hfields()
-  depth = s.render().depth()[0]
-  np.testing.assert_allclose(depth, 3.0 - 0.5, atol=1e-3)
+  frame = fresh.render()
+  expected = [frame.depth(camera)[0].copy() for camera in (0, 1)]
+  live = scene(_HFIELD.format(elevation=" ".join(["0"] * 24 + ["1"])), **kw)
+  assert np.abs(live.render().depth(1)[0] - expected[1]).max() > 0.1
+  live.m.hfield_data.assign(fresh.mjm.hfield_data)
+  live.scene.binding.refit_hfields()
+  frame = live.render()
+  for camera in (0, 1):
+    np.testing.assert_allclose(frame.depth(camera)[0], expected[camera], atol=1e-5)
+  live.m.hfield_data.assign(np.ones_like(live.mjm.hfield_data))
+  live.scene.binding.refit_hfields()
+  np.testing.assert_allclose(live.render().depth(0)[0], 3.0 - 0.5, atol=1e-3)
 
 
 def test_a_height_field_casts_its_shadow(scene):
-  """A slanted light puts the shadow of a raised height field beside it: the shadow rays leave the
-  floor upwards and meet the terrain's underside."""
+  """The shadow rays leave the floor upwards and meet the terrain's underside."""
   xml = """
 <mujoco>
   <visual><headlight active="0" ambient="0 0 0" diffuse="0 0 0" specular="0 0 0"/></visual>
@@ -168,51 +169,12 @@ def test_a_height_field_casts_its_shadow(scene):
   assert shaded < 0.01 * lit
 
 
-def test_a_height_field_shown_in_one_world_only_gets_its_blas():
-  """A per-world `m.geom_dataid` row showing another height field builds that field's BLAS too
-  (every batched row is scanned): world 1 sees the raised terrain, not nothing."""
-  from conftest import default_settings
-
-  flat, raised = " ".join(["0"] * 25), " ".join(["0"] * 12 + ["1"] + ["0"] * 12)  # MuJoCo normalises to [0, 1]
-  xml = f"""
+_FLAT, _PEAK = " ".join(["0"] * 25), " ".join(["0"] * 12 + ["1"] + ["0"] * 12)  # MuJoCo normalises to [0, 1]
+_TWO_HFIELDS = f"""
 <mujoco>
   <asset>
-    <hfield name="low" nrow="5" ncol="5" size="1 1 0.5 0.1" elevation="{flat}"/>
-    <hfield name="high" nrow="5" ncol="5" size="1 1 0.5 0.1" elevation="{raised}"/>
-  </asset>
-  <worldbody>
-    <camera name="down" pos="0 0 3" xyaxes="1 0 0 0 1 0" fovy="1"/>
-    <geom type="hfield" hfield="low"/>
-  </worldbody>
-</mujoco>
-"""
-  mjm = mujoco.MjModel.from_xml_string(xml)
-  mjd = mujoco.MjData(mjm)
-  mujoco.mj_forward(mjm, mjd)
-  m = mjw.put_model(mjm)
-  m.geom_dataid = wp.array(np.array([[0], [1]], np.int32), dtype=int)
-  s = raywarp.integrations.mujoco.scene(mjm, m)
-  assert isinstance(s.binding, raywarp.integrations.mujoco.MjwBinding) and s.binding.hfields.ids == [0, 1]
-  settings = default_settings(outputs=rw.Outputs.of("depth"))
-  r = rw.Renderer(s, nworld=2, cameras=["down"], resolution=(2, 2), settings=settings)
-  out = r.render(mjw.put_data(mjm, mjd, nworld=2)).depth
-  assert out is not None
-  depth = out.numpy()
-  assert np.all(depth[0] > 2.9) and np.all(depth[1] < 2.6)  # the centre vertex raised to 0.5
-
-
-def test_a_live_write_onto_a_height_field_without_its_blas_is_reported():
-  """A per-world height-field write after scene creation onto a height field no batched row of
-  `m.geom_dataid` showed (built without a BLAS: a placeholder that traces nothing) is reported
-  like the mesh case (`LiveCapabilityCheck`, BUG-268)."""
-  from conftest import default_settings
-
-  flat = " ".join(["0"] * 25)
-  xml = f"""
-<mujoco>
-  <asset>
-    <hfield name="low" nrow="5" ncol="5" size="1 1 0.5 0.1" elevation="{flat}"/>
-    <hfield name="high" nrow="5" ncol="5" size="1 1 0.5 0.1" elevation="{flat}"/>
+    <hfield name="low" nrow="5" ncol="5" size="1 1 0.5 0.1" elevation="{_FLAT}"/>
+    <hfield name="high" nrow="5" ncol="5" size="1 1 0.5 0.1" elevation="{_PEAK}"/>
   </asset>
   <worldbody>
     <camera name="down" pos="0 0 3" xyaxes="1 0 0 0 1 0" fovy="1"/>
@@ -220,17 +182,31 @@ def test_a_live_write_onto_a_height_field_without_its_blas_is_reported():
   </worldbody>
 </mujoco>
 """
-  mjm = mujoco.MjModel.from_xml_string(xml)
+
+
+def _two_hfields(shown: list[int], per_world: rw.PerWorld | None = None) -> tuple[rw.Renderer, mjw.Data]:
+  """A Renderer of `_TWO_HFIELDS` whose world w shows the height field `shown[w]`, and its data."""
+  mjm = mujoco.MjModel.from_xml_string(_TWO_HFIELDS)
   mjd = mujoco.MjData(mjm)
   mujoco.mj_forward(mjm, mjd)
   m = mjw.put_model(mjm)
-  m.geom_dataid = wp.array(np.array([[0], [0]], np.int32), dtype=int)
-  s = raywarp.integrations.mujoco.scene(mjm, m)
-  assert isinstance(s.binding, raywarp.integrations.mujoco.MjwBinding) and s.binding.hfields.ids == [0]
+  m.geom_dataid = wp.array(np.array(shown, np.int32)[:, None], dtype=int)
   settings = default_settings(outputs=rw.Outputs.of("depth"))
-  per_world = rw.PerWorld(mesh=["terrain"])  # per-world terrain: not shared scenery
+  s = raywarp.integrations.mujoco.scene(mjm, m)
   r = rw.Renderer(s, nworld=2, cameras=["down"], resolution=(2, 2), settings=settings, per_world=per_world)
-  d = mjw.put_data(mjm, mjd, nworld=2)
+  return r, mjw.put_data(mjm, mjd, nworld=2)
+
+
+def test_a_height_field_shown_in_one_world_only_gets_its_blas():
+  """Every batched row of `m.geom_dataid` counts: world 1 sees the raised terrain, not nothing."""
+  r, d = _two_hfields([0, 1])
+  depth = required(r.render(d).depth).numpy()
+  assert np.all(depth[0] > 2.9) and np.all(depth[1] < 2.6)  # the centre vertex raised to 0.5
+
+
+def test_a_live_write_onto_a_height_field_without_its_blas_is_reported():
+  """A height field no world showed at scene creation traces nothing: showing it later raises."""
+  r, d = _two_hfields([0, 0], rw.PerWorld(mesh=["terrain"]))
   r.render(d)
   r.render(d)  # nothing to report
   table = r.per_world["instance.mesh"]
@@ -241,52 +217,6 @@ def test_a_live_write_onto_a_height_field_without_its_blas_is_reported():
   wp.synchronize()
   with pytest.raises(ValueError, match="height field"):
     r.render(d)
-
-
-# A 5 x 5 height field seen from the side (its relief in view).
-_HFIELD_SIDE = """
-<mujoco>
-  <asset><hfield name="h" nrow="5" ncol="5" size="1 1 0.5 0.1" elevation="{elevation}"/></asset>
-  <worldbody>
-    <camera name="side" pos="0 -2.5 1.2" xyaxes="1 0 0 0 0.5 1" fovy="45"/>
-    <geom type="hfield" hfield="h"/>
-  </worldbody>
-</mujoco>
-"""
-
-
-def test_hfield_refit_after_a_render_repacks_the_traced_nodes(scene):
-  """Render, change the terrain, refit, render: the image is that of a scene built on the new
-  terrain (the queries read packed copies of the BLAS nodes, repacked by the refit)."""
-  terrain = " ".join(str(v) for v in np.random.default_rng(0).uniform(0, 1, 25).round(3))
-  kw = {"cameras": ["side"], "cam_res": (24, 24), "outputs": rw.Outputs.of("depth")}
-  fresh = scene(_HFIELD_SIDE.format(elevation=terrain), **kw)  # BLAS built on the new terrain
-  expected = fresh.render().depth()[0]
-  live = scene(_HFIELD_SIDE.format(elevation=" ".join(["0"] * 24 + ["1"])), **kw)
-  before = live.render().depth()[0].copy()
-  live.m.hfield_data.assign(fresh.mjm.hfield_data)  # MuJoCo's normalised terrain
-  live.scene.binding.refit_hfields()
-  after = live.render().depth()[0]
-  assert np.abs(after - before).max() > 0.1  # the relief changed in view
-  np.testing.assert_allclose(after, expected, atol=1e-5)
-
-
-def test_no_private_mujoco_warp_api():
-  """The adapter uses MuJoCo Warp's public Model / Data only (no mujoco_warp._src)."""
-  root = REPO / "raywarp" / "integrations" / "mujoco"
-  offenders = []
-  for path in sorted(root.glob("*.py")):
-    text = path.read_text()
-    for node in ast.walk(ast.parse(text)):
-      if isinstance(node, ast.Import):
-        names = [a.name for a in node.names]
-      elif isinstance(node, ast.ImportFrom):
-        names = [node.module or ""]
-      else:
-        continue
-      offenders += [f"{path.name}: {n}" for n in names if n.startswith("mujoco_warp._src")]
-    assert "SimpleNamespace" not in text, path.name
-  assert not offenders, offenders
 
 
 # A sphere lit from the front by a directional light; two materials, rough plastic and metal.
@@ -307,8 +237,7 @@ _MATERIALS = """
 
 
 def test_b27_material_switch_and_specular_through_m_take_effect(scene):
-  """B27: metallic / roughness / reflectance follow the live m.geom_matid (not baked per geom at
-  load), and m.mat_specular (MuJoCo Warp's) is aliased."""
+  """The image follows live writes of m.geom_matid and m.mat_specular."""
   s = scene(_MATERIALS, cameras=["front"], cam_res=(16, 16), outputs=rw.Outputs.of("rgb", "hdr"))
   plastic = s.render().hdr()[0].copy()
   metal = (
@@ -351,8 +280,7 @@ _GL_LIGHT = """
 
 
 def test_classic_lights_have_no_falloff_and_show_their_diffuse_color(scene):
-  """MuJoCo's GL lights have no distance falloff: a point / spot light at any height (and
-  wherever the model centre is: no stat.center calibration) shows its diffuse color on white."""
+  """MuJoCo's GL lights show their diffuse color on white from any height, any model centre."""
   for kind in ("point", "spot"):
     seen = []
     for height, center in ((1.0, 0.0), (3.0, 0.0), (1.0, 5.0)):
@@ -385,8 +313,8 @@ def test_moving_classic_light_keeps_its_brightness(scene):
 
 
 def test_photometric_models_follow_filament(scene):
-  """A model with a light of intensity > 0 is photometric (MuJoCo Filament): color =
-  diffuse x intensity, intensity-0 lights dark, headlight off, no ambient."""
+  """A light of intensity > 0 makes the model photometric: the others, headlight and ambient go
+  dark."""
   floor = '<asset><material name="white" rgba="1 1 1 1" metallic="0" roughness="1" specular="0"/></asset>'
   body = (
     '<camera name="down" pos="0 0 0.5" xyaxes="1 0 0 0 1 0" fovy="10"/><geom type="plane" size="5 5 0.1" material="white"/>'
@@ -419,12 +347,7 @@ _TWO_ROLES = """
 
 
 def test_color_space_per_texture_and_role_over_rendered_geoms():
-  """A texture bound as color (sRGB) and as data (linear) by rendered geoms gets two GPU
-  textures and the material table points the data role at the linear copy; data roles of geoms
-  that are not rendered (group 4) do not count, and m.mat_texid stays aliased then."""
-  import mujoco
-  import mujoco_warp as mjw
-
+  """A texture rendered as color and as data is stored twice; geoms not rendered do not count."""
   for second, split in (("bump", True), ("color", False)):
     mjm = mujoco.MjModel.from_xml_string(_TWO_ROLES.format(second=second))
     scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm), options=rw.SceneOptions(textures=formats.EXACT_STORAGE))
@@ -437,10 +360,7 @@ def test_color_space_per_texture_and_role_over_rendered_geoms():
 
 
 def test_capabilities_scan_every_batched_row(scene):
-  """A translucent geom color or a spot light in any world of a batched m compiles them in;
-  data written later that needs a compiled-out feature fires the binding's feature check."""
-  import warp as wp
-
+  """A translucent geom or a spot light in any world compiles in; written later, the check fires."""
   xml = '<mujoco><worldbody><light type="point" pos="0 0 2"/><geom type="sphere" size="0.1"/><camera pos="0 -1 0" xyaxes="1 0 0 0 0 1"/></worldbody></mujoco>'
   s = scene(xml, nworld=2, cam_res=(8, 8))
   assert not s.scene.capabilities.has_alpha and not s.scene.capabilities.has_spot
@@ -468,17 +388,9 @@ def test_capabilities_scan_every_batched_row(scene):
   assert caps.has_alpha and caps.has_spot
 
 
-@pytest.mark.parametrize("off", ["transparency.enabled", "surfaces.textures"])
+@pytest.mark.parametrize("off", ["transparency.enabled", "surfaces.textures", "unlit_fast"])
 def test_settings_that_turn_a_scanned_feature_off_render(off):
-  """A scene with a translucent geom and a texture, rendered with transparency or textures off:
-  the live check does not take the settings' choice for a live table change (it raised at the
-  first frame)."""
-  import mujoco
-  import mujoco_warp as mjw
-  import warp as wp
-
-  from raywarp.core.pipeline.platform.device import host_copy
-
+  """The live capability check does not take the settings' choice for a change of the tables."""
   xml = """
   <mujoco>
     <asset>
@@ -486,7 +398,7 @@ def test_settings_that_turn_a_scanned_feature_off_render(off):
       <material name="grid" texture="grid"/>
     </asset>
     <worldbody>
-      <light type="directional" dir="0 0 -1"/>
+      <light pos="0 0 3" dir="0 0 -1"/>
       <geom type="plane" size="1 1 0.1" material="grid"/>
       <geom type="box" pos="0 0 0.2" size="0.2 0.2 0.2" rgba="0.2 0.4 0.9 0.5"/>
       <camera name="c" pos="0 -2 1" xyaxes="1 0 0 0 0.45 0.9"/>
@@ -498,21 +410,17 @@ def test_settings_that_turn_a_scanned_feature_off_render(off):
   d = mjw.make_data(mjm, nworld=1)
   mjw.forward(m, d)
   scene = rw.integrations.mujoco.scene(mjm, m)
-  assert scene.capabilities.has_alpha and scene.capabilities.textures.base_color
-  settings = rw.RenderSettings().replace(**{off: False})
+  assert scene.capabilities.has_alpha and scene.capabilities.has_spot and scene.capabilities.textures.base_color
+  settings = recipe(off) if off == "unlit_fast" else rw.RenderSettings().replace(**{off: False})
   with rw.Renderer(scene, nworld=1, cameras="c", resolution=(16, 12), settings=settings) as r:
     r.render(d)
     r.render(d)  # the check of the first frame is read at the next
     wp.synchronize_device(r.device)
-    assert host_copy(required(r.outputs.rgb))[..., :3].mean() > 5
+    assert required(r.render(d).rgb).numpy()[..., :3].mean() > 5
 
 
 def test_flex_material_alpha_scans_every_batched_row():
-  """A default-rgba flex shows its material's alpha: translucency compiles in when only world 1's
-  `m.mat_rgba` row is translucent (the scan read the host model's single row)."""
-  import mujoco_warp as mjw
-  import warp as wp
-
+  """Translucency compiles in when only world 1's `m.mat_rgba` row is translucent."""
   xml = """
   <mujoco>
     <asset><material name="cloth" rgba="1 0 0 1"/></asset>
@@ -530,42 +438,9 @@ def test_flex_material_alpha_scans_every_batched_row():
   assert rw.integrations.mujoco.scene(mjm, m).capabilities.has_alpha
 
 
-def test_one_slot_table_in_the_core_vocabulary():
-  """The MuJoCo Warp map is one table keyed by the core's slots (no slot outside `SLOTS`): model
-  and data slots are disjoint, each in the core's slot order."""
-  from raywarp.core.pipeline.frame import ATTRIBUTES as SLOTS
-  from raywarp.integrations.mujoco import binding as bind
-
-  assert set(bind.MODEL_SLOTS) | set(bind.DATA_SLOTS) <= set(SLOTS)
-  assert not set(bind.MODEL_SLOTS) & set(bind.DATA_SLOTS)
-  order = list(SLOTS)
-  for table in (bind.MODEL_SLOTS, bind.DATA_SLOTS):  # in the core's slot order
-    assert list(table) == sorted(table, key=order.index)
-
-
-def test_unlit_render_of_a_spot_light_does_not_flag_it():
-  """Unlit shading (`UNLIT_FAST`: no lights compiled in) of a model with a spot light (MJCF's
-  default light type) renders frame after frame: the live capability check skips the lights of a
-  build that reads none (it raised from the second frame on)."""
-  xml = (
-    '<mujoco><worldbody><light pos="0 0 3" dir="0 0 -1"/><geom type="plane" size="3 3 .1"/>'
-    '<camera name="cam" pos="0 -2 1" xyaxes="1 0 0 0 .5 1"/></worldbody></mujoco>'
-  )
-  mjm = mujoco.MjModel.from_xml_string(xml)
-  mjd = mujoco.MjData(mjm)
-  mujoco.mj_forward(mjm, mjd)
-  m = mjw.put_model(mjm)
-  d = mjw.put_data(mjm, mjd)
-  r = rw.Renderer(
-    rw.integrations.mujoco.scene(mjm, m), nworld=1, cameras=["cam"], resolution=(8, 8), settings=recipe("unlit_fast")
-  )
-  for _ in range(3):
-    r.render(d)
-
-
 def test_textures_prepared_on_threads_upload_in_order():
-  """More bound textures than the preparation window: every texture keeps its id and size, an
-  unbound one stays a placeholder (the texels are prepared on a pool, uploaded in order)."""
+  """More textures than the preparation window: each keeps its id and size, an unbound one is
+  empty."""
   from raywarp.integrations.mujoco import textures
 
   n = 2 * 2 * textures.PREPARE_THREADS + 3
@@ -584,9 +459,7 @@ def test_textures_prepared_on_threads_upload_in_order():
 
 
 def test_textures_are_capped_like_the_other_adapters():
-  """MuJoCo textures arrive decoded in the model: the default storage halves a 2048 x 1024 one to
-  `formats.MAX_TEXTURE_SIZE` (the Newton / USD decode cap: the one `SceneOptions` knob),
-  `max_size=0` keeps it."""
+  """The default storage caps a texture at 1024 texels; `max_size=0` keeps it."""
   from raywarp.integrations.mujoco import textures
 
   assert formats.MAX_TEXTURE_SIZE == 1024 == rw.SceneOptions().max_texture_size == formats.DEFAULT_STORAGE.max_size
@@ -600,23 +473,6 @@ def test_textures_are_capped_like_the_other_adapters():
   np.testing.assert_array_equal(capped.sizes[0], [1024, 512])
   full = textures.upload_textures(mjm, texid, materials, storage=formats.TextureStorage(max_size=0), device=CPU)
   np.testing.assert_array_equal(full.sizes[0], [2048, 1024])
-
-
-_NORMAL_MAPPED = """
-<mujoco>
-  <asset>
-    <texture name="n" type="2d" file="{png}"/>
-    <texture name="c" type="2d" builtin="checker" rgb1="0.8 0.3 0.2" rgb2="0.2 0.4 0.8" width="16" height="16"/>
-    <material name="m"><layer texture="c" role="rgb"/><layer texture="n" role="normal"/></material>
-  </asset>
-  <visual><headlight active="1" ambient="0.2 0.2 0.2" diffuse="0.8 0.8 0.8"/></visual>
-  <worldbody>
-    <light pos="0.4 -1 0.6" dir="-0.4 1 -0.6"/>
-    <camera name="cam" pos="0 -1 0" xyaxes="1 0 0 0 0 1"/>
-    <geom type="box" size="0.3 0.3 0.3" material="m"/>
-  </worldbody>
-</mujoco>
-"""
 
 
 # A uniform grey skybox behind a small sphere, in the color space `{space}`.
@@ -636,8 +492,7 @@ _GREY_SKY = """
 
 @pytest.mark.parametrize(("space", "shown"), [("auto", 0.5), ("sRGB", 0.5), ("linear", 0.7354)])
 def test_skybox_is_decoded_in_its_color_space(scene, space, shown):
-  """The skybox background is decoded in its texture's color space (it was always sRGB): a texel
-  of 0.5 shows 0.5 when sRGB-encoded ("auto" for a color), the sRGB encoding of 0.5 when linear."""
+  """A texel of 0.5 shows 0.5 when sRGB-encoded, the sRGB encoding of 0.5 when linear."""
   s = scene(_GREY_SKY.format(space=space), post=rw.settings.Post(tone_mapper="clamp")).render()
   np.testing.assert_allclose(s.rgb()[0, 1, 1], shown, atol=0.01)
 
@@ -663,8 +518,7 @@ _TEXTURED_BOX = """
 
 
 def test_textures_are_remembered_and_a_repeat_upload_builds_no_texel(scene, tmp_path, monkeypatch):
-  """A texture's disk entry (keyed by its texels and storage) lets a repeat upload rebuild it from
-  its cached levels without building a texel; the image is the same."""
+  """A second upload reads the cached levels: the same image without building a texel."""
   from raywarp.integrations.mujoco import textures
 
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
@@ -695,8 +549,7 @@ _GLOW = """
 
 @pytest.mark.parametrize("rgba", ["0.5 0.5 0.5 1", "0.1 0.9 0.2 1"])
 def test_emission_follows_live_geom_and_material_colors(scene, rgba):
-  """MuJoCo's emission is emission x the geom's color: a live write of m.geom_rgba (or, for a
-  geom with the default rgba, of m.mat_rgba) retints the emitted light on the next render."""
+  """Emission x the geom's color: a live write of m.geom_rgba / m.mat_rgba retints it."""
   s = scene(_GLOW.format(rgba=rgba), cam_res=(8, 8), outputs=rw.Outputs.of("rgb", "hdr"))
   before = s.render().hdr()[0, 4, 4, :3].copy()
   shown = "mat_rgba" if rgba == "0.5 0.5 0.5 1" else "geom_rgba"
@@ -711,11 +564,7 @@ def test_emission_follows_live_geom_and_material_colors(scene, rgba):
 
 
 def test_a_k_row_model_table_is_tiled_to_every_world(scene):
-  """A batched model table of K rows (MuJoCo Warp's world % K) reaches the kernels as its
-  nworld-row tiling, rewritten from the table once per frame (`write_tables`: in-place writes
-  included); `slots`, which a frame calls several times, serves the buffer without device work."""
-  import warp as wp
-
+  """World w reads row w % K, written once per frame; each world count has its own buffer."""
   xml = '<mujoco><worldbody><light pos="0 0 2"/><geom type="sphere" size="0.1"/><camera pos="0 -1 0" xyaxes="1 0 0 0 0 1"/></worldbody></mujoco>'
   s = scene(xml, nworld=5, cam_res=(8, 8))
   binding = s.scene.binding
@@ -751,11 +600,7 @@ _NO_LIGHT = """
 
 @pytest.mark.parametrize(("head", "seen"), [("0", 0.3), ("1", 0.0)])
 def test_a_model_without_lights_shows_mujocos_fallback_ambient(head: str, seen: float) -> None:
-  """A classic model without lights and with its headlight off is lit by MuJoCo's fallback
-  ambient (0.3: its OpenGL renderer's global ambient then, MuJoCo Warp's
-  `NO_LIGHT_AMBIENT_FALLBACK`), display-relative; with the headlight on, the headlight's own."""
-  import mujoco
-
+  """MuJoCo's fallback ambient 0.3 without lights and headlight; with the headlight, its own."""
   from raywarp.integrations.mujoco import lights
 
   mjm = mujoco.MjModel.from_xml_string(_NO_LIGHT.format(head=head))

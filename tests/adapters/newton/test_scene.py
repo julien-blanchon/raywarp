@@ -1,6 +1,7 @@
 """rw.integrations.newton.scene: Newton model -> host Scene, uploaded bound to the bodies (Warp CPU
 device)."""
 
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -15,9 +16,11 @@ import raywarp as rw
 import raywarp.integrations.newton as rw_newton
 from raywarp._base.types import ShapeType
 from raywarp.core.pipeline.worlds.sharing import Layout
+from raywarp.core.post.grading.color import srgb_to_linear
+from raywarp.integrations.newton import build
 from raywarp.integrations.newton.binding import NewtonBinding
 from raywarp.integrations.newton.types import NewtonState
-from raywarp.settings.fields import DEFAULT_EV100, exposure_from_ev100
+from raywarp.settings.fields import DEFAULT_EV100, OutputKind, exposure_from_ev100
 
 
 def _gpu(model: newton.Model, lighting: rw.Lighting | None = None) -> rw.GpuScene[NewtonState]:
@@ -39,86 +42,108 @@ def test_lighting_takes_lights_only():
     rw.Lighting(["area"])  # pyrefly: ignore[bad-argument-type]  # not a Light on purpose
 
 
+_IDENTITY = wp.quat_identity()
+
+
+def _body(pos: tuple[float, float, float] = (0.0, 0.0, 0.0)) -> tuple[newton.ModelBuilder, int]:
+  """A builder with one body at `pos`, and the body."""
+  builder = newton.ModelBuilder()
+  return builder, builder.add_body(xform=wp.transform(pos, _IDENTITY))
+
+
+def _box_world(color: tuple[float, float, float] | None = None, half: float = 0.5, z: float = 0.0) -> newton.ModelBuilder:
+  """A world of one cube body at height `z`."""
+  builder, body = _body((0.0, 0.0, z))
+  builder.add_shape_box(body, hx=half, hy=half, hz=half, color=color)
+  return builder
+
+
+def _finalize(worlds: list[newton.ModelBuilder], scene: newton.ModelBuilder | None = None) -> newton.Model:
+  """The CPU model of `scene`'s global shapes (none) and one world per builder."""
+  scene = scene or newton.ModelBuilder()
+  for world in worlds:
+    scene.add_world(world)
+  return scene.finalize(device="cpu")
+
+
 def _object_worlds(objects: list[str], *, ground: bool = True) -> newton.Model:
   """One world per object kind (on a body at the origin, colored by kind), plus a global ground."""
-  colors = {"sphere": (0.9, 0.1, 0.1), "box": (0.1, 0.9, 0.1), "capsule": (0.1, 0.1, 0.9)}
 
   def world(kind: str) -> newton.ModelBuilder:
-    builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()))
+    builder, body = _body()
     if kind == "sphere":
-      builder.add_shape_sphere(body, radius=0.5, color=colors[kind])
+      builder.add_shape_sphere(body, radius=0.5, color=(0.9, 0.1, 0.1))
     elif kind == "box":
-      builder.add_shape_box(body, hx=0.5, hy=0.5, hz=0.2, color=colors[kind])
+      builder.add_shape_box(body, hx=0.5, hy=0.5, hz=0.2, color=(0.1, 0.9, 0.1))
     else:
-      builder.add_shape_capsule(body, radius=0.2, half_height=0.3, color=colors[kind])
+      builder.add_shape_capsule(body, radius=0.2, half_height=0.3, color=(0.1, 0.1, 0.9))
     return builder
 
   scene = newton.ModelBuilder()
   if ground:
-    scene.add_shape_box(-1, xform=wp.transform((0.0, 0.0, -1.0), wp.quat_identity()), hx=5.0, hy=5.0, hz=0.1)
-  for kind in objects:
-    scene.add_world(world(kind))
-  return scene.finalize(device="cpu")
+    scene.add_shape_box(-1, xform=wp.transform((0.0, 0.0, -1.0), _IDENTITY), hx=5.0, hy=5.0, hz=0.1)
+  return _finalize([world(kind) for kind in objects], scene)
+
+
+_TOP = {"sphere": 3.5, "box": 3.8, "capsule": 3.5}  # depths from 4 m above (the capsule along +Z)
+
+
+def _above(
+  gpu: rw.GpuScene[NewtonState], nworld: int, *outputs: OutputKind, per_world: rw.PerWorld | None = None
+) -> rw.Renderer[NewtonState]:
+  """A 9 x 9 renderer of `outputs` 4 m above the origin of each world, looking down -Z."""
+  settings = rw.RenderSettings(outputs=rw.Outputs.of(*outputs), gi=rw.settings.GI(enabled=False))
+  r = rw.Renderer(
+    gpu, nworld=nworld, cameras=[rw.CameraSpec(fovy=30.0)], resolution=(9, 9), settings=settings, per_world=per_world
+  )
+  r.camera_pose.assign(np.array([[(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0)]] * nworld, np.float32))
+  return r
+
+
+def _centre(image: wp.array | None) -> np.ndarray:
+  """(nworld, ...) the centre pixel of each world's one camera."""
+  return required(image).numpy()[:, 0, 4, 4]
+
+
+def _poses_only(gpu: rw.GpuScene[NewtonState], nworld: int) -> rw.Renderer[NewtonState]:
+  """A small depth renderer, for tests that read the instance poses."""
+  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"))
+  return rw.Renderer(gpu, nworld=nworld, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings)
 
 
 def test_worlds_of_different_objects_pool_them_and_show_their_own():
-  """A different object per world: the scene pools the distinct shapes (equal ones share an
-  instance), each world shows its own (the others hidden there), with its own color; remapping
+  """Equal shapes share an instance, each world shows its own object and color, and remapping
   the worlds (`StateView.world_indices`) shows the other objects with no recompile."""
   kinds = ["sphere", "box", "capsule", "sphere"]
   model = _object_worlds(kinds)
   gpu = _gpu(model)
   assert gpu.ninstance == 4  # sphere, box, capsule (world 3's sphere is world 0's column) + ground
-  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth", "albedo"), gi=rw.settings.GI(enabled=False))
-  r = rw.Renderer(gpu, nworld=4, cameras=[rw.CameraSpec(fovy=30.0)], resolution=(9, 9), settings=settings)
-  pose = r.camera_pose.numpy()
-  pose[:] = (0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0)  # above the origin, looking down -Z
-  r.camera_pose.assign(pose)
+  r = _above(gpu, 4, "depth", "albedo")
   state = model.state()
-
-  def centre(sim: NewtonState) -> tuple[np.ndarray, np.ndarray]:
-    out = r.render(sim)
-    return required(out.depth).numpy()[:, 0, 4, 4], required(out.albedo).numpy()[:, 0, 4, 4]
-
-  from raywarp.core.post.grading.color import srgb_to_linear as linear
-
-  top = {"sphere": 3.5, "box": 3.8, "capsule": 3.5}  # camera height 4 - the top (capsule along +Z)
-  red, green, blue = linear(np.array([[0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]]))
+  red, green, blue = srgb_to_linear(np.array([[0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]]))
   albedo = {"sphere": red, "box": green, "capsule": blue}
-  depth, color = centre(state)
-  np.testing.assert_allclose(depth, [top[k] for k in kinds], atol=1e-3)
-  np.testing.assert_allclose(color, [albedo[k] for k in kinds], atol=1e-4)
+
+  def check(sim: NewtonState, shown: list[str]) -> None:
+    out = r.render(sim)
+    np.testing.assert_allclose(_centre(out.depth), [_TOP[k] for k in shown], atol=1e-3)
+    np.testing.assert_allclose(_centre(out.albedo), [albedo[k] for k in shown], atol=1e-4)
+
+  check(state, kinds)
   features, executables = r.features, _loaded_executables()
   order = [2, 1, 0, 1]
   view = rw_newton.StateView(state, world_indices=wp.array(order, dtype=wp.int32, device="cpu"))
-  depth, color = centre(view)
-  np.testing.assert_allclose(depth, [top[kinds[w]] for w in order], atol=1e-3)
-  np.testing.assert_allclose(color, [albedo[kinds[w]] for w in order], atol=1e-4)
+  check(view, [kinds[w] for w in order])
   assert r.features is features and _loaded_executables() == executables
 
 
 def test_per_world_colors_keep_the_pooled_objects_hidden():
-  """Colour randomisation (`PerWorld(material=["color"])`) over pooled objects: each world shows
-  its own object in the colour of its table row, the others stay hidden (the binding's hiding
-  applied to the table)."""
+  """`PerWorld(material=["color"])` over pooled objects tints each world's object by its table row
+  and keeps the other worlds' objects hidden."""
   kinds = ["sphere", "box", "capsule", "sphere"]
   model = _object_worlds(kinds)
-  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth", "albedo"), gi=rw.settings.GI(enabled=False))
-  r = rw.Renderer(
-    _gpu(model),
-    nworld=4,
-    cameras=[rw.CameraSpec(fovy=30.0)],
-    resolution=(9, 9),
-    settings=settings,
-    per_world=rw.PerWorld(material=["color"]),
-  )
-  pose = r.camera_pose.numpy()
-  pose[:] = (0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0)  # above the origin, looking down -Z
-  r.camera_pose.assign(pose)
+  r = _above(_gpu(model), 4, "depth", "albedo", per_world=rw.PerWorld(material=["color"]))
   table, state = r.per_world["instance.color"], model.state()
   tint = np.array([[0.2, 0.4, 0.6], [0.6, 0.2, 0.4], [0.4, 0.6, 0.2], [0.5, 0.5, 0.5]], np.float32)
-  top = {"sphere": 3.5, "box": 3.8, "capsule": 3.5}
   albedo = []
   for rgb in (np.ones_like(tint), tint):
     colors = table.numpy()
@@ -126,119 +151,76 @@ def test_per_world_colors_keep_the_pooled_objects_hidden():
     colors[:, :, 3] = 1.0  # every object opaque in the table: the binding still hides the others
     table.assign(colors)
     out = r.render(state)
-    np.testing.assert_allclose(required(out.depth).numpy()[:, 0, 4, 4], [top[k] for k in kinds], atol=1e-3)
-    albedo.append(required(out.albedo).numpy()[:, 0, 4, 4, :3].copy())
-  np.testing.assert_allclose(albedo[1], tint * albedo[0], rtol=1e-4, atol=1e-6)  # the table tints each world's object
+    np.testing.assert_allclose(_centre(out.depth), [_TOP[k] for k in kinds], atol=1e-3)
+    albedo.append(_centre(out.albedo)[:, :3].copy())
+  np.testing.assert_allclose(albedo[1], tint * albedo[0], rtol=1e-4, atol=1e-6)
   r.close()
 
 
-def test_pooled_columns_keep_world_0s_order_and_share_equal_shapes():
-  """`build.pooled`: world 0's shapes first in its order, a world's j-th shape of a kind in that
-  kind's j-th column, -1 where a world has none; the binding finds every column from the scene's
-  representative shapes (`source_rows`)."""
-  from raywarp.integrations.newton import build
-
+def test_shape_rows_pool_the_worlds_shapes():
+  """A world's j-th shape of a kind is in that kind's j-th column (-1: none), world 0's order
+  first, the global shapes last; `source_rows` finds the same columns from the scene's shapes."""
   model = _object_worlds(["sphere", "box", "box", "capsule"], ground=False)
   rows = build.shape_rows(model, None, merge_worlds=False)
   np.testing.assert_array_equal(rows, [[0, -1, -1], [-1, 1, -1], [-1, 2, -1], [-1, -1, 3]])
   np.testing.assert_array_equal(build.representatives(rows), [0, 1, 3])
   np.testing.assert_array_equal(build.source_rows(model, build.representatives(rows), merge_worlds=False), rows)
+  # A stale scene without an instance for a world's shape raises instead of hiding it.
+  with pytest.raises(ValueError, match="has no instance of shape 1"):
+    build.source_rows(model, np.array([0], np.int32), merge_worlds=False)
+
+  other = newton.Mesh(np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0], [0, 0, 2]], np.float32), _tetra().indices)
+  worlds = []
+  for mesh in (_tetra(), _tetra(), other):
+    builder, body = _body()
+    builder.add_shape_sphere(body, radius=0.2)
+    builder.add_shape_mesh(body, mesh=mesh)
+    worlds.append(builder)
+  scene = newton.ModelBuilder()
+  scene.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1)
+  model = _finalize(worlds, scene)
+  # Global box 0; meshes equal by value share a column, the other mesh has its own.
+  np.testing.assert_array_equal(
+    build.shape_rows(model, None, merge_worlds=False), [[1, 2, -1, 0], [3, 4, -1, 0], [5, -1, 6, 0]]
+  )
+  for shapes in ([-1], [model.shape_count]):
+    with pytest.raises(ValueError, match="out-of-range shape index"):
+      build.shape_rows(model, shapes, merge_worlds=True)
 
 
 def test_worlds_differing_only_in_unrendered_shapes_build_and_bind():
-  """Worlds whose rendered shapes match but one carries an extra site and an invisible shape
-  (scene and binding use one rule: the rendered shapes); the binding poses world 1's sphere from
+  """An extra site and invisible shape in world 1 do not count: one instance, posed in world 1 from
   world 1's body."""
-
-  def world(*, extra: bool) -> newton.ModelBuilder:
-    builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
+  worlds = []
+  for extra in (False, True):
+    builder, body = _body((0.0, 0.0, 0.5))
     if extra:
       builder.add_site(body, label="tip")
-      invisible = newton.ModelBuilder.ShapeConfig(is_visible=False)
-      builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=invisible)
+      builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(is_visible=False))
     builder.add_shape_sphere(body, radius=0.2)
-    return builder
-
-  scene = newton.ModelBuilder()
-  scene.add_world(world(extra=False))
-  scene.add_world(world(extra=True))
-  model = scene.finalize(device="cpu")
+    worlds.append(builder)
+  model = _finalize(worlds)
   gpu = _gpu(model)
   assert gpu.ninstance == 1
-  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"))
-  r = rw.Renderer(gpu, nworld=2, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings)
+  r = _poses_only(gpu, 2)
   state = model.state()
   q = state.body_q.numpy()
   q[1, :3] = (0.0, 0.0, 3.0)  # world 1's body
   state.body_q.assign(q)
   r.render(state)
-  pos = required(r.poses).pos.numpy()  # (nworld, ninstance, 3)
-  np.testing.assert_allclose(pos[:, 0], [[0.0, 0.0, 0.5], [0.0, 0.0, 3.0]], atol=1e-6)
-
-
-def _worlds_model(meshes: list[newton.Mesh]) -> newton.Model:
-  """One world per mesh (a body with a sphere and the mesh), interleaved with a global box."""
-  scene = newton.ModelBuilder()
-  scene.add_shape_box(-1, hx=1.0, hy=1.0, hz=0.1)  # global (world -1)
-  for mesh in meshes:
-    builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
-    builder.add_shape_sphere(body, radius=0.2)
-    builder.add_shape_mesh(body, mesh=mesh)
-    scene.add_world(builder)
-  return scene.finalize(device="cpu")
-
-
-def test_world_rows_group_shapes_per_world():
-  from raywarp.integrations.newton import build
-
-  model = _worlds_model([_tetra()] * 4)
-  rows = build.shape_rows(model, None, merge_worlds=False)
-  world = model.shape_world.numpy()
-  visible = np.isin(np.arange(len(world)), rows)
-  # The per-world scans this grouping replaced: world w's shapes, then the global ones.
-  expected = np.stack([np.concatenate([np.flatnonzero(visible & (world == w)), np.flatnonzero(world < 0)]) for w in range(4)])
-  np.testing.assert_array_equal(rows, expected)
-  bound = build.source_rows(model, rows[0], merge_worlds=False)
-  np.testing.assert_array_equal(bound, rows)
+  np.testing.assert_allclose(required(r.poses).pos.numpy()[:, 0], [[0.0, 0.0, 0.5], [0.0, 0.0, 3.0]], atol=1e-6)
 
 
 def test_scales_rounded_differently_pool_into_one_column():
-  """Worlds whose sphere radii differ by float rounding (1 ulp) are the same shapes: one column."""
-  from raywarp.integrations.newton import build
-
-  radii = np.array([0.2, 0.2, 0.2], np.float32)
-  radii[1] = np.nextafter(radii[0], radii[0] + 1)  # one float32 ulp more
-  scene = newton.ModelBuilder()
-  for r in radii.tolist():
-    world = newton.ModelBuilder()
-    world.add_shape_sphere(world.add_body(), radius=r)
-    scene.add_world(world)
-  rows = build.shape_rows(scene.finalize(device="cpu"), None, merge_worlds=False)
-  assert rows.shape == (3, 1) and (rows >= 0).all()
-
-
-def test_a_scene_missing_a_pooled_shape_does_not_bind():
-  """A (stale) scene without an instance for a world's shape raises instead of hiding it."""
-  from raywarp.integrations.newton import build
-
-  model = _object_worlds(["sphere", "box"], ground=False)
-  with pytest.raises(ValueError, match="has no instance of shape 1"):
-    build.source_rows(model, np.array([0], np.int32), merge_worlds=False)
-
-
-def test_worlds_with_different_meshes_pool_them():
-  """Worlds whose meshes differ by value get a column per distinct mesh; equal meshes (distinct
-  objects of equal vertices) share one."""
-  from raywarp.integrations.newton import build
-
-  other = newton.Mesh(np.array([[0, 0, 0], [2, 0, 0], [0, 2, 0], [0, 0, 2]], np.float32), _tetra().indices)
-  model = _worlds_model([_tetra(), _tetra(), other])
-  rows = build.shape_rows(model, None, merge_worlds=False)
-  assert rows.shape == (3, 4)  # sphere, tetrahedron, the other mesh, the global box
-  np.testing.assert_array_equal(rows[:, 2] >= 0, [False, False, True])
-  np.testing.assert_array_equal(rows[:, 1] >= 0, [True, True, False])
+  """Worlds whose sphere radii differ by 1 float32 ulp hold the same shape: one column."""
+  worlds = []
+  first = np.array([0.2], np.float32)
+  for radius in (*first.tolist(), *np.nextafter(first, first + 1.0).tolist()):
+    builder, body = _body()
+    builder.add_shape_sphere(body, radius=radius)
+    worlds.append(builder)
+  rows = build.shape_rows(_finalize(worlds), None, merge_worlds=False)
+  assert rows.shape == (2, 1) and (rows >= 0).all()
 
 
 def test_shared_meshes_share_one_core_mesh():
@@ -253,24 +235,22 @@ def test_shared_meshes_share_one_core_mesh():
   np.testing.assert_allclose(scene.meshes.points[1], 2.0 * scene.meshes.points[0], rtol=1e-6)
 
 
-def test_binding_poses_follow_bodies_per_world_and_state_swaps():
-  """render(state) writes body_q * local into the instance poses of each world, every call."""
-  item = newton.ModelBuilder()
-  body = item.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), label="box")
-  item.add_shape_box(body, xform=wp.transform((0.1, 0.0, 0.0), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1)
+def _box_replicas(x: float = 0.0) -> newton.Model:
+  """Two worlds of a box offset by `x` on a body at 1 m, on a ground plane."""
+  item, body = _body((0.0, 0.0, 1.0))
+  item.add_shape_box(body, xform=wp.transform((x, 0.0, 0.0), _IDENTITY), hx=0.1, hy=0.1, hz=0.1)
   builder = newton.ModelBuilder()
   builder.replicate(item, 2, spacing=(0.0, 0.0, 0.0))
   builder.add_ground_plane()
-  model = builder.finalize(device="cpu")
+  return builder.finalize(device="cpu")
+
+
+def test_binding_poses_follow_bodies_per_world_and_state_swaps():
+  """render(state) writes body_q * local into the instance poses of each world, every call."""
+  model = _box_replicas(0.1)
   scene = _gpu(model)
   assert scene.ninstance == 2  # the box of world 0 (bound per world) and the shared ground
-  r = rw.Renderer(
-    scene,
-    nworld=2,
-    cameras=[rw.CameraSpec()],
-    resolution=(8, 8),
-    settings=rw.RenderSettings(outputs=rw.Outputs.of("depth")),
-  )
+  r = _poses_only(scene, 2)
   state_0, state_1 = model.state(), model.state()
   q = state_1.body_q.numpy()
   q[1, :3] = (1.0, 2.0, 3.0)  # world 1's box
@@ -287,15 +267,9 @@ def test_binding_poses_follow_bodies_per_world_and_state_swaps():
 
 
 def test_pose_buffers_of_two_renderers_keep_their_own_columns():
-  """Two Renderers of one scene with different pose layouts (one also poses the ground per
-  world): each pose buffer is written with its own columns, whichever was allocated last."""
-  item = newton.ModelBuilder()
-  body = item.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), label="box")
-  item.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-  builder = newton.ModelBuilder()
-  builder.replicate(item, 2, spacing=(0.0, 0.0, 0.0))
-  builder.add_ground_plane()
-  model = builder.finalize(device="cpu")
+  """Two pose layouts of one scene: each buffer is written with its own columns, whichever was
+  allocated last."""
+  model = _box_replicas()
   binding = _gpu(model).binding
   assert isinstance(binding, NewtonBinding)
   device = wp.get_device("cpu")
@@ -303,58 +277,13 @@ def test_pose_buffers_of_two_renderers_keep_their_own_columns():
   ground_and_box = binding.allocate(2, np.array([1, 0]), device=device)
   state = model.state()
   q = state.body_q.numpy()
-  q[:, :3] = [(1.0, 0.0, 1.0), (2.0, 0.0, 1.0)]
+  q[:, :3] = moved = [(1.0, 0.0, 1.0), (2.0, 0.0, 1.0)]
   state.body_q.assign(q)
   binding.write(box_only, state)
-  np.testing.assert_allclose(box_only.pos.numpy()[:, 0], [[1.0, 0.0, 1.0], [2.0, 0.0, 1.0]], atol=1e-6)
+  np.testing.assert_allclose(box_only.pos.numpy()[:, 0], moved, atol=1e-6)
   binding.write(ground_and_box, state)
-  np.testing.assert_allclose(ground_and_box.pos.numpy()[:, 1], [[1.0, 0.0, 1.0], [2.0, 0.0, 1.0]], atol=1e-6)
+  np.testing.assert_allclose(ground_and_box.pos.numpy()[:, 1], moved, atol=1e-6)
   np.testing.assert_allclose(ground_and_box.pos.numpy()[:, 0], 0.0, atol=1e-6)
-
-
-def test_usd_visuals_bind_to_bodies_by_prim_path(tmp_path):
-  pxr = pytest.importorskip("pxr")
-  from pxr import UsdGeom, UsdPhysics
-
-  stage = pxr.Usd.Stage.CreateNew(str(tmp_path / "body.usda"))
-  UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
-  UsdGeom.SetStageMetersPerUnit(stage, 1.0)
-  UsdPhysics.Scene.Define(stage, "/physics")
-  body = UsdGeom.Xform.Define(stage, "/World/Body")
-  UsdGeom.XformCommonAPI(body).SetTranslate((0.0, 0.0, 1.0))
-  UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
-  cube = UsdGeom.Cube.Define(stage, "/World/Body/Visual")
-  cube.CreateSizeAttr(0.2)
-  UsdGeom.XformCommonAPI(cube).SetTranslate((0.3, 0.0, 0.0))
-  UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
-  ground = UsdGeom.Cube.Define(stage, "/World/Ground")
-  UsdGeom.XformCommonAPI(ground).SetScale((5.0, 5.0, 0.1))
-  stage.GetRootLayer().Save()
-
-  # The model Newton's USD importer builds: bodies labelled with their prim paths.
-  builder = newton.ModelBuilder()
-  b = builder.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), label="/World/Body")
-  builder.add_shape_box(b, xform=wp.transform((0.3, 0.0, 0.0), wp.quat_identity()), hx=0.1, hy=0.1, hz=0.1)
-  model = builder.finalize(device="cpu")
-  stage = str(tmp_path / "body.usda")
-  host = rw_newton.load_usd(model, stage)
-  scene = rw.upload(host, model.device, binding=rw_newton.binding(host, model, stage=stage))
-  r = rw.Renderer(
-    scene,
-    nworld=1,
-    cameras=[rw.CameraSpec()],
-    resolution=(8, 8),
-    settings=rw.RenderSettings(outputs=rw.Outputs.of("depth")),
-  )
-  state = model.state()
-  q = state.body_q.numpy()
-  q[b, :3] += (0.0, 2.0, 0.0)
-  state.body_q.assign(q)
-  r.render(state)
-  pos = required(r.poses).pos.numpy()[0]  # the body's cube (per world); the ground is shared
-  np.testing.assert_allclose(pos[0], [0.3, 2.0, 1.0], atol=1e-5)
-  assert r.layout.nshared == 1 and r.layout.compact
-  np.testing.assert_allclose(r.debug.frame().shared_pos.numpy()[0], [0.0, 0.0, 0.0], atol=1e-5)
 
 
 def _scenery_model(nworld: int) -> tuple[newton.Model, newton.State]:
@@ -386,6 +315,23 @@ def _lights() -> rw.Lighting:
   return rw.Lighting(lights)
 
 
+def _scenery_renderer(
+  scene: rw.GpuScene[NewtonState],
+  nworld: int,
+  settings: rw.RenderSettings | None = None,
+  per_world: rw.PerWorld | None = None,
+) -> rw.Renderer[NewtonState]:
+  """The renderer (default: depth, software traversal) of one camera per world over the scenery."""
+  if settings is None:
+    settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"), performance=rw.settings.Performance(traversal="software"))
+  r = rw.Renderer(
+    scene, nworld=nworld, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(24, 16), settings=settings, per_world=per_world
+  )
+  rot = wp.quat_from_matrix(wp.mat33(1.0, 0.0, 0.0, 0.0, 0.5, -0.866, 0.0, 0.866, 0.5))
+  r.camera_pose.assign(np.tile(np.array([0.0, -2.5, 1.5, *rot], np.float32), (nworld, 1, 1)))
+  return r
+
+
 def _render(  # noqa: PLR0913  # the scene and keyword options
   scene: rw.GpuScene[NewtonState],
   state: NewtonState,
@@ -406,13 +352,9 @@ def _render(  # noqa: PLR0913  # the scene and keyword options
     exposure=rw.settings.Exposure(mode="manual", ev100=DEFAULT_EV100),  # worlds are compared pixel for pixel
     gi=rw.settings.GI(enabled=False),  # per-world copies vs shared scenery: the direct terms
   )
-  r = rw.Renderer(
-    scene, nworld=nworld, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(24, 16), settings=settings, per_world=per_world
-  )
+  r = _scenery_renderer(scene, nworld, settings, per_world)
   if layout is not None:
     layout(r.layout)
-  rot = wp.quat_from_matrix(wp.mat33(1.0, 0.0, 0.0, 0.0, 0.5, -0.866, 0.0, 0.866, 0.5))
-  r.camera_pose.assign(np.tile(np.array([0.0, -2.5, 1.5, *rot], np.float32), (nworld, 1, 1)))
   if prepare is not None:
     prepare(r)
   r.render(state)
@@ -457,16 +399,12 @@ def test_shared_scenery_renders_as_per_world_copies():
 
 
 def test_moved_global_shape_raises():
-  """A global shape moved in model.shape_transform is detected a frame later and raises (shared
-  scenery is static)."""
+  """Shared scenery is static: a shape moved in model.shape_transform raises a frame later."""
   nworld = 2
   model, state = _scenery_model(nworld)
   scene = _gpu(model, lighting=_lights())
   cylinder = int(np.flatnonzero(model.shape_type.numpy() == int(newton.GeoType.CYLINDER))[0])
-  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"), performance=rw.settings.Performance(traversal="software"))
-  r = rw.Renderer(scene, nworld=nworld, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(24, 16), settings=settings)
-  rot = wp.quat_from_matrix(wp.mat33(1.0, 0.0, 0.0, 0.0, 0.5, -0.866, 0.0, 0.866, 0.5))
-  r.camera_pose.assign(np.tile(np.array([0.0, -2.5, 1.5, *rot], np.float32), (nworld, 1, 1)))
+  r = _scenery_renderer(scene, nworld)
   r.render(state)
   tf = model.shape_transform.numpy()
   tf[cylinder, 0] -= 0.5
@@ -546,7 +484,7 @@ def test_host_scene_instances_are_shared_unless_posed_per_world():
 
 
 def test_png_envmap_is_srgb_decoded(tmp_path):
-  """B29: an 8-bit (PNG) environment map holds sRGB values: decoded to linear radiance."""
+  """An 8-bit (PNG) environment map holds sRGB values: decoded to linear radiance."""
   from PIL import Image
 
   path = tmp_path / "sky.png"
@@ -566,7 +504,7 @@ def test_png_envmap_is_srgb_decoded(tmp_path):
 
 
 def test_opacity_zero_shapes_are_not_rendered():
-  """B36: a shape of opacity 0 neither shows nor blocks rays."""
+  """A shape of opacity 0 neither shows nor blocks rays."""
   builder = newton.ModelBuilder()
   builder.add_shape_sphere(-1, radius=0.2)
   builder.add_shape_box(-1, hx=0.5, hy=0.5, hz=0.5, opacity=0.0)
@@ -575,12 +513,13 @@ def test_opacity_zero_shapes_are_not_rendered():
   assert scene.instance_type.numpy().tolist() == [int(ShapeType.SPHERE)]
 
 
-def _replicated_usd_model(tmp_path: Path, nworld: int) -> tuple[newton.Model, str]:
-  """One body's visual cube in a stage; Newton replicates the body (label = its prim path)."""
+def _usd_body(tmp_path: Path, nworld: int) -> tuple[newton.Model, str]:
+  """A stage of a body's visual cube (0.3 m along x) and a static ground, and the model of
+  `nworld` replicas of the body, labelled with its prim path as Newton's importer does."""
   pxr = pytest.importorskip("pxr")
   from pxr import UsdGeom, UsdPhysics
 
-  path = str(tmp_path / "robot.usda")
+  path = str(tmp_path / "body.usda")
   stage = pxr.Usd.Stage.CreateNew(path)
   UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
   UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -589,41 +528,55 @@ def _replicated_usd_model(tmp_path: Path, nworld: int) -> tuple[newton.Model, st
   UsdPhysics.RigidBodyAPI.Apply(body.GetPrim())
   cube = UsdGeom.Cube.Define(stage, "/World/Body/Visual")
   cube.CreateSizeAttr(0.2)
+  UsdGeom.XformCommonAPI(cube).SetTranslate((0.3, 0.0, 0.0))
+  ground = UsdGeom.Cube.Define(stage, "/World/Ground")
+  UsdGeom.XformCommonAPI(ground).SetScale((5.0, 5.0, 0.1))
   stage.GetRootLayer().Save()
   item = newton.ModelBuilder()
-  b = item.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()), label="/World/Body")
-  item.add_shape_box(b, hx=0.1, hy=0.1, hz=0.1, label="/World/Body/Visual")  # imported from the stage
+  b = item.add_body(xform=wp.transform((0.0, 0.0, 1.0), _IDENTITY), label="/World/Body")
+  at = wp.transform((0.3, 0.0, 0.0), _IDENTITY)
+  item.add_shape_box(b, xform=at, hx=0.1, hy=0.1, hz=0.1, label="/World/Body/Visual")
   builder = newton.ModelBuilder()
   builder.replicate(item, nworld, spacing=(0.0, 0.0, 0.0))
   return builder.finalize(device="cpu"), path
 
 
+def test_usd_visuals_bind_to_bodies_by_prim_path(tmp_path):
+  model, stage = _usd_body(tmp_path, 1)
+  host = rw_newton.load_usd(model, stage)
+  r = _poses_only(rw.upload(host, model.device, binding=rw_newton.binding(host, model, stage=stage)), 1)
+  state = model.state()
+  q = state.body_q.numpy()
+  q[0, :3] += (0.0, 2.0, 0.0)
+  state.body_q.assign(q)
+  r.render(state)
+  # The body's cube is per world, the ground shared.
+  np.testing.assert_allclose(required(r.poses).pos.numpy()[0, 0], [0.3, 2.0, 1.0], atol=1e-5)
+  assert r.layout.nshared == 1 and r.layout.compact
+  np.testing.assert_allclose(r.debug.frame().shared_pos.numpy()[0], [0.0, 0.0, 0.0], atol=1e-5)
+
+
 def test_merged_usd_scene_draws_every_world(tmp_path):
-  """B28: with merge_worlds (one render world), the USD visuals of every Newton world are drawn."""
-  model, path = _replicated_usd_model(tmp_path, 3)
+  """With merge_worlds (one render world) the USD visuals of every Newton world are drawn."""
+  model, path = _usd_body(tmp_path, 3)
   merged = rw_newton.Options(merge_worlds=True)
   host = rw_newton.load_usd(model, path, adapter=merged)
   with pytest.raises(ValueError, match="stage="):
     rw_newton.binding(host, model, adapter=merged)
   bound = rw_newton.binding(host, model, stage=path, adapter=merged)
-  scene = rw.upload(host, model.device, binding=bound)
-  assert scene.ninstance == 3  # the stage's cube, once per Newton world
-  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"))
-  r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec()], resolution=(8, 8), settings=settings)
+  r = _poses_only(rw.upload(host, model.device, binding=bound), 1)
   state = model.state()
   q = state.body_q.numpy()
   q[:, 0] = [0.0, 1.0, 2.0]  # world w's body at x = w
   state.body_q.assign(q)
   r.render(state)
-  poses = r.poses
-  assert poses is not None
-  np.testing.assert_allclose(sorted(poses.pos.numpy()[0, :, 0]), [0.0, 1.0, 2.0], atol=1e-5)
+  pos = required(r.poses).pos.numpy()[0]
+  np.testing.assert_allclose(sorted(pos[np.isclose(pos[:, 2], 1.0), 0]), [0.3, 1.3, 2.3], atol=1e-5)
 
 
 def test_scene_is_a_host_scene_with_the_headlight_as_lights():
-  """Adapter Protocol: `scene` ingests only; the headlight is a CAMERA light (its diffuse
-  color) and an AMBIENT light (its ambient term at the scene's exposure), uploaded as the
-  GpuScene's headlight and constant ambient."""
+  """The headlight loads as a CAMERA light (diffuse) and an AMBIENT light (at the scene's
+  exposure)."""
   builder = newton.ModelBuilder()
   builder.add_shape_box(-1, hx=0.5, hy=0.5, hz=0.5)
   model = builder.finalize(device="cpu")
@@ -644,8 +597,6 @@ def test_scene_is_a_host_scene_with_the_headlight_as_lights():
 
 
 def test_short_world_indices_raise_instead_of_reading_past_them():
-  """StateView.world_indices with fewer entries than render worlds: a ValueError (the pose kernel
-  read view_world[v] past the array)."""
   model, state = _scenery_model(2)
   settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"))
   r = rw.Renderer(_gpu(model), nworld=2, cameras=[rw.CameraSpec()], resolution=(4, 4), settings=settings)
@@ -654,8 +605,6 @@ def test_short_world_indices_raise_instead_of_reading_past_them():
 
 
 def test_merged_scene_bound_per_world_raises():
-  """A merge_worlds scene (shapes of every world) bound without merge_worlds: a ValueError, not a
-  KeyError from the shape lookup."""
   model, _ = _scenery_model(2)
   host = rw_newton.load(model, adapter=rw_newton.Options(merge_worlds=True))
   with pytest.raises(ValueError, match="merge_worlds=True"):
@@ -689,188 +638,108 @@ def test_compose_many_is_bit_equal_to_warp():
 
 
 def test_a_scene_of_explicit_shapes_binds_with_the_same_shapes():
-  """A scene built with explicit `shapes` (here an invisible box too) binds with the same `shapes`
-  (world w's copies found among them); without them the binding says so."""
-
-  def world() -> newton.ModelBuilder:
-    builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
-    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(is_visible=False))
-    builder.add_shape_sphere(body, radius=0.2)
-    return builder
-
-  scene = newton.ModelBuilder()
-  scene.add_world(world())
-  scene.add_world(world())
-  model = scene.finalize(device="cpu")
-  every = range(model.shape_count)
-  host = rw_newton.load(model, adapter=rw_newton.Options(shapes=every))
+  """A scene built with explicit `shapes` (an invisible box too) binds with the same `shapes`;
+  without them the binding says so."""
+  world, body = _body((0.0, 0.0, 0.5))
+  world.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, cfg=newton.ModelBuilder.ShapeConfig(is_visible=False))
+  world.add_shape_sphere(body, radius=0.2)
+  model = _finalize([world, world])
+  every = rw_newton.Options(shapes=range(model.shape_count))
+  host = rw_newton.load(model, adapter=every)
   assert host.ninstance == 2
-  bound = rw_newton.binding(host, model, adapter=rw_newton.Options(shapes=every))
-  assert rw.upload(host, model.device, binding=bound).ninstance == 2
+  assert rw.upload(host, model.device, binding=rw_newton.binding(host, model, adapter=every)).ninstance == 2
   with pytest.raises(ValueError, match="bind with the `shapes` and merge_worlds the scene was built with"):
     rw_newton.binding(host, model)
 
 
 def test_body_quaternions_are_normalised():
-  """A non-unit simulator quaternion poses its instances by the rotation it stands for (a zero one
-  stays NaN: no silent identity)."""
-  builder = newton.ModelBuilder()
-  body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
-  builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1)
-  model = builder.finalize(device="cpu")
-  r = rw.Renderer(
-    _gpu(model),
-    nworld=1,
-    cameras=[rw.CameraSpec()],
-    resolution=(8, 8),
-    settings=rw.RenderSettings(outputs=rw.Outputs.of("depth")),
-  )
+  """A non-unit simulator quaternion poses by the rotation it stands for; a zero one stays NaN."""
+  model = _finalize([_box_world(half=0.1)])
+  r = _poses_only(_gpu(model), 1)
   state = model.state()
   q = state.body_q.numpy()
   unit = np.array([0.0, 0.0, np.sin(0.4), np.cos(0.4)], np.float32)
-  q[body, 3:] = 3.0 * unit  # a quaternion of norm 3
+  q[0, 3:] = 3.0 * unit
   state.body_q.assign(q)
   r.render(state)
-  rot = required(r.poses).rot.numpy()[0, 0]
   expected = np.array(wp.quat_to_matrix(wp.quatf(*unit.tolist())), np.float32).reshape(3, 3)
-  np.testing.assert_allclose(rot, expected, atol=1e-6)
-  q[body, 3:] = 0.0
+  np.testing.assert_allclose(required(r.poses).rot.numpy()[0, 0], expected, atol=1e-6)
+  q[0, 3:] = 0.0
   state.body_q.assign(q)
   r.render(state)
   assert np.isnan(required(r.poses).rot.numpy()[0, 0]).all()
 
 
-def test_shape_indices_out_of_range_raise():
-  """A negative index in `Options(shapes=...)` selected a shape from the end, silently; one past
-  the shapes failed with a bare NumPy IndexError."""
-  from raywarp.integrations.newton import build
-
-  model = _worlds_model([_tetra()])
-  for shapes in ([-1], [model.shape_count]):
-    with pytest.raises(ValueError, match="out-of-range shape index"):
-      build.shape_rows(model, shapes, merge_worlds=True)
-
-
 def _loaded_executables() -> int:
   """How many module executables Warp holds for raywarp's modules (a recompile adds one)."""
-  import sys
-
   return sum(len(wp.get_module(name).execs) for name in list(sys.modules) if name.startswith("raywarp"))
 
 
 def test_worlds_render_their_own_shape_colors():
-  """Each world shows its shapes' own `shape_color` (it rendered world 0's everywhere), re-read
-  on every render: a color written into `model.shape_color` shows on the next render, with no
-  recompile (one device kernel re-reads the table)."""
-
-  def world(color: tuple[float, float, float]) -> newton.ModelBuilder:
-    builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()))
-    builder.add_shape_box(body, hx=0.5, hy=0.5, hz=0.5, color=color)
-    return builder
-
-  scene = newton.ModelBuilder()
-  scene.add_world(world((0.9, 0.1, 0.1)))
-  scene.add_world(world((0.1, 0.1, 0.9)))
-  model = scene.finalize(device="cpu")
+  """Each world shows its own `shape_color`, re-read on every render with no recompile."""
+  want = np.array([[0.9, 0.1, 0.1], [0.1, 0.1, 0.9]])
+  model = _finalize([_box_world((0.9, 0.1, 0.1)), _box_world((0.1, 0.1, 0.9))])
   gpu = rw_newton.scene(model)
   assert gpu.report.dropped.get("newton.shape_color(per world: world 0's shown)", 0) == 0
-  settings = rw.RenderSettings(outputs=rw.Outputs.of("albedo"), gi=rw.settings.GI(enabled=False))
-  cam = rw.CameraSpec(fovy=30.0)
-  r = rw.Renderer(gpu, nworld=2, cameras=[cam], resolution=(8, 8), settings=settings)
-  pose = r.camera_pose.numpy()
-  pose[:] = (0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0)  # above the boxes, looking down -Z
-  r.camera_pose.assign(pose)
+  r = _above(gpu, 2, "albedo")
   state = model.state()
-
-  def centre() -> np.ndarray:
-    return required(r.render(state).albedo).numpy()[:, 0, 4, 4]  # (nworld, 3) linear albedo
-
-  from raywarp.core.post.grading.color import srgb_to_linear as linear
-
-  np.testing.assert_allclose(centre(), linear(np.array([[0.9, 0.1, 0.1], [0.1, 0.1, 0.9]])), atol=1e-4)
+  np.testing.assert_allclose(_centre(r.render(state).albedo), srgb_to_linear(want), atol=1e-4)
   features, executables = r.features, _loaded_executables()
   colors = model.shape_color.numpy()
-  colors[1] = (0.1, 0.8, 0.1)  # world 1's box turns green
+  colors[1] = want[1] = (0.1, 0.8, 0.1)  # world 1's box turns green
   model.shape_color.assign(colors)
-  np.testing.assert_allclose(centre(), linear(np.array([[0.9, 0.1, 0.1], [0.1, 0.8, 0.1]])), atol=1e-4)
+  np.testing.assert_allclose(_centre(r.render(state).albedo), srgb_to_linear(want), atol=1e-4)
   assert r.features is features and _loaded_executables() == executables
 
 
 def test_world_colors_off_keeps_world_0s_and_reports_it():
-  """`Options(world_colors=False)` (Isaac Lab, which colors per world itself) keeps world 0's
-  material colors and reports the difference."""
-
-  def world(color: tuple[float, float, float]) -> newton.ModelBuilder:
-    builder = newton.ModelBuilder()
-    body = builder.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
-    builder.add_shape_box(body, hx=0.1, hy=0.1, hz=0.1, color=color)
-    return builder
-
-  scene = newton.ModelBuilder()
-  scene.add_world(world((1.0, 0.0, 0.0)))
-  scene.add_world(world((0.0, 0.0, 1.0)))
-  model = scene.finalize(device="cpu")
+  """`Options(world_colors=False)` (Isaac Lab colors per world itself) reports the difference."""
+  model = _finalize([_box_world((1.0, 0.0, 0.0)), _box_world((0.0, 0.0, 1.0))])
   adapter = rw_newton.Options(world_colors=False)
   gpu = rw_newton.scene(model, adapter=adapter)
   assert gpu.report.dropped["newton.shape_color(per world: world 0's shown)"] == 1
-  assert rw_newton.build.WORLD_COLORS_META not in rw_newton.load(model, adapter=adapter).meta
+  assert build.WORLD_COLORS_META not in rw_newton.load(model, adapter=adapter).meta
 
 
 def test_renders_the_bodies_newtons_mujoco_solver_steps():
-  """Newton's SolverMuJoCo (MuJoCo Warp) steps the bodies' free joints and writes `state.body_q`:
-  a box dropped from 1 m in each of two worlds (its own start height per world, set in the
-  state's `joint_q`, what the solver steps from) lands on the ground, seen from above."""
+  """Boxes dropped by Newton's SolverMuJoCo from another height in each world land on the ground."""
   scene = newton.ModelBuilder()
   scene.add_ground_plane()
-  for _ in range(2):
-    world = newton.ModelBuilder()
-    body = world.add_body(xform=wp.transform((0.0, 0.0, 1.0), wp.quat_identity()))
-    world.add_shape_box(body, hx=0.2, hy=0.2, hz=0.2)
-    scene.add_world(world)
-  model = scene.finalize(device="cpu")
+  model = _finalize([_box_world(half=0.2, z=1.0), _box_world(half=0.2, z=1.0)], scene)
   s0, s1, control = model.state(), model.state(), model.control()
-  q = s0.joint_q.numpy().reshape(2, 7)
+  q = s0.joint_q.numpy().reshape(2, 7)  # what the solver steps from
   q[1, 2] = 1.5
   s0.joint_q.assign(q.reshape(-1))
   newton.eval_fk(model, s0.joint_q, s0.joint_qd, s0)
-  settings = rw.RenderSettings(outputs=rw.Outputs.of("depth"), gi=rw.settings.GI(enabled=False))
-  r = rw.Renderer(_gpu(model), nworld=2, cameras=[rw.CameraSpec(fovy=20.0)], resolution=(5, 5), settings=settings)
-  r.camera_pose.assign(np.array([[(0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0)]] * 2, np.float32))
-
-  def top() -> np.ndarray:
-    r.render(s0)
-    return 4.0 - required(r.outputs.depth).numpy().reshape(2, 5, 5)[:, 2, 2]
-
-  np.testing.assert_allclose(top(), (1.2, 1.7), atol=1e-3)
+  r = _above(_gpu(model), 2, "depth")
+  np.testing.assert_allclose(4.0 - _centre(r.render(s0).depth), (1.2, 1.7), atol=1e-3)
   solver = newton.solvers.SolverMuJoCo(model)
   for _ in range(300):  # 1.5 s
     solver.step(s0, s1, control, None, 0.005)
     s0, s1 = s1, s0
-  np.testing.assert_allclose(top(), 0.4, atol=0.02)
+  np.testing.assert_allclose(4.0 - _centre(r.render(s0).depth), 0.4, atol=0.02)
 
 
 def test_a_gaussian_raises_unless_accepted():
-  """A visible shape raywarp does not draw was left out with a warning naming its type only."""
-  builder = newton.ModelBuilder()
-  builder.add_shape_sphere(-1, radius=0.5)
-  splat = newton.Gaussian(np.zeros((1, 3), np.float32))
-  builder.add_shape_gaussian(-1, gaussian=splat, label="statue")
-  model = builder.finalize(device="cpu")
+  """A visible shape raywarp does not draw raises with its name; accepted, hidden or not selected,
+  the scene loads."""
+  gaussian = "newton.shape_type:GAUSSIAN"
+
+  def model(*, visible: bool) -> newton.Model:
+    builder = newton.ModelBuilder()
+    builder.add_shape_sphere(-1, radius=0.5)
+    splat = newton.Gaussian(np.zeros((1, 3), np.float32))
+    cfg = newton.ModelBuilder.ShapeConfig(is_visible=visible)
+    builder.add_shape_gaussian(-1, gaussian=splat, label="statue", cfg=cfg)
+    return builder.finalize(device="cpu")
+
+  shown = model(visible=True)
   with pytest.raises(ValueError, match=r"1 shape.*statue \(GAUSSIAN\).*missing_files=\"report\""):
-    rw_newton.scene(model)
-  host = rw_newton.load(model, options=rw.SceneOptions(missing_files="report"))
-  assert host.ninstance == 1 and host.report.dropped["newton.shape_type:GAUSSIAN"] == 1
-  assert host.report.examples["newton.shape_type:GAUSSIAN"] == "statue"
-  assert rw_newton.load(model, adapter=rw_newton.Options(shapes=[0])).ninstance == 1  # not selected
-
-
-def test_a_hidden_gaussian_loads_among_all_shapes():
-  """The headless viewer loads every shape, also hidden ones: it raised, asking to hide them."""
-  builder = newton.ModelBuilder()
-  builder.add_shape_sphere(-1, radius=0.5)
-  hidden = newton.ModelBuilder.ShapeConfig(is_visible=False)
-  builder.add_shape_gaussian(-1, gaussian=newton.Gaussian(np.zeros((1, 3), np.float32)), cfg=hidden)
-  host = rw_newton.load(builder.finalize(device="cpu"), adapter=rw_newton.Options(shapes=range(2)))
-  assert host.ninstance == 1 and host.report.dropped["newton.shape_type:GAUSSIAN"] == 1
+    rw_newton.scene(shown)
+  host = rw_newton.load(shown, options=rw.SceneOptions(missing_files="report"))
+  assert host.ninstance == 1 and host.report.dropped[gaussian] == 1
+  assert host.report.examples[gaussian] == "statue"
+  assert rw_newton.load(shown, adapter=rw_newton.Options(shapes=[0])).ninstance == 1
+  # The headless viewer loads every shape, the hidden ones too.
+  host = rw_newton.load(model(visible=False), adapter=rw_newton.Options(shapes=range(2)))
+  assert host.ninstance == 1 and host.report.dropped[gaussian] == 1

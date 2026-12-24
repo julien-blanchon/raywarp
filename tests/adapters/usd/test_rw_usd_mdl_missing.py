@@ -21,9 +21,8 @@ from raywarp.formats.usd.materials.mdl import sdk
 
 @pytest.fixture
 def no_wheel(monkeypatch):
-  """`import raywarp._native.mdl` fails (None entries in sys.modules) and the start goes through
-  a fresh memo; both restored after. The process's real SDK (and its loaded library, which cannot
-  be loaded twice) is left untouched for the tests that follow."""
+  """`import raywarp._native.mdl` fails under a fresh memo; the process's loaded SDK is left
+  untouched."""
   for name in [n for n in sys.modules if n.startswith("raywarp._native.mdl")]:
     monkeypatch.setitem(sys.modules, name, None)
   monkeypatch.setitem(sys.modules, "raywarp._native.mdl", None)
@@ -64,9 +63,8 @@ def test_the_cache_key_names_the_mdl_sdk_and_the_mdl_paths(tmp_path, monkeypatch
 
 
 def test_code_modules_are_not_dependencies(tmp_path, monkeypatch):
-  """raywarp's MDL library and the bundled SDK's modules are code (versioned by the cache key), at
-  another path on every machine: never `.rayw` dependencies (a prepared scene went stale on every
-  other machine); the stage's own modules and textures are."""
+  """raywarp's and the SDK's modules lie elsewhere on every machine: only the stage's files are
+  dependencies."""
   from raywarp.formats.usd.materials.mdl import memo, modules
   from raywarp.formats.usd.materials.mdl.baker import SdkBaker
   from raywarp.scene.model.material import Material

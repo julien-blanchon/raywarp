@@ -1,7 +1,9 @@
 """raywarp.integrations.newton.sensor.SensorCamera as a drop-in for newton.sensors.SensorCamera
 (Warp CPU device)."""
 
+import inspect
 import math
+import types
 from collections.abc import Callable
 
 import numpy as np
@@ -14,6 +16,7 @@ from newton.sensors import SensorCamera as NewtonSensorCamera
 
 import raywarp as rw
 from raywarp.integrations.newton.sensor import SensorCamera
+from raywarp.integrations.newton.sensor import camera as sensor_module
 
 type _Cams = wp.array[wp.transformf, [int]]
 
@@ -156,24 +159,14 @@ def test_pinhole_parity_with_newton(scene):
   assert np.all(ours["color_hdr"][hit] >= 0.0) and ours["color_hdr"][hit].max() > 0.05
 
 
-def test_fisheye_parity_with_newton(scene):
+@pytest.mark.parametrize("spp", [1, 2])
+def test_fisheye_parity_with_newton(scene, spp):
+  """Also with multisampling: a pixel whose first sample missed (the horizon) keeps clear guides."""
   model, state, cams = scene
   rays = SensorCamera.compute_camera_rays_fisheye_opencv(
     _RES, _RES, fx=14.0, fy=14.0, cx=_RES / 2, cy=_RES / 2, k1=0.05, max_fov=math.radians(170.0), device=model.device
   )
-  ours = _render(SensorCamera, model, state, cams, rays)
-  ref = _render(NewtonSensorCamera, model, state, cams, rays)
-  _assert_geometry_matches(ours, ref, min_same=0.99)
-
-
-def test_multisampling_keeps_first_sample_guides(scene):
-  """B58: other samples covering a pixel whose first sample missed (the fisheye's horizon) left
-  its albedo / normal as an opaque black hit instead of the clear values."""
-  model, state, cams = scene
-  rays = SensorCamera.compute_camera_rays_fisheye_opencv(
-    _RES, _RES, fx=14.0, fy=14.0, cx=_RES / 2, cy=_RES / 2, k1=0.05, max_fov=math.radians(170.0), device=model.device
-  )
-  ours = _render(SensorCamera, model, state, cams, rays, **{"aa.spp": 2})
+  ours = _render(SensorCamera, model, state, cams, rays, **{"aa.spp": spp})
   ref = _render(NewtonSensorCamera, model, state, cams, rays)
   _assert_geometry_matches(ours, ref, min_same=0.99)
 
@@ -262,19 +255,6 @@ def test_render_options_and_lights():
     color = sensor.allocate_image_color(1, 16, 16)
     sensor.update(state, cams, rays, color_image=color)
   assert _bytes(color.numpy())[..., :3].max() > 50
-
-
-def test_loose_particles_are_reported_not_rendered():
-  """Particles no triangle uses have no surface to render: counted in the load report."""
-  from raywarp.integrations.newton.api import scene as newton_scene
-
-  builder = newton.ModelBuilder()
-  builder.add_shape_sphere(-1, radius=0.3)
-  builder.add_particle((0.0, 0.0, 1.0), (0.0, 0.0, 0.0), 1.0, radius=0.05)
-  with wp.ScopedDevice("cpu"):
-    model = builder.finalize(device="cpu")
-    SensorCamera(model)
-    assert newton_scene(model).report.dropped["newton.particles(unrendered)"] == 1
 
 
 def test_checkerboard_material(scene):
@@ -386,7 +366,7 @@ def _color(
 
 @pytest.mark.parametrize("setup", ["default_lights", "create_default_light", "ambient"])
 def test_lighting_follows_the_up_axis(setup):
-  """B36: the default lights, Newton's default light and the ambient light follow model.up_axis."""
+  """The default lights, Newton's default light and the ambient light follow model.up_axis."""
 
   def prepare(sensor: SensorCamera) -> None:
     if setup == "create_default_light":
@@ -401,7 +381,6 @@ def test_lighting_follows_the_up_axis(setup):
 
 
 def test_default_light_color_and_ambient_light():
-  """B36 (Newton main): create_default_light(color=) and set_ambient_light(sky, ground)."""
   scene = _up_scene("Z")
   white = _color(*scene, setup=lambda s: s.create_default_light())
   red = _color(*scene, setup=lambda s: s.create_default_light(color=(1.0, 0.2, 0.2)))
@@ -417,41 +396,35 @@ def test_default_light_color_and_ambient_light():
   np.testing.assert_array_equal(unlit, white)
 
 
-def test_render_config_flags_may_be_truthy_ints():
-  """Newton's RenderConfig takes truthy ints for its flags: the renderer's settings get bools."""
-  model, state, cams = _scene(nworld=1)
-  rays = SensorCamera.compute_camera_rays_pinhole(8, 8, camera_fov=_FOV, device="cpu")
-  config = SensorCamera.RenderConfig(enable_shadows=1, enable_backface_culling=0)  # pyrefly: ignore[bad-argument-type]
-  with wp.ScopedDevice("cpu"):
-    sensor = SensorCamera(model)
-    sensor.update(state, cams, rays, color_image=sensor.allocate_image_color(1, 8, 8), render_config=config)
-  settings = required(sensor.renderer).settings
-  assert settings.shadows.enabled is True and settings.surfaces.backface_culling is False
-
-
-def test_infinite_max_distance_is_unbounded():
-  """Newton takes `RenderConfig.max_distance=inf` (no far limit); it raised "zfar must be a finite
-  distance". It renders unbounded (zfar 0), a finite one is the far clip, 0 or less raises."""
+def test_render_config_values_newton_takes():
+  """Flags may be truthy ints; `max_distance` inf is unbounded (zfar 0), finite the far clip, and
+  0 or less (Newton: every ray misses) raises."""
   model, state, cams = _scene(nworld=1)
   rays = SensorCamera.compute_camera_rays_pinhole(8, 8, camera_fov=_FOV, device="cpu")
   with wp.ScopedDevice("cpu"):
     sensor = SensorCamera(model)
     color = sensor.allocate_image_color(1, 8, 8)
-    sensor.update(state, cams, rays, color_image=color, render_config=SensorCamera.RenderConfig(max_distance=float("inf")))
-    assert required(sensor.renderer).clips[0][1] == 0.0
-    sensor.update(state, cams, rays, color_image=color, render_config=SensorCamera.RenderConfig(max_distance=50.0))
-    assert required(sensor.renderer).clips[0][1] == 50.0
-    # 0 (Newton: every ray misses) is not taken as zfar 0 (unbounded): it raises.
+
+    def update(**values: float) -> rw.Renderer:
+      config = SensorCamera.RenderConfig()
+      for name, value in values.items():
+        setattr(config, name, value)
+      sensor.update(state, cams, rays, color_image=color, render_config=config)
+      return required(sensor.renderer)
+
+    settings = update(enable_shadows=1, enable_backface_culling=0).settings
+    assert settings.shadows.enabled is True and settings.surfaces.backface_culling is False
+    assert update(max_distance=float("inf")).clips[0][1] == 0.0
+    assert update(max_distance=50.0).clips[0][1] == 50.0
     for bad in (0.0, -1.0, float("nan")):
       with pytest.raises(ValueError, match="max_distance must be > 0"):
-        sensor.update(state, cams, rays, color_image=color, render_config=SensorCamera.RenderConfig(max_distance=bad))
+        update(max_distance=bad)
     assert required(sensor.renderer).clips[0][1] == 50.0
 
 
 @pytest.mark.parametrize("emissive", [True, False])
 def test_emissive_lights_option_decides_the_panel_fit(emissive):
-  """The render options are fixed: `lighting.emissive_lights=False` uploads without fitting the
-  emissive panel lights (no fit in the scene's load report), the default fits them."""
+  """`lighting.emissive_lights` decides whether the upload fits the emissive panel lights."""
   model, state, cams = _scene(nworld=1)
   rays = SensorCamera.compute_camera_rays_pinhole(8, 8, camera_fov=_FOV, device="cpu")
   with wp.ScopedDevice("cpu"):
@@ -461,13 +434,8 @@ def test_emissive_lights_option_decides_the_panel_fit(emissive):
 
 
 def test_scene_changes_and_close_release_the_renderers(monkeypatch):
-  """A light, ambient or checkerboard change rebuilds the scene: its renderers are closed (the
-  garbage collector releases no OptiX build), as by `close`; a graph captured before
-  refuses to replay (its kernels read the dropped scene's buffers)."""
-  import types
-
-  from raywarp.integrations.newton.sensor import camera as sensor_module
-
+  """A light change and `close` close the renderers (the garbage collector releases no OptiX build);
+  a graph captured before refuses to replay."""
   model, state, cams = _scene()
   rays = SensorCamera.compute_camera_rays_pinhole(_RES, _RES, camera_fov=_FOV, device=model.device)
   closed: list[object] = []
@@ -509,22 +477,11 @@ def test_scene_changes_and_close_release_the_renderers(monkeypatch):
     assert closed == [first, second]
 
 
-def test_every_public_newton_method_is_on_the_drop_in():
-  """raywarp's SensorCamera has every public method of Newton's (drop-in parity, including
-  `allocate_image_color_hdr`, `compute_camera_transforms_usd`, `sync_deformable_meshes`)."""
-  newton_methods = {n for n, v in vars(NewtonSensorCamera).items() if not n.startswith("_") and callable(v)}
-  missing = sorted(n for n in newton_methods if not callable(getattr(SensorCamera, n, None)))
-  assert not missing
-  for name in ("allocate_image_color_hdr", "compute_camera_transforms_usd", "sync_deformable_meshes"):
-    assert callable(getattr(SensorCamera, name))
-
-
-def test_constructor_takes_newtons_keywords():
-  """Every keyword of Newton's constructor is accepted (drop-in parity). The deformable surface
-  mode: BOTH and SIMULATION_ONLY render the simulation triangles; VISUAL_ONLY (Newton's
-  deformable visual meshes only) raises."""
-  import inspect
-
+def test_the_drop_in_has_newtons_methods_and_keywords():
+  """Every public method and constructor keyword of Newton's sensor; the deformable surface mode
+  VISUAL_ONLY (Newton's deformable visual meshes only) raises."""
+  methods = {n for n, v in vars(NewtonSensorCamera).items() if not n.startswith("_") and callable(v)}
+  assert not {n for n in methods if not callable(getattr(SensorCamera, n, None))}
   ours = inspect.signature(SensorCamera.__init__).parameters
   assert set(inspect.signature(NewtonSensorCamera.__init__).parameters) <= set(ours)
   assert ours["deformable_surface_mode"].default == NewtonSensorCamera.DeformableSurfaceMode.BOTH

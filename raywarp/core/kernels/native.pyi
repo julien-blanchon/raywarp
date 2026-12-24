@@ -26,7 +26,7 @@ class MeshHit(ctypes.Structure):
 
 class TraceResult(ctypes.Structure):
   """`mjpbr_optix::TraceResult`: distance, instance, primitive, barycentrics / normal, packed face
-  normal."""
+  normal, and whether it is in the world's own structure."""
 
   t: float
   instance: int
@@ -35,6 +35,7 @@ class TraceResult(ctypes.Structure):
   b: float
   c: float
   normal: wp.uint32
+  own: int
 
 # BVH node accessors (`core/trace/accel/nodes.py` preamble).
 def bvh_lowers(bvh_id: wp.uint64 | int) -> wp.uint64:
@@ -101,6 +102,9 @@ def packed_child(halves: wp.uint64, slot: int) -> BvhNode:
 def optix_launch_index() -> int:
   """The thread's launch index (x)."""
 
+def optix_hit_so_far(t: float, instance: int, n: wp.vec3) -> TraceResult:
+  """The best hit before any trace: a plane's (its normal `n`), or instance -1."""
+
 def optix_trace_closest(
   handle: wp.uint64 | int,
   o: wp.vec3,
@@ -110,8 +114,13 @@ def optix_trace_closest(
   ray_flags: wp.uint32 | int,
   mask: wp.uint32 | int,
   world: int,
+  first: float,
+  scale: float,
+  best: TraceResult,
 ) -> TraceResult:
-  """Closest hit of the ray through the traversable `handle` (visibility `mask`, ray `world`)."""
+  """The better of `best` and the ray's closest hit through the traversable `handle` (visibility
+  `mask`, ray `world`). The ray starts at the distance `first` of the scene's ray, its distances are
+  `scale` times the scene's."""
 
 def optix_trace_any(handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int) -> bool:
   """Whether anything is hit in (tmin, tmax) (terminates on the first hit, no hit programs)."""
@@ -130,9 +139,6 @@ def optix_trace_any_world_t(
   handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int, world: int
 ) -> float:
   """`optix_trace_any_t` whose candidate hits run the alpha test's any-hit program (ray `world`)."""
-
-def optix_miss() -> None:
-  """Miss program: clears payload 0."""
 
 def optix_payload_world() -> int:
   """The ray's world (payload 1), in hit programs."""
@@ -155,13 +161,12 @@ def optix_trace_shadow(
   d: wp.vec3,
   tmin: float,
   tmax: float,
-  ray_flags: wp.uint32,
   mask: wp.uint32,
   world: int,
   t: wp.vec3,
 ) -> wp.vec3:
-  """A shadow ray through translucent casters: the transmittance `t` after them, 0 if blocked
-  (`ray_flags`: the occlusion queries' culling)."""
+  """A shadow ray through translucent casters: the transmittance `t` after them, 0 if blocked.
+  Unculled, as the occlusion queries."""
 
 def optix_shadow_attenuate(instance: int, t: wp.vec3) -> None:
   """A translucent candidate on a shadow trace: multiplies its transmittance in, once per

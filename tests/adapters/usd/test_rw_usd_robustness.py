@@ -33,6 +33,30 @@ def test_hdr_display_color_is_clamped_and_reported(tmp_path, primitive):
   assert b.report.approximated["Mesh.primvars:displayColor.clamped"] == 1
 
 
+def test_an_indexed_display_color_shows_the_value_its_index_names(tmp_path):
+  stage = new_stage(tmp_path)
+  color = quad(stage, "/Q").CreateDisplayColorPrimvar(UsdGeom.Tokens.constant)
+  color.Set([(1.0, 0.0, 0.0), (0.0, 1.0, 0.0)])
+  color.SetIndices([1])
+  (m,) = rw.formats.usd.read(stage).materials
+  assert m.base_color == (0.0, 1.0, 0.0)
+
+
+@pytest.mark.parametrize("primitive", [False, True])
+def test_a_display_color_on_a_group_is_that_of_its_children(tmp_path, primitive):
+  """USD hands a constant primvar down to the prims below that author none."""
+  stage = new_stage(tmp_path)
+  group = UsdGeom.PrimvarsAPI(UsdGeom.Xform.Define(stage, "/G"))
+  group.CreatePrimvar("displayColor", Sdf.ValueTypeNames.Color3fArray, UsdGeom.Tokens.constant).Set([(0.0, 0.0, 1.0)])
+  group.CreatePrimvar("displayOpacity", Sdf.ValueTypeNames.FloatArray, UsdGeom.Tokens.constant).Set([0.5])
+  if primitive:
+    UsdGeom.Sphere.Define(stage, "/G/S")
+  else:
+    quad(stage, "/G/Q")
+  (m,) = rw.formats.usd.read(stage).materials
+  assert (m.base_color, m.geometry_opacity) == ((0.0, 0.0, 1.0), 0.5)
+
+
 def test_non_finite_display_values_are_reported_and_unset(tmp_path):
   """A NaN displayColor / displayOpacity is reported and left unset: the grey, opaque fallback."""
   stage = new_stage(tmp_path)
@@ -74,9 +98,8 @@ def test_nan_mesh_light_radiance_drops_the_light_not_the_stage(tmp_path):
 
 
 def _instanced_stage(tmp_path, *, instanced: bool):
-  """A quad with st, a mirrored st1 and a COLOR_0 vertex-color primvar, under /Proto; bound
-  (instanceable references /I0, /I1 when `instanced`, else directly) to a material multiplying
-  its base color by COLOR_0 and reading roughness through st1."""
+  """A quad with st, a mirrored st1 and COLOR_0, bound directly or through instanceable references
+  to a material reading COLOR_0 and st1."""
   stage = new_stage(tmp_path)
   write_png(tmp_path / "t.png", np.full((2, 2, 3), 200, np.uint8))
   UsdGeom.Xform.Define(stage, "/Proto")
@@ -109,9 +132,7 @@ def _instanced_stage(tmp_path, *, instanced: bool):
 
 
 def test_instances_read_the_vertex_colors_and_uv_set_their_material_reads(tmp_path):
-  """Prototype meshes inheriting the instance's binding read the vertex colors and the UV set
-  that material reads, as the same mesh bound directly does (no white base color, no unread
-  st1)."""
+  """As the same mesh bound directly does."""
   (tmp_path / "a").mkdir()
   (tmp_path / "b").mkdir()
   direct = rw.formats.usd.read(_instanced_stage(tmp_path / "a", instanced=False)).build()

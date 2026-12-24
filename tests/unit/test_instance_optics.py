@@ -102,9 +102,8 @@ def _glass_on(shape: str) -> rw.Scene:
 def test_glass_shapes_resolve_from_solid_glass_spheres_and_boxes_on_optix() -> None:
   """`Features.glass_shapes`: on with a solid glass primitive, off with solid glass meshes only;
   the wavefront build-word bit carries the scene's value."""
-  from raywarp.core.build.variants import resolve, tiers
+  from raywarp.core.build.variants import build_word, resolve
   from raywarp.core.kernels.abi import toggles
-  from raywarp.core.kernels.wf_common import WAVEFRONT_FEATURES
   from raywarp.core.pipeline.platform.device import DeviceCaps, OptixSupport
   from raywarp.core.pipeline.worlds import sharing
 
@@ -144,16 +143,14 @@ def test_glass_shapes_resolve_from_solid_glass_spheres_and_boxes_on_optix() -> N
     )
     res = resolve.resolve_features(s_optix, caps, None, optix_dev, casters=1)
     assert res.effective.refraction and res.effective.glass_shapes is expect, shape
-    assert bool(tiers.word(WAVEFRONT_FEATURES, res.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
+    assert bool(build_word.word(res.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
     soft = resolve.resolve_features(s_sw, caps, None, sw_dev, casters=1)
     assert soft.effective.refraction and soft.effective.glass_shapes is expect, shape
-    assert bool(tiers.word(WAVEFRONT_FEATURES, soft.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
+    assert bool(build_word.word(soft.effective) & toggles.high(toggles.GLASS_SHAPES)) is expect, shape
 
 
 def test_an_instance_that_casts_no_shadow_carries_the_no_shadow_bit() -> None:
-  """An instance without `InstanceFlags.CAST_SHADOW` (USD `primvars:doNotCastShadows`): the
-  `NO_SHADOW` bit in the instance bits (the shadow queries skip it), its shadow transmittance
-  unchanged (no translucent-caster walk for it)."""
+  """Its shadow transmittance stays: no walk through see-through casters for it."""
   b = rw.SceneBuilder()
   blend = b.add_material(
     rw.Material(base_color=(0.3, 0.6, 0.9), geometry_opacity=0.4, ext=rw.scene.RaywarpExt(alpha_mode=AlphaMode.BLEND))

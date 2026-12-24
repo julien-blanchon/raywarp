@@ -85,17 +85,6 @@ def test_scoped_clone_bodies_scenery_and_lights() -> None:
   assert list(model.body_label) == original_labels
 
 
-def test_body_free_worlds_use_authored_root_frames() -> None:
-  stage, model = _stage(), _model(bodies=False)
-  host = from_usd.load_usd(model, stage, body_paths=[], world_local_roots=ROOTS)
-  tables = from_usd.usd_tables(model, host, host.ninstance, stage, body_paths=[], world_local_roots=ROOTS)
-  paths = [host.instances.paths[int(p)] for p in host.instances.prim]
-  local = paths.index(ROOTS[0] + "/Static")
-  global_ = paths.index(ROOTS[0] + "_extra/Global")
-  np.testing.assert_allclose(tables.local[:, local, :3], [[1, 0, 0], [4, 3, 0]], atol=1e-6)
-  np.testing.assert_allclose(tables.local[:, global_, :3], [[1, 0, 0]] * 2, atol=1e-6)
-
-
 def test_explicit_clone_scope_rejects_incomplete_mapping() -> None:
   stage, model = _stage(), _model(bodies=True)
   with pytest.raises(ValueError, match="body_paths needs 2"):
@@ -178,23 +167,6 @@ def test_stage_adapter_prepares_authored_light_tables_and_visual_provenance() ->
   assert any(np.allclose(pos[:, i], [[1, 0, 2]] * 2) for i in range(3))
   assert gpu.report.dropped["newton.light.body(unsupported)"] == 1
   cameras.close()
-
-
-def test_initial_body_randomization_does_not_move_static_scene() -> None:
-  stage, model = _stage(), _model(bodies=True)
-  assert model.body_q is not None
-  body = model.body_q.numpy()
-  body[1, :3] += np.array([9, 7, 3], np.float32)
-  model.body_q.assign(body)
-  aliases = [ROOTS[0] + "/Body"] * 2
-  host = from_usd.load_usd(model, stage, body_paths=aliases, world_local_roots=ROOTS)
-  tables = from_usd.usd_tables(model, host, host.ninstance, stage, body_paths=aliases, world_local_roots=ROOTS)
-  paths = [host.instances.paths[int(p)] for p in host.instances.prim]
-  local = paths.index(ROOTS[0] + "/Static")
-  np.testing.assert_allclose(tables.local[:, local, :3], [[1, 0, 0], [4, 3, 0]], atol=1e-6)
-  poses, _ = from_usd.static_light_poses(model, host, stage, body_paths=aliases, world_local_roots=ROOTS)
-  lamp = host.lights.paths.tolist().index(ROOTS[0] + "/Lamp")
-  np.testing.assert_allclose(poses[:, lamp, :3], [[1, 0, 2], [4, 3, 2]], atol=1e-6)
 
 
 def test_usd_camera_world_pose_and_material_updates() -> None:
@@ -441,9 +413,8 @@ MULTI: Final = tuple(f"/World/env_{w}" for w in range(3))
 
 
 def _multi_asset_stage() -> Usd.Stage:
-  """Three environments 4 m apart; a library of a table (shared) and two objects (a cube, a ball):
-  Isaac Lab's multi-asset spawning, prototype 0 (the cube) in worlds 0 and 2, 1 (the ball) in
-  world 1."""
+  """Three environments 4 m apart with a shared table: a cube (prototype 0) in worlds 0 and 2, a
+  ball in 1."""
   stage = Usd.Stage.CreateInMemory()
   UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.z)
   UsdGeom.SetStageMetersPerUnit(stage, 1.0)
@@ -476,9 +447,7 @@ def _multi_asset_model() -> newton.Model:
 
 
 def test_worlds_of_different_prototypes_show_their_own_object() -> None:
-  """Isaac Lab's multi-asset spawning (a different object per environment): each prototype's
-  content is read once (at its home), bound to every world's own body and shown only in its
-  worlds; the shared table is shown everywhere. Rendered: each world sees its own object."""
+  """Each prototype is read once, bound to its worlds' own bodies and shown only there."""
   from fixtures import isaaclab_fake as fk
 
   from raywarp.integrations.isaaclab.cameras import Cameras

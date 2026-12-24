@@ -103,11 +103,11 @@ def cut_material[G: GeometryFields](
 
 
 @specialize
-def make_mesh_uv(*, live_uv: bool, bound: int):
+def make_mesh_uv(bound: int):
   """mesh_uv(geo, gi, mesh_id, face, bary_u, bary_v, repeat, mat_id) -> (uv, has_uv): the tiled
   texture coordinate at barycentrics (u, v) of a face of instance gi's mesh, shared by the alpha
-  test, the uv output (`make_hit_uv`) and the OptiX any-hit test (`make_cut_triangle`); `live_uv`:
-  the live material UV mapping where the word's bit has it (`toggles.MAP_LIVE_UV`; `bound`:
+  test, the uv output (`make_hit_uv`) and the OptiX any-hit test (`make_cut_triangle`), with
+  the live material UV mapping where the word has it (`toggles.MAP_LIVE_UV`; `bound`:
   Features.bound)."""
   address = live_uv_address()
   field = toggles.bound_on(bound, high=True)
@@ -131,11 +131,9 @@ def make_mesh_uv(*, live_uv: bool, bound: int):
     c = geo.cut
     adr = wp.vec2i(0)
     xf = uv_xform(0.0)
-    live = bool(False)
-    if wp.static(live_uv):
-      live = field(geo.bits2, wp.static(toggles.MAP_LIVE_UV))
-      if live:
-        adr, xf = address(c, mesh_id, mat_id)
+    live = field(geo.bits2, wp.static(toggles.MAP_LIVE_UV))
+    if live:
+      adr, xf = address(c, mesh_id, mat_id)
     if not live:
       own = geo.mesh_instance[gi]
       adr = own.texcoord
@@ -151,13 +149,13 @@ def make_mesh_uv(*, live_uv: bool, bound: int):
 
 
 @specialize  # the alpha test and the uv output of one kernel share one copy
-def make_hit_uv(shape_types: tuple[int, ...], *, compact: bool, world_uv: bool = False, live_uv: bool = False, bound: int = 0):
+def make_hit_uv(shape_types: tuple[int, ...], *, compact: bool, bound: int = 0):
   """hit_uv(geo, worldid, hit, point, direction, mat_id) -> (uv, has_uv): the texture coordinate
   the maps of material `mat_id` read at a camera-ray hit (mesh UVs or the primitive projection,
-  the material's tiling applied; the alpha test's, the uv output's). `world_uv`
-  (Features.world_uv; the uv output): a material's world projection first, as `uv_frame`. `bound`:
-  Features.bound (`instance_pose`, the primitives' shape bits)."""
-  mesh_uv = make_mesh_uv(live_uv=live_uv, bound=bound)
+  the material's tiling applied; the alpha test's, the uv output's);
+  a material's world projection first, as `uv_frame`. `bound`: Features.bound (`instance_pose`, the
+  primitives' shape bits)."""
+  mesh_uv = make_mesh_uv(bound)
   pose = instance_pose(compact=compact, bound=bound)
   primitive_uv = texture.make_primitive_uv(shape_types, bound)
   has_mesh = int(ShapeType.MESH) in shape_types or int(ShapeType.SDF) in shape_types
@@ -178,11 +176,10 @@ def make_hit_uv(shape_types: tuple[int, ...], *, compact: bool, world_uv: bool =
     """(texture coordinate, whether the hit has one) of instance hit (a material `mat_id` >= 0)."""
     gi = hit.instance_id
     c = geo.cut
-    if wp.static(world_uv):
-      m = batched(c.material_uv_world, worldid, mat_id)
-      if world_projected(m):
-        world, _tangent, _bitangent, _per_length = world_uv_frame(m, point, hit.normal, wp.identity(3, dtype=float))
-        return world, True
+    m = batched(c.material_uv_world, worldid, mat_id)
+    if world_projected(m):
+      world, _tangent, _bitangent, _per_length = world_uv_frame(m, point, hit.normal, wp.identity(3, dtype=float))
+      return world, True
     repeat = batched(c.material_tex_repeat, worldid, mat_id)
     gtype = geo.instance_type[gi]
     is_mesh = gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF)
@@ -210,12 +207,10 @@ def make_hit_uv(shape_types: tuple[int, ...], *, compact: bool, world_uv: bool =
 
 
 @specialize
-def make_cut_away(
-  shape_types: tuple[int, ...], *, compact: bool, live_uv: bool = False, world_uv: bool = False, bound: int = 0
-):
+def make_cut_away(shape_types: tuple[int, ...], *, compact: bool, bound: int = 0):
   """The alpha test of a hit (`CutAway`) for these instance types and pose layout (`bound`:
   Features.bound)."""
-  hit_uv = make_hit_uv(shape_types, compact=compact, live_uv=live_uv, world_uv=world_uv, bound=bound)
+  hit_uv = make_hit_uv(shape_types, compact=compact, bound=bound)
 
   @wp.func
   @device_generic
@@ -270,14 +265,14 @@ def world_cutout[G: GeometryFields](
 
 
 @specialize
-def make_cut_triangle(*, has_mesh: bool, has_box: bool, live_uv: bool = False, bound: int = 0):
+def make_cut_triangle(bound: int):
   """cut_triangle(geo, worldid, gi, face, bary, object_origin, object_direction, t) -> whether the
   OptiX any-hit program ignores the candidate triangle hit (its alpha test). Mesh
   instance gi: face `face` at OptiX barycentrics `bary` (b1, b2). Box instance gi (accel's unit cube
   scaled to the half sizes): triangle `face` of the cube, the object-space ray (the cube's frame)
   at distance t. `bound`: Features.bound (the live UV mapping's bit).
   """
-  mesh_uv = make_mesh_uv(live_uv=live_uv, bound=bound)
+  mesh_uv = make_mesh_uv(bound)
   primitive_uv = texture.make_primitive_uv((int(ShapeType.BOX),), 0)  # a box candidate: its own program
 
   @wp.func
@@ -303,29 +298,27 @@ def make_cut_triangle(*, has_mesh: bool, has_box: bool, live_uv: bool = False, b
     repeat = batched(c.material_tex_repeat, worldid, mat_id)
     uv = wp.vec2(0.0)
     has_uv = False
-    if wp.static(has_mesh):
-      gtype = geo.instance_type[gi]
-      if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
-        mesh_id = in_table(batched(geo.instance_mesh, worldid, gi), geo.nmesh)
-        if mesh_id >= 0:
-          # OptiX (b1, b2) weight vertices 1 and 2; MuJoCo Warp's (u, v) vertices 0 and 1.
-          uv, has_uv = mesh_uv(geo, gi, mesh_id, face, 1.0 - bary[0] - bary[1], bary[0], repeat, mat_id)
-    if wp.static(has_box):
-      if geo.instance_type[gi] == int(ShapeType.BOX):
-        size = batched(geo.instance_size, worldid, gi)
-        # Unit-cube face `face // 2` (accel): outward normal, towards the ray as cut_away's.
-        k = face // 2
-        # The face's axis by selects (a dynamic component write puts the vector in local memory).
-        sign = wp.where(k % 2 == 0, 1.0, -1.0)
-        axis = k // 2
-        normal = wp.vec3(wp.where(axis == 0, sign, 0.0), wp.where(axis == 1, sign, 0.0), wp.where(axis == 2, sign, 0.0))
-        if wp.dot(normal, object_direction) > 0.0:
-          normal = -normal
-        local = wp.cw_mul(object_origin + object_direction * t, size)
-        uniform = batched(c.material_tex_uniform, worldid, mat_id)
-        uv0, rep, offset, _grad_u, _grad_v = primitive_uv(geo.bits, int(ShapeType.BOX), local, normal, size, repeat, uniform)
-        uv = wp.cw_mul(uv0, rep) + offset
-        has_uv = True
+    gtype = geo.instance_type[gi]
+    if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
+      mesh_id = in_table(batched(geo.instance_mesh, worldid, gi), geo.nmesh)
+      if mesh_id >= 0:
+        # OptiX (b1, b2) weight vertices 1 and 2; MuJoCo Warp's (u, v) vertices 0 and 1.
+        uv, has_uv = mesh_uv(geo, gi, mesh_id, face, 1.0 - bary[0] - bary[1], bary[0], repeat, mat_id)
+    if geo.instance_type[gi] == int(ShapeType.BOX):
+      size = batched(geo.instance_size, worldid, gi)
+      # Unit-cube face `face // 2` (accel): outward normal, towards the ray as cut_away's.
+      k = face // 2
+      # The face's axis by selects (a dynamic component write puts the vector in local memory).
+      sign = wp.where(k % 2 == 0, 1.0, -1.0)
+      axis = k // 2
+      normal = wp.vec3(wp.where(axis == 0, sign, 0.0), wp.where(axis == 1, sign, 0.0), wp.where(axis == 2, sign, 0.0))
+      if wp.dot(normal, object_direction) > 0.0:
+        normal = -normal
+      local = wp.cw_mul(object_origin + object_direction * t, size)
+      uniform = batched(c.material_tex_uniform, worldid, mat_id)
+      uv0, rep, offset, _grad_u, _grad_v = primitive_uv(geo.bits, int(ShapeType.BOX), local, normal, size, repeat, uniform)
+      uv = wp.cw_mul(uv0, rep) + offset
+      has_uv = True
     if not has_uv:
       return False
     return mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, world_dist, c.mip_coverage)

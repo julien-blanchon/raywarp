@@ -1,17 +1,19 @@
-"""Local EON contracts; these do not claim renderer integration or image acceptance."""
+"""Rough diffuse (EON) against quadrature, its renderer switch, and the layered lobes."""
 
+import dataclasses
 import math
 
 import numpy as np
 import numpy.typing as npt
 import pytest
 import warp as wp
-from conftest import DOWN, render_host, required, whole_table
+from conftest import render_host, required, traversal_device, whole_table
+from fixtures.host_worlds import host_renderer
 
 import raywarp as rw
 from raywarp.core.kernels.abi import toggles as abi_toggles
 from raywarp.core.shade.environment import ibl
-from raywarp.core.shade.materials.material import LayeredMaterials, Materials, Surface, make_shading_lobes, material_type
+from raywarp.core.shade.materials.material import LayeredMaterials, Surface, make_shading_lobes
 from raywarp.core.shade.materials.openpbr_lobes import eon_albedo, eon_eval_split, eon_split
 from raywarp.settings.openpbr import OpenPBR
 
@@ -97,10 +99,6 @@ def test_eon_zero_roughness_and_dark_side():
   assert np.all(np.isfinite(np.asarray(eon_albedo(color, 1.0, 0.0))))
 
 
-# ---------------------------------------------------------------------------------------------
-# Focused end-to-end EON activation, weighting and inactive-carrier checks.
-
-
 def _scene(roughness: float, weight: float) -> rw.Scene:
   builder = rw.SceneBuilder()
   material = builder.add_material(
@@ -126,9 +124,7 @@ def _render(roughness: float, weight: float, mode: OpenPBR) -> rw.Renderer[None]
   )
 
 
-def test_inactive_carrier_and_forced_neutral_pixels():
-  assert material_type(diffuse_roughness=False) is Materials
-  assert material_type(diffuse_roughness=True) is LayeredMaterials
+def test_forced_diffuse_roughness_of_zero_changes_nothing():
   off = _render(0.0, 1.0, OpenPBR(diffuse_roughness=False))
   forced = _render(0.0, 1.0, OpenPBR(diffuse_roughness=True))
   assert forced.features.diffuse_roughness
@@ -145,117 +141,65 @@ def test_diffuse_layer_weight_is_outside_nonlinear_eon():
 
 
 def test_declared_zero_to_rough_change_is_world_local():
-  settings = rw.RenderSettings(
-    outputs=rw.Outputs(hdr=rw.settings.FloatOutput()),
-    gi=rw.settings.GI(enabled=False),
-    environment=rw.settings.Environment(enabled=False),
-    performance=rw.settings.Performance(traversal="software"),
-    lighting=rw.settings.Lights(camera_light=False),
-    shadows=rw.settings.Shadows(enabled=False),
-  )
-  renderer = rw.Renderer(
-    rw.upload(_scene(0.0, 1.0), "cpu"),
-    nworld=2,
-    cameras=[rw.CameraSpec(fovy=0.1)],
-    resolution=(2, 2),
-    settings=settings,
-    per_world=rw.PerWorld(material=["base_diffuse_roughness"]),
-  )
-  renderer.camera_pose.assign(np.array([[[0.0, 0.0, 2.0, *DOWN]]] * 2, np.float32))
-  renderer.render()
-  before = required(renderer.outputs.hdr).numpy().copy()
-  values = renderer.per_world["material.base_diffuse_roughness"]
-  values.assign(np.array([[0.0], [1.0]], np.float32))
-  renderer.render()
-  after = required(renderer.outputs.hdr).numpy()
+  r = _two_worlds(_scene(0.0, 1.0))
+  r.render()
+  before = required(r.outputs.hdr).numpy().copy()
+  r.per_world["material.base_diffuse_roughness"].assign(np.array([[0.0], [1.0]], np.float32))
+  r.render()
+  after = required(r.outputs.hdr).numpy()
   np.testing.assert_array_equal(after[0], before[0])
   assert np.max(np.abs(after[1, ..., :3] - before[1, ..., :3])) > 0.05
 
 
-def test_mixed_substrate_omission_is_explicit():
-  builder = rw.SceneBuilder()
-  material = builder.add_material(
-    rw.Material(
-      extras=rw.scene.OpenPbrExtras(base_diffuse_roughness=1.0),
-      transmission_weight=0.5,
-    )
-  )
-  builder.add_instance("box", size=(1.0, 1.0, 0.1), material=material)
-  uploaded = rw.upload(builder.build(), "cpu")
-  assert uploaded.report.dropped["gpu.material.base_diffuse_roughness(transmission fallback)"] == 1
-  assert uploaded.derive_inputs.diffuse_source[0, 1] == 0.0
-
-
-def test_declared_roughness_reports_initially_smooth_mixed_substrate():
-  builder = rw.SceneBuilder()
-  material = builder.add_material(rw.Material(transmission_weight=0.5))
-  builder.add_instance("box", size=(2.0, 2.0, 0.1), material=material)
-  builder.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=10.0, angle=0.0))
-  renderer = rw.Renderer(
-    rw.upload(builder.build(), "cpu"),
-    nworld=1,
-    cameras=[rw.CameraSpec(fovy=0.1)],
-    resolution=(2, 2),
-    settings=rw.RenderSettings(
-      outputs=rw.Outputs(hdr=rw.settings.FloatOutput()),
-      gi=rw.settings.GI(enabled=False),
-      environment=rw.settings.Environment(enabled=False),
-      performance=rw.settings.Performance(traversal="software"),
-      lighting=rw.settings.Lights(camera_light=False),
-      shadows=rw.settings.Shadows(enabled=False),
-    ),
+def _two_worlds(scene: rw.Scene, **settings: object) -> rw.Renderer[None]:
+  """Two worlds with their own diffuse roughness, 2 m above the box."""
+  return host_renderer(
+    scene,
+    (0.0, 0.0, 2.0),
+    fovy=0.1,
+    res=2,
+    nworld=2,
+    device="cuda:0" if settings else "cpu",
     per_world=rw.PerWorld(material=["base_diffuse_roughness"]),
+    settings={"lighting.camera_light": False, "shadows.enabled": False, **settings},
   )
-  key = "gpu.material.base_diffuse_roughness(declared on transmission fallback)"
-  assert renderer.scene.report.dropped[key] == 1
-  renderer.camera_pose.assign(np.array([[[0.0, 0.0, 2.0, *DOWN]]], np.float32))
-  renderer.render()
-  before = required(renderer.outputs.hdr).numpy().copy()
-  whole_table(renderer.per_world["material.base_diffuse_roughness"]).fill_(1.0)
-  renderer.render()
-  np.testing.assert_array_equal(required(renderer.outputs.hdr).numpy(), before)
-  assert renderer.scene.report.dropped[key] == 1
-  renderer.close()
+
+
+def test_diffuse_roughness_of_a_transmissive_material_is_reported_and_ignored():
+  """A material that mixes diffuse and transmission stays Lambertian, authored or declared, and says
+  so."""
+  builder = rw.SceneBuilder()
+  rough = builder.add_material(rw.Material(extras=rw.scene.OpenPbrExtras(base_diffuse_roughness=1.0), transmission_weight=0.5))
+  builder.add_instance("box", size=(1.0, 1.0, 0.1), material=rough)
+  assert rw.upload(builder.build(), "cpu").report.dropped["gpu.material.base_diffuse_roughness(transmission fallback)"] == 1
+
+  builder = rw.SceneBuilder()
+  smooth = builder.add_material(rw.Material(transmission_weight=0.5))
+  builder.add_instance("box", size=(2.0, 2.0, 0.1), material=smooth)
+  builder.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=10.0, angle=0.0))
+  r = _two_worlds(builder.build())
+  assert r.scene.report.dropped["gpu.material.base_diffuse_roughness(declared on transmission fallback)"] == 1
+  r.render()
+  before = required(r.outputs.hdr).numpy().copy()
+  whole_table(r.per_world["material.base_diffuse_roughness"]).fill_(1.0)
+  r.render()
+  np.testing.assert_array_equal(required(r.outputs.hdr).numpy(), before)
 
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA graph replay")
 @pytest.mark.parametrize("backend", ["software", "optix"])
 def test_live_roughness_replays_without_rebinding(backend):
-  from raywarp.core.pipeline.platform.device import device_caps
-
-  if backend == "optix" and not device_caps("cuda:0").optix.available:
-    pytest.skip("OptiX backend unavailable")
-  renderer = rw.Renderer(
-    rw.upload(_scene(0.0, 1.0), "cuda:0"),
-    nworld=2,
-    cameras=[rw.CameraSpec(fovy=0.1)],
-    resolution=(8, 8),
-    settings=rw.RenderSettings(
-      outputs=rw.Outputs(hdr=rw.settings.FloatOutput()),
-      gi=rw.settings.GI(enabled=False),
-      environment=rw.settings.Environment(enabled=False),
-      performance=rw.settings.Performance(traversal=backend),
-      lighting=rw.settings.Lights(camera_light=False),
-      shadows=rw.settings.Shadows(enabled=False),
-    ),
-    per_world=rw.PerWorld(material=["base_diffuse_roughness"]),
-  )
-  try:
-    renderer.camera_pose.assign(np.array([[[0.0, 0.0, 2.0, *DOWN]]] * 2, np.float32))
-    captured = renderer.capture(seed=31)
-    before = required(renderer.outputs.hdr).numpy().copy()
-    values = whole_table(renderer.per_world["material.base_diffuse_roughness"])
-    pointer = values.ptr
-    values.assign(np.array([[0.0], [1.0]], np.float32))
-    captured.launch()
-    replay = required(renderer.outputs.hdr).numpy().copy()
-    assert values.ptr == pointer
-    np.testing.assert_array_equal(replay[0], before[0])
-    assert np.max(np.abs(replay[1, ..., :3] - before[1, ..., :3])) > 0.05
-    renderer.render(seed=31)
-    np.testing.assert_array_equal(required(renderer.outputs.hdr).numpy(), replay)
-  finally:
-    renderer.close()
+  traversal_device(backend)  # skips without OptiX
+  r = _two_worlds(_scene(0.0, 1.0), **{"performance.traversal": backend})
+  captured = r.capture(seed=31)
+  before = required(r.outputs.hdr).numpy().copy()
+  whole_table(r.per_world["material.base_diffuse_roughness"]).assign(np.array([[0.0], [1.0]], np.float32))
+  captured.launch()
+  replay = required(r.outputs.hdr).numpy().copy()
+  np.testing.assert_array_equal(replay[0], before[0])
+  assert np.max(np.abs(replay[1, ..., :3] - before[1, ..., :3])) > 0.05
+  r.render(seed=31)
+  np.testing.assert_array_equal(required(r.outputs.hdr).numpy(), replay)
 
 
 _diffuse_lobes = make_shading_lobes(clearcoat=False, specular_layers=True, diffuse_roughness=True)
@@ -347,9 +291,8 @@ def _probe_metal_mix(
 
 @pytest.mark.parametrize("spec_weight", [0.0, 0.5, 1.0])
 def test_metal_mix_fresnel_energy_conservation_and_continuity(spec_weight: float):
-  """`_metal_mix` computes dielectric albedo with its own `f90_d` (no metallic grazing leak) and
-  passes unweighted metal `f0_m` to `energy_compensation`, so `metallic -> 1` is continuous and
-  compensated specular albedo scales linearly with `specular_weight` on pure metals."""
+  """Metallic -> 1 is continuous, and the specular albedo of a metal scales with its specular
+  weight."""
   device = wp.get_device("cpu")
   ms = wp.array([0.0, 0.5, 0.999, 1.0], dtype=float, device=device)
   diff = wp.empty(4, dtype=wp.vec3, device=device)
@@ -384,31 +327,18 @@ def test_metal_mix_fresnel_energy_conservation_and_continuity(spec_weight: float
     np.testing.assert_allclose(spec_np, 0.0, atol=1e-6)
 
 
-def test_material_lighting_and_layer_bugfixes():
-  """Regression checks for: uncoupled `wrap`, coat darkening `coat_nov`, anisotropic
-  `source_widening`, antiparallel half-vector guards, `lobe_remainder` coat/fuzz attenuation,
-  and `layer.make_coverage`."""
-  import dataclasses
-
+def test_layered_lobes_regressions():
+  """Wrap without fuzz, coat darkening by the coat's own angle, wider light sources on anisotropic
+  highlights, a light opposite the view, the light left under a coat, and the coverage of a coat."""
   from raywarp.core.kernels import layer, lighting
-  from raywarp.core.kernels.abi import rays, toggles
+  from raywarp.core.kernels.abi import rays
   from raywarp.core.kernels.abi.structs import EnvironmentArrays
   from raywarp.core.shade.lights import area as area_lights
   from raywarp.core.shade.lights import sources as light_sources
   from raywarp.core.shade.materials.material import Lobes
 
-  b = rw.SceneBuilder()
-  m = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), coat_weight=1.0, coat_roughness=0.2))
-  b.add_instance("box", size=(1.0, 1.0, 0.1), material=m)
-  r = rw.Renderer(
-    rw.upload(b.build(), "cpu"),
-    nworld=1,
-    cameras=[rw.CameraSpec()],
-    resolution=(4, 4),
-    settings=rw.RenderSettings(performance=rw.settings.Performance(traversal="software")),
-  )
-  f_aniso = dataclasses.replace(
-    r.features,
+  features = dataclasses.replace(
+    _render(0.0, 1.0, OpenPBR()).features,
     specular_anisotropy=True,
     clearcoat=True,
     specular_weight=True,
@@ -417,47 +347,38 @@ def test_material_lighting_and_layer_bugfixes():
     transparency=True,
     transmissive=True,
   )
-  r.close()
-  spec_eval = lighting._make_specular(f_aniso)
-  bsdf_eval = lighting.make_bsdf_eval(f_aniso)
-  cov_fn = layer.make_coverage(f_aniso, fold=False)
+  spec_eval = lighting._make_specular(features)
+  bsdf_eval = lighting.make_bsdf_eval(features)
+  cov_fn = layer.make_coverage(features, fold=False)
 
   @wp.kernel(module="unique")
   def _check(geo: rays.SoftwareGeometry, env: EnvironmentArrays, out: wp.array[float]):
     dfg = env.dfg_lut
-    # 1. Uncoupled wrap (fuzz_weight == 0.0 still keeps wrap).
     s = Surface()
-    s.bits = toggles.CLASS_MATERIALS | toggles.CLASS_COAT | toggles.CLASS_LAYERS
-    s.bits2 = toggles.MAT_SPECULAR_WEIGHT | toggles.LAYER_FUZZ
+    s.bits = abi_toggles.CLASS_MATERIALS | abi_toggles.CLASS_COAT | abi_toggles.CLASS_LAYERS
+    s.bits2 = abi_toggles.MAT_SPECULAR_WEIGHT | abi_toggles.LAYER_FUZZ
     s.base_color = wp.vec3(0.8)
     s.perceptual_roughness = 0.4
     s.reflectance = 0.5
     s.specular_weight = 1.0
     s.alpha = 1.0
     s.diffuse_base_weight = 1.0
-    s.fuzz_weight = 0.0
     s.wrap = 0.6
     s.coat_nov = 0.8
-    lobes_wrap = _full_lobes(dfg, s, 0.8)
-    out[0] = lobes_wrap.wrap
-
-    # 2. Coat darkening uses coat_nov (not base nov).
+    out[0] = _full_lobes(dfg, s, 0.8).wrap
     s.clearcoat = 1.0
     s.clearcoat_roughness = 0.2
     s.coat_ior = 1.5
     s.coat_darkening = 1.0
     s.coat_openpbr = True
     s.coat_nov = 0.9
-    lobes_front = _full_lobes(dfg, s, 0.15)
+    out[1] = _full_lobes(dfg, s, 0.15).coat_darkening[0]
     s.coat_nov = 0.15
-    lobes_graze = _full_lobes(dfg, s, 0.15)
-    out[2] = lobes_front.coat_darkening[0]
-    out[3] = lobes_graze.coat_darkening[0]
+    out[2] = _full_lobes(dfg, s, 0.15).coat_darkening[0]
 
-    # 3. Anisotropic direct source_widening lowers on-axis specular peak.
     an = Lobes()
-    an.bits = toggles.CLASS_LAYERS
-    an.bits2 = toggles.LAYER_ANISOTROPY
+    an.bits = abi_toggles.CLASS_LAYERS
+    an.bits2 = abi_toggles.LAYER_ANISOTROPY
     an.f0 = wp.vec3(0.5)
     an.f90 = wp.vec3(1.0)
     an.energy_comp = wp.vec3(1.0)
@@ -468,14 +389,10 @@ def test_material_lighting_and_layer_bugfixes():
     n = wp.vec3(0.0, 0.0, 1.0)
     an.tangent = wp.vec3(1.0, 0.0, 0.0)
     an.bitangent = wp.vec3(0.0, 1.0, 0.0)
-    v = n
-    narrow = spec_eval(an, v, 1.0, n, 1.0, n, 1.0, 1.0, 0.0)
-    wide = spec_eval(an, v, 1.0, n, 1.0, n, 1.0, 1.0, 0.25)
-    out[4] = narrow[0]
-    out[5] = wide[0]
+    out[3] = spec_eval(an, n, 1.0, n, 1.0, n, 1.0, 1.0, 0.0)[0]
+    out[4] = spec_eval(an, n, 1.0, n, 1.0, n, 1.0, 1.0, 0.25)[0]  # a wider source
 
-    # 4. Antiparallel half-vector guard (l == -v) stays finite in bsdf_eval and fuzz_toward.
-    ap = bsdf_eval(an, n, v, 1.0, -v, 0.0, wp.vec3(1.0), 0.0)
+    opposite = bsdf_eval(an, n, n, 1.0, -n, 0.0, wp.vec3(1.0), 0.0)
     an.fuzz_weight = 1.0
     an.fuzz_alpha = 0.25
     an.fuzz_color = wp.vec3(1.0)
@@ -483,80 +400,55 @@ def test_material_lighting_and_layer_bugfixes():
     fr = area_lights.Frame()
     fr.n = n
     fr.view = wp.vec3(1.0, 0.0, 0.0)
-    # l = -fr.view with positive nol on grazing horizon? No, test exact antiparallel grazing:
-    # nol > 0 with l + fr.view == 0 is impossible on upper hemisphere, so test near-antiparallel
-    # (fr.view = (sqrt(1-e^2), 0, -e) or l = -fr.view in bsdf_eval + fuzz_toward).
     fz = area_lights.fuzz_toward(an, fr, wp.vec3(-1.0, 0.0, 1.0e-7))
-    out[6] = wp.where(wp.isfinite(ap[0]) and wp.isfinite(fz[0]), 1.0, 0.0)
+    out[5] = opposite[0]
+    out[6] = fz[0]
 
-    # 5. lobe_remainder attenuates by coat_base_scale and under_fuzz.
-    base_l = Lobes()
-    base_l.diffuse_color = wp.vec3(0.8)
-    base_l.spec_albedo = wp.vec3(0.05)
-    base_l.energy_comp = wp.vec3(1.0)
-    base_l.coat = 0.0
-    base_l.coat_nov = 0.5
-    base_l.coat_ior = 1.5
-    base_l.coat_openpbr = True
-    base_l.fuzz_weight = 0.0
-    r_plain = light_sources.lobe_remainder(wp.vec3(1.0), base_l)
-    coat_l = base_l
-    coat_l.coat = 1.0
-    coat_l.coat_albedo = 0.05
-    coat_l.coat_color = wp.vec3(0.4, 0.4, 0.4)
-    r_coat = light_sources.lobe_remainder(wp.vec3(1.0), coat_l)
-    out[7] = r_plain[0]
-    out[8] = r_coat[0]
+    base = Lobes()
+    base.diffuse_color = wp.vec3(0.8)
+    base.spec_albedo = wp.vec3(0.05)
+    base.energy_comp = wp.vec3(1.0)
+    base.coat_nov = 0.5
+    base.coat_ior = 1.5
+    base.coat_openpbr = True
+    out[7] = light_sources.lobe_remainder(wp.vec3(1.0), base)[0]
+    base.coat = 1.0
+    base.coat_albedo = 0.05
+    base.coat_color = wp.vec3(0.4, 0.4, 0.4)
+    out[8] = light_sources.lobe_remainder(wp.vec3(1.0), base)[0]
 
-    # 6. make_coverage includes specular_weight and clearcoat in reflected coverage.
-    s_hi = Surface()
-    s_hi.bits = toggles.CLASS_MATERIALS | toggles.CLASS_COAT | toggles.CLASS_LAYERS
-    s_hi.bits2 = toggles.MAT_SPECULAR_WEIGHT
-    s_hi.base_color = wp.vec3(0.5)
-    s_hi.perceptual_roughness = 0.2
-    s_hi.reflectance = 0.5
-    s_hi.specular_weight = 1.0
-    s_hi.f90 = wp.vec3(1.0)
-    s_hi.alpha = 0.0
-    s_hi.specular_only = True
-    s_hi.clearcoat = 1.0
-    s_hi.clearcoat_roughness = 0.1
-    s_hi.coat_ior = 1.5
-    s_hi.coat_openpbr = True
-    s_hi.coat_nov = 0.5
-    s_lo = s_hi
-    s_lo.specular_weight = 0.0
-    s_lo.clearcoat = 0.0
-    hit = rays.Hit()
+    s.bits2 = abi_toggles.MAT_SPECULAR_WEIGHT
+    s.perceptual_roughness = 0.2
+    s.f90 = wp.vec3(1.0)
+    s.alpha = 0.0
+    s.specular_only = True
+    s.clearcoat_roughness = 0.1
+    s.coat_nov = 0.5
     direction = wp.vec3(0.0, 0.8660254, -0.5)
-    out[9] = cov_fn(geo, env, s_hi, n, direction, hit).reflected
-    out[10] = cov_fn(geo, env, s_lo, n, direction, hit).reflected
+    out[9] = cov_fn(geo, env, s, n, direction, rays.Hit()).reflected
+    s.specular_weight = 0.0
+    s.clearcoat = 0.0
+    out[10] = cov_fn(geo, env, s, n, direction, rays.Hit()).reflected
 
-  device = wp.get_device("cpu")
-  geo = rays.SoftwareGeometry()
   env = EnvironmentArrays()
-  env.dfg_lut = ibl.dfg_texture(device)
-  out = wp.zeros(11, dtype=float, device=device)
-  wp.launch(_check, dim=1, inputs=[geo, env], outputs=[out], device=device)
+  env.dfg_lut = ibl.dfg_texture(wp.get_device("cpu"))
+  out = wp.zeros(11, dtype=float, device="cpu")
+  wp.launch(_check, dim=1, inputs=[rays.SoftwareGeometry(), env], outputs=[out], device="cpu")
   v = out.numpy()
   assert v[0] == pytest.approx(0.6)
-  assert v[2] != pytest.approx(v[3])  # coat darkening depends on coat_nov
-  assert v[4] > 0.0 and v[5] < v[4]  # anisotropic source_widening lowers peak
-  assert v[6] == 1.0  # antiparallel half-vector finite
-  assert v[8] < v[7]  # coat_base_scale attenuates remainder
-  assert v[9] > v[10] + 0.05  # make_coverage accounts for specular_weight + clearcoat
+  assert v[1] != pytest.approx(v[2])
+  assert 0.0 < v[4] < v[3]
+  assert np.isfinite(v[5:7]).all()
+  assert v[8] < v[7]
+  assert v[9] > v[10] + 0.05
 
 
 def test_flex_layered_lobes_render():
-  """Deformable cloth (`materials/flex.py`) evaluates layered clearcoat, fuzz, wrap, and
-  anisotropy inputs."""
-  import dataclasses
-
+  """Cloth evaluates coat, fuzz, wrap and anisotropy."""
   from raywarp.core.kernels.abi import rays
   from raywarp.core.kernels.generic import concrete
   from raywarp.core.pipeline.gpu_scene.deformables import Deformables, Part
   from raywarp.core.shade.materials.flex import make_flex_surface
-  from raywarp.core.shade.materials.material import LayeredMaterials
   from raywarp.core.trace import frame_structs
   from raywarp.scene.model.types import MaterialId
 

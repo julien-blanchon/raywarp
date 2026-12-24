@@ -1,5 +1,4 @@
-"""Clearcoat RT reflections, indoor reflection-on-glass skybox fix, and anisotropy `bent_normal`
-gate (`core/kernels/ambient.py`, `core/kernels/reflections.py`, `core/kernels/surface.py`)."""
+"""Reflections of a clearcoat and of glass indoors."""
 
 from __future__ import annotations
 
@@ -48,8 +47,8 @@ def _render_center_hdr(host: rw.Scene, *, reflections: bool, gi: rw.settings.GI 
 
 
 def test_clearcoat_traces_reflection_rays_when_smooth() -> None:
-  """A diffuse floor with a glossy clearcoat (`coat_weight=1, coat_roughness=0.05`) reflects the
-  overhead green panel via traced reflection rays; with `coat_weight=0` reflections add zero."""
+  """A smooth coat over a rough floor reflects the panel above; without a coat reflections change
+  nothing."""
   coated = _coat_floor_scene(coat_weight=1.0, coat_roughness=0.05)
   off = _render_center_hdr(coated, reflections=False)
   on = _render_center_hdr(coated, reflections=True)
@@ -63,8 +62,7 @@ def test_clearcoat_traces_reflection_rays_when_smooth() -> None:
 
 
 def test_reflection_on_indoor_glass_does_not_leak_outdoor_skybox() -> None:
-  """Inside a sealed dark room with a bright blue outdoor HDR skybox, a mirror floor reflecting
-  an indoor clear glass pane must not leak the outdoor skybox through the glass."""
+  """A mirrored glass pane in a sealed room does not show the sky outside."""
   b = rw.SceneBuilder()
   mirror = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), base_metalness=1.0, specular_roughness=0.02))
   wall = b.add_material(rw.Material(base_color=(0.3, 0.3, 0.3), specular_roughness=0.9))
@@ -105,6 +103,4 @@ def test_reflection_on_indoor_glass_does_not_leak_outdoor_skybox() -> None:
     r.render()
     center = required(r.outputs.hdr).numpy()[0, 0, 4, 4]
   assert np.isfinite(center).all()
-  # Previously glass blended `unoccluded` (100 nits blue skybox!) indoors -> ~95 blue.
-  # With the fix, indoor sky visibility is ~0 so blue stays near 0 (< 5% of outdoor skybox).
   assert float(center[2]) < 5.0, f"outdoor skybox leaked into indoor reflection on glass: {center}"

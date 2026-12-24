@@ -1,16 +1,17 @@
 # Gallery
 
-One image from each script in [`examples/demos/`](../examples/demos/). Run them from a checkout with
-`pip install "raywarp[all]"`.
+What raywarp can render, with the script that made each image. The scripts are in
+[`examples/demos/`](../examples/demos/). Run them from a checkout with `pip install "raywarp[all]"`:
 
 ```bash
 python examples/demos/robot_multicam.py --worlds 4 --size 1280x720 --out robot_multicam.mp4
 ```
 
-Every script takes `--device`, `--worlds`, `--size`, `--frames` and `--out`. `--device cpu --worlds 2 --size 96x64
---frames 3` runs without a GPU: from half a minute
-to a few minutes per script, most of it compiling (`parallel_worlds.py` is among the quickest). Scripts that show a scene also take `--scene`: a name
-(`franka`, `showcase`, `sponza`; downloaded on first use) or a file.
+- **Every script** takes `--device`, `--worlds`, `--size`, `--frames` and `--out`.
+- **Another scene:** scripts that show a scene take `--scene`, with a file or one of `franka`, `showcase` and `sponza`
+  (downloaded on first use).
+- **Without a GPU:** add `--device cpu --worlds 2 --size 96x64 --frames 3`. The first run compiles, which can take some
+  minutes.
 
 <p align="center"><img src="images/gallery.webp" alt="A robot dog on a wet concrete floor beside a workbench" width="100%"></p>
 

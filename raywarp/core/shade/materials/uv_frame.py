@@ -221,77 +221,13 @@ def make_uv_frame(f: Features, *, has_mesh: bool, has_primitive: bool):
   return uv_frame
 
 
-# mapped(mats, worldid, mat_id) -> whether the material binds a sampled map (`make_mapped`).
-type Mapped = Callable[[MaterialTables, int, int], bool]
-
-
-def map_roles(f: Features, classes: int = -1) -> int:
-  """The bit mask of the texture roles the maps of `f` sample (`TexRole` bits), of the map classes
-  `classes` (`toggles.CLASS_BASE_MAP / MAPS / LAYER_MAPS` bits; -1: every class)."""
-  base, other, layer = (classes & c != 0 for c in (toggles.CLASS_BASE_MAP, toggles.CLASS_MAPS, toggles.CLASS_LAYER_MAPS))
-  roles = (
-    (base and f.base_color_map, (TexRole.RGB, TexRole.RGBA)),
-    (other and f.orm_map, (TexRole.ORM, TexRole.OCCLUSION, TexRole.ROUGHNESS, TexRole.METALLIC)),
-    (other and f.normal_map, (TexRole.NORMAL,)),
-    (other and f.opacity_map, (TexRole.OPACITY,)),
-    (other and f.emissive_map, (TexRole.EMISSIVE,)),
-    (other and f.diffuse_roughness_map, (TexRole.DIFFUSE_ROUGHNESS,)),
-    ((base or other) and f.textures, (TexRole.SPECULAR_COLOR,)),
-    (layer and f.layered_maps, (TexRole.ANISOTROPY, TexRole.FUZZ, TexRole.SPECULAR_COLOR)),
-    (layer and f.coat_normal_map, (TexRole.COAT_NORMAL,)),
-  )
-  return sum({1 << int(r) for on, rs in roles if on for r in rs})
-
-
-@specialize
-def make_mapped(f: Features):
-  """mapped(mats, worldid, mat_id): whether material `mat_id` binds a texture in world `worldid` to
-  a role the maps of `f` sample (`map_roles`: the others' ids are not read; unrolled, one load and
-  one max per compiled role of the material's row, no branch: an id >= 0 is bound, its range
-  is `texture_id`'s)."""
-  mask = map_roles(f)
-  nrole = max(mask.bit_length(), 1)
-  # The roles of each map class (read with its class bit, `toggles.bound_on`).
-  gate = toggles.bound_on(f.bound)
-  base, other, layer = (map_roles(f, c) for c in (toggles.CLASS_BASE_MAP, toggles.CLASS_MAPS, toggles.CLASS_LAYER_MAPS))
-
-  @wp.func
-  @device_generic
-  def mapped[M: MaterialTables](
-    # Model:
-    mats: M,
-    # In:
-    worldid: int,
-    mat_id: int,
-  ) -> bool:
-    """Whether the material has a map the build samples (`make_mapped`)."""
-    ids = mats.material_texture
-    row = table_row(worldid, ids.shape[0])
-    roles = ids.shape[2]
-    sampled = int(0)  # the roles of the map classes on (a constant once bound)
-    if gate(mats.bits, wp.static(toggles.CLASS_BASE_MAP)):
-      sampled = sampled | wp.static(base)
-    if gate(mats.bits, wp.static(toggles.CLASS_MAPS)):
-      sampled = sampled | wp.static(other)
-    if gate(mats.bits, wp.static(toggles.CLASS_LAYER_MAPS)):
-      sampled = sampled | wp.static(layer)
-    bound = int(-1)
-    for role in range(wp.static(nrole)):
-      if wp.static(mask) >> role & 1 != 0:
-        if (sampled >> role) & 1 != 0 and role < roles:
-          bound = wp.max(bound, ids[row, mat_id, role])
-    return bound >= 0
-
-  return mapped
-
-
 @specialize
 def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool):
   """apply_maps(...) -> (surface, shading normal, emission) with the material's texture maps."""
   uv_frame = make_uv_frame(f, has_mesh=has_mesh, has_primitive=has_primitive)
   uv_maps = make_uv_maps(f)
   taps = make_taps(f)
-  mapped = make_mapped(f)
+  bound_roles = maps.make_bound_roles(f)
 
   @wp.func
   @device_generic
@@ -324,7 +260,8 @@ def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool):
     mesh instance's, `uv_frame`), `local_dir` the ray; `width`: the ray cone's width at the hit,
     `cone` its footprint on the surface.
     """
-    if not mapped(mats, worldid, mat_id):
+    roles = bound_roles(mats, surface.bits2, worldid, mat_id)
+    if roles == 0:
       # No map: surface, normal and emission as they are (every role's code reads a bound id).
       # If a constant RGB texture was folded into `base_color` (`tex_affine[RGB][1][3] != 0`)
       # and per-world `tex_variation` rotates hue, apply Oklab hue rotation without a texture fetch.
@@ -342,6 +279,7 @@ def make_apply_maps(f: Features, *, has_mesh: bool, has_primitive: bool):
     )
     return uv_maps(
       mats,
+      roles,
       worldid,
       mat_id,
       has_uv,

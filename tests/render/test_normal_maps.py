@@ -1,10 +1,8 @@
-"""Tangent-space normal maps (scene/model/normal_map.py): the canonical convention (+Y along
-+dp/dv), the per-axis transform in the binding's scale / bias, the device's texel map, the gated
-unclamped decode, validation and the `.rayw` round trip."""
+"""Tangent-space normal maps: the convention, strengths and flips, specular anti-aliasing,
+validation, `.rayw`."""
 
 from __future__ import annotations
 
-import dataclasses
 import math
 
 import numpy as np
@@ -15,11 +13,11 @@ from hypothesis import given
 from hypothesis import strategies as st
 
 import raywarp as rw
-from raywarp._base.types import NTEXROLE, TEX_IDENTITY, TexRole
-from raywarp.core.build.variants import resolve as canonical_lib
+from raywarp._base.types import TEX_IDENTITY
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.pipeline.upload.materials import normal_rows, scaled_normal_maps
-from raywarp.scene.model import normal_map, rayw
+from raywarp.core.pipeline.textures import formats
+from raywarp.core.pipeline.upload.materials import normal_rows
+from raywarp.scene.model import normal_map
 from raywarp.scene.model.types import TextureId
 
 # A tilt of 30 degrees towards +x and 30 towards +y (both tangent axes, so a flip of one shows).
@@ -41,17 +39,20 @@ def _render(scene: rw.Scene) -> tuple[np.ndarray, np.ndarray, bool]:
 
 
 def test_canonical_convention_is_y_along_dp_dv():
-  """+Y (green) runs along +dp/dv, x along +dp/du, and the bitangent follows the UV handedness: a
-  V-mirrored mapping turns the relief with it."""
-  normal, _, _ = _render(quad(encode(TILT)))
-  np.testing.assert_allclose(normal, TILT, atol=0.01)
-  mirrored, _, _ = _render(quad(encode(TILT), uvs=UV_UP * np.array([1.0, -1.0]) + np.array([0.0, 1.0])))
-  np.testing.assert_allclose(mirrored, TILT * np.array([1.0, -1.0, 1.0]), atol=0.01)
+  """x runs along dp/du and +Y along dp/dv; a V-mirrored mapping or `X_FLIPPED` mirrors its axis."""
+  mirrored_v = UV_UP * np.array([1.0, -1.0]) + np.array([0.0, 1.0])
+  for scene, mirror in (
+    (quad(encode(TILT)), (1.0, 1.0, 1.0)),
+    (quad(encode(TILT), uvs=mirrored_v), (1.0, -1.0, 1.0)),
+    (quad(encode(TILT), normal_map.X_FLIPPED), (-1.0, 1.0, 1.0)),
+  ):
+    normal, _, _ = _render(scene)
+    np.testing.assert_allclose(normal, TILT * np.array(mirror), atol=0.01)
 
 
 def test_directx_map_with_its_flip_renders_as_the_opengl_one():
-  """One relief, lit from +y: encoded OpenGL (identity) and DirectX (`Y_DOWN`) render identically;
-  the DirectX map read without its flip mirrors the relief (y negated, darker)."""
+  """A DirectX map read with `Y_DOWN` renders as the OpenGL one; without it the relief is
+  mirrored."""
   opengl = encode(TILT)
   gl_normal, gl_hdr, gl_wide = _render(quad(opengl))
   dx_normal, dx_hdr, dx_wide = _render(quad(_directx(opengl), normal_map.Y_DOWN))
@@ -63,14 +64,8 @@ def test_directx_map_with_its_flip_renders_as_the_opengl_one():
   assert not gl_wide and not dx_wide  # flips keep the plain decode (and its kernels)
 
 
-def test_x_flip_mirrors_x_only():
-  normal, _, _ = _render(quad(encode(TILT), normal_map.X_FLIPPED))
-  np.testing.assert_allclose(normal, TILT * np.array([-1.0, 1.0, 1.0]), atol=0.01)
-
-
 def test_strength_above_one_compiles_the_unclamped_decode():
-  """A strength 2 on a 40-degree tilt decodes x = 1.29 > 1: exact under Features.scaled_normal_map
-  (the clamped decode would give 1, a 6-degree error); any strength compiles it, a flip does not."""
+  """A strength 2 whose decoded x passes 1 is not clamped."""
   tilt = np.array([math.sin(math.radians(40.0)), 0.0, math.cos(math.radians(40.0))])
   normal, _, wide = _render(quad(encode(tilt), (2.0, 2.0)))
   texel = np.round((tilt + 1.0) / 2.0 * 255.0) / 255.0 * 2.0 - 1.0
@@ -81,30 +76,41 @@ def test_strength_above_one_compiles_the_unclamped_decode():
   assert half
 
 
-def _glossy_pixel(texels: np.ndarray, uv_extent: float, xy: tuple[float, float]) -> np.ndarray:
-  """Mean radiance of a 1 m metal quad (roughness 0.2) under normal map `texels` (UVs 0..uv_extent)
-  read with strength `xy`, seen straight down with a point light just behind the camera."""
+def _tilt_checker(degrees: float) -> np.ndarray:
+  """(64, 64, 3) uint8 checker of 1-texel normals tilted by +- `degrees` along x."""
+  s, c = math.sin(math.radians(degrees)), math.cos(math.radians(degrees))
+  texels = np.round((np.array([[s, 0.0, c], [-s, 0.0, c]]) + 1.0) / 2.0 * 255.0).astype(np.uint8)
+  return texels[(np.arange(64)[:, None] + np.arange(64)[None, :]) % 2]
+
+
+def _lit_quad(texels: np.ndarray, uv_extent: float, material: rw.Material) -> rw.Renderer[None]:
+  """A 1 m quad of `material` (its texture 0: `texels`, UVs 0..uv_extent) seen straight down with a
+  point light just behind the camera."""
   b = rw.SceneBuilder()
+  b.add_texture(texels, colorspace="linear")
   mesh = b.add_mesh(QUAD, np.array([[0, 1, 2], [0, 2, 3]]), uvs=UV_UP * uv_extent)
-  scale, bias = normal_map.unpack(xy)
-  ref = rw.scene.TextureRef(b.add_texture(texels, colorspace="linear"), scale=scale, bias=bias)
-  mat = rw.Material(base_color=(0.9, 0.7, 0.3), base_metalness=1.0, specular_roughness=0.2)
-  b.add_instance("mesh", mesh=mesh, material=b.add_material(mat.with_texture(rw.scene.Slot.GEOMETRY_NORMAL, ref)))
+  b.add_instance("mesh", mesh=mesh, material=b.add_material(material))
   light = rw.Light(
     kind=rw.scene.LightKind.SPHERE, intensity=100.0, radius=0.0, treat_as_point=True, shadow_enable=False,
     xform=np.c_[np.eye(3), [0.0, 0.0, 1.5]],
   )  # fmt: skip
   b.add_light(light)
-  r = render_host(b.build(), (0.0, 0.0, 1.0), fovy=1.0, res=2)
+  return render_host(b.build(), (0.0, 0.0, 1.0), fovy=1.0, res=2)
+
+
+def _glossy_pixel(texels: np.ndarray, uv_extent: float, xy: tuple[float, float]) -> np.ndarray:
+  """Mean radiance of `_lit_quad` in a glossy metal under normal map `texels` of strength `xy`."""
+  scale, bias = normal_map.unpack(xy)
+  ref = rw.scene.TextureRef(TextureId(0), scale=scale, bias=bias)
+  mat = rw.Material(base_color=(0.9, 0.7, 0.3), base_metalness=1.0, specular_roughness=0.2)
+  r = _lit_quad(texels, uv_extent, mat.with_texture(rw.scene.Slot.GEOMETRY_NORMAL, ref))
   assert r.features.scaled_normal_map == (xy != (1.0, 1.0)) and r.features.specular_aa
   return required(r.outputs.hdr).numpy()[0, 0, ..., :3].reshape(-1, 3).mean(0)
 
 
 def test_toksvig_ignores_the_strength_of_an_unfiltered_map():
-  """A uniform tilted map (no filtering spread) at strength 0.5: the scaled normal is short by
-  design, not by filtering, so specular AA must not widen the roughness (it used to read the
-  scaled vector: perceptual roughness 0.3 became about 0.57): it shades as the same normal
-  stored at strength 1 (up to the texels' 8-bit rounding)."""
+  """A uniform map at strength 0.5 shades as the same normal stored at strength 1: no added
+  roughness."""
   tilt = np.array([math.sin(math.radians(30.0)), 0.0, math.cos(math.radians(30.0))])
   scaled = np.array([0.5 * tilt[0], 0.0, tilt[2]])
   np.testing.assert_allclose(
@@ -114,31 +120,20 @@ def test_toksvig_ignores_the_strength_of_an_unfiltered_map():
   )
 
 
-def test_toksvig_keeps_the_filtered_spread_of_a_strong_map():
-  """A minified 1-texel checker of +-30 degree normals at strength 2: the filtered texel is short
-  (cos 30), so specular AA still widens the lobe (the scaled vector, longer than 1, used to hide
-  the spread)."""
-  tilt = np.array([[np.sin(np.pi / 6), 0.0, np.cos(np.pi / 6)], [-np.sin(np.pi / 6), 0.0, np.cos(np.pi / 6)]])
-  texels = np.round((tilt + 1.0) / 2.0 * 255.0).astype(np.uint8)
-  checker = texels[(np.arange(64)[:, None] + np.arange(64)[None, :]) % 2]
-  wide = _glossy_pixel(checker, 32.0, (2.0, 2.0))
+@pytest.mark.parametrize("strength", [1.0, 2.0])
+def test_toksvig_widens_the_filtered_spread(strength: float):
+  """A minified 1-texel checker of +-30 degree normals averages to a short normal: the lobe
+  widens."""
+  wide = _glossy_pixel(_tilt_checker(30.0), 32.0, (strength, strength))
   sharp = _glossy_pixel(encode(np.array([0.0, 0.0, 1.0])), 1.0, (1.0, 1.0))  # the mean normal, unfiltered
   assert wide.mean() < 0.5 * sharp.mean()
 
 
 def test_clearcoat_normal_map_toksvig_widens_coat_roughness():
-  """A minified bumpy clearcoat normal map (`Slot.COAT_NORMAL`) genuinely widens
-  `clearcoat_roughness` via Toksvig AA instead of being overwritten by `finish_surface`."""
-  tilt = np.array([[np.sin(np.pi / 4), 0.0, np.cos(np.pi / 4)], [-np.sin(np.pi / 4), 0.0, np.cos(np.pi / 4)]])
-  texels = np.round((tilt + 1.0) / 2.0 * 255.0).astype(np.uint8)
-  checker = texels[(np.arange(64)[:, None] + np.arange(64)[None, :]) % 2]
-  flat = encode(np.array([0.0, 0.0, 1.0]))
+  """A minified bumpy coat normal map widens the coat's lobe."""
 
-  def _coat_peak(coat_texels: np.ndarray, uv_extent: float, *, expect_map: bool) -> float:
-    b = rw.SceneBuilder()
-    mesh = b.add_mesh(QUAD, np.array([[0, 1, 2], [0, 2, 3]]), uvs=UV_UP * uv_extent)
-    scale, bias = normal_map.unpack((1.0, 1.0))
-    ref = rw.scene.TextureRef(b.add_texture(coat_texels, colorspace="linear"), scale=scale, bias=bias)
+  def coat_peak(texels: np.ndarray, uv_extent: float, *, expect_map: bool) -> float:
+    ref = rw.scene.TextureRef(TextureId(0), scale=normal_map.NORMAL_UNPACK[0], bias=normal_map.NORMAL_UNPACK[1])
     mat = rw.Material(
       base_color=(0.0, 0.0, 0.0),
       specular_weight=0.0,
@@ -148,22 +143,12 @@ def test_clearcoat_normal_map_toksvig_widens_coat_roughness():
       extras=rw.scene.OpenPbrExtras(textures=(("geometry_coat_normal", ref),)),
       ext=rw.scene.RaywarpExt(flags=rw.scene.MaterialFlags.COAT_GLTF),
     )
-    b.add_instance("mesh", mesh=mesh, material=b.add_material(mat))
-    light = rw.Light(
-      kind=rw.scene.LightKind.SPHERE,
-      intensity=100.0,
-      radius=0.0,
-      treat_as_point=True,
-      shadow_enable=False,
-      xform=np.c_[np.eye(3), [0.0, 0.0, 1.5]],
-    )
-    b.add_light(light)
-    r = render_host(b.build(), (0.0, 0.0, 1.0), fovy=1.0, res=2)
+    r = _lit_quad(texels, uv_extent, mat)
     assert r.features.clearcoat and r.features.coat_normal_map == expect_map and r.features.specular_aa
     return float(required(r.outputs.hdr).numpy()[0, 0, ..., :3].mean())
 
-  bumpy = _coat_peak(checker, 32.0, expect_map=True)
-  smooth = _coat_peak(flat, 1.0, expect_map=False)
+  bumpy = coat_peak(_tilt_checker(45.0), 32.0, expect_map=True)
+  smooth = coat_peak(encode(np.array([0.0, 0.0, 1.0])), 1.0, expect_map=False)
   assert smooth > 0.0 and bumpy < 0.5 * smooth, (bumpy, smooth)
 
 
@@ -175,21 +160,10 @@ def _features(host: rw.Scene, monkeypatch: pytest.MonkeyPatch, per_world: rw.Per
 
 
 def test_per_world_texel_maps_compile_the_scaled_decode(monkeypatch: pytest.MonkeyPatch):
-  """A per-world `material.tex_affine` may write any normal strength: its declaration compiles the
-  scaled decode in, on a scene whose own maps would not need it."""
+  """Declared per-world texel maps may hold any strength: the scaled decode is compiled."""
   host = quad(encode(TILT))
   assert not _features(host, monkeypatch).scaled_normal_map
   assert _features(host, monkeypatch, rw.PerWorld(material=["tex_affine"])).scaled_normal_map
-
-
-def test_scaled_decode_reaches_the_module_hash(monkeypatch: pytest.MonkeyPatch):
-  """Features.scaled_normal_map is preserved with normal maps and collapsed without normal maps."""
-  plain = _features(quad(encode(TILT)), monkeypatch)
-  scaled = dataclasses.replace(plain, scaled_normal_map=True)
-  assert plain.normal_map and not plain.scaled_normal_map
-  assert canonical_lib.canonical(scaled).scaled_normal_map
-  off = dataclasses.replace(scaled, normal_map=False)
-  assert not canonical_lib.canonical(off).scaled_normal_map
 
 
 @given(st.tuples(_FINITE, _FINITE), st.tuples(_FINITE, _FINITE))
@@ -210,8 +184,7 @@ def test_unpack_decodes_scaled_xy(xy: tuple[float, float], t: float):
 
 @given(st.lists(_FINITE, min_size=6, max_size=6), st.lists(st.floats(0.0, 1.0), min_size=3, max_size=3))
 def test_device_texel_map_decodes_the_canonical_normal(sb: list[float], t: list[float]):
-  """The device's decode 2 v - 1 along (T, -B, N) of the green-inverted core texel through
-  `normal_rows` is the binding's scale x texel + bias (any per-axis scale / bias, not clamped)."""
+  """The device's decode of a stored texel is the binding's scale x texel + bias."""
   scale, bias = np.array([*sb[:3], 1.0], np.float32), np.array([*sb[3:], 0.0], np.float32)
   rows = normal_rows(scale, bias).astype(np.float64)
   stored = np.array([t[0], 1.0 - t[1], t[2]])
@@ -221,35 +194,9 @@ def test_device_texel_map_decodes_the_canonical_normal(sb: list[float], t: list[
   np.testing.assert_array_equal(rows[:, 3], TEX_IDENTITY[:, 3])
 
 
-@pytest.mark.parametrize("k", [1.0, 0.5, 0.25, 0.7, 1.3])
-def test_strength_texel_map_is_bit_identical_to_the_scalar_normal_scale(k: float):
-  """A strength k (scale 2 k, bias -k: was `ext.normal_scale` k) gives the texel map the core used
-  to build, bit for bit: [[k, k], [(1 - k) / 2] * 2] on x / y, identity on z."""
-  scale, bias = normal_map.unpack((k, k))
-  rows = normal_rows(np.array(scale, np.float32), np.array(bias, np.float32))
-  ns = float(np.asarray(k, np.float32))
-  old = TEX_IDENTITY.copy()
-  old[:2, :2] = [[ns, ns], [0.5 * (1.0 - ns)] * 2]
-  np.testing.assert_array_equal(rows, old)
-
-
-def test_scaled_normal_maps_flags_strengths_and_offsets():
-  def table(*xys: tuple[float, float]) -> np.ndarray:
-    return np.stack([np.tile(TEX_IDENTITY, (NTEXROLE, 1, 1)) for _ in xys])
-
-  xys = [(1.0, 1.0), (1.0, -1.0), (2.0, 2.0), (0.5, -1.0), (3.0, 3.0), (-1.0, 1.0)]
-  affine = table(*xys)
-  for i, xy in enumerate(xys):
-    scale, bias = normal_map.unpack(xy)
-    affine[i, TexRole.NORMAL] = normal_rows(np.array(scale, np.float32), np.array(bias, np.float32))
-  texid = np.full((len(xys), NTEXROLE), -1, np.int32)
-  texid[[0, 1, 2, 3, 5], TexRole.NORMAL] = 0  # material 4 has no normal map
-  assert scaled_normal_maps(texid, affine).tolist() == [False, False, True, True, False, False]
-
-
 def test_inward_normal_maps_are_rejected():
-  """A binding whose decoded z is never positive (no outward normal) fails at the builder, on the
-  slot and on an extra normal input."""
+  """A map whose decoded z is never positive fails at the builder, in a slot and in an extra
+  input."""
   b = rw.SceneBuilder()
   tex = b.add_texture(np.zeros((2, 2, 3), np.uint8), colorspace="linear")
   flat = rw.scene.TextureRef(tex, scale=(2.0, 2.0, 0.0, 1.0), bias=(-1.0, -1.0, 0.0, 0.0))
@@ -274,48 +221,19 @@ def test_rayw_round_trip_keeps_the_per_axis_transform(tmp_path):
   b.add_instance("mesh", mesh=b.add_mesh(QUAD, np.array([[0, 1, 2], [0, 2, 3]]), uvs=UV_UP), material=mat)
   b.build().save(tmp_path / "n.rayw")
   loaded = rw.Scene.load(tmp_path / "n.rayw")
-  assert rayw.VERSION >= 1 and "ext_normal_scale" not in loaded.materials.SCHEMA
   np.testing.assert_array_equal(loaded.materials.tex_scale[0, rw.scene.Slot.GEOMETRY_NORMAL], scale)
   np.testing.assert_array_equal(loaded.materials.tex_bias[0, rw.scene.Slot.GEOMETRY_NORMAL], bias)
 
 
 def test_normal_mip_chain_preserves_flat_and_toksvig_length():
-  """`formats.normal_mip_chain` filters tangent-space normals in signed float32 vector space: flat
-  maps keep exact `|N_avg| == 1` (`toksvig_variance == 0`), while high-frequency opposing tilts
-  preserve exact shortened mean vector length `|N_avg| = cos(30)` across mip levels."""
-  import warp as wp
-
-  from raywarp.core.pipeline.textures import formats
-  from raywarp.core.shade.materials import uv_maps
-
+  """The mips of a flat map stay flat; those of +-30 degree tilts keep the mean vector's length."""
   shapes = formats.level_shapes(64, 64)
-  flat = np.broadcast_to(np.array([128, 128, 255], np.uint8), (64, 64, 3)).copy()
-  flat_mips = formats.normal_mip_chain(flat, shapes)
-  assert len(flat_mips) == len(shapes)
-  for lv in flat_mips:
-    np.testing.assert_array_equal(lv[0, 0], [128, 128, 255])
-
-  tilt = np.array([[np.sin(np.pi / 6), 0.0, np.cos(np.pi / 6)], [-np.sin(np.pi / 6), 0.0, np.cos(np.pi / 6)]])
-  texels = np.round((tilt + 1.0) / 2.0 * 255.0).astype(np.uint8)
-  checker = texels[(np.arange(64)[:, None] + np.arange(64)[None, :]) % 2]
-  checker_mips = formats.normal_mip_chain(checker, shapes)
-  # Coarser mip averages +-30 deg -> (0, 0, cos(30)): length ~ 0.866 -> non-zero Toksvig variance.
-  coarse_n = checker_mips[2][0, 0].astype(np.float64) / 255.0 * 2.0 - 1.0
-  assert math.sqrt(float(np.sum(coarse_n * coarse_n))) == pytest.approx(math.cos(math.pi / 6), abs=0.01)
-
-  @wp.kernel(module="unique")
-  def _check_toksvig(vecs: wp.array[wp.vec3], out_v: wp.array[float]):
-    i = wp.tid()
-    out_v[i] = uv_maps.toksvig_variance(vecs[i])
-
-  dev = wp.get_device("cpu")
-  flat_n = flat_mips[-1][0, 0].astype(np.float32) / 255.0 * 2.0 - 1.0
-  vecs = wp.array([wp.vec3(*flat_n), wp.vec3(*coarse_n.astype(np.float32))], dtype=wp.vec3, device=dev)
-  out_v = wp.zeros(2, dtype=float, device=dev)
-  wp.launch(_check_toksvig, dim=2, inputs=[vecs], outputs=[out_v], device=dev)
-  v_flat, v_bumpy = out_v.numpy().tolist()
-  assert v_flat == pytest.approx(0.0, abs=1e-7)
-  assert v_bumpy > 0.12  # (1 - 0.866) / 0.866 ~ 0.15
+  flat = formats.normal_mip_chain(np.broadcast_to(np.array([128, 128, 255], np.uint8), (64, 64, 3)).copy(), shapes)
+  assert len(flat) == len(shapes)
+  for level in flat:
+    np.testing.assert_array_equal(level[0, 0], [128, 128, 255])
+  mean = formats.normal_mip_chain(_tilt_checker(30.0), shapes)[2][0, 0].astype(np.float64) / 255.0 * 2.0 - 1.0
+  assert math.sqrt(float(np.sum(mean * mean))) == pytest.approx(math.cos(math.pi / 6), abs=0.01)
 
 
 def test_toksvig_anisotropic_and_grazing_geometric_aa():

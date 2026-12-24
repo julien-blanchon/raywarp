@@ -4,11 +4,9 @@ Every kernel compiles every output (the superset) and selects at run time from t
 `OutputLayout`: its `bits` (`OUT_*`: one per store, conventions included) and `half` (the outputs
 stored as float16, at their `OUT_*` bit). The kernels read the buffers from one table
 (`structs.OutputTable`: every buffer and dtype variant's address, in the launch parameters)
-through `structs.OutputArrays`, which holds the word's two copies (`bits`, `half`): an OptiX module
-binds them (`trace/optix/device/params.bound_words`: the absent stores fold away), a software
-render module defines them (`toggles.out_on`). So an output change never changes the launch
-parameters, the PTX or a software build's kernels, only the word. `layout_of` is the word of a
-settings `Outputs`.
+through `structs.OutputArrays`, which holds the word (`bits`, `half`; `toggles.out_on`). So an
+output change never changes the launch parameters or a kernel, only the word. `layout_of` is the
+word of a settings `Outputs`.
 """
 
 from __future__ import annotations
@@ -83,7 +81,7 @@ OUT_GUIDES: Final = OUT_ALBEDO | OUT_NORMAL
 OUT_RECORDED: Final = OUT_ROUGHNESS | OUT_METALLIC | OUT_EMISSION | OUT_DIRECT | OUT_INDIRECT | OUT_SHADOW
 OUT_FIRST: Final = OUT_HITS | OUT_GUIDES | OUT_RECORDED
 OUT_SPLIT: Final = OUT_DIRECT | OUT_INDIRECT
-# The color stores the supersampled image leaves to its downsample (`trace/optix/supersample.py`).
+# The displayed color's packed forms besides RGBA.
 OUT_DISPLAY: Final = OUT_RGB8 | OUT_CHW8 | OUT_CHW16 | OUT_LUMINANCE
 # Any final color / radiance store (0 on geometry-only and surface-AOV-only renders).
 OUT_ANY_COLOR: Final = OUT_RGBA | OUT_RGB8 | OUT_CHW8 | OUT_CHW16 | OUT_HDR | OUT_LUMINANCE

@@ -30,7 +30,7 @@ FREE_FROM_FACE: Final = 8
 # Stop compositing translucent layers once the remaining weight cannot change an 8-bit pixel.
 MIN_THROUGHPUT: Final = 1.0 / 255.0
 # The cone widening per unit alpha of a rough thin-walled transmissive layer: both interfaces of a
-# wall of IOR 1.5, (1 - 1 / 1.5) entering + (1.5 - 1) leaving (`transmit_step`).
+# wall of IOR 1.5, (1 - 1 / 1.5) entering + (1.5 - 1) leaving (`nested_dielectric_step_tir`).
 _THIN_WALL_SPREAD: Final = 5.0 / 6.0
 _NO_ROUGHNESS: Final = DEFAULT_MATERIAL_PARAMS[1]
 
@@ -69,72 +69,6 @@ def leaves_solid(
   """Whether a ray along `direction` hitting instance `instance_id` (geometric normal `normal`)
   leaves a solid there: a back face of a refraction index > 0 (`pipeline/upload/optics.py`)."""
   return instance_optics[instance_id, wp.static(ROW_MEDIUM)][wp.static(MEDIUM_IOR)] > 0.0 and wp.dot(normal, direction) >= 0.0
-
-
-@wp.func
-def absorb_exit(
-  # Model:
-  instance_optics: wp.array2d[wp.vec4],
-  # In:
-  instance_id: int,
-  normal: wp.vec3,
-  direction: wp.vec3,
-  dist: float,
-  tint: wp.vec3,
-  shaded: wp.vec3,
-) -> tuple[wp.vec3, wp.vec3]:
-  """(`tint`, `shaded`) at a transmissive layer of instance `instance_id` (geometric normal
-  `normal`) reached after `dist`. Leaving a solid (a back face of a refraction index > 0): the ray
-  crossed `dist` of its medium, Beer-Lambert absorbed by its optics row's extinction
-  (`pipeline/upload/optics.py`), and the face adds no light of its own (its shading would reflect
-  the lights outside the solid off the inside of the interface: a thin glass box would show its
-  highlight twice). No medium state is carried between layers: the camera ray's layer loop keeps
-  nothing live across its traces for it."""
-  if not leaves_solid(instance_optics, instance_id, normal, direction):
-    return tint, shaded
-  row = instance_optics[instance_id, wp.static(ROW_MEDIUM)]
-  return wp.cw_mul(tint, wp.vec3(wp.exp(-row[0] * dist), wp.exp(-row[1] * dist), wp.exp(-row[2] * dist))), wp.vec3(0.0)
-
-
-@wp.func
-def transmit_step(
-  # Model:
-  instance_optics: wp.array2d[wp.vec4],
-  # In:
-  instance_id: int,
-  normal: wp.vec3,
-  roughness: float,
-  direction: wp.vec3,
-  spread: float,
-) -> tuple[wp.vec3, float]:
-  """(direction, cone spread) of a camera ray past a transmissive layer of instance `instance_id`
-  with geometric normal `normal` and perceptual roughness `roughness` (`pipeline/upload/optics.py`'s
-  rows).
-
-  * a solid (refraction index > 0) bends the ray by Snell's law, 1 / ior entering (`normal`
-    facing the ray), ior leaving; past the critical angle it reflects and stays inside (its
-    medium's absorption: `absorb_exit` at the face it leaves through).
-  * a thin-walled one (index 0) keeps the ray straight.
-  * a rough one (frosted glass) widens the ray's cone by what a microfacet tilted by alpha
-    (= roughness^2) turns the refracted ray, |1 - eta| alpha (eta = n_in / n_out: 1 / ior entering,
-    ior leaving), not a reflection's 2 alpha: glass of IOR 1.5 blurs 1/3 alpha entering, 1/2
-    alpha leaving. A thin wall crosses both interfaces at once, `_THIN_WALL_SPREAD` alpha. What
-    is behind is read through blurrier texture and environment mips. Cheap: the geometry behind
-    stays sharp.
-  """
-  ior = instance_optics[instance_id, wp.static(ROW_MEDIUM)][wp.static(MEDIUM_IOR)]
-  alpha = roughness * roughness
-  if ior <= 0.0:
-    return direction, spread + wp.static(_THIN_WALL_SPREAD) * alpha
-  entering = wp.dot(normal, direction) < 0.0
-  n = wp.where(entering, normal, -normal)
-  eta = wp.where(entering, 1.0 / ior, ior)
-  cosi = -wp.dot(n, direction)
-  k = 1.0 - eta * eta * (1.0 - cosi * cosi)
-  if k < 0.0:  # total internal reflection: the ray stays in the medium
-    return wp.normalize(direction + 2.0 * cosi * n), spread + 2.0 * alpha
-  spread = spread + wp.abs(1.0 - eta) * alpha
-  return wp.normalize(eta * direction + (eta * cosi - wp.sqrt(k)) * n), spread
 
 
 @wp.struct
@@ -299,7 +233,13 @@ def nested_dielectric_step_tir(
   Returns `(new_stack, new_direction, new_spread, is_real_interface, is_tir)`. On a false interface
   (entering or exiting a lower-priority medium wholly inside a higher-priority medium), the stack
   is updated without bending the ray (`is_real_interface = False`). On total internal reflection,
-  the ray reflects with `is_tir = True` and `stack` is left unchanged.
+  the ray reflects with `is_tir = True` and `stack` is left unchanged. A thin wall
+  (`ior_hit` 0) keeps the ray straight.
+
+  A rough interface (frosted glass) widens the ray's cone by what a microfacet tilted by alpha
+  (= roughness^2) turns the refracted ray, |1 - eta| alpha (eta = n_in / n_out), not a
+  reflection's 2 alpha: glass of IOR 1.5 blurs 1/3 alpha entering, 1/2 alpha leaving. A thin wall
+  crosses both interfaces at once, `_THIN_WALL_SPREAD` alpha.
   """
   alpha = roughness * roughness
   if ior_hit <= 0.0:
@@ -342,7 +282,7 @@ class Coverage:
     reflected: a transmissive layer's specular albedo E_spec(NoV), its RGB mean in [0, 1].
     color: a transmissive layer's base color clamped to [0, 1] (the transmission tint).
     specular_only: a translucent layer of a transmissive material.
-    roughness: its perceptual roughness (the frosted glass's cone widening, `transmit_step`).
+    roughness: its perceptual roughness (the frosted glass's cone widening).
     base_color: the surface's base color (the first surface's guide, `pixel.make_trace_pixel`).
   """
 
@@ -443,7 +383,7 @@ def make_coverage(f: Features, *, fold: bool):
   """coverage(geo, env, surface, normal, direction, hit) -> the `Coverage` of the layer `surface`
   at `hit` seen along `direction` (shading normal `normal`): Features.transmissive's
   transmission terms; `fold`: closed panes folded (`_folded`: camera rays, their back faces
-  culled, where a tier build's culling switch is on; probe rays meet both faces)."""
+  culled, where the culling switch is on; probe rays meet both faces)."""
   transmissive = f.transparency and f.transmissive
   fold_panes = fold
   specular_weight = f.specular_weight
@@ -451,7 +391,7 @@ def make_coverage(f: Features, *, fold: bool):
   layered_coat = f.coat_layer or f.coat_normal
   gate = toggles.bound_on(f.bound)
   field = toggles.bound_on(f.bound, high=True)
-  setting = toggles.setting_on(f)  # culling: a tier build reads it at run time
+  setting = toggles.setting_on(f)  # culling
 
   @wp.func(inline=True)
   @device_generic

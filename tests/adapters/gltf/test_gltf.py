@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import json
 import struct
 
 import numpy as np
@@ -40,6 +42,48 @@ def test_color_0_multiplies_the_base_color(tmp_path):
   m = s.meshes.get(int(s.instances.mesh[0]))
   got = m.colors[m.color_idx].reshape(-1, 4)
   assert {tuple(c) for c in got.tolist()} == {tuple(c) for c in colors.tolist()}  # every vertex's own color
+
+
+def _write(path, nodes: list[dict], **parts) -> None:
+  """A glTF file with one mesh, a red triangle without a material, and these `nodes`."""
+  points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32).tobytes()
+  data = points + np.array([[1, 0, 0]] * 3, np.float32).tobytes()
+  doc = {
+    "asset": {"version": "2.0"},
+    "scenes": [{"nodes": list(range(len(nodes)))}],
+    "nodes": nodes,
+    "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "COLOR_0": 1}}]}],
+    "accessors": [{"bufferView": i, "componentType": 5126, "count": 3, "type": "VEC3"} for i in range(2)],
+    "bufferViews": [{"buffer": 0, "byteOffset": 36 * i, "byteLength": 36} for i in range(2)],
+    "buffers": [{"byteLength": 72, "uri": "data:;base64," + base64.b64encode(data).decode()}],
+  }
+  path.write_text(json.dumps(doc | parts))
+
+
+def test_a_mesh_without_a_material_has_the_default_one_and_its_vertex_colors(tmp_path):
+  _write(tmp_path / "a.gltf", [{"mesh": 0}])
+  s = rw.formats.gltf.load(tmp_path / "a.gltf", cache=None)
+  k = int(s.instances.material[0])
+  assert k >= 0, "the vertex colors are a material's"
+  assert s.materials.ext_flags[k] & rw.scene.MaterialFlags.VERTEX_COLOR
+  assert s.materials.base_color[k].tolist() == [1.0, 1.0, 1.0]
+  assert (s.materials.base_metalness[k], s.materials.specular_roughness[k]) == (1.0, 1.0)
+
+
+def test_the_scale_of_a_node_changes_no_camera_or_light(tmp_path):
+  """glTF 2.0 3.10.2 and KHR_lights_punctual: a model in centimetres has nodes scaled by 0.01."""
+  small = {"scale": [0.01] * 3}
+  ortho = {"xmag": 5.0, "ymag": 4.0, "znear": 0.1, "zfar": 100.0}
+  _write(
+    tmp_path / "a.gltf",
+    [small | {"camera": 0}, small | {"extensions": {"KHR_lights_punctual": {"light": 0}}}],
+    cameras=[{"type": "orthographic", "orthographic": ortho}],
+    extensions={"KHR_lights_punctual": {"lights": [{"type": "point", "range": 10.0}]}},
+  )
+  s = rw.formats.gltf.load(tmp_path / "a.gltf", cache=None)
+  got = [float(getattr(s.cameras, c)[0]) for c in ("horizontal_aperture", "vertical_aperture", "near", "far")]
+  np.testing.assert_allclose(got, [10.0, 8.0, 0.1, 100.0], rtol=1e-6)
+  assert float(s.lights.ext_range[0]) == 10.0
 
 
 def test_an_edited_asset_is_read_again(tmp_path, monkeypatch):
@@ -182,11 +226,8 @@ def test_emissive_factor_is_display_relative(tmp_path):
 
 
 def test_emission_follows_an_absolute_environment(tmp_path):
-  """glTF emission is in the environment's units (glTF viewers: emission 1 = an environment texel
-  of 1): under `Lighting(envmap=..., envmap_intensity=k)` (absolute) it becomes a radiance of
-  emission x k nits, no longer display-relative (it was e / exposure, ~33 000 x e nits at the
-  default EV, beside a k-nit sky: blown out under automatic exposure); a display-relative
-  environment (no intensity) and lighting without an environment keep it display-relative."""
+  """Emission is in the environment's units: x k nits under `envmap_intensity=k`, else display-
+  relative."""
   quad_glb(tmp_path / "quad.glb")
   doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
   doc.materials[0].emissiveFactor = [1.0, 0.5, 0.0]
@@ -479,9 +520,8 @@ def test_ext_texture_webp_embedded_and_external(tmp_path):
 
 
 def test_khr_mesh_quantization_with_webp_and_strided_integer_attributes(tmp_path):
-  """`KHR_mesh_quantization` + `EXT_texture_webp` (SimReady-GLB pattern): normalized int16
-  POSITION (byteStride=8), normalized int8 NORMAL (byteStride=4, re-normalized to unit length),
-  and unnormalized uint16 TEXCOORD_0 with `KHR_texture_transform` load and render cleanly."""
+  """int16 positions, int8 normals (strided) and uint16 UVs with a texture transform load and
+  render."""
   import io
 
   from PIL import Image

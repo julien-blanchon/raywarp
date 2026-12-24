@@ -214,6 +214,37 @@ def test_edges_do_not_flash_while_the_camera_creeps() -> None:
   assert flash.mean() < 0.0005, f"{flash.sum((1, 2))}"
 
 
+def test_the_image_keeps_up_with_a_creeping_camera() -> None:
+  """At a small part of a pixel per frame a long average falls behind and blurs: details of a pixel
+  or two are no farther from the truth than in motion."""
+  b = rw.SceneBuilder()
+  grey = np.random.default_rng(0).integers(20, 235, (96, 96, 1), dtype=np.uint8).repeat(4, 0).repeat(4, 1).repeat(4, 2)
+  grey[..., 3] = 255
+  noise = rw.Material(textures=((rw.scene.Slot.BASE_COLOR, rw.scene.TextureRef(b.add_texture(grey))),))
+  wall = np.c_[np.eye(3), [0.0, 0.2, 0.0]]
+  b.add_instance("box", size=(2.0, 0.1, 2.0), xform=wall, material=b.add_material(noise), path="ball")
+  sky = np.full((8, 16, 3), 0.5, np.float32)
+  pixel = 2 * 2.6 * np.tan(np.radians(22.5)) / SIZE
+
+  def step(r: rw.Renderer[None], way: float) -> np.ndarray:
+    """The frame of a camera that went `way` pixels to the upper right."""
+    x, z = 0.6 * way * pixel, 0.8 * way * pixel
+    r.camera_pose.assign(np.array([[[x, -2.5, z, np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)]]], np.float32))
+    return _frame(r)
+
+  with wp.ScopedDevice("cpu"):
+    scene = rw.upload(b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0)))
+    with _renderer(scene, taa=False) as r:
+      truth = step(r, 2.4)
+    error = []
+    for speed in (0.08, 0.12):
+      with _renderer(scene, taa=True) as r:
+        for i in range(56):
+          shown = step(r, 2.4 + speed * (i - 55))
+      error.append(np.abs(shown - truth).mean())
+  assert error[0] < 1.1 * error[1]
+
+
 def test_the_edges_of_dark_bars_before_a_bright_window_stay_straight_while_the_camera_moves() -> None:
   """The window is many times brighter than white: in an average of few samples one sample of it
   outweighs the others, and single pixels stick out of the edges."""
@@ -321,6 +352,39 @@ def test_a_moving_shadow_leaves_no_trail(scale: float) -> None:
   assert error[inside][flat[inside]].mean() < 1
   # A smaller traced image: a few pixels at the new edge still wait for a sample of their own.
   assert scale < 1.0 or error[inside][flat[inside]].max() <= 2
+
+
+def test_a_moving_shadow_leaves_no_copies_of_its_edge_under_a_moving_camera() -> None:
+  """The passing edge raises a pixel's deviation over time, which must not keep the old light."""
+  b = rw.SceneBuilder()
+  gray = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5), specular_roughness=0.9))
+  b.add_instance("box", size=(9.0, 0.1, 9.0), xform=np.c_[np.eye(3), [0.0, 0.1, 0.0]], material=gray, path="floor")
+  b.add_instance("box", size=(0.35, 0.01, 0.35), xform=np.c_[np.eye(3), np.zeros(3)], material=gray, path="ball")
+  sun = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0]])  # along +y, as the view
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=3.0, angle=0.1, xform=sun))
+  b.add_environment(rw.scene.EnvironmentLight(intensity=0.3))
+  pixel = 2.5 * 2 * np.tan(np.radians(22.5)) / SIZE
+  half = np.sqrt(0.5)
+
+  def frames(scene: rw.GpuScene[None], steps: range, *, taa: bool) -> np.ndarray:
+    """The camera goes half a pixel down a frame, the shadow as much to the right."""
+    images = []
+    with _renderer(scene, taa=taa, shadows=True) as r:
+      ball = r.per_world.columns("instance.pos", "ball")
+      for i in steps:
+        z = -0.5 * pixel * i
+        r.camera_pose.assign(np.array([[[0.0, -2.5, z, half, 0.0, 0.0, half]]], np.float32))
+        ball.assign(np.array([[[0.5 * pixel * (i - 13), -4.0, z]]], np.float32))
+        images.append(_frame(r).mean(-1))
+    return np.stack(images)
+
+  with wp.ScopedDevice("cpu"):
+    scene = rw.upload(b.build())
+    truth = frames(scene, range(14, 26), taa=False)
+    error = np.abs(frames(scene, range(26), taa=True)[14:] - truth)
+  around = np.stack([np.roll(truth, (y, x), (1, 2)) for y in range(-1, 2) for x in range(-1, 2)])
+  flat = np.ptp(around, axis=0) < 1  # the edge itself has few samples per pixel
+  assert error[:, 2:-2, 2:-2][flat[:, 2:-2, 2:-2]].max() <= 8
 
 
 @SCALES

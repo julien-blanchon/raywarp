@@ -38,10 +38,10 @@ the payload (a triangle instance's OptiX id is the instance itself: `hits.instan
   face normal (packed, `core/shade/materials/octahedral.py`); a box (a scaled unit cube) gets the
   normal of the cube face it hit.
 - spheres and capsules: built-in linear curves. The closest-hit program re-runs MuJoCo Warp's
-  `ray_sphere` / `ray_capsule` on the hit instance (`hits.make_curve_hit`), so distances and
+  `ray_sphere` / `ray_capsule` on the hit instance (`hits.define_hit_programs`), so distances and
   normals are the software traversal's.
 - ellipsoids and cylinders: custom primitives whose intersection programs run MuJoCo Warp's
-  `ray_*` functions (`hits.make_intersection`).
+  `ray_*` functions (`hits.primitive_hit`).
 - shared scenery (`OptixFields.rt_shared`, traced before the world's cell, in scene
   coordinates): the same programs over the shared structures (`shared=True`: shared poses,
   world 0's sizes). Its traces mark the payload's world with `SHARED_RAY`.
@@ -61,6 +61,7 @@ from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials.octahedral import unpack_unit
 from raywarp.core.trace.accel.primitives import RAY_TOL_REL, ray_sphere
+from raywarp.core.trace.optix.device.intrinsics import FLEX_INSTANCE
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -96,14 +97,8 @@ CELL_PAD_ABS: Final = 1.0e-3
 # OPTIX_RAY_FLAG_DISABLE_ANYHIT and OPTIX_RAY_FLAG_CULL_BACK_FACING_TRIANGLES (optix_types.h).
 RAY_FLAG_DISABLE_ANYHIT: Final = 1
 RAY_FLAG_CULL_BACK_FACING_TRIANGLES: Final = 1 << 4
-# Added to the payload's world by traces of the shared IAS (worlds stay below it).
-SHARED_RAY: Final = 1 << 30
-# OptiX instance id of deformable part k's identity instance (`dynamic.DeformableGases`):
-# FLEX_INSTANCE + k. The instances' own ids (the instances themselves) stay below it, within
-# OptiX's 28 bits of instance id (OPTIX_DEVICE_PROPERTY_LIMIT_MAX_INSTANCE_ID).
-FLEX_INSTANCE: Final = 1 << 27
 # Visibility-mask bit of the culling queries' rays: the custom-primitive intersection programs cull
-# back faces only for them (`hits.make_intersection`), so one build serves culling and unculled
+# back faces only for them (`hits.primitive_hit`), so one build serves culling and unculled
 # queries (the light grid's, translucent shadows, the alpha test's). No instance has it (below).
 RAY_MASK_CULL: Final = 1 << 7
 # Visibility-mask bits of the instances: per-world mesh and box instances on `WORLD_BITS`, shared
@@ -360,7 +355,7 @@ def above_shadow_ceiling(
 
 
 @specialize
-def make_triangle_hit(*, has_mesh: bool, has_box: bool, compact: bool, bound: int = 0):
+def make_triangle_hit(bound: int):
   """triangle_hit(geo, worldid, r, hit) -> the Hit of trace result `r` (on its instance
   `r.instance`).
 
@@ -370,7 +365,7 @@ def make_triangle_hit(*, has_mesh: bool, has_box: bool, compact: bool, bound: in
   part's (`FLEX_INSTANCE` + part) the software traversal's flex hit: `FLEX_HIT`, the part
   as mesh id, its face in the part's every-world mesh. `bound`: Features.bound (`instance_pose`).
   """
-  pose = instance_pose(compact=compact, bound=bound)
+  pose = instance_pose(compact=True, bound=bound)
   gate = toggles.bound_on(bound)  # the box's shape bit (`toggles.SHAPE_BOX`)
 
   @wp.func
@@ -389,28 +384,26 @@ def make_triangle_hit(*, has_mesh: bool, has_box: bool, compact: bool, bound: in
     hit.bary_v = 0.0
     hit.face_id = -1
     hit.mesh_id = -1
-    if wp.static(has_mesh):
-      gtype = int(ShapeType.FLEX)
-      if gi < wp.static(FLEX_INSTANCE):
-        gtype = geo.instance_type[gi]
-      # Meshes, SDFs, deformables (MESH and above) and height fields; curves and custom
-      # primitives carry their world normal, boxes get theirs below.
-      if gtype >= int(ShapeType.MESH) or gtype == int(ShapeType.HFIELD):
-        hit.face_id = r.primitive
-        # OptiX (b1, b2) weight vertices 1 and 2; MuJoCo Warp's (u, v) vertices 0 and 1.
-        hit.bary_u = 1.0 - r.a - r.b
-        hit.bary_v = r.a
-        n = unpack_unit(r.normal)  # world face normal from the hit program (`core/shade/materials/octahedral.py`)
-        if gtype == int(ShapeType.FLEX):
-          hit.mesh_id = gi - wp.static(FLEX_INSTANCE)
-          gi = wp.static(FLEX_HIT)
-        elif gtype != int(ShapeType.HFIELD):
-          hit.mesh_id = batched(geo.instance_mesh, worldid, gi)
-    if wp.static(has_box):
-      if gi >= 0 and gate(geo.bits, wp.static(toggles.SHAPE_BOX)):
-        if geo.instance_type[gi] == int(ShapeType.BOX):
-          _pb, rot = pose(geo, worldid, gi)
-          n = rot @ cube_face_normal(r.primitive // 2)
+    gtype = int(ShapeType.FLEX)
+    if gi < wp.static(FLEX_INSTANCE):
+      gtype = geo.instance_type[gi]
+    # Meshes, SDFs, deformables (MESH and above) and height fields; curves and custom
+    # primitives carry their world normal, boxes get theirs below.
+    if gtype >= int(ShapeType.MESH) or gtype == int(ShapeType.HFIELD):
+      hit.face_id = r.primitive
+      # OptiX (b1, b2) weight vertices 1 and 2; MuJoCo Warp's (u, v) vertices 0 and 1.
+      hit.bary_u = 1.0 - r.a - r.b
+      hit.bary_v = r.a
+      n = unpack_unit(r.normal)  # world face normal from the hit program (`core/shade/materials/octahedral.py`)
+      if gtype == int(ShapeType.FLEX):
+        hit.mesh_id = gi - wp.static(FLEX_INSTANCE)
+        gi = wp.static(FLEX_HIT)
+      elif gtype != int(ShapeType.HFIELD):
+        hit.mesh_id = batched(geo.instance_mesh, worldid, gi)
+    if gi >= 0 and gate(geo.bits, wp.static(toggles.SHAPE_BOX)):
+      if geo.instance_type[gi] == int(ShapeType.BOX):
+        _pb, rot = pose(geo, worldid, gi)
+        n = rot @ cube_face_normal(r.primitive // 2)
     hit.instance_id = gi
     hit.dist = r.t
     hit.normal = wp.normalize(n)
@@ -420,7 +413,7 @@ def make_triangle_hit(*, has_mesh: bool, has_box: bool, compact: bool, bound: in
 
 
 @specialize
-def make_refine_box(*, compact: bool, bound: int = 0):
+def make_refine_box(bound: int):
   """refine_box(geo, worldid, origin, direction, side, hit): a per-world box hit on cube side
   `side` (`cube_face_normal`) gets the distance of the scene-space ray to that face's plane.
 
@@ -428,7 +421,7 @@ def make_refine_box(*, compact: bool, bound: int = 0):
   cell coordinates (rounding at the world's offset); the scene-space distance is the same in every
   world. Other instances' hits are returned unchanged. `bound`: Features.bound (`instance_pose`).
   """
-  pose = instance_pose(compact=compact, bound=bound)
+  pose = instance_pose(compact=True, bound=bound)
 
   @wp.func
   @device_generic
@@ -464,11 +457,11 @@ def make_refine_box(*, compact: bool, bound: int = 0):
 
 
 @specialize
-def make_refine_sphere(*, compact: bool, bound: int = 0):
+def make_refine_sphere(bound: int):
   """refine_sphere(geo, worldid, origin, direction, hit): a per-world sphere hit gets the distance
   and normal of the scene-space ray, for the reason of `make_refine_box`. Other instances' hits
   are returned unchanged. `bound`: Features.bound (`instance_pose`)."""
-  pose = instance_pose(compact=compact, bound=bound)
+  pose = instance_pose(compact=True, bound=bound)
   gate = toggles.bound_on(bound)
 
   @wp.func

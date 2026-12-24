@@ -1,11 +1,5 @@
-"""DomeLight `texture:format`s resampled to the latlong environment
-(`formats.usd.stage.dome_formats`).
-
-Each source image is drawn from its format's definition (pixel -> direction, written here apart
-from the loader's direction -> pixel mapping) with color 0.5 + 0.5 e for the direction e in
-OpenEXR's latlong frame (pole +Y, centre column +Z, u = 0.25 towards +X); the loaded latlong map
-must show those colors in the same directions.
-"""
+"""DomeLight `texture:format`s resampled to latlong: a source drawn from its format's definition
+shows the same color in each direction."""
 
 from __future__ import annotations
 
@@ -122,9 +116,7 @@ def test_latlong_formats_read_the_file_as_it_is(tmp_path, fmt):
   ids=["cross-not-3x4", "angular-not-square", "ball-not-square", "unknown-token"],
 )
 def test_a_dome_image_that_cannot_hold_its_format_is_reported_non_fatal(tmp_path, fmt, shape):
-  """A DomeLight with an invalid `texture:format` or incompatible image shape drops its texture
-  and records it in `LoadReport` instead of aborting the stage load (`to_latlong` itself still
-  raises ValueError)."""
+  """Its texture is dropped and reported; `to_latlong` itself raises."""
   from raywarp.formats.usd.stage import dome_formats
 
   image = np.full((*shape, 3), 0.5, np.float32)

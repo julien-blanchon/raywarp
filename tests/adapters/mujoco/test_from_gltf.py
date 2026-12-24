@@ -2,14 +2,36 @@
 
 from __future__ import annotations
 
+import copy
+
 import mujoco
+import mujoco_warp as mjw
 import numpy as np
 import pytest
+import warp as wp
+
+import raywarp as rw
+import raywarp.integrations.mujoco
 
 pygltflib = pytest.importorskip("pygltflib", reason="needs pygltflib")
 from fixtures.gltf import quad_glb
 
 from raywarp.integrations.mujoco.from_gltf import convert  # after the importorskip
+
+
+def _model(tmp_path, edit=None, *, normalize=None, **quad) -> mujoco.MjModel:
+  """The converted model of `quad_glb(**quad)`, its glTF document changed by `edit`."""
+  quad_glb(tmp_path / "quad.glb", **quad)
+  if edit is not None:
+    doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
+    edit(doc)
+    doc.save_binary(str(tmp_path / "quad.glb"))
+  return mujoco.MjModel.from_xml_path(str(convert(tmp_path / "quad.glb", tmp_path / "out", normalize=normalize)))
+
+
+def _texture(m: mujoco.MjModel, role: str) -> int:
+  """The texture of material 0's `role` layer (-1: none)."""
+  return int(m.mat_texid[0][getattr(mujoco.mjtTextureRole, f"mjTEXROLE_{role}")])
 
 
 def _world_vertices(m: mujoco.MjModel) -> np.ndarray:
@@ -19,46 +41,27 @@ def _world_vertices(m: mujoco.MjModel) -> np.ndarray:
   return m.mesh_vert[adr : adr + num] @ d.geom_xmat[0].reshape(3, 3).T + d.geom_xpos[0]
 
 
-def test_material_layers_and_factors(tmp_path):
-  quad_glb(tmp_path / "quad.glb")
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "quad.glb", tmp_path / "out")))
-
+def test_a_quads_material_axes_and_texcoords(tmp_path):
+  m = _model(tmp_path)
   assert m.nmat == 1
   np.testing.assert_allclose(m.mat_metallic, [0.25])
   np.testing.assert_allclose(m.mat_roughness, [0.75])
-  # mujoco-stubs: model arrays have no rank (m.tex_width[i] is not a scalar) and the enums are not
-  # accepted as numpy indices.
-  roles = mujoco.mjtTextureRole
-  texid = m.mat_texid[0]
-  for role in (roles.mjTEXROLE_RGB, roles.mjTEXROLE_NORMAL, roles.mjTEXROLE_ORM):
-    assert texid[role] >= 0  # pyrefly: ignore[bad-index]
-  assert texid[roles.mjTEXROLE_EMISSIVE] == -1  # pyrefly: ignore[bad-index]
-
-  # ORM packs occlusion (R) with glTF metallicRoughness green/blue.
-  orm = texid[roles.mjTEXROLE_ORM]  # pyrefly: ignore[bad-index]
-  adr, w, h, c = m.tex_adr[orm], m.tex_width[orm], m.tex_height[orm], m.tex_nchannel[orm]
-  texel = m.tex_data[adr : adr + w * h * c].reshape(h, w, c)[0, 0]  # pyrefly: ignore[bad-argument-type]
-  np.testing.assert_array_equal(texel[:3], [50, 100, 200])
-
-
-def test_y_up_to_z_up_and_texcoords(tmp_path):
-  quad_glb(tmp_path / "quad.glb")
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "quad.glb", tmp_path / "out")))
-
+  assert m.mat_specular[0] == 0.5  # w = 1 at ior 1.5: MuJoCo's default
+  assert min(_texture(m, role) for role in ("RGB", "NORMAL", "ORM")) >= 0 and _texture(m, "EMISSIVE") == -1
+  # ORM packs occlusion (R) with glTF metallicRoughness green / blue.
+  adr = int(m.tex_adr[_texture(m, "ORM")])
+  np.testing.assert_array_equal(m.tex_data[adr : adr + 3], [50, 100, 200])
   # glTF (x, y, z) -> MuJoCo (x, -z, y); node translation y=2 becomes z=2.
   verts = _world_vertices(m)
   np.testing.assert_allclose(verts.min(axis=0), [0, 0, 2], atol=1e-6)
   np.testing.assert_allclose(verts.max(axis=0), [1, 0, 3], atol=1e-6)
-
   # MuJoCo stores texcoords with glTF's top-left origin.
-  uv = sorted(map(tuple, m.mesh_texcoord.round(6)))
-  assert uv == [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
+  assert sorted(map(tuple, m.mesh_texcoord.round(6))) == [(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (1.0, 1.0)]
 
 
 @pytest.mark.parametrize("normalize", [None, 0.5])
 def test_negative_scale_keeps_outward_winding(tmp_path, normalize):
-  quad_glb(tmp_path / "quad.glb", scale=(-1.0, 1.0, 1.0))
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "quad.glb", tmp_path / "out", normalize=normalize)))
+  m = _model(tmp_path, normalize=normalize, scale=(-1.0, 1.0, 1.0))
 
   # Mirroring flips handedness; the converter flips the winding so the face normal follows the
   # (inverse-transpose transformed) vertex normal, which stays glTF +z -> MuJoCo -y.
@@ -77,8 +80,7 @@ def test_negative_scale_keeps_outward_winding(tmp_path, normalize):
 def test_texture_transform_is_baked_into_uvs(tmp_path):
   """KHR_texture_transform: uv' = T(offset) R(rotation) S(scale) uv, in glTF's UV space."""
   offset, rotation, scale = (0.5, 0.25), np.pi / 2, (2.0, 3.0)
-  quad_glb(tmp_path / "quad.glb", texture_transform={"offset": list(offset), "rotation": rotation, "scale": list(scale)})
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "quad.glb", tmp_path / "out")))
+  m = _model(tmp_path, texture_transform={"offset": list(offset), "rotation": rotation, "scale": list(scale)})
   c, s = np.cos(rotation), np.sin(rotation)
   expected = []
   for u, v in [(0, 1), (1, 1), (1, 0), (0, 0)]:
@@ -89,53 +91,25 @@ def test_texture_transform_is_baked_into_uvs(tmp_path):
 
 @pytest.mark.parametrize(("transmission", "alpha"), [(0.5, 0.5), (1.0, 0.2)])
 def test_transmission_becomes_translucent(tmp_path, transmission, alpha):
-  ext = {"KHR_materials_transmission": {"transmissionFactor": transmission}}
-  quad_glb(tmp_path / "quad.glb", material_extensions=ext)
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "quad.glb", tmp_path / "out")))
+  m = _model(tmp_path, material_extensions={"KHR_materials_transmission": {"transmissionFactor": transmission}})
   assert m.mat_rgba[0, 3] == pytest.approx(alpha)
 
 
 def test_blend_base_color_keeps_its_alpha_channel(tmp_path):
-  """BLEND / MASK base color textures are RGBA: MuJoCo keeps only `nchannel` (default 3)
-  channels of a file, so the texture needs nchannel="4" (its alpha was dropped)."""
-  quad_glb(tmp_path / "quad.glb")
-  doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
-  doc.materials[0].alphaMode = "BLEND"
-  doc.save_binary(str(tmp_path / "blend.glb"))
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "blend.glb", tmp_path / "out")))
-  rgba = m.mat_texid[0][mujoco.mjtTextureRole.mjTEXROLE_RGBA]  # pyrefly: ignore[bad-index]
+  """MuJoCo keeps `nchannel` (default 3) channels of a file: an RGBA one needs nchannel="4"."""
+  m = _model(tmp_path, lambda doc: setattr(doc.materials[0], "alphaMode", "BLEND"))
+  rgba = _texture(m, "RGBA")
   assert rgba >= 0 and m.tex_nchannel[rgba] == 4
 
 
 def test_mask_writes_an_opacity_layer_and_its_cutoff(tmp_path):
-  """MASK: MJCF materials have no cutoff. The base color is opaque, its alpha an opacity layer
-  and the cutoff a custom numeric that raywarp's MuJoCo adapter reads (alpha test)."""
-  from raywarp.integrations.mujoco.materials import openpbr_materials
-  from raywarp.scene.model.report import LoadReport
-  from raywarp.scene.model.types import AlphaMode, Slot
+  """The cutoff MJCF has no field for goes into a custom numeric that raywarp's adapter reads."""
 
-  quad_glb(tmp_path / "quad.glb")
-  doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
-  doc.materials[0].alphaMode = "MASK"
-  doc.materials[0].alphaCutoff = 0.3
-  doc.save_binary(str(tmp_path / "mask.glb"))
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "mask.glb", tmp_path / "out")))
-  texid = m.mat_texid[0]
-  assert texid[mujoco.mjtTextureRole.mjTEXROLE_OPACITY] >= 0  # pyrefly: ignore[bad-index]
-  assert texid[mujoco.mjtTextureRole.mjTEXROLE_RGB] >= 0  # pyrefly: ignore[bad-index]
-  assert m.mat_rgba[0, 3] == 1.0
-  (mat,) = openpbr_materials(m, LoadReport())
-  assert mat.ext.alpha_mode == AlphaMode.MASK
-  np.testing.assert_allclose(mat.ext.alpha_cutoff, 0.3, rtol=1e-6)
-  opacity = mat.texture(Slot.GEOMETRY_OPACITY)
-  assert opacity is not None and opacity.channel == 0  # the opacity layer's red channel
-  # The MuJoCo adapter: the cutoff table and the alpha test compiled in.
-  import mujoco_warp as mjw
-  import warp as wp
+  def edit(doc) -> None:
+    doc.materials[0].alphaMode, doc.materials[0].alphaCutoff = "MASK", 0.3
 
-  import raywarp as rw
-  import raywarp.integrations.mujoco
-
+  m = _model(tmp_path, edit)
+  assert _texture(m, "OPACITY") >= 0 and _texture(m, "RGB") >= 0 and m.mat_rgba[0, 3] == 1.0
   with wp.ScopedDevice("cpu"):
     scene = rw.integrations.mujoco.scene(m, mjw.put_model(m))
   assert scene.capabilities.alpha_cutout
@@ -143,46 +117,37 @@ def test_mask_writes_an_opacity_layer_and_its_cutoff(tmp_path):
 
 
 def test_shared_images_are_written_once(tmp_path):
-  """W13: two materials sharing the glTF images write each texture once (dedup by glTF image)."""
-  import copy
+  def edit(doc) -> None:
+    doc.materials.append(copy.deepcopy(doc.materials[0]))
+    doc.materials[1].pbrMetallicRoughness.metallicFactor = 0.9  # another material, same images
+    doc.meshes[0].primitives.append(copy.deepcopy(doc.meshes[0].primitives[0]))
+    doc.meshes[0].primitives[1].material = 1
 
-  quad_glb(tmp_path / "quad.glb")
-  doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
-  doc.materials.append(copy.deepcopy(doc.materials[0]))
-  doc.materials[1].pbrMetallicRoughness.metallicFactor = 0.9  # another material, same images
-  second = copy.deepcopy(doc.meshes[0].primitives[0])
-  second.material = 1
-  doc.meshes[0].primitives.append(second)
-  doc.save_binary(str(tmp_path / "two.glb"))
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "two.glb", tmp_path / "out")))
+  m = _model(tmp_path, edit)
   assert m.nmat == 2 and m.ntex == 3  # base color, normal, ORM: once each
   np.testing.assert_array_equal(m.mat_texid[0], m.mat_texid[1])
   assert len(list((tmp_path / "out" / "textures").glob("*.png"))) == 3
 
 
 def test_emissive_strength_becomes_the_emission_scalar(tmp_path):
-  """W13: KHR_materials_emissive_strength goes to MJCF `emission` (not clipped into 8 bits)."""
-  quad_glb(tmp_path / "quad.glb", material_extensions={"KHR_materials_emissive_strength": {"emissiveStrength": 7.5}})
-  doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
-  doc.materials[0].emissiveFactor = [1.0, 0.5, 0.25]
-  doc.save_binary(str(tmp_path / "glow.glb"))
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "glow.glb", tmp_path / "out")))
+  """KHR_materials_emissive_strength goes to MJCF `emission`, not clipped into 8 bits."""
+  strength = {"KHR_materials_emissive_strength": {"emissiveStrength": 7.5}}
+  m = _model(tmp_path, lambda doc: setattr(doc.materials[0], "emissiveFactor", [1.0, 0.5, 0.25]), material_extensions=strength)
   np.testing.assert_allclose(m.mat_emission, [7.5])
-  assert m.mat_texid[0][mujoco.mjtTextureRole.mjTEXROLE_EMISSIVE] >= 0  # pyrefly: ignore[bad-index]
+  assert _texture(m, "EMISSIVE") >= 0
 
 
 def test_constant_emissive_on_a_primitive_without_uvs_is_readable(tmp_path):
-  """A constant emissive color (baked into a 1 x 1 texture) on a primitive without TEXCOORD_0
-  gets constant UVs: without them the texture is never sampled (the emitter rendered black)."""
-  quad_glb(tmp_path / "quad.glb")
-  doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
-  doc.meshes[0].primitives[0].attributes.TEXCOORD_0 = None
-  mat = doc.materials[0]
-  mat.pbrMetallicRoughness.baseColorTexture = mat.pbrMetallicRoughness.metallicRoughnessTexture = None
-  mat.normalTexture = mat.occlusionTexture = None
-  mat.emissiveFactor = [0.2, 0.4, 1.0]
-  doc.save_binary(str(tmp_path / "flat.glb"))
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "flat.glb", tmp_path / "out")))
+  """The color is a 1 x 1 texture, never sampled on a mesh without UVs: it gets constant ones."""
+
+  def edit(doc) -> None:
+    doc.meshes[0].primitives[0].attributes.TEXCOORD_0 = None
+    mat = doc.materials[0]
+    mat.pbrMetallicRoughness.baseColorTexture = mat.pbrMetallicRoughness.metallicRoughnessTexture = None
+    mat.normalTexture = mat.occlusionTexture = None
+    mat.emissiveFactor = [0.2, 0.4, 1.0]
+
+  m = _model(tmp_path, edit)
   adr, num = m.mesh_texcoordadr[0], m.mesh_texcoordnum[0]
   assert adr >= 0 and num > 0
   uv = m.mesh_texcoord[adr : adr + num]
@@ -190,32 +155,17 @@ def test_constant_emissive_on_a_primitive_without_uvs_is_readable(tmp_path):
 
 
 def test_ior_and_specular_factor_set_the_reflectance(tmp_path):
-  """KHR_materials_ior / the specularFactor of KHR_materials_specular reach MuJoCo's specular as
-  the reflectance level 0.5 sqrt(w) x 5 |ior - 1| / (ior + 1) (canonical_design.md §3.1 inverse);
-  w = 1 at ior 1.5 leaves MuJoCo's default 0.5."""
-  quad_glb(tmp_path / "quad.glb")
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "quad.glb", tmp_path / "plain")))
-  assert m.mat_specular[0] == np.asarray(0.5, np.float32)
-  doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
-  doc.materials[0].extensions = {"KHR_materials_ior": {"ior": 2.0}, "KHR_materials_specular": {"specularFactor": 0.64}}
-  doc.save_binary(str(tmp_path / "ior.glb"))
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "ior.glb", tmp_path / "ior")))
+  """MuJoCo's specular is 0.5 sqrt(w) x 5 |ior - 1| / (ior + 1); ior 0 is the Fresnel-1 mode."""
+  extensions = {"KHR_materials_ior": {"ior": 2.0}, "KHR_materials_specular": {"specularFactor": 0.64}}
+  m = _model(tmp_path, material_extensions=extensions)
   np.testing.assert_allclose(m.mat_specular[0], 0.5 * 0.8 * 5.0 / 3.0, rtol=1e-5)
-  # ior 0: KHR_materials_ior's Fresnel-1 mode, MuJoCo's largest specular; below 1: invalid glTF.
-  doc.materials[0].extensions = {"KHR_materials_ior": {"ior": 0.0}}
-  doc.save_binary(str(tmp_path / "zero.glb"))
-  m = mujoco.MjModel.from_xml_path(str(convert(tmp_path / "zero.glb", tmp_path / "zero")))
-  assert m.mat_specular[0] == 1.0
-  doc.materials[0].extensions = {"KHR_materials_ior": {"ior": 0.5}}
-  doc.save_binary(str(tmp_path / "bad.glb"))
+  assert _model(tmp_path, material_extensions={"KHR_materials_ior": {"ior": 0.0}}).mat_specular[0] == 1.0
   with pytest.raises(ValueError, match=r"ior 0\.5"):
-    convert(tmp_path / "bad.glb", tmp_path / "bad")
+    _model(tmp_path, material_extensions={"KHR_materials_ior": {"ior": 0.5}})
 
 
 def test_punctual_lights_and_what_mjcf_cannot_carry(tmp_path, capsys):
-  """KHR_lights_punctual -> MJCF lights at their node's pose (photometric intensity, colour, spot
-  cutoff); clamp / mirror wrap modes, doubleSided, a spot's inner cone and an emissive strength are
-  reported (printed and listed in the MJCF's header comment), never dropped silently."""
+  """Lights keep pose and units; what MJCF cannot hold is printed and listed in its header."""
   quad_glb(tmp_path / "quad.glb")
   doc = pygltflib.GLTF2().load(str(tmp_path / "quad.glb"))
   doc.samplers = [pygltflib.Sampler(wrapS=33071, wrapT=33648)]

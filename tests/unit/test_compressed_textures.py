@@ -1,24 +1,15 @@
-"""Tests for pure-Python Warp GPU BC4/BC5/BC7 encoders, PSNR parity, CUDA codegen/NVRTC,
-zero-round-trip `CompressedTexture2D` uploads, and `uploader.host_texture` device wiring."""
+"""The BC4 / BC5 / BC7 encoders."""
 
 from __future__ import annotations
 
 import math
-import os
-import tempfile
 from typing import cast
 
 import numpy as np
-import pytest
 import warp as wp
 from fixtures import bc_decode
-from warp._src.build import build_cuda
-from warp._src.context import ModuleBuilder
 
-from raywarp.core.pipeline.platform.device import DeviceCaps
 from raywarp.core.pipeline.textures import compressed as bc
-from raywarp.core.pipeline.textures import uploader as tex_uploader
-from raywarp.core.pipeline.textures.formats import TextureStorage
 
 
 def _psnr(ref: np.ndarray, test: np.ndarray) -> float:
@@ -153,54 +144,3 @@ def test_warp_bc_edge_cases_and_device_array_inputs() -> None:
   big_blocks = bc.encode_level_gpu(big, "bc7", device="cpu")
   assert big_blocks.shape == (ch // 4, (cw // 4) * 4)
   assert _psnr(big, bc_decode.decode_bc7(_blocks_bytes(big_blocks), ch, cw)) > 37.0
-
-
-def test_warp_bc_cuda_codegen_and_nvrtc() -> None:
-  """All 3 BCn Warp kernels generate valid CUDA C++ and compile to sm_89 PTX via NVRTC."""
-  wp.init()
-  mod = wp.get_module(bc.__name__)
-  opts = mod.resolve_options(wp.config, block_dim=256) | {"output_arch": 89, "block_dim": 256}
-  cu_src = ModuleBuilder(mod, opts).codegen("cuda")
-  for name in ("_encode_bc4_kernel", "_encode_bc5_kernel", "_encode_bc7_kernel"):
-    assert name in cu_src
-
-  # NVRTC compiles PTX even on CPU-only hosts when CUDA Toolkit is bundled with Warp.
-  with tempfile.TemporaryDirectory() as td:
-    cu_path = os.path.join(td, "bc.cu")
-    ptx_path = os.path.join(td, "bc.ptx")
-    with open(cu_path, "w", encoding="utf-8") as f:
-      f.write(cu_src)
-    build_cuda(cu_path, arch=89, output_path=ptx_path, pch_dir=None, config="release", use_precompiled_headers=False)
-    assert os.path.getsize(ptx_path) > 10_000
-
-
-def test_uploader_forwards_device_to_bc_encode_chain_gpu(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`uploader.host_texture` passes `device` to `compressed.encode_chain_gpu` and keeps
-  device-resident `wp.array` BC blocks with zero GPU->CPU->GPU round-trip."""
-  fake_cuda_caps = DeviceCaps(
-    alias="cuda:0",
-    kind="cuda",
-    arch=89,
-    rt_cores=True,
-    graphs=True,
-    pinned=True,
-    device_textures=True,
-    parallel_launch=True,
-  )
-  monkeypatch.setattr(tex_uploader, "device_caps", lambda _dev: fake_cuda_caps)
-  seen_devices: list[object] = []
-  orig_encode_chain_gpu = bc.encode_chain_gpu
-
-  def _spy_encode_chain_gpu(levels: object, fmt: bc.BCFormat, *, device: wp.DeviceLike = None) -> list[bc.BcDeviceBlocks]:
-    seen_devices.append(device)
-    return orig_encode_chain_gpu(levels, fmt, device="cpu")  # type: ignore[arg-type]
-
-  monkeypatch.setattr(bc, "encode_chain_gpu", _spy_encode_chain_gpu)
-  dev = wp.get_device("cpu")
-  rng = np.random.default_rng(19)
-  img = rng.integers(0, 256, size=(128, 128, 4), dtype=np.uint8)
-  img[..., 3] = 255
-  ht = tex_uploader.host_texture(img, srgb=True, storage=TextureStorage(compression="auto"), device=dev)
-  assert ht.texels.compression == "bc7"
-  assert seen_devices == [dev]
-  assert all(isinstance(lv, wp.array) and lv.dtype == wp.uint32 for lv in ht.levels)

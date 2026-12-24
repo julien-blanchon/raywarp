@@ -318,70 +318,34 @@ def _read_lens_distortion(report: LoadReport, prim: Usd.Prim, time: Time) -> tup
     report.drop(f"Camera.omni:lensdistortion:{key}.invalid", prim)
     return None, consumed
   fx, fy, cx, cy, resolution = intrinsics
-
-  if key == "opencvPinhole":
-    names = ("k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6", "s1", "s2", "s3", "s4")
-    coeffs = tuple(_read_coeff(prim, prefix, n, time, consumed) for n in names)
-    if not all(math.isfinite(c) for c in coeffs):
-      report.drop(f"Camera.omni:lensdistortion:{key}.invalid", prim)
-      return None, consumed
-    return LensDistortion(
-      model="opencv_pinhole", fx=fx, fy=fy, cx=cx, cy=cy, resolution=resolution, coefficients=coeffs
-    ), consumed
-
-  if key == "radTanThinPrism":
+  if key in ("radTanThinPrism", "kannalaBrandtK3"):
     _read_max_fov(prim, prefix, key, time, consumed, report)
-    # Omniverse RadTanThinPrismAPI uses 0-based (k0..k5, p0..p1, s0..s3); also accept 1-based.
-    zero_based = any(_attr_value(prim, f"{prefix}{n}", time) is not None for n in ("k0", "p0", "s0"))
-    names = (
-      ("k0", "k1", "p0", "p1", "k2", "k3", "k4", "k5", "s0", "s1", "s2", "s3")
-      if zero_based
-      else ("k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6", "s1", "s2", "s3", "s4")
-    )
-    coeffs = tuple(_read_coeff(prim, prefix, n, time, consumed) for n in names)
-    if not all(math.isfinite(c) for c in coeffs):
-      report.drop(f"Camera.omni:lensdistortion:{key}.invalid", prim)
-      return None, consumed
-    return LensDistortion(
-      model="opencv_pinhole", fx=fx, fy=fy, cx=cx, cy=cy, resolution=resolution, coefficients=coeffs
-    ), consumed
 
-  if key == "opencvFisheye":
-    coeffs = tuple(_read_coeff(prim, prefix, n, time, consumed) for n in ("k1", "k2", "k3", "k4"))
-    if not all(math.isfinite(c) for c in coeffs):
-      report.drop(f"Camera.omni:lensdistortion:{key}.invalid", prim)
-      return None, consumed
-    return LensDistortion(
-      model="opencv_fisheye", fx=fx, fy=fy, cx=cx, cy=cy, resolution=resolution, coefficients=coeffs
-    ), consumed
+  def authored(name: str) -> bool:
+    return _attr_value(prim, f"{prefix}{name}", time) is not None
 
-  # kannalaBrandtK3: r(theta) = k0*theta + k1*theta^3 + k2*theta^5 + k3*theta^7, or 1-based k1..k4.
-  _read_max_fov(prim, prefix, key, time, consumed, report)
-  has_k0 = _attr_value(prim, f"{prefix}k0", time) is not None
-  has_k4 = _attr_value(prim, f"{prefix}k4", time) is not None
-  if has_k4 and not has_k0:
-    coeffs = tuple(_read_coeff(prim, prefix, n, time, consumed) for n in ("k1", "k2", "k3", "k4"))
-    if not all(math.isfinite(c) for c in coeffs):
-      report.drop(f"Camera.omni:lensdistortion:{key}.invalid", prim)
-      return None, consumed
-    return LensDistortion(
-      model="opencv_fisheye", fx=fx, fy=fy, cx=cx, cy=cy, resolution=resolution, coefficients=coeffs
-    ), consumed
-  k0 = _read_coeff(prim, prefix, "k0", time, consumed, default=1.0)
-  k1 = _read_coeff(prim, prefix, "k1", time, consumed)
-  k2 = _read_coeff(prim, prefix, "k2", time, consumed)
-  k3 = _read_coeff(prim, prefix, "k3", time, consumed)
-  if not (all(math.isfinite(c) for c in (k0, k1, k2, k3)) and k0 > 0.0):
+  scale = 1.0  # of the focal lengths and the coefficients: a k0 that is not 1
+  if key in ("opencvPinhole", "radTanThinPrism"):
+    model = "opencv_pinhole"
+    names = ("k1", "k2", "p1", "p2", "k3", "k4", "k5", "k6", "s1", "s2", "s3", "s4")
+    # Omniverse RadTanThinPrismAPI counts from 0 (k0..k5, p0..p1, s0..s3); 1-based is accepted too.
+    if key == "radTanThinPrism" and any(authored(n) for n in ("k0", "p0", "s0")):
+      names = ("k0", "k1", "p0", "p1", "k2", "k3", "k4", "k5", "s0", "s1", "s2", "s3")
+  else:
+    model = "opencv_fisheye"
+    names = ("k1", "k2", "k3", "k4")
+    # kannalaBrandtK3: k0*theta + k1*theta^3 + k2*theta^5 + k3*theta^7, or 1-based k1..k4.
+    if key == "kannalaBrandtK3" and (authored("k0") or not authored("k4")):
+      names = ("k1", "k2", "k3")
+      scale = _read_coeff(prim, prefix, "k0", time, consumed, default=1.0)
+  coeffs = [_read_coeff(prim, prefix, n, time, consumed) for n in names]
+  if not (all(math.isfinite(c) for c in (scale, *coeffs)) and scale > 0.0):
     report.drop(f"Camera.omni:lensdistortion:{key}.invalid", prim)
     return None, consumed
+  if len(coeffs) == 3:
+    coeffs = [*(c / scale for c in coeffs), 0.0]
   return LensDistortion(
-    model="opencv_fisheye",
-    fx=fx * k0,
-    fy=fy * k0,
-    cx=cx,
-    cy=cy,
-    resolution=resolution,
-    coefficients=(k1 / k0, k2 / k0, k3 / k0, 0.0),
+    model=model, fx=fx * scale, fy=fy * scale, cx=cx, cy=cy, resolution=resolution, coefficients=tuple(coeffs)
   ), consumed
 
 

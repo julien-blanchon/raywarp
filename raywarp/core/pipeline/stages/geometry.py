@@ -59,10 +59,9 @@ class PixelCentres:
       self._context = dataclasses.replace(
         ctx,
         settings=self._settings,
-        features=r.features,
+        features=r.effective,
         effective=r.effective,
         params=r.params,
-        relight=None,
         buffers=buffers,
         history=history,
       )

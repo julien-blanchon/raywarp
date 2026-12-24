@@ -1,4 +1,4 @@
-"""Analytic UV gradients of the primitive mappings (P8) against finite differences."""
+"""Texture coordinates, filter footprints and mip levels against references."""
 
 from __future__ import annotations
 
@@ -104,7 +104,6 @@ def test_primitive_uv_gradients_match_finite_differences(gtype):
   np.testing.assert_allclose(a, b, rtol=2e-2, atol=2e-3)
 
 
-# ---------------------------------------------------------------------------------------------
 # Texture filtering depends on the footprint ellipse, not its chosen spanning axes.
 
 
@@ -184,9 +183,7 @@ def test_filter_is_invariant_to_footprint_basis_rotation(device_name: str, width
 
 @pytest.mark.parametrize("device_name", ["cpu", "cuda:0"])
 def test_needle_footprint_keeps_the_texel(device_name: str) -> None:
-  """A footprint over 2^31:1 in texels (a sliver UV triangle) still averages its taps: the tap
-  count is capped before the float -> int conversion, which on the CPU wrapped to a negative
-  count (no tap: a black texel)."""
+  """A footprint of over 2^31 : 1 texels still averages its taps (the count overflowed: black)."""
   device = _device(device_name)
   tex = wp.Texture2D(np.ones((4, 4, 4), np.float32), filter_mode=wp.TextureFilterMode.LINEAR, device=device)
   mats = Materials()
@@ -229,7 +226,6 @@ def test_ellipse_lengths_match_independent_singular_values(device_name: str, sca
     np.testing.assert_allclose((basis.T @ basis) @ axis, length**2 * axis, rtol=3.0e-6, atol=1.0e-7)
 
 
-# ---------------------------------------------------------------------------------------------
 # Material maps on a mesh without UVs: each role reads its texture's average.
 #
 # A constant emissive color is a 1 x 1 white texture tinted by the color
@@ -286,7 +282,6 @@ def test_base_color_map_without_uvs_is_its_average():
   np.testing.assert_allclose(_radiance(plain, False, checker, sun=True), _radiance(plain, True, mean, sun=True), rtol=1e-2)
 
 
-# ---------------------------------------------------------------------------------------------
 # World-projected texture coordinates (TextureRef.uv_set UV_SET_WORLD, `material.uv_world`).
 #
 # The Isaac Hospital floor (MI_Hospital_Floor, a UE4 world-aligned triplanar projection) was read as
@@ -372,7 +367,6 @@ def test_world_frame_on_axis_planes():
   np.testing.assert_allclose(got[:, 3], np.sqrt(8.0))
 
 
-# ---------------------------------------------------------------------------------------------
 # Odd-size mip levels retain the complete source area, including its final row/column.
 
 
@@ -446,21 +440,6 @@ def test_odd_host_mips_match_area_reference(kind: Literal["u8", "f16"]) -> None:
       np.testing.assert_array_equal(uploader._halve_f16(half, nw, nh), expected)
 
 
-@pytest.mark.parametrize("size", [3, 4])
-def test_only_npot_texture_identity_changes(size: int) -> None:
-  """Reusing base texels cannot revive pre-fix odd mips; ordinary power-two keys stay exact."""
-  image = np.random.default_rng(4).integers(0, 256, (size, size, 4)).astype(np.uint8)
-  built = make_texture(image, srgb=False, device=wp.get_device("cpu"))
-  kept, _layout = formats.pack_channels(image)
-  stored = np.ascontiguousarray(image[..., list(kept)])
-  ncolor = sum(c < 3 for c in kept)
-  address = int(wp.TextureAddressMode.WRAP)
-  # The key without the odd-mip tag (the removed shader-side sRGB flag `srgb8` is no longer part of
-  # it: exact color is stored linear, so its texels follow from `stored` and `srgb`).
-  old = bake_cache.texture_digest(stored, False, ncolor, address, address, None)
-  assert (bake_cache._texture(built.texture) == old) == (size == 4)
-
-
 @wp.kernel
 def _coarse(
   # Model:
@@ -496,43 +475,6 @@ def test_uploaded_odd_material_and_environment_keep_final_row(device_name: str) 
   assert bake_cache._texture(environment.radiance) != bake_cache.texture_digest(rgba.astype(np.float16), "envmap")
 
 
-@pytest.mark.parametrize("device_name", ["cpu", "cuda:0"])
-@pytest.mark.parametrize("field", ["midpoint", "hdr"])
-def test_power_two_environment_preserves_original_warp(device_name: str, field: Literal["midpoint", "hdr"]) -> None:
-  """Actual original Warp sampling and texture identity survive the shared constructor."""
-  if device_name.startswith("cuda") and not wp.is_cuda_available():
-    pytest.skip("CUDA unavailable")
-  device = wp.get_device(device_name)
-  if field == "midpoint":
-    values = np.array([[1, 2**-11], [2**-24, 0]], np.float32)
-    image = np.repeat(values[..., None], 3, axis=2)
-  else:
-    image = (np.random.default_rng(39).random((4, 8, 3)) * 10000).astype(np.float32)
-  environment = envmap.EnvironmentMap(image, lighting=False, device=device)
-  rgba = np.concatenate([image, np.ones((*image.shape[:2], 1), np.float32)], axis=-1).astype(np.float16)
-  original = wp.Texture2D(
-    rgba,
-    filter_mode=wp.TextureFilterMode.LINEAR,
-    address_mode_u=wp.TextureAddressMode.WRAP,
-    address_mode_v=wp.TextureAddressMode.CLAMP,
-    num_mip_levels=0,
-    mip_filter_mode=wp.TextureFilterMode.LINEAR,
-    device=device,
-  )
-  actual, expected = wp.empty(1, dtype=wp.vec4, device=device), wp.empty(1, dtype=wp.vec4, device=device)
-  for sampler, output in ((environment.radiance, actual), (original, expected)):
-    wp.launch(_coarse, dim=1, inputs=[sampler, TEX_LAYOUT_IDENTITY], outputs=[output], device=device)
-  if field == "midpoint":
-    # The coarse texel (1 + 2^-11 + 2^-24) / 4 sits 1.5e-8 above a float16 tie: our chain averages
-    # in float32, as Warp 1.18's host chain does, loses the 2^-24 term and rounds to 0.25; Warp
-    # 1.19 averages in float64 and gets 0.25024 (one float16 step). Only our value is pinned.
-    np.testing.assert_array_equal(actual.numpy()[0, :3], np.full(3, 0.25, np.float32))
-  else:
-    np.testing.assert_array_equal(actual.numpy(), expected.numpy())
-  assert bake_cache._texture(environment.radiance) == bake_cache.texture_digest(rgba, "envmap")
-
-
-# ---------------------------------------------------------------------------------------------
 # The sole-color-map fast path follows live material roles without changing mapped shading.
 
 

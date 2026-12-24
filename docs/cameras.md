@@ -1,6 +1,10 @@
 # Cameras, outputs and sensors
 
-The examples on this page share one small scene:
+Choose what each camera sees and what the renderer writes: [cameras and lenses](#cameras),
+[images and depth](#outputs), [labels, boxes and point clouds](#labels), [LiDAR](#lidar) and
+[camera noise](#camera-and-depth-noise).
+
+The examples share this small scene:
 
 ```python
 import mujoco
@@ -28,7 +32,8 @@ fast = rw.RenderSettings().replace(rw.FAST)
 
 ## Cameras
 
-A camera is the name of one in the scene, or an `rw.CameraSpec`:
+Pass a list of cameras to the `Renderer`: names of cameras in the scene, or `rw.CameraSpec`s. `cameras=None` takes
+every camera of the scene.
 
 ```python
 cameras = [
@@ -43,7 +48,7 @@ r.set_clip(znear=0.05, camera=2)
 r.render(d)
 ```
 
-`cameras=None` takes every camera of the scene.
+### Lenses
 
 | lens | how to ask for it |
 | --- | --- |
@@ -55,17 +60,23 @@ r.render(d)
 | Double Sphere | `CameraSpec(projection="double_sphere", distortion=(xi, alpha))` |
 | your own rays | `CameraSpec(rays=array)`: an origin and a direction for each pixel, shape (height, width, 2, 3) |
 
-You can mix lenses in one renderer, except with cameras made of rays: then all of them have to be.
-Fisheye depth is measured along the ray, not along the view axis.
+- One renderer can mix lenses. Only cameras made of your own rays cannot be mixed with others.
+- Fisheye depth is measured along the ray, not along the view axis.
 
-Other options: `outputs=("depth",)` lets a camera write only some of the outputs. `resolution=`
-gives it its own size; its images are then in `out.cameras[i]`.
+### Different cameras in one renderer
+
+| option of `CameraSpec` | effect |
+| --- | --- |
+| `outputs=("depth",)` | this camera writes only some of the outputs |
+| `resolution=(width, height)` | this camera has its own size; the images are then in `out.cameras[i]` |
+| `exposure=1.0` | this camera's image is brighter by one stop, which is twice as bright |
 
 ## Outputs
 
 <p align="center"><img src="figures/outputs.svg" alt="One render call writes the requested images, each an array of shape worlds, cameras, height, width" width="100%"></p>
 
-Ask for the images you need. Only those are allocated and written.
+Ask for the images you need. By default that is only `rgb`. Name them with `rw.Outputs.of("rgb", "depth")`, or
+give each one its options:
 
 ```python
 outputs = rw.Outputs(
@@ -76,7 +87,6 @@ outputs = rw.Outputs(
 r = rw.Renderer(scene, nworld=2, cameras=["front"], resolution=(64, 48), settings=fast.replace(outputs=outputs))
 out = r.render(d)
 assert out.depth.shape == (2, 1, 48, 64) and out.normal is None  # not requested
-assert rw.Outputs.of("rgb", "seg") == rw.Outputs.parse("rgb,seg")  # by name, with default options
 ```
 
 | output | holds | options |
@@ -91,25 +101,29 @@ assert rw.Outputs.of("rgb", "seg") == rw.Outputs.parse("rgb,seg")  # by name, wi
 | `normal` | world-space normal | `NormalOutput(frame="geometric")`: without normal maps |
 | `position`, `uv` | the world-space point, the texture coordinate | |
 | `albedo`, `roughness`, `metallic`, `emission` | the surface as shaded | |
-| `direct`, `indirect` | light from lamps, and from everything else | |
+| `direct`, `indirect` | light straight from the lights, and from everything else | |
 | `shadow` | how much of one light is visible | `ShadowOutput(light="sun")` |
 | `motion` | how far the point moved since the last frame, in pixels | `MotionOutput(status=True)` adds `flow_status`: whether each vector is valid |
 
-- Every float output takes `dtype="float16"`, which halves its memory.
-- Outputs other than `rgb`, `hdr` and `luminance` describe the first surface under the centre of the
-  pixel. They are never blended, so an edge pixel holds one id, not a mix.
-- Exception: beside a colour output with `aa.mode="taa"`, `direct`, `indirect` and `shadow` follow the image's ray, which
-  moves every frame. They are not averaged, and lie up to half a pixel off `depth`, `seg` and `albedo`. For aligned
-  ones, request them without a colour output or set `aa.mode="none"`.
-- If only depth, ids, positions, geometric normals or motion are requested, raywarp traces one ray per
-  pixel and shades nothing. This is much cheaper than colour.
+Good to know:
+
+- **Memory:** `dtype="float16"` halves the size of a float output.
+- **Speed:** without colour, light or material outputs, raywarp traces one ray per pixel and shades nothing. Depth and
+  ids alone are much cheaper than colour.
+- **Edges:** a pixel of `depth`, `seg` or another surface output describes one surface, the one under the centre of
+  the pixel. It is never a mix of two.
+- **`direct`, `indirect` and `shadow` beside a colour output:** with the temporal filter (`aa.mode="taa"`) they can lie up
+  to half a pixel off the other outputs, and move every frame. If they have to line up, set `aa.mode="none"` or
+  request them without colour.
 
 <p align="center"><img src="images/outputs.webp" alt="Six outputs of one render" width="100%"></p>
 
-One render, coloured for viewing: `rgb`, `depth`, `seg` above; `normal`, `albedo`, `motion` below, with the camera moving
-sideways.
+One render, coloured for viewing. Above: `rgb`, `depth`, `seg`. Below: `normal`, `albedo`, `motion`, with the camera
+moving sideways.
 
 ## Labels
+
+`seg` tells objects apart. For classes, request `semantic` and say which objects belong to which class:
 
 ```python
 r = rw.Renderer(
@@ -126,7 +140,9 @@ r.render(d)
 
 `set_semantics(rules, worlds=...)` labels only some worlds. An id means the same class in all of them.
 
-These use the last render, stay on the device, and take `out=` to reuse earlier arrays:
+### Boxes, point clouds and camera matrices
+
+These calls use the last render and leave their results on the device:
 
 ```python
 boxes = r.bounding_boxes(d, source="seg", occlusion="projected_box")  # 2D and 3D boxes, occlusion, truncation
@@ -136,14 +152,16 @@ nocs = r.nocs(d)  # each pixel's place inside its own object, between 0 and 1
 assert cloud.points.shape == (2, 256) and boxes.bbox_2d_tight.shape == (2, 1, len(boxes.object_ids))
 ```
 
-| call | needs the outputs | gives |
+| call | request these outputs | gives |
 | --- | --- | --- |
 | `bounding_boxes` | `depth`, `seg` or `semantic` | `bbox_2d_tight`, `bbox_2d_loose`, `obb_*` (world and camera frame), `occlusion`, `truncation`; `groups={"robot": ["link_*"]}` joins parts |
 | `point_cloud` | `depth` | `points`, `count`, and `ids` with `labels=` |
 | `camera_normals` | `normal` | normals in the frame of each camera |
 | `nocs` | `depth`, `seg` | normalised object coordinates |
 
-`occlusion="exact"` traces each object alone, which is slower. There are no writers for COCO, BOP or KITTI files.
+`occlusion="projected_box"` estimates how much of an object is hidden; `"exact"` traces each object alone, which is
+slower. `bounding_boxes` and `point_cloud` take `out=` to write into the arrays of an earlier call. raywarp does not
+write COCO, BOP or KITTI files.
 
 ## LiDAR
 
@@ -156,14 +174,17 @@ assert scan.points.shape == (2, 4, 16)  # worlds, beams, steps; x forward, y lef
 lidar.close()
 ```
 
-A scan has `ranges`, `hit_mask`, `points` and `intensity`; `LidarConfig(world_points=True,
-segmentation=True)` adds more. Patterns: `ouster_os0`, `ouster_os1`, `velodyne_vlp16`, `hesai_xt32`,
-`livox_mid360`, `grid`. `rolling_shutter=True` distorts the scan by the motion of the sensor, and `rw.LidarNoise`
-adds range noise and missing returns.
+| part | choices |
+| --- | --- |
+| patterns | `ouster_os0`, `ouster_os1`, `velodyne_vlp16`, `hesai_xt32`, `livox_mid360`, or your own `grid` |
+| what a scan holds | `ranges`, `hit_mask`, `points`, `intensity`; more with `LidarConfig(world_points=True, segmentation=True)` |
+| motion | `LidarConfig(rolling_shutter=True)` distorts the scan by the motion of the sensor |
+| noise | `LidarConfig(noise=rw.LidarNoise(...))` adds range noise and missing returns |
 
 ## Camera and depth noise
 
-The `sensor` settings imitate a real camera. All are off by default and cost nothing while off.
+The `sensor` settings imitate a real camera. All are off by default. They change `rgb`, `luminance` and `depth`; the
+other outputs stay clean.
 
 ```python
 noisy = fast.replace(
@@ -181,7 +202,7 @@ r = rw.Renderer(scene, nworld=2, cameras=["front"], resolution=(64, 48), setting
 r.render(d)
 ```
 
-| effect | settings |
+| effect | settings, all in `sensor` |
 | --- | --- |
 | noise that changes every frame | `noise`, `full_well`, `read_noise` |
 | noise that is fixed per pixel | `prnu_sigma`, `dsnu_sigma` |
@@ -193,5 +214,5 @@ r.render(d)
 | depth from time of flight | `depth="range"`, `range_noise` |
 | missing depth | `min_depth`, `max_depth`, `dropout`, `edge_dropout`, `edge_threshold` |
 
-They change `rgb`, `luminance` and `depth`. The other outputs stay clean. Noise, vignette, response
-and aberration can differ per world ([randomisation](domain_randomisation.md)).
+Each value is explained in the [table of all settings](settings.md#all-fields). Noise, vignette, response and
+aberration can differ per world ([randomisation](domain_randomisation.md#what-can-vary)).

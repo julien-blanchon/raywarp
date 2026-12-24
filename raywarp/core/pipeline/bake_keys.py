@@ -13,7 +13,7 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.kernels import probe
-from raywarp.core.kernels.abi.features import Features, software_view
+from raywarp.core.kernels.abi.features import Features
 from raywarp.core.pipeline.frame import Frame, fields_changing
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
@@ -46,9 +46,8 @@ WORLD_ROWS: Final = frozenset(f.name for f in dataclasses.fields(Frame)) - _SHAR
 # every frame), the lights' hot records (derived from `lights`), and the user's ambient fill
 # (`Params.ambient`: added at camera and reflection hits only, the probes do not see it), the
 # tables of addresses (`Volume.extras`, `Lights.links`: new ones every run; `gi_key` hashes the
-# link masks), and the build word copies (`bits`, `bits2`: the serving build's, whose
-# probe-relevant part the host key holds, `probe_features`: a tier build and the settings' own bake
-# alike).
+# link masks), and the build word copies (`bits`, `bits2`: the host key holds the probe-relevant
+# part, `probe_features`).
 UNHASHED: Final = frozenset(
   {
     "group_root",
@@ -110,11 +109,10 @@ def shapes(ctx: FrameContext) -> tuple[AnyHostArray | AnyDeviceArray, ...]:
 def grid_key(ctx: FrameContext) -> tuple[object, ...]:
   """What the light grid's visibility test depends on besides the geometry and light poses:
   the Features of its rays and light struct, the active lights, whether the lights' emission
-  varies (`FrameContext.emission_varies`: dark lights flooded), whether clear glass is there, the
-  settings tagged
-  `rebuild="light_grid"` (the cell size). The area lights are the settings' (`effective`, not
-  the serving build's)."""
-  f = software_view(ctx.features, ctx.effective)
+  varies (`FrameContext.emission_varies`: dark lights flooded), the settings that
+  rebuild it (the cell size, whether clear glass is there). The area lights are the settings'
+  (`effective`, not the serving build's)."""
+  f = ctx.effective
   return (
     f.shape_types,
     ctx.effective.area_lights,
@@ -124,7 +122,6 @@ def grid_key(ctx: FrameContext) -> tuple[object, ...]:
     ctx.dynamic_lights,
     ctx.carried_lights,
     ctx.emission_varies,
-    ctx.settings.shows_glass,
     *ctx.settings.rebuild_inputs("light_grid"),
   )
 
@@ -139,19 +136,18 @@ def emission_varies(scene: GpuScene, per_world_fields: Set[str]) -> bool:
 
 def probe_key(ctx: FrameContext) -> tuple[object, ...]:
   """What the GI volume was baked for besides the scene: the probe-relevant Features of the
-  settings (`probe_features`), whether clear glass is there, the settings tagged
-  `rebuild="gi"` and, in a scene of display-relative emission, the renderer's exposure (the probes
+  settings (`probe_features`), the settings that rebuild it (`GI`'s, whether clear glass is there)
+  and, in a scene of display-relative emission, the renderer's exposure (the probes
   light that emission at it: `frame_structs.probe_environment`; physical emission does not depend
   on it)."""
   relative = () if ctx.scene.capabilities.physical_emission else (ctx.settings.exposure.render_ev100(),)
-  return (probe_features(ctx), ctx.settings.shows_glass, *ctx.settings.rebuild_inputs("gi"), *relative)
+  return (probe_features(ctx), *ctx.settings.rebuild_inputs("gi"), *relative)
 
 
 def probe_features(ctx: FrameContext) -> Features:
   """The Features the baked radiance depends on: the settings' own, specialised on the scene
   (`ctx.effective`), without the camera-ray / output / launch fields (`probe.probe_features`).
-  Not the build serving them (a tier's or the settings' own, which shade the probe rays alike): a
-  camera-only change that moves the settings onto another build keeps the bake. With the tracer: the
+  With the tracer: the
   hits of the two are not the same to the last ray, so neither reads the other's bake."""
   return dataclasses.replace(probe.probe_features(ctx.effective), traversal=ctx.effective.traversal)
 

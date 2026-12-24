@@ -2,7 +2,7 @@
 the runtime "group.field" addressing (`replace`, `flat`, `diff`, `fields_table`).
 
 `RenderSettings()` is every group at its own defaults, which are the values of the preset
-`presets.BALANCED`. Why each default was chosen: docs/settings.md.
+`presets.BALANCED`. What each preset is for: docs/settings.md.
 """
 
 from __future__ import annotations
@@ -368,9 +368,9 @@ def _memory_fields() -> frozenset[str]:
 
 @functools.cache
 def _rebuild_fields(rebuild: Rebuild) -> tuple[tuple[str, str], ...]:
-  """The (group, field) names whose metadata names `rebuild`."""
+  """The (group, field) names whose metadata names `rebuild` or "all"."""
   rows = RenderSettings.fields_table()
-  return tuple((g, n) for g, _, n in (f.name.partition(".") for f in rows if f.rebuild == rebuild))
+  return tuple((g, n) for g, _, n in (f.name.partition(".") for f in rows if f.rebuild in {rebuild, "all"}))
 
 
 # Group name -> its field names.

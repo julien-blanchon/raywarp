@@ -14,7 +14,6 @@ module. `FastLaunchParams` stays under OptiX's 8,192 B, so tables are read from 
 from __future__ import annotations
 
 import dataclasses
-import functools
 from typing import Final, cast, final
 
 import warp as wp
@@ -24,7 +23,6 @@ from raywarp._base.types import (
   COAT_ROUGHNESS_SHIFT,
   COAT_WEIGHT_SHIFT,
   DEFAULT_MATERIAL_PARAMS,
-  TWO_SIDED,
   LayerFlag,
   MaterialUvMapping,
   MeshAdr,
@@ -32,7 +30,6 @@ from raywarp._base.types import (
   tex_affine,
   uv_xform,
 )
-from raywarp._base.warp_structs import struct_mirror
 from raywarp.core.kernels import ambient, layer, lighting, native, surface
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
@@ -64,9 +61,6 @@ from raywarp.core.kernels.abi.tables import (
   batched,
   emission_radiance,
   exposure_at,
-  in_table,
-  instance_rgba,
-  instance_visible,
 )
 from raywarp.core.kernels.abi.toggles import out_on
 from raywarp.core.kernels.display import coverage as display_coverage
@@ -74,14 +68,11 @@ from raywarp.core.kernels.display import inline_exposure, store_ambient, store_h
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
-  THIN_BOX,
   THIN_CULL,
-  THIN_MESH,
   THIN_PLANES,
   THIN_SHARED,
   THIN_SHARED_VISIBLE,
   THIN_SINGLE_CAM,
-  THIN_TWO_SIDED,
   THIN_WORLD,
   WAVEFRONT_FAST_FEATURES,
   WavefrontGeo,
@@ -95,27 +86,21 @@ from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.materials import evaluate, material, texture
 from raywarp.core.shade.materials import flex as flex_lib
 from raywarp.core.shade.materials.material import LayerConstants, LayeredMaterials, Lobes, Surface
-from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
 from raywarp.core.shade.materials.shape_normal import face_viewer, make_shape_normal
 from raywarp.core.shade.materials.uv_frame import make_apply_maps
 from raywarp.core.shade.shadows import budget as shadow_budget
-from raywarp.core.trace.accel.instances import closer, culled
-from raywarp.core.trace.accel.primitives import ray_plane
 from raywarp.core.trace.optix.device import hits
 from raywarp.core.trace.optix.device import thin_fast_common as _common
 from raywarp.core.trace.optix.device import trace as rt_trace
+from raywarp.core.trace.optix.device.closest import make_closest_ray, make_plane_hit
+from raywarp.core.trace.optix.device.intrinsics import SHARED_RAY
 from raywarp.core.trace.optix.device.program_module import ProgramModule
 from raywarp.core.trace.optix.device.thin_fast_common import (
+  FAST_FLEX,
   FastEnvironmentArrays,
   FastLights,
   FastOutputArrays,
   InlineCameras,
-)
-from raywarp.core.trace.optix.device.thin_fast_common import (
-  barrett_params as barrett_params,
-)
-from raywarp.core.trace.optix.device.thin_fast_common import (
-  bound_layout_of as bound_layout_of,
 )
 from raywarp.core.trace.optix.device.thin_fast_common import (
   coat_row as _fast_coat_row,
@@ -123,7 +108,6 @@ from raywarp.core.trace.optix.device.thin_fast_common import (
 from raywarp.core.trace.optix.device.thin_fast_common import (
   fast_div as _fast_div,
 )
-from raywarp.core.trace.optix.device.thin_programs import intersection_name
 from raywarp.core.trace.rays import camera, primary
 
 # The ray-generation programs: textured or not, clearcoated or not, and the second pass that blends
@@ -133,6 +117,7 @@ FAST_PBR_COAT_NOTEX: Final = "__raygen__fast_pbr_coat_notex"
 FAST_PBR_TEX: Final = "__raygen__fast_pbr_tex"
 FAST_PBR_COAT_TEX: Final = "__raygen__fast_pbr_coat_tex"
 FAST_ALPHA_TAIL: Final = "__raygen__fast_alpha_tail"
+FAST_ALPHA_TAIL_REGISTERS: Final = 112
 FAST_RAYGENS: Final = (
   FAST_PBR_NOTEX,
   FAST_PBR_COAT_NOTEX,
@@ -140,20 +125,15 @@ FAST_RAYGENS: Final = (
   FAST_PBR_COAT_TEX,
   FAST_ALPHA_TAIL,
 )
-# Default register cap for the core fast module (80 uncoated / 96 coated via `fast_max_registers`).
-FAST_MAX_REGISTERS: Final = 128
-# Strict launch-parameter ceiling (strictly below OptiX's 8,192 B `PARAMS_LIMIT` local-copy cliff).
-FAST_PARAMS_LIMIT: Final = 7800
 # Maximum shadow caster budget supported inline in scalar registers (0 B .local).
 FAST_SHADOW_BUDGET_MAX: Final = 4
 
 # Output bits that indicate at least one color/radiance output is active (0 => geometry-only).
 OUT_ANY_COLOR: Final = OUT_RGBA | OUT_RGB8 | OUT_CHW8 | OUT_CHW16 | OUT_HDR | OUT_LUMINANCE
-# Bound trace_flags high bits (`FAST_UNIFORM_MULTICAM`/`FAST_FLEX` shared with `rich`;
+# Bound `trace_flags` bits (`FAST_UNIFORM_MULTICAM` shared with `rich`;
 # `FAST_ALPHA_BLEND` is fast-only, never passed to `RichLaunchParams`, disjoint from `THIN_*`).
 FAST_ALPHA_BLEND: Final = 1 << 20
 FAST_UNIFORM_MULTICAM: Final = 1 << 27
-FAST_FLEX: Final = 1 << 28
 
 _MESH: Final = int(ShapeType.MESH)
 _SDF: Final = int(ShapeType.SDF)
@@ -164,7 +144,7 @@ _NO_ROUGHNESS: Final = DEFAULT_MATERIAL_PARAMS[1]
 _NO_REFLECTANCE: Final = DEFAULT_MATERIAL_PARAMS[2]
 
 # Lean runtime switch & bound masks restricted strictly to features supported by core `thin_fast`.
-# Crucially omits `high(toggles.ANISOTROPY)` and `run_sampling`/`run_counts` so textured variants
+# Crucially omits `high(toggles.ANISOTROPY)` so textured variants
 # compile 1-tap isotropic filtering (zero 16-tap `ellipse_axes` bloat).
 _FAST_SWITCHES: Final = (
   toggles.GI | toggles.ENV_LIT | toggles.ENV_BACKGROUND | toggles.SHADOWS | toggles.HEADLIGHT | toggles.BACKFACE_CULLING
@@ -220,8 +200,6 @@ _FAST_NOTEX_FEATURES: Final = dataclasses.replace(
   shadow_samples=1,
   sun_disc=False,
   horizon_fade=False,
-  run_sampling=False,
-  run_counts=False,
   switches=_FAST_SWITCHES,
   bound=_FAST_NOTEX_BOUND,
 )
@@ -293,19 +271,13 @@ class FastCoatMaterials:
 FastOptixGeometry = optix_geometry_type(live_uv=True, carrier=FastCoatMaterials, slim=True)
 
 
-def _fast_mats_from(mats: LayeredMaterials) -> FastCoatMaterials:
-  """Copies the fast-path material & OpenPBR clearcoat tables of `mats` into `FastCoatMaterials`."""
-  fm = FastCoatMaterials()
-  _common.copy_fields(fm, mats, _common.COMMON_MATS_FIELDS)
-  return fm
-
-
 def fast_geo_from(geo: WavefrontGeo, mats: LayeredMaterials) -> OptixFields:
-  """Packs `geo` (`WavefrontGeo`) and `mats` (`LayeredMaterials`) into one `FastOptixGeometry`
-  carrying `FastCoatMaterials` as `geo.cut` (zero duplicated Cutout/texture/UV or pose tables)."""
+  """`geo` as a `FastOptixGeometry`, with the tables of `mats` it needs as its `cut`."""
+  cut = FastCoatMaterials()
+  _common.copy_fields(cut, mats, _common.COMMON_MATS_FIELDS)
   fg = FastOptixGeometry()
   _common.copy_fields(fg, geo, _common.COMMON_GEO_FIELDS)
-  fg.cut = cast(material.MaterialTables, _fast_mats_from(mats))
+  fg.cut = cast(material.MaterialTables, cut)
   return fg
 
 
@@ -353,8 +325,32 @@ class FastLaunchParams:
   alpha_tile_len: int
 
 
+@wp.struct
+class FastPixel:
+  """The pixel of a thread: where its outputs go, which its camera wants, and its camera ray."""
+
+  worldid: int
+  camid: int
+  adr: int  # its place in the per-pixel outputs
+  camera_adr: int  # its camera's first pixel there
+  camera_pixels: int
+  lens_exposure: float
+  want_rgb: bool
+  want_depth: bool
+  want_seg: bool
+  origin: wp.vec3
+  direction: wp.vec3
+  max_dist: float
+  near: float  # along the ray
+  far: float
+  depth_scale: float  # depth of a point of the ray per distance
+  spread: float  # the pixel's cone: its angle, and its width at the origin
+  width: float
+  head_dir: wp.vec3  # the camera's headlight shines so
+
+
 def fast_params_size() -> int:
-  """Byte size of `FastLaunchParams` (verified `<= FAST_PARAMS_LIMIT` = 7,800 B < 8,192 B)."""
+  """Byte size of `FastLaunchParams` (under OptiX's 8,192 B)."""
   return wp.types.type_size_in_bytes(FastLaunchParams)
 
 
@@ -365,100 +361,11 @@ def fast_raygen_name(*, textured: bool, coated: bool) -> str:
   return FAST_PBR_COAT_NOTEX if coated else FAST_PBR_NOTEX
 
 
-# Invariant bitmask & mode fields of `FastLaunchParams` bound via OptiX
-# `OptixModuleCompileBoundValueEntry` (never resolution, `nworld`, `nlight`, pointers, or `offset`).
-_FAST_BOUND_FIELDS: Final[tuple[tuple[str, ...], ...]] = (
-  ("geo", "color_rule"),
-  ("geo", "rt", "flags"),
-  ("geo", "rt", "budget"),
-  ("geo", "bits"),
-  ("geo", "bits2"),
-  ("geo", "cut", "bits"),
-  ("lit", "bits"),
-  ("env", "params", "skip_display"),
-  ("env", "params", "rt", "flags"),
-  ("env", "bits"),
-  ("out", "bits"),
-  ("out", "half"),
-  ("trace_flags",),
-)
-
-
-@functools.cache
-def _fast_bound_layout() -> tuple[tuple[int, int], ...]:
-  """Cached `(byte_offset, byte_size)` pairs for `_FAST_BOUND_FIELDS` in `FastLaunchParams`."""
-  return bound_layout_of(FastLaunchParams(), _FAST_BOUND_FIELDS)
-
-
-def fast_bound_entries(params: FastLaunchParams) -> tuple[tuple[int, str], ...]:
-  """Deterministic `(byte_offset, hex_bytes)` bound-value entries for `params` covering only the
-  invariant bitmask/mode fields (resolution, `nworld`, `nlight`, pointers, and `offset` stay
-  unbound so changing them triggers zero OptiX module re-creates)."""
-  raw = bytes(struct_mirror(params))
-  return tuple((off, raw[off : off + sz].hex()) for off, sz in _fast_bound_layout())
-
-
 def fast_max_registers(*, coated: bool, arch: int = 0) -> int:
   """Architecture-tuned register cap for the bound core 1-SPP inline fast-path OptiX module."""
   from raywarp.core.pipeline.platform.device import optix_fast_max_registers  # noqa: PLC0415
 
   return optix_fast_max_registers(arch, coated=coated)
-
-
-def fast_anyhit_programs() -> frozenset[str]:
-  """Any-hit programs compiled into the core inline fast-path module (shared visibility gate)."""
-  return frozenset(
-    {
-      "__anyhit__triangle",
-      "__anyhit__triangle_shadow",
-      "__anyhit__curve_shared",
-      "__anyhit__curve_shared_shadow",
-    }
-  )
-
-
-@wp.func(inline=True)
-def _fast_triangle_normal(p: FastLaunchParams, worldid: int, gi: int, face: int) -> wp.vec3:
-  """Object-space triangle normal of mesh/SDF/hfield hit directly from `__constant__` `p.geo`."""
-  if gi < wp.static(rt_trace.FLEX_INSTANCE):
-    gtype = p.geo.instance_type[gi]
-    if gtype == int(ShapeType.MESH) or gtype == int(ShapeType.SDF):
-      mesh_id = in_table(batched(p.geo.instance_mesh, worldid, gi), p.geo.cut.mesh_adr.shape[0])
-      if mesh_id >= 0:
-        return unpack_unit(p.face_normal[p.geo.cut.mesh_adr[mesh_id].face + face])
-  return native.optix_triangle_face_normal()
-
-
-@wp.func(inline=True)
-def _fast_lobe_ambient_bounce(
-  env: FastEnvironmentArrays,
-  worldid: int,
-  normal: wp.vec3,
-  view: wp.vec3,
-  nov: float,
-  alpha: float,
-  perceptual_roughness: float,
-  fill: wp.vec3,
-  probes: wp.vec4,
-  gi_bounce: wp.vec3,
-  ao_micro: float,
-  ao_macro: float,
-  spread: float,
-) -> wp.vec3:
-  """Lean occluded prefiltered ambient radiance of one GGX lobe reusing precomputed `gi_bounce`
-  and `ao_macro`."""
-  rt = env.params.rt
-  gi_active = (env.bits & wp.static(toggles.SETTING_GI)) != 0 and (rt.flags & wp.static(toggles.GI)) != 0
-  occlusion = ambient.specular_occlusion(nov, ao_micro * ao_macro, alpha)
-  if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-    e, yaw, scale = kernel_structs.env_lookup(env, worldid)
-    sky = ambient.prefiltered_at(env, e, yaw, view, normal, alpha, perceptual_roughness, spread) * scale
-    if gi_active:
-      return (sky * probes[3] + gi_bounce) * occlusion
-    return (fill + sky) * occlusion
-  if gi_active:
-    return wp.vec3(probes[0], probes[1], probes[2]) * occlusion
-  return fill * occlusion
 
 
 def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every program of `FastLaunchParams`
@@ -467,9 +374,8 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   geo_bound = _FAST_NOTEX_BOUND
 
   # Shared shading & traversal helpers (inlined cleanly into the 4 raygens with 0 non-OptiX calls).
-  triangle_hit = rt_trace.make_triangle_hit(has_mesh=True, has_box=True, compact=True, bound=geo_bound)
-  refine_box = rt_trace.make_refine_box(compact=True, bound=geo_bound)
-  refine_sphere = rt_trace.make_refine_sphere(compact=True, bound=geo_bound)
+  plane_hit = make_plane_hit(cutouts=False, bound=geo_bound)
+  closest = make_closest_ray(cutouts=False, bound=geo_bound)
   pinhole_ray, pinhole_cone = primary.make_camera_rays(primary.PINHOLE, ray_dof=False)
   display_fn = make_display(graded=False)
   bg_fn = make_background(_FAST_NOTEX_FEATURES)
@@ -483,51 +389,6 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   bsdf_coated = lighting.make_bsdf_eval(_FAST_COAT_NOTEX_FEATURES)
 
   @wp.func(inline=True)
-  def _fast_plane_hit(
-    p: FastLaunchParams,
-    worldid: int,
-    gi: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    allow_cull: bool,
-  ) -> tuple[float, wp.vec3]:
-    """Opaque analytic plane intersection directly from `__constant__` `p.geo`."""
-    d = float(-1.0)
-    n = wp.vec3(0.0)
-    rgba, _ = instance_rgba(
-      p.geo.color_rule, p.geo.instance_material, p.geo.instance_color, p.geo.material_base_color, worldid, gi
-    )
-    show = rgba[3] != 0.0
-    if (p.geo.bits & wp.static(toggles.GEO_VISIBLE)) != 0:
-      show = show and instance_visible(p.geo.visible_slot, p.geo.instance_visible, worldid, gi)
-    if show:
-      pos, mat = _common.optix_pose(p.geo, worldid, gi)
-      d, n = ray_plane(pos, mat, batched(p.geo.instance_size, worldid, gi), origin, direction)
-      cull = allow_cull and (p.trace_flags & wp.static(THIN_CULL)) != 0
-      if cull and (p.trace_flags & wp.static(THIN_TWO_SIDED)) != 0:
-        cull = (p.geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
-      d = culled(direction, cull, d, n)
-    return d, n
-
-  @wp.func(inline=True)
-  def _fast_planes_closest(
-    p: FastLaunchParams,
-    worldid: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    hit: Hit,
-  ) -> Hit:
-    best = hit
-    for k in range(p.geo.plane_ids.shape[0]):
-      gi = p.geo.plane_ids[k]
-      d, n = _fast_plane_hit(p, worldid, gi, origin, direction, True)
-      cand = no_hit(d)
-      cand.instance_id = gi
-      cand.normal = n
-      closer(best, cand)
-    return best
-
-  @wp.func(inline=True)
   def _fast_planes_any(
     p: FastLaunchParams,
     worldid: int,
@@ -537,77 +398,10 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   ) -> bool:
     for k in range(p.geo.plane_ids.shape[0]):
       gi = p.geo.plane_ids[k]
-      d, _n = _fast_plane_hit(p, worldid, gi, origin, direction, True)
+      d, _n = plane_hit(p.geo, p.trace_flags, worldid, gi, origin, direction, True, False)
       if d >= 0.0 and d < max_dist and casts_shadow(p.geo, gi):
         return True
     return False
-
-  @wp.func(inline=True)
-  def _fast_trace_closest(
-    p: FastLaunchParams,
-    worldid: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    max_dist: float,
-  ) -> Hit:
-    """Closest-hit primary trace across analytic planes, shared IAS, and per-world cell using
-    ONE single `optixTrace` call site (runtime-bounded 2-stage loop prevents unroll duplication)."""
-    cull = (p.trace_flags & wp.static(THIN_CULL)) != 0
-    cull_flag = wp.where(cull, wp.static(rt_trace.RAY_FLAG_CULL_BACK_FACING_TRIANGLES), 0)
-    mask = wp.uint32(wp.where(cull, 255, 255 & ~wp.static(rt_trace.RAY_MASK_CULL)))
-
-    hit = no_hit(max_dist)
-    bound_d = max_dist
-    if (p.trace_flags & wp.static(THIN_PLANES)) != 0:
-      hit = _fast_planes_closest(p, worldid, origin, direction, hit)
-      if hit.instance_id >= 0:
-        bound_d = wp.min(max_dist, rt_trace.tie_cutoff(hit.dist))
-
-    stage = wp.where((p.trace_flags & wp.static(THIN_SHARED)) != 0, 0, 1)
-    end_stage = wp.where((p.trace_flags & wp.static(THIN_WORLD)) != 0, 2, 1)
-    while stage < end_stage:
-      do_trace = bool(False)
-      handle = wp.uint64(0)
-      t_org = origin
-      t_min = float(0.0)
-      t_max = bound_d
-      t_flags = wp.uint32(cull_flag | wp.static(rt_trace.RAY_FLAG_DISABLE_ANYHIT))
-      t_world = worldid
-      t_t0 = float(0.0)
-      t_scale = float(1.0)
-      if stage == 0:
-        sspan = rt_trace.shared_clip(p.geo.rt_cell, origin, direction, bound_d)
-        if sspan[0] <= sspan[1]:
-          do_trace = True
-          handle = p.geo.rt_shared
-          t_min = sspan[0]
-          t_max = sspan[1]
-          if (p.trace_flags & wp.static(THIN_SHARED_VISIBLE)) != 0:
-            t_flags = wp.uint32(cull_flag)
-          t_world = worldid + wp.static(rt_trace.SHARED_RAY)
-      else:
-        span = rt_trace.clip_to_cell(p.geo.rt_cell, worldid, origin, direction, bound_d)
-        if span[0] <= span[1]:
-          t_scale = rt_trace.world_scale(p.geo.rt_cell, worldid)
-          do_trace = True
-          handle = p.geo.rt_handle
-          t_t0 = span[0]
-          t_org = rt_trace.to_cell(p.geo.rt_cell, worldid, origin + t_t0 * direction)
-          t_max = (span[1] - t_t0) * t_scale
-      if do_trace:
-        r = native.optix_trace_closest(handle, t_org, direction, t_min, t_max, t_flags, mask, t_world)
-        if r.instance >= 0:
-          if stage == 1:
-            r.t = t_t0 + r.t / t_scale
-          cand = triangle_hit(p.geo, worldid, r, no_hit(bound_d))
-          if stage == 1 and (p.trace_flags & wp.static(THIN_BOX)) != 0:
-            cand = refine_box(p.geo, worldid, origin, direction, r.primitive // 2, cand)
-          if stage == 1:
-            cand = refine_sphere(p.geo, worldid, origin, direction, cand)
-          hit = _common.merge_hit(hit, cand)
-          bound_d = wp.min(bound_d, rt_trace.tie_cutoff(hit.dist))
-      stage += 1
-    return hit
 
   @wp.func(inline=True)
   def _fast_trace_any(
@@ -648,7 +442,7 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
           handle = p.geo.rt_shared
           t_min = sspan[0]
           t_max = sspan[1]
-          t_world = worldid + wp.static(rt_trace.SHARED_RAY)
+          t_world = worldid + wp.static(SHARED_RAY)
       else:
         span = rt_trace.clip_to_shadow_cell(p.geo.rt_cell, worldid, origin, direction, max_dist)
         if span[0] <= span[1]:
@@ -668,57 +462,44 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
     return False
 
   @wp.func(inline=True)
-  def _fast_write_geometry(
-    out: FastOutputArrays,
-    trace_flags: int,
-    worldid: int,
-    adr: int,
-    want_depth: bool,
-    want_seg: bool,
-    near_d: float,
-    zfar: float,
-    depth_z: float,
-    hit: Hit,
-  ):
-    """Writes depth / segmentation from unpacked scalars so `camera.Pixel` dies before trace."""
+  def _fast_write_geometry(p: FastLaunchParams, px: FastPixel, hit: Hit):
+    """Writes the depth and segmentation of `hit`, those the camera wants."""
     _common.write_geometry_core(
-      out, trace_flags, wp.static(FAST_FLEX), worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, hit
+      p.out,
+      p.trace_flags,
+      px.worldid,
+      px.adr,
+      px.want_depth,
+      px.want_seg,
+      px.near,
+      px.far,
+      px.depth_scale,
+      hit,
     )
 
   @wp.func(inline=True)
-  def _fast_write_pixel(
-    env: FastEnvironmentArrays,
-    out: FastOutputArrays,
-    ncam: int,
-    worldid: int,
-    camid: int,
-    adr: int,
-    cam_adr: int,
-    npix: int,
-    lens_exposure: float,
-    rad: wp.vec3,
-    covered: float,
-  ):
-    """Inlined HDR (dead-code-eliminated via bound `out.bits` when `OUT_HDR == 0`) and direct
-    display RGBA/RGB8/CHW writer."""
+  def _fast_write_pixel(p: FastLaunchParams, px: FastPixel, light: wp.vec3, covered: float):
+    """Writes the HDR and the displayed color of a pixel."""
+    out = p.out
+    env = p.env
     ep = env.params
     if out_on(out.bits, wp.static(OUT_HDR)):
-      store_hdr(out, worldid, adr, rad)
+      store_hdr(out, px.worldid, px.adr, light)
     if ep.skip_display != 1:
       exposure = inline_exposure(
         ep.skip_display,
         env.view_exposure,
-        ncam,
-        worldid,
-        camid,
-        lens_exposure,
-        exposure_at(env.exposure, worldid) * lens_exposure,
+        p.cams.lens.shape[0],
+        px.worldid,
+        px.camid,
+        px.lens_exposure,
+        exposure_at(env.exposure, px.worldid) * px.lens_exposure,
       )
-      shown = display_fn(env, worldid, rad * exposure)
-      write_display(out, worldid, adr, cam_adr, npix, shown, display_coverage(out, covered, 1.0))
+      shown = display_fn(env, px.worldid, light * exposure)
+      write_display(out, px.worldid, px.adr, px.camera_adr, px.camera_pixels, shown, display_coverage(out, covered, 1.0))
     elif out_on(out.bits, wp.static(OUT_ALPHA)):
       alpha = display_coverage(out, covered, 1.0)
-      u32s(out, out.table.rgb)[worldid, adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
+      u32s(out, out.table.rgb)[px.worldid, px.adr] = wp.uint32(int(wp.clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) << 24)
 
   @wp.func(inline=True)
   def _fast_decode_pixel(p: FastLaunchParams, tid: int, has_color: bool) -> tuple[int, camera.Pixel]:
@@ -756,6 +537,42 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
       return -1, pix
     pix = camera.setup_pixel(p.cams, p.out, has_color, worldid, rayid)
     return worldid, pix
+
+  @wp.func(inline=True)
+  def _fast_start_pixel(p: FastLaunchParams, tid: int) -> FastPixel:
+    """Thread `tid`'s pixel and camera ray (`worldid` -1: none)."""
+    px = FastPixel()
+    has_color = out_on(p.out.bits, wp.static(OUT_ANY_COLOR))
+    worldid, pix = _fast_decode_pixel(p, tid, has_color)
+    px.worldid = worldid
+    if worldid < 0 or pix.camid == -1:
+      px.worldid = -1
+      return px
+    px.camid = pix.camid
+    px.adr = camera.buffer_index(pix)
+    px.camera_adr = pix.lens.adr
+    px.camera_pixels = pix.width * pix.height
+    px.lens_exposure = pix.lens.exposure
+    px.want_rgb = has_color and pix.want_rgb
+    px.want_depth = pix.want_depth and out_on(p.out.bits, wp.static(OUT_DEPTH))
+    px.want_seg = pix.want_seg and out_on(p.out.bits, wp.static(OUT_SEG))
+
+    origin, direction, max_dist, depth_axis = pinhole_ray(p.cams, pix, 1, 0, 0)
+    px.origin = origin
+    px.direction = direction
+    px.max_dist = max_dist
+    px.depth_scale = 1.0
+    if px.want_depth:
+      px.near = camera.near_ray_dist(depth_axis, pix.lens.znear)
+      px.far = pix.lens.zfar
+      px.depth_scale = -depth_axis[2]
+    if px.want_rgb:
+      spread, width = pinhole_cone(p.cams, pix)
+      px.spread = spread
+      px.width = width
+      if (p.geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
+        px.head_dir = camera.headlight_dir(pix)
+    return px
 
   def _make_fast_eval_surface(*, textured: bool, coated: bool):  # noqa: PLR0915 (inline surface factory)
     shape_normal_fn = shape_normal_tex if textured else shape_normal_notex
@@ -908,8 +725,8 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
       if gi_active:
         ao_macro = ambient.macro_specular_ao_tex(env, q_gi, normal, view)
         if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (rt.flags & wp.static(toggles.ENV_LIT)) != 0:
-          gi_bounce = _common.gi_bounce(env, worldid, normal, probes)
-      specular = _fast_lobe_ambient_bounce(
+          gi_bounce = ambient.gi_bounce_radiance(env, worldid, normal, probes)
+      specular, _open = _common.lobe_ambient(
         env,
         worldid,
         normal,
@@ -938,8 +755,8 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
               and (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0
               and (rt.flags & wp.static(toggles.ENV_LIT)) != 0
             ):
-              c_gi_bounce = _common.gi_bounce(env, worldid, cn, probes)
-            c_light = _fast_lobe_ambient_bounce(
+              c_gi_bounce = ambient.gi_bounce_radiance(env, worldid, cn, probes)
+            c_light, _open = _common.lobe_ambient(
               env,
               worldid,
               cn,
@@ -1088,70 +905,107 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
 
     return _fast_direct_budgeted
 
-  # --- 4 fixed lean 1-SPP inline PBR raygen entrypoints ---
-  def _define_fast_raygen(name: str, *, textured: bool, coated: bool) -> None:  # noqa: C901, PLR0915
-    lobes_fn = lobes_coated if coated else lobes_uncoated
+  def _make_fast_direct(*, coated: bool):
     bsdf_fn = bsdf_coated if coated else bsdf_uncoated
-    eval_surface_fn = _make_fast_eval_surface(textured=textured, coated=coated)
-    indirect_fn = _make_fast_indirect(coated=coated)
     direct_budget_fn = _make_fast_direct_budgeted(coated=coated)
 
+    @wp.func(inline=True)
+    def _fast_direct(
+      p: FastLaunchParams,
+      px: FastPixel,
+      lobes: Lobes,
+      point: wp.vec3,
+      normal: wp.vec3,
+      sh_origin: wp.vec3,
+      view: wp.vec3,
+      nov: float,
+      world_exp: float,
+      light_so_far: wp.vec3,
+    ) -> wp.vec3:
+      """`light_so_far` plus the light of the headlight and of the scene's lights."""
+      rad = light_so_far
+      rt_flags = p.geo.rt.flags
+      ep = p.env.params
+      if (rt_flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
+        head = ep.headlight_color * (ep.headlight_intensity / world_exp)
+        if wp.length_sq(head) > 0.0:
+          h_dir = -px.head_dir
+          h_nol = wp.dot(normal, h_dir)
+          if h_nol > 0.0:
+            rad = rad + bsdf_fn(lobes, normal, view, nov, h_dir, h_nol, head, 0.0)
+
+      shadowed = (rt_flags & wp.static(toggles.SHADOWS)) != 0 and (p.geo.bits2 & wp.static(toggles.SHADOWS)) != 0
+      if shadowed and p.geo.rt.budget > 0:
+        return rad + direct_budget_fn(p, px.worldid, lobes, point, normal, sh_origin, view, nov)
+      for j in range(p.lit.nlight):
+        light = punctual.fetch(p.lit, px.worldid, j)
+        if not light.active:
+          continue
+        # `light` is large: what the shadow ray needs of it is computed before the BSDF, so that it
+        # does not stay live across them.
+        cast_sh = light.cast_shadow
+        is_dir = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
+        to_light = area_lights.punctual_ray(light, sh_origin, wp.vec3(0.0))
+        l_dir, l_dist, l_scale = punctual.eval_light(
+          light, (p.lit.bits & wp.static(toggles.SCENE_SPOT)) != 0, point, p.lit.falloff_floor
+        )
+        widen = light_evaluators.source_widening(light, l_dist)
+        nol = wp.dot(normal, l_dir)
+        if nol > 0.0 and wp.length_sq(l_scale) > 0.0:
+          c = bsdf_fn(lobes, normal, view, nov, l_dir, nol, l_scale, widen)
+          if shadowed and cast_sh and wp.length_sq(c) > 0.0:
+            sh_dir = l_dir
+            max_d = wp.static(UNBOUNDED_SHADOW_DIST)
+            if not is_dir:
+              d = wp.length(to_light)
+              if d > 1.0e-6:
+                sh_dir = to_light / wp.max(d, 1.0e-12)
+                max_d = d * wp.static(area_lights.SHADOW_END)
+              else:
+                max_d = 0.0
+            if max_d <= 0.0 or not _fast_trace_any(p, px.worldid, sh_origin, sh_dir, max_d):
+              rad = rad + c
+          else:
+            rad = rad + c
+      return rad
+
+    return _fast_direct
+
+  # --- The ray generation programs ---
+  def _define_fast_raygen(name: str, *, textured: bool, coated: bool) -> None:
+    lobes_fn = lobes_coated if coated else lobes_uncoated
+    eval_surface_fn = _make_fast_eval_surface(textured=textured, coated=coated)
+    indirect_fn = _make_fast_indirect(coated=coated)
+    direct_fn = _make_fast_direct(coated=coated)
+
     @programs.program(name)
-    def raygen_fast(p: FastLaunchParams):  # noqa: C901, PLR0915
-      """Lean 1-SPP single-launch inline PBR raygen (bound-folds cleanly to pure 1-trace
-      geometry-only depth/seg when `OUT_ANY_COLOR == 0`)."""
+    def raygen_fast(p: FastLaunchParams):
+      """One pixel: a camera ray, and hard shadow rays from what it hits. Without a color output
+      the bound launch parameters leave only the camera ray."""
       tid = int(p.offset + wp.int64(native.optix_launch_index()))
       if tid >= p.total_threads:
         return
-      has_color = out_on(p.out.bits, wp.static(OUT_ANY_COLOR))
-      worldid, pix = _fast_decode_pixel(p, tid, has_color)
-      if worldid < 0 or pix.camid == -1:
+      px = _fast_start_pixel(p, tid)
+      if px.worldid < 0:
         return
-      camid = pix.camid
-      adr = camera.buffer_index(pix)
-      cam_adr = pix.lens.adr
-      npix = pix.width * pix.height
-      lens_exp = pix.lens.exposure
-      want_rgb = has_color and pix.want_rgb
-      want_depth = pix.want_depth and out_on(p.out.bits, wp.static(OUT_DEPTH))
-      want_seg = pix.want_seg and out_on(p.out.bits, wp.static(OUT_SEG))
-
-      origin, direction, max_dist, depth_axis = pinhole_ray(p.cams, pix, 1, 0, 0)
-      near_d = float(0.0)
-      zfar = float(0.0)
-      depth_z = float(1.0)
-      if want_depth:
-        near_d = camera.near_ray_dist(depth_axis, pix.lens.znear)
-        zfar = pix.lens.zfar
-        depth_z = -depth_axis[2]
-
-      spread = float(0.0)
-      width = float(0.0)
-      head_dir = wp.vec3(0.0)
-      if want_rgb:
-        spread, width = pinhole_cone(p.cams, pix)
-        if (p.geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
-          head_dir = camera.headlight_dir(pix)
-      # `pix` and `depth_axis` are 100% dead before the primary `optixTrace`!
-      hit = _fast_trace_closest(p, worldid, origin, direction, max_dist)
+      worldid = px.worldid
+      direction = px.direction
+      hit = closest(p.geo, p.trace_flags, worldid, px.origin, direction, px.max_dist, True, 255)
 
       alpha_on = (p.trace_flags & wp.static(FAST_ALPHA_BLEND)) != 0
       if not alpha_on:
-        if want_depth or want_seg:
-          _fast_write_geometry(p.out, p.trace_flags, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, hit)
-        if not want_rgb:
+        _fast_write_geometry(p, px, hit)
+        if not px.want_rgb:
           return
 
       if hit.instance_id == -1:
-        if alpha_on and (want_depth or want_seg):
-          _fast_write_geometry(p.out, p.trace_flags, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, hit)
-        if want_rgb:
-          rad = bg_fn(p.env, p.env.params, worldid, direction, spread, True)
-          _fast_write_pixel(p.env, p.out, p.cams.lens.shape[0], worldid, camid, adr, cam_adr, npix, lens_exp, rad, 0.0)
+        if alpha_on:
+          _fast_write_geometry(p, px, hit)
+        if px.want_rgb:
+          _fast_write_pixel(p, px, bg_fn(p.env, p.env.params, worldid, direction, px.spread, True), 0.0)
         return
 
-      point = origin + direction * hit.dist
-      cone = width + spread * hit.dist
+      point = px.origin + direction * hit.dist
       surf, normal = eval_surface_fn(
         p.geo,
         p.geo.cut,  # pyrefly: ignore[bad-argument-type]
@@ -1160,91 +1014,40 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
         hit,
         point,
         direction,
-        cone,
+        px.width + px.spread * hit.dist,
       )
       if alpha_on:
         if surf.alpha < 1.0:
           wp.array(ptr=p.alpha_tile_ptr, dtype=wp.uint8, shape=(p.alpha_tile_len,))[tid >> 5] = wp.uint8(1)
           return
-        if want_depth or want_seg:
-          _fast_write_geometry(p.out, p.trace_flags, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, hit)
-        if not want_rgb:
+        _fast_write_geometry(p, px, hit)
+        if not px.want_rgb:
           return
 
       ep = p.env.params
       world_exp = exposure_at(p.env.exposure, worldid)
-      rt_flags = p.geo.rt.flags
-      if (rt_flags & wp.static(toggles.UNLIT)) != 0:
-        u_rad = surf.base_color / world_exp + emission_radiance(surf.emissive, world_exp, ep.relative_emission)
-        _fast_write_pixel(p.env, p.out, p.cams.lens.shape[0], worldid, camid, adr, cam_adr, npix, lens_exp, u_rad, 1.0)
+      if (p.geo.rt.flags & wp.static(toggles.UNLIT)) != 0:
+        unlit = surf.base_color / world_exp + emission_radiance(surf.emissive, world_exp, ep.relative_emission)
+        _fast_write_pixel(p, px, unlit, 1.0)
         return
 
       view = -direction
       nov = wp.max(wp.dot(normal, view), 1.0e-4)
       lobes = lobes_fn(p.env.dfg_lut, surf, nov)
-
       emitted = emission_radiance(surf.emissive, world_exp, ep.relative_emission)
       if wp.static(coated):
         emitted = surface.coat_emission(lobes, emitted)
-
-      around = indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, spread)
-      store_ambient(p.out, worldid, adr, around)  # before any shadow ray: not kept across them
-      rad = emitted + around
-      sh_origin = surf.origin
-      # `surf` is now 100% dead before direct lighting and shadow traces!
-
-      # Hoist headlight OUT of the shadow loop (headlights never cast shadows).
-      if (rt_flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
-        head = ep.headlight_color * (ep.headlight_intensity / world_exp)
-        if wp.length_sq(head) > 0.0:
-          h_dir = -head_dir
-          h_nol = wp.dot(normal, h_dir)
-          if h_nol > 0.0:
-            rad = rad + bsdf_fn(lobes, normal, view, nov, h_dir, h_nol, head, 0.0)
-
-      # Inline direct punctual light loop + immediate hard shadow rays (0 B DRAM, 0 atomics).
-      shadowed = (rt_flags & wp.static(toggles.SHADOWS)) != 0 and (p.geo.bits2 & wp.static(toggles.SHADOWS)) != 0
-      if shadowed and p.geo.rt.budget > 0:
-        rad = rad + direct_budget_fn(p, worldid, lobes, point, normal, sh_origin, view, nov)
-      else:
-        for j in range(p.lit.nlight):
-          light = punctual.fetch(p.lit, worldid, j)
-          if not light.active:
-            continue
-          cast_sh = light.cast_shadow
-          is_dir = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
-          to_light = area_lights.punctual_ray(light, sh_origin, wp.vec3(0.0))
-          l_dir, l_dist, l_scale = punctual.eval_light(
-            light, (p.lit.bits & wp.static(toggles.SCENE_SPOT)) != 0, point, p.lit.falloff_floor
-          )
-          widen = light_evaluators.source_widening(light, l_dist)
-          # `light` (132 B) is now 100% dead before `bsdf_fn` and `_fast_trace_any`!
-          nol = wp.dot(normal, l_dir)
-          if nol > 0.0 and wp.length_sq(l_scale) > 0.0:
-            c = bsdf_fn(lobes, normal, view, nov, l_dir, nol, l_scale, widen)
-            if shadowed and cast_sh and wp.length_sq(c) > 0.0:
-              sh_dir = l_dir
-              max_d = wp.static(UNBOUNDED_SHADOW_DIST)
-              if not is_dir:
-                d = wp.length(to_light)
-                if d > 1.0e-6:
-                  sh_dir = to_light / wp.max(d, 1.0e-12)
-                  max_d = d * wp.static(area_lights.SHADOW_END)
-                else:
-                  max_d = 0.0
-              if max_d <= 0.0 or not _fast_trace_any(p, worldid, sh_origin, sh_dir, max_d):
-                rad = rad + c
-            else:
-              rad = rad + c
-
-      _fast_write_pixel(p.env, p.out, p.cams.lens.shape[0], worldid, camid, adr, cam_adr, npix, lens_exp, rad, 1.0)
+      around = indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, px.spread)
+      store_ambient(p.out, worldid, px.adr, around)  # before any shadow ray: not kept across them
+      rad = direct_fn(p, px, lobes, point, normal, surf.origin, view, nov, world_exp, emitted + around)
+      _fast_write_pixel(p, px, rad, 1.0)
 
   def _define_fast_alpha_tail() -> None:  # noqa: C901, PLR0915
-    """Dedicated 2nd-pass raygen for tiles marked by Launch 1 (`alpha_tile[tid >> 5] != 0`):
-    99.9% of warps exit on instruction 2 in ~0.5 ms while Launch 1 stays at full 80-reg speed."""
+    """The pixels of see-through surfaces: a second launch over the tiles that the first marked
+    (`alpha_tile_ptr`), so that the opaque ones do not pay for the walk through layers."""
     eval_surface_fn = _make_fast_eval_surface(textured=True, coated=True)
     indirect_fn = _make_fast_indirect(coated=True)
-    direct_budget_fn = _make_fast_direct_budgeted(coated=True)
+    direct_fn = _make_fast_direct(coated=True)
 
     @programs.program(FAST_ALPHA_TAIL)
     def raygen_fast_alpha_tail(p: FastLaunchParams):  # noqa: C901, PLR0915
@@ -1253,63 +1056,36 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
         return
       if wp.array(ptr=p.alpha_tile_ptr, dtype=wp.uint8, shape=(p.alpha_tile_len,))[tid >> 5] == wp.uint8(0):
         return
-      has_color = out_on(p.out.bits, wp.static(OUT_ANY_COLOR))
-      worldid, pix = _fast_decode_pixel(p, tid, has_color)
-      if worldid < 0 or pix.camid == -1:
+      px = _fast_start_pixel(p, tid)
+      if px.worldid < 0:
         return
-      camid = pix.camid
-      adr = camera.buffer_index(pix)
-      cam_adr = pix.lens.adr
-      npix = pix.width * pix.height
-      lens_exp = pix.lens.exposure
-      want_rgb = has_color and pix.want_rgb
-      want_depth = pix.want_depth and out_on(p.out.bits, wp.static(OUT_DEPTH))
-      want_seg = pix.want_seg and out_on(p.out.bits, wp.static(OUT_SEG))
-
-      origin, direction, max_dist, depth_axis = pinhole_ray(p.cams, pix, 1, 0, 0)
-      near_d = float(0.0)
-      zfar = float(0.0)
-      depth_z = float(1.0)
-      if want_depth:
-        near_d = camera.near_ray_dist(depth_axis, pix.lens.znear)
-        zfar = pix.lens.zfar
-        depth_z = -depth_axis[2]
-
-      spread = float(0.0)
-      width = float(0.0)
-      head_dir = wp.vec3(0.0)
-      if want_rgb:
-        spread, width = pinhole_cone(p.cams, pix)
-        if (p.geo.rt.flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
-          head_dir = camera.headlight_dir(pix)
-
+      worldid = px.worldid
+      direction = px.direction
       ep = p.env.params
       rt_flags = p.geo.rt.flags
-      shadowed = (rt_flags & wp.static(toggles.SHADOWS)) != 0 and (p.geo.bits2 & wp.static(toggles.SHADOWS)) != 0
       cull_on = (rt_flags & wp.static(toggles.BACKFACE_CULLING)) != 0 and (
         p.geo.bits2 & wp.static(toggles.BACKFACE_CULLING)
       ) != 0
 
-      cur_origin = origin
-      rem_dist = max_dist
+      cur_origin = px.origin
+      rem_dist = px.max_dist
       travelled = float(0.0)
       acc_rad = wp.vec3(0.0)
       throughput = float(1.0)
       covered = float(0.0)
       aov_written = bool(False)
-      need_bg = bool(want_rgb)  # until the ray ends on a surface
+      need_bg = bool(px.want_rgb)  # pyrefly: ignore[unnecessary-type-conversion] (a copy: until the ray ends on a surface)
       nlayer = int(1)
 
       # As in the rich programs, the first `max_layers` - 1 surfaces and the one the ray ends on are
       # lit.
       for face in range(wp.static(layer.MAX_FACES)):
-        hit = _fast_trace_closest(p, worldid, cur_origin, direction, rem_dist)
+        hit = closest(p.geo, p.trace_flags, worldid, cur_origin, direction, rem_dist, True, 255)
         if hit.instance_id == -1:
           break
 
         point = cur_origin + direction * hit.dist
         hit_dist_total = travelled + hit.dist
-        cone = width + spread * hit_dist_total
         surf, normal = eval_surface_fn(
           p.geo,
           p.geo.cut,  # pyrefly: ignore[bad-argument-type]
@@ -1318,7 +1094,7 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
           hit,
           point,
           direction,
-          cone,
+          px.width + px.spread * hit_dist_total,
         )
 
         a = surf.alpha
@@ -1331,14 +1107,14 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
         invisible_blend = opacity <= wp.static(AOV_TRANSPARENT_EPS)
         first = not aov_written and not invisible_blend
         if first:
-          if want_depth or want_seg:
-            obs_hit = hit
-            obs_hit.dist = hit_dist_total
-            _fast_write_geometry(p.out, p.trace_flags, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, obs_hit)
+          seen = hit
+          seen.dist = hit_dist_total
+          _fast_write_geometry(p, px, seen)
           aov_written = True
           covered = 1.0
-          if not want_rgb:
+          if not px.want_rgb:
             return
+          store_ambient(p.out, worldid, px.adr, wp.vec3(0.0))  # until the surface is lit
 
         layer_w = throughput * opacity
         next_t = throughput * (1.0 - opacity)
@@ -1347,11 +1123,11 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
           offset_sign = wp.where(wp.dot(direction, hit.normal) >= 0.0, 1.0, -1.0)
           cur_origin = point + hit.normal * (offset_sign * ray_offset(point, offset_floor(p.geo, hit.instance_id)))
           travelled = hit_dist_total
-          rem_dist = wp.max(max_dist - travelled, 0.0)
+          rem_dist = wp.max(px.max_dist - travelled, 0.0)
           throughput = next_t
 
         lit = face == 0 or stop_after or nlayer < ep.max_layers - 1
-        if want_rgb and layer_w > 0.0 and lit:
+        if px.want_rgb and layer_w > 0.0 and lit:
           if face > 0:
             nlayer = nlayer + 1
           world_exp = exposure_at(p.env.exposure, worldid)
@@ -1363,52 +1139,10 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
             nov = wp.max(wp.dot(normal, view), 1.0e-4)
             lobes = lobes_coated(p.env.dfg_lut, surf, nov)
             emitted = surface.coat_emission(lobes, emission_radiance(surf.emissive, world_exp, ep.relative_emission))
-            around = indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, spread)
+            around = indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, px.spread)
             if first:
-              store_ambient(p.out, worldid, adr, around * layer_w)
-            l_rad = emitted + around
-            sh_origin = surf.origin
-
-            if (rt_flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
-              head = ep.headlight_color * (ep.headlight_intensity / world_exp)
-              if wp.length_sq(head) > 0.0:
-                h_dir = -head_dir
-                h_nol = wp.dot(normal, h_dir)
-                if h_nol > 0.0:
-                  l_rad = l_rad + bsdf_coated(lobes, normal, view, nov, h_dir, h_nol, head, 0.0)
-
-            if shadowed and p.geo.rt.budget > 0:
-              l_rad = l_rad + direct_budget_fn(p, worldid, lobes, point, normal, sh_origin, view, nov)
-            else:
-              for j in range(p.lit.nlight):
-                light = punctual.fetch(p.lit, worldid, j)
-                if not light.active:
-                  continue
-                cast_sh = light.cast_shadow
-                is_dir = light.type == wp.static(punctual.LIGHT_DIRECTIONAL)
-                to_light = area_lights.punctual_ray(light, sh_origin, wp.vec3(0.0))
-                l_dir, l_dist, l_scale = punctual.eval_light(
-                  light, (p.lit.bits & wp.static(toggles.SCENE_SPOT)) != 0, point, p.lit.falloff_floor
-                )
-                widen = light_evaluators.source_widening(light, l_dist)
-                nol = wp.dot(normal, l_dir)
-                if nol > 0.0 and wp.length_sq(l_scale) > 0.0:
-                  c = bsdf_coated(lobes, normal, view, nov, l_dir, nol, l_scale, widen)
-                  if shadowed and cast_sh and wp.length_sq(c) > 0.0:
-                    sh_dir = l_dir
-                    max_d = wp.static(UNBOUNDED_SHADOW_DIST)
-                    if not is_dir:
-                      d = wp.length(to_light)
-                      if d > 1.0e-6:
-                        sh_dir = to_light / wp.max(d, 1.0e-12)
-                        max_d = d * wp.static(area_lights.SHADOW_END)
-                      else:
-                        max_d = 0.0
-                    if max_d <= 0.0 or not _fast_trace_any(p, worldid, sh_origin, sh_dir, max_d):
-                      l_rad = l_rad + c
-                  else:
-                    l_rad = l_rad + c
-
+              store_ambient(p.out, worldid, px.adr, around * layer_w)
+            l_rad = direct_fn(p, px, lobes, point, normal, surf.origin, view, nov, world_exp, emitted + around)
             acc_rad = acc_rad + l_rad * layer_w
 
         if stop_after:
@@ -1416,15 +1150,14 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
           break
 
       if not aov_written:
-        if want_depth or want_seg:
-          _fast_write_geometry(p.out, p.trace_flags, worldid, adr, want_depth, want_seg, near_d, zfar, depth_z, no_hit(0.0))
-        if not want_rgb:
+        _fast_write_geometry(p, px, no_hit(0.0))
+        if not px.want_rgb:
           return
 
       if need_bg:
-        acc_rad = acc_rad + bg_fn(p.env, ep, worldid, direction, spread, True) * throughput
+        acc_rad = acc_rad + bg_fn(p.env, ep, worldid, direction, px.spread, True) * throughput
 
-      _fast_write_pixel(p.env, p.out, p.cams.lens.shape[0], worldid, camid, adr, cam_adr, npix, lens_exp, acc_rad, covered)
+      _fast_write_pixel(p, px, acc_rad, covered)
 
   _define_fast_raygen(FAST_PBR_NOTEX, textured=False, coated=False)
   _define_fast_raygen(FAST_PBR_COAT_NOTEX, textured=False, coated=True)
@@ -1432,149 +1165,7 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   _define_fast_raygen(FAST_PBR_COAT_TEX, textured=True, coated=True)
   _define_fast_alpha_tail()
 
-  # --- Fixed miss and closest-hit programs (reading ONLY __constant__ FastLaunchParams) ---
-  @programs.program("__miss__render")
-  def miss(_p: FastLaunchParams):
-    """Clears occlusion hit flag on miss."""
-    native.optix_payload_type_both()
-    native.optix_miss()
-
-  @programs.program("__closesthit__triangle")
-  def closesthit_triangle(p: FastLaunchParams):
-    """Triangle closest hit: barycentrics and packed world face normal."""
-    native.optix_payload_type_camera()
-    normal = wp.uint32(0)
-    if (p.trace_flags & wp.static(THIN_MESH)) != 0:
-      worldid, gi = hits.instance_of(native.optix_payload_world(), native.optix_instance_id())
-      box = False
-      if (p.trace_flags & wp.static(THIN_BOX)) != 0 and gi < wp.static(rt_trace.FLEX_INSTANCE):
-        box = p.geo.instance_type[gi] == int(ShapeType.BOX)
-      if not box:
-        n = _fast_triangle_normal(p, worldid, gi, native.optix_primitive_index())
-        normal = pack_unit(native.optix_object_to_world_normal(n))
-    native.optix_closesthit_triangle(normal, native.optix_instance_id())
-
-  @programs.program("__closesthit__custom")
-  def closesthit_custom(_p: FastLaunchParams):
-    """Custom-primitive closest hit: forwards intersection attributes."""
-    native.optix_payload_type_camera()
-    native.optix_closesthit_custom()
-
-  # --- Lean any-hit programs (per-world shared visibility gate only; no alpha-cutout bloat) ---
-  @wp.func(inline=True)
-  def _fast_anyhit_triangle_hidden(p: FastLaunchParams) -> bool:
-    if (p.trace_flags & wp.static(THIN_SHARED_VISIBLE)) == 0:
-      return False
-    world = native.optix_payload_world()
-    if world < wp.static(rt_trace.SHARED_RAY):
-      return False
-    worldid, gi = hits.instance_of(world, native.optix_instance_id())
-    if gi >= wp.static(rt_trace.FLEX_INSTANCE):
-      return False
-    return not instance_visible(p.geo.visible_slot, p.geo.instance_visible, worldid, gi)
-
-  @programs.program("__anyhit__triangle")
-  def anyhit_triangle(p: FastLaunchParams):
-    native.optix_payload_type_camera()
-    if _fast_anyhit_triangle_hidden(p):
-      native.optix_ignore_intersection()
-
-  @programs.program("__anyhit__triangle_shadow")
-  def anyhit_triangle_shadow(p: FastLaunchParams):
-    native.optix_payload_type_shadow()
-    if _fast_anyhit_triangle_hidden(p):
-      native.optix_ignore_intersection()
-
-  @programs.program("__closesthit__curve")
-  def closesthit_curve(p: FastLaunchParams):
-    native.optix_payload_type_camera()
-    d, n, gi = _common.curve_hit(
-      p.geo,
-      p.curve_instance,
-      False,
-      native.optix_primitive_index(),
-      native.optix_world_ray_origin(),
-      native.optix_world_ray_direction(),
-      native.optix_ray_tmax(),
-    )
-    native.optix_set_hit(d, gi, native.optix_primitive_index(), n)
-
-  @programs.program("__closesthit__curve_shared")
-  def closesthit_curve_shared(p: FastLaunchParams):
-    native.optix_payload_type_camera()
-    d, n, gi = _common.curve_hit(
-      p.geo,
-      p.shared_curve_instance,
-      True,
-      native.optix_primitive_index(),
-      native.optix_world_ray_origin(),
-      native.optix_world_ray_direction(),
-      native.optix_ray_tmax(),
-    )
-    native.optix_set_hit(d, gi, native.optix_primitive_index(), n)
-
-  @wp.func(inline=True)
-  def _fast_anyhit_curve_shared_hidden(p: FastLaunchParams) -> bool:
-    if (p.trace_flags & wp.static(THIN_SHARED_VISIBLE)) == 0:
-      return False
-    worldid = native.optix_payload_world() - wp.static(rt_trace.SHARED_RAY)
-    gi = p.shared_curve_instance[native.optix_primitive_index()]
-    return not instance_visible(p.geo.visible_slot, p.geo.instance_visible, worldid, gi)
-
-  @programs.program("__anyhit__curve_shared")
-  def anyhit_curve_shared(p: FastLaunchParams):
-    native.optix_payload_type_camera()
-    if _fast_anyhit_curve_shared_hidden(p):
-      native.optix_ignore_intersection()
-
-  @programs.program("__anyhit__curve_shared_shadow")
-  def anyhit_curve_shared_shadow(p: FastLaunchParams):
-    native.optix_payload_type_shadow()
-    if _fast_anyhit_curve_shared_hidden(p):
-      native.optix_ignore_intersection()
-
-  # --- Custom-primitive intersection programs (ellipsoid / cylinder, world + shared) ---
-  def _define_custom(gtype: int, shared: bool, shadow: bool) -> None:
-    name = intersection_name(gtype, shared=shared, shadow=shadow)
-    ell = gtype == int(ShapeType.ELLIPSOID)
-
-    @programs.program(name)
-    def intersect_custom(p: FastLaunchParams):
-      if wp.static(shadow):
-        native.optix_payload_type_shadow()
-      else:
-        native.optix_payload_type_camera()
-      table = p.shared_prim_code if wp.static(shared) else p.prim_code
-      index = native.optix_primitive_index()
-      worldid = index // table.shape[1]
-      code = table[worldid, index - worldid * table.shape[1]]
-      if code < 0:
-        return
-      gi = code
-      ray_world = worldid
-      if wp.static(shared):
-        ray_world = native.optix_payload_world() - wp.static(rt_trace.SHARED_RAY)
-        if (p.trace_flags & wp.static(THIN_SHARED_VISIBLE)) != 0:
-          if not instance_visible(p.geo.visible_slot, p.geo.instance_visible, ray_world, gi):
-            return
-      pnt = native.optix_world_ray_origin()
-      vec = native.optix_world_ray_direction()
-      d, n = _common.prim_hit(p.geo, worldid, gi, pnt, vec, wp.static(ell), wp.static(shared))
-      if d < 0.0:
-        return
-      cull = (int(native.optix_ray_mask()) & wp.static(rt_trace.RAY_MASK_CULL)) != 0
-      if cull and (p.trace_flags & wp.static(THIN_TWO_SIDED)) != 0:
-        cull = (p.geo.instance_twosided[gi] & wp.static(TWO_SIDED)) == 0
-      d = culled(vec, cull, d, n)
-      if d < 0.0:
-        return
-      native.optix_report_intersection(d, n, gi)
-
-  for gtype in rt_trace.CUSTOM_TYPES:
-    for shared in (False, True):
-      for shadow in (False, True):
-        _define_custom(gtype, shared, shadow)
-
+  hits.define_hit_programs(programs, hits.PARAM_TABLES, bound=geo_bound, cutouts=False)
   return programs.module
 
 

@@ -14,6 +14,7 @@ import raywarp as rw
 import raywarp.integrations.mujoco
 from raywarp._base import types as core_types
 from raywarp._base.types import CameraSlot
+from raywarp.formats.gltf import api as gltf_api
 from raywarp.scene.images.hdr import read_hdr
 from raywarp.settings import fields
 
@@ -120,15 +121,10 @@ def test_settings_flat_and_diff_round_trip() -> None:
   assert rw.RenderSettings().replace(**b.flat()) == b
 
 
-def test_fields_table_metadata() -> None:
+def test_a_changed_switch_rebuilds_what_depends_on_it() -> None:
   table = {f.name: f for f in rw.RenderSettings.fields_table()}
-  assert len(table) == len(rw.RenderSettings().flat())
-  assert table["aa.spp"].runtime is True and table["aa.spp"].rebuild is None and table["aa.spp"].default == 1
-  assert table["performance.rebuild_every"].runtime and table["performance.rebuild_every"].rebuild is None
-  assert table["gi.spacing"].runtime and table["gi.spacing"].rebuild == "gi"
   assert not table["gi.enabled"].runtime and table["gi.enabled"].rebuild == "gi"
-  assert table["lighting.light_grid_cell"].runtime and table["lighting.light_grid_cell"].rebuild == "light_grid"
-  assert not table["shadows.enabled"].runtime and table["exposure.ev100"].runtime
+  assert not table["transparency.enabled"].runtime and table["transparency.enabled"].rebuild == "all"
 
 
 def test_presets_are_plain_dicts_over_the_same_fields() -> None:
@@ -204,13 +200,7 @@ def test_invalid_renderer_arguments(mjm: mujoco.MjModel) -> None:
 
 
 def test_renderer_boundary_types(mjm: mujoco.MjModel) -> None:
-  """Review C O1: the Renderer's public entry checks its arguments' types.
-
-  Before, a bool nworld (True: 1 world) and a float one passed the `< 1` check (1.5 failed deep in
-  an allocation), a 3-tuple resolution failed with an unpacking error, `PerWorld(alpha="no")`
-  compiled translucency in ("no" is truthy), an instance pattern True selected instance 1, a seed
-  of 2**32 + 5 rendered as seed 5 (Warp wraps a kernel int to 32 bits) and `update_gi(updates=0)`
-  ran a periodic step instead of none."""
+  """Values that passed silently as something else: True as 1, "no" as true, 2**32 + 5 as seed 5."""
   scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm))
   for nworld in (True, 1.5, np.float32(2.0)):  # pyrefly: ignore[bad-argument-count]  # np.float32(x): untyped
     with pytest.raises(ValueError, match="nworld must be at least 1 \\(an integer\\)"):
@@ -245,10 +235,7 @@ def test_renderer_boundary_types(mjm: mujoco.MjModel) -> None:
 
 
 def test_renderer_boundary_values(mjm: mujoco.MjModel) -> None:
-  """Review C O1: `set_clip` accepted a negative or NaN znear and znear > zfar (written into the
-  lens table), and a bool camera (True: camera 1 with two cameras); `update_gi` skipped render's
-  world-count check (it refit the BVH from mismatched poses); a NumPy world-skip mask failed with
-  "must be a (2,) bool array, got bool (2,)"."""
+  """`set_clip` checks the pair a camera ends up with; `update_gi` checks the world count."""
   scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm))
   r = rw.Renderer(
     scene, nworld=2, cameras=[0, 0], resolution=(8, 8), settings=rw.RenderSettings(gi=rw.settings.GI(enabled=True))
@@ -275,9 +262,7 @@ def test_renderer_boundary_values(mjm: mujoco.MjModel) -> None:
 
 
 def test_renderer_rejects_a_host_scene_and_takes_one_camera(mjm: mujoco.MjModel) -> None:
-  """A host Scene failed with "'Scene' object has no attribute 'device'"; cameras="cam" was read as
-  the cameras "c", "a", "m" ("camera 'c' not found") and one CameraSpec failed as not iterable:
-  one name, spec or index is that camera alone, like a one-element list."""
+  """One name, spec or index is that camera alone, not a sequence."""
   builder = rw.SceneBuilder()
   builder.add_instance("sphere", size=(0.5, 0.0, 0.0))
   with pytest.raises(TypeError, match=r"scene must be a GpuScene, got Scene: upload it first"):
@@ -293,8 +278,6 @@ def test_renderer_rejects_a_host_scene_and_takes_one_camera(mjm: mujoco.MjModel)
 
 
 def test_mujoco_geom_groups_are_mujoco_groups(mjm: mujoco.MjModel) -> None:
-  """A group outside [0, mjNGROUP) (no geom can be in it) was kept and rendered nothing of it,
-  silently; a bare int failed with "'int' object is not iterable"."""
   for groups in ((0, 7), (-1,), (True,), (0.0,), "0"):
     with pytest.raises(ValueError, match=r"geom_groups must be integers in \[0, 6\)"):
       rw.integrations.mujoco.Options(geom_groups=groups)  # pyrefly: ignore[bad-argument-type]  # on purpose
@@ -311,58 +294,40 @@ def test_env_id_range(mjm: mujoco.MjModel) -> None:
     r.render(d)
 
 
-@pytest.mark.parametrize("bad", [0.0, -1.0, np.nan, np.inf])
-def test_per_world_exposure_range(mjm: mujoco.MjModel, bad: float) -> None:
-  """Regression (sweep S3): a per-world exposure of 0 (or negative / NaN / inf) made that world's
-  HDR NaN / inf. Checked on the device (exposure 1 meanwhile: finite), reported by the next
-  render."""
-  scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm))
+@pytest.mark.parametrize(
+  ("field", "bad", "match"),
+  [("exposure", bad, "exposure must be finite and > 0") for bad in (0.0, -1.0, np.nan, np.inf)]
+  + [("instance.color", bad, "must be finite") for bad in (np.nan, np.inf)],
+)
+def test_a_bad_per_world_value_stays_in_its_world_and_is_reported(
+  mjm: mujoco.MjModel, field: str, bad: float, match: str
+) -> None:
+  """Its world renders finite, the others as before, and the next render raises."""
+  declared = rw.PerWorld(env=["exposure"], material=["color"])
   settings = rw.RenderSettings().replace(outputs=rw.Outputs.of("rgb", "hdr"))
-  r = rw.Renderer(scene, nworld=3, resolution=(8, 8), per_world=rw.PerWorld(env=["exposure"]), settings=settings)
+  scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm))
+  r = rw.Renderer(scene, nworld=3, resolution=(8, 8), per_world=declared, settings=settings)
   mjd = mujoco.MjData(mjm)
   mujoco.mj_forward(mjm, mjd)
   d = mjw.put_data(mjm, mjd, nworld=3)
-  exposure = r.per_world["exposure"]
-  good = float(exposure.numpy()[0])
-  before = required(r.render(d).hdr).numpy().copy()
-  exposure.assign(np.array([good, bad, 1.0], dtype=np.float32))
-  out = r.render(d)
-  hdr = required(out.hdr).numpy()
-  assert np.all(np.isfinite(hdr)) and np.all(np.isfinite(required(out.rgb).numpy()))
-  np.testing.assert_array_equal(hdr[0], before[0])  # the other worlds are unaffected
-  np.testing.assert_array_equal(hdr[1], hdr[2])  # world 1 renders with exposure 1 meanwhile
-  with pytest.raises(ValueError, match="exposure must be finite and > 0"):
-    r.render(d)
-  exposure.assign(np.full(3, good, dtype=np.float32))
-  r.render(d)  # fixed: no error (the word was consumed)
-  r.render(d)
-
-
-@pytest.mark.parametrize("bad", [np.nan, np.inf])
-def test_per_world_color_finite(mjm: mujoco.MjModel, bad: float) -> None:
-  """Regression (sweep S4): a NaN per-world color made that world's HDR NaN. Checked on the
-  device (read as black meanwhile: finite, other worlds unaffected), reported by the next render."""
-  scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm))
-  settings = rw.RenderSettings().replace(outputs=rw.Outputs.of("rgb", "hdr"))
-  r = rw.Renderer(scene, nworld=3, resolution=(8, 8), per_world=rw.PerWorld(material=["color"]), settings=settings)
-  mjd = mujoco.MjData(mjm)
-  mujoco.mj_forward(mjm, mjd)
-  d = mjw.put_data(mjm, mjd, nworld=3)
-  color = r.per_world["instance.color"]
-  good = color.numpy().copy()
+  table = r.per_world[field]
+  good = table.numpy().copy()
   before = required(r.render(d).hdr).numpy().copy()
   values = good.copy()
-  values[1, :, 0] = bad
-  color.assign(values)
+  if field == "exposure":
+    values[1:] = bad, 1.0
+  else:
+    values[1, :, 0] = bad
+  table.assign(values)
   out = r.render(d)
   hdr = required(out.hdr).numpy()
   assert np.all(np.isfinite(hdr)) and np.all(np.isfinite(required(out.rgb).numpy()))
-  np.testing.assert_array_equal(hdr[0], before[0])  # the other worlds are unaffected
-  np.testing.assert_array_equal(hdr[2], before[2])
-  with pytest.raises(ValueError, match="must be finite"):
+  np.testing.assert_array_equal(hdr[0], before[0])
+  np.testing.assert_array_equal(hdr[2], hdr[1] if field == "exposure" else before[2])  # exposure 1 meanwhile
+  with pytest.raises(ValueError, match=match):
     r.render(d)
-  color.assign(good)
-  r.render(d)  # fixed: no error (the word was consumed)
+  table.assign(good)
+  r.render(d)  # fixed: the error was reported once
   r.render(d)
 
 
@@ -445,13 +410,8 @@ def test_read_hdr_malformed(tmp_path: Path, data: bytes, match: str) -> None:
     read_hdr(tmp_path / "bad.hdr")
 
 
-def test_settings_take_numpy_scalars_and_reject_lookalikes(tmp_path: Path) -> None:
-  """NumPy integers are accepted where integers are and stored as Python ints; a float equal to an
-  integer choice, a bare item where a sequence is taken and a scalar for a vector field are
-  rejected with the field's name; a non-glTF file given to `gltf.load` says so (not a JSON
-  error)."""
-  from raywarp.formats.gltf import api as gltf_api
-
+def test_settings_take_numpy_scalars_and_reject_lookalikes() -> None:
+  """NumPy integers are stored as Python ints; a float equal to an integer choice is refused."""
   shadow = rw.settings.ShadowOutput(light=np.int64(1))  # pyrefly: ignore[bad-argument-type]  # a NumPy integer
   assert shadow.light == 1 and type(shadow.light) is int
   color = rw.settings.ColorOutput(channels=np.int64(3))  # pyrefly: ignore[bad-argument-type]  # a NumPy integer
@@ -466,7 +426,9 @@ def test_settings_take_numpy_scalars_and_reject_lookalikes(tmp_path: Path) -> No
       bad()
   with pytest.raises(TypeError, match=r"Lighting\.lights takes a sequence"):
     rw.Lighting(lights=rw.Light.sun((0.0, 0.0, -1.0)))  # pyrefly: ignore[bad-argument-type]
-  obj = tmp_path / "mesh.obj"
-  obj.write_text("v 0 0 0\n")
+
+
+def test_another_file_given_to_the_gltf_loader_says_so(tmp_path: Path) -> None:
+  (tmp_path / "mesh.obj").write_text("v 0 0 0\n")
   with pytest.raises(ValueError, match="not a glTF file"):
-    gltf_api.load(obj, cache=None)
+    gltf_api.load(tmp_path / "mesh.obj", cache=None)

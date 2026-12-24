@@ -1,11 +1,4 @@
-"""Anisotropic texture filtering (B48, `surfaces.anisotropy`) on an obliquely seen sign.
-
-The bug (Office "RECEPTION" sign, balanced): the taps were spread by the surface footprint alone
-and filtered at the isotropic texel density, so a texture denser along one UV axis than the other
-(a square texture on a wide sign, a rotated UV layout) got taps further apart than their filter
-width: ghosted, smeared copies along the sign, worse than isotropic filtering. The footprint is now
-measured in each texture's texels (the hardware scheme).
-"""
+"""Anisotropic texture filtering (B48, `surfaces.anisotropy`) on an obliquely seen sign."""
 
 from __future__ import annotations
 
@@ -21,8 +14,8 @@ _RES = (128, 64)
 
 
 def _sign(aspect: int, uv_rotated: bool) -> rw.Scene:
-  """A 2 x 0.5 m quad (x-z plane) turned 72 degrees about z, textured with an `aspect`:1 checker
-  of 8-texel cells (UVs turned by 90 degrees with `uv_rotated`), lit from the camera."""
+  """A 2 x 0.5 m quad (x-z plane) turned 72 degrees about z, textured with an `aspect`:1 checker of
+  8-texel cells (UVs turned by 90 degrees with `uv_rotated`), lit from the camera."""
   b = rw.SceneBuilder()
   y, x = np.mgrid[0:64, 0 : 64 * aspect]
   v = np.where(((x // 8) + (y // 8)) % 2 == 0, 240, 20).astype(np.uint8)
@@ -49,8 +42,8 @@ def _sign(aspect: int, uv_rotated: bool) -> rw.Scene:
 
 
 def _render(scene: rw.GpuScene, spp: int, anisotropy: int) -> tuple[np.ndarray, np.ndarray]:
-  """(display RGB, (H, W) mask of the pixels inside the sign, away from its silhouette) of the
-  sign seen from (0, -3, 1) along +y."""
+  """(display RGB, (H, W) mask of the pixels inside the sign, away from its silhouette) of the sign
+  seen from (0, -3, 1) along +y."""
   s = rw.RenderSettings().replace(
     **{
       "outputs": rw.Outputs.of("rgb", "seg"),
@@ -85,8 +78,8 @@ _CASES = [
 
 @pytest.mark.parametrize(("aspect", "uv_rotated", "ratio"), _CASES)
 def test_anisotropic_filtering_beats_isotropic_on_an_oblique_sign(aspect, uv_rotated, ratio):
-  """Inside the sign, anisotropy 8 is closer to a 64-spp reference than anisotropy 1 (never
-  worse), whatever the texel density along each UV axis."""
+  """Inside the sign, anisotropy 8 is closer to a 64-spp reference than anisotropy 1 (never worse),
+  whatever the texel density along each UV axis."""
   with wp.ScopedDevice("cpu"):
     scene = rw.upload(_sign(aspect, uv_rotated))
     ref, inner = _render(scene, 64, 1)

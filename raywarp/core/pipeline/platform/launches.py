@@ -1,6 +1,5 @@
 """`CachedLaunch`: one eager per-frame launch site's recorded `wp.Launch`, replayed while its
-arguments are unchanged (packing a launch's arguments is most of its host cost); `BandedLaunch`:
-its CPU form over every core (one recorded launch per band, `device.launch_bands`); `recorded`:
+arguments are unchanged (packing a launch's arguments is most of its host cost); `recorded`:
 the checked result of a recording `wp.launch`.
 
 Arguments are compared by identity for arrays (the cache holds them: an id is not reused while
@@ -17,7 +16,6 @@ from typing import final
 import warp as wp
 
 from raywarp._base.warp_structs import struct_mirror
-from raywarp.core.pipeline.platform.device import launch_bands
 
 
 def struct_bytes(s: object) -> bytes:
@@ -105,40 +103,3 @@ class CachedLaunch:
     )
     cmd.launch()
     self._cached = (key, args, cmd)
-
-
-@final
-class BandedLaunch:
-  """`CachedLaunch` of a kernel launched in bands along its launch's last axis
-  (`device.launch_bands`: one band per CPU core): the kernel takes the band's first index as its
-  last input, and each band's launch is recorded and replayed (see the module doc)."""
-
-  def __init__(self) -> None:
-    """Nothing recorded yet."""
-    self._bands: dict[int, CachedLaunch] = {}  # by the band's first index
-    self._dim: tuple[int, ...] = ()  # the launch the bands split (another one drops them)
-
-  def launch(
-    self,
-    kernel: wp.Kernel,
-    dim: tuple[int, ...],
-    *,
-    inputs: Sequence[object],
-    outputs: Sequence[object] = (),
-    device: wp.Device | str | None,
-    min_band: int,
-    per_core: int,
-  ) -> None:
-    """`kernel` over `dim`, in `per_core` bands per core of at least `min_band` along its last
-    axis (`device.launch_bands`): band [a, b) is the launch (*dim[:-1], b - a) with the inputs
-    `inputs` + [a]."""
-    head = tuple(dim[:-1])
-    if tuple(dim) != self._dim:
-      self._bands, self._dim = {}, tuple(dim)
-
-    def run(a: int, b: int) -> None:
-      """Band [a, b)."""
-      band = self._bands.setdefault(a, CachedLaunch())
-      band.launch(kernel, (*head, b - a), inputs=[*inputs, a], outputs=outputs, device=device)
-
-    launch_bands(kernel.module, device=device, n=dim[-1], launch=run, min_band=min_band, per_core=per_core)

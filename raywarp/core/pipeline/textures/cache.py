@@ -202,12 +202,9 @@ def compressed_level_bytes(fmt: BCFormat, width: int, height: int) -> int:
   return bx * by * BLOCK_BYTES[fmt]
 
 
-def compressed_chain_bytes(fmt: BCFormat, width: int, height: int, nlevels: int | None = None) -> int:
-  """Total encoded byte size across `nlevels` BC mip levels (None: all `bc_level_shapes`)."""
-  shapes = bc_level_shapes(width, height)
-  if nlevels is not None:
-    shapes = shapes[:nlevels]
-  return sum(compressed_level_bytes(fmt, lw, lh) for lw, lh, _ in shapes)
+def compressed_chain_bytes(fmt: BCFormat, width: int, height: int) -> int:
+  """Total encoded byte size of the BC mip levels (`bc_level_shapes`)."""
+  return sum(compressed_level_bytes(fmt, lw, lh) for lw, lh, _ in bc_level_shapes(width, height))
 
 
 def level_bytes(texels: TexelFile) -> int:

@@ -2,6 +2,7 @@
 
 from typing import Final
 
+import mujoco
 import mujoco_warp as mjw
 import numpy as np
 import pytest
@@ -210,9 +211,6 @@ def test_capture_needs_cuda(scene):
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA graphs need a CUDA device")
 def test_capture_and_stale_binding():
-  import mujoco
-  import mujoco_warp as mjw
-
   with wp.ScopedDevice("cuda:0"):
     mjm = mujoco.MjModel.from_xml_string(XML)
     mjd = mujoco.MjData(mjm)
@@ -235,6 +233,40 @@ def test_capture_and_stale_binding():
     r.update_settings(exposure=rw.settings.Exposure(mode="manual", ev100=12.0))
     with pytest.raises(rw.StaleBinding, match="changed since the capture"):
       graph.launch(d)
+
+
+_FALLING_XML = """
+<mujoco>
+  <worldbody>
+    <light pos="0 0 3" dir="0 0 -1"/>
+    <geom type="plane" size="2 2 0.1"/>
+    <body name="box" pos="0 0 0.3"><freejoint/><geom type="box" size="0.2 0.2 0.2"/></body>
+    <camera name="front" pos="0 -2 1" xyaxes="1 0 0 0 0.45 0.9"/>
+    <camera name="top" pos="0 0 3" xyaxes="1 0 0 0 1 0"/>
+  </worldbody>
+</mujoco>
+"""
+
+
+def test_a_training_loop_sees_each_stepped_state() -> None:
+  """Step, render, read: the top camera's depth follows the falling boxes."""
+  with wp.ScopedDevice("cpu"):
+    mjm = mujoco.MjModel.from_xml_string(_FALLING_XML)
+    m, d = mjw.put_model(mjm), mjw.make_data(mjm, nworld=3)
+    settings = recipe("fast").replace(outputs=rw.Outputs.of("rgb", "depth"), gi={"enabled": False})
+    scene = rw.integrations.mujoco.scene(mjm, m)
+    r = rw.Renderer(scene, nworld=3, cameras=["front", "top"], resolution=(16, 12), settings=settings)
+    tops = []
+    for _ in range(2):
+      for _ in range(40):
+        mjw.step(m, d)
+      out = r.render(d)
+      tops.append(d.xpos.numpy()[:, mjm.body("box").id, 2] + 0.2)
+      np.testing.assert_allclose(required(out.depth).numpy()[:, 1, 6, 8], 3.0 - tops[-1], atol=1e-4)
+      assert required(out.rgb).numpy()[..., :3].max() > 0
+    assert np.all(tops[1] < tops[0] - 0.01)  # the boxes fell between the frames
+    assert r.explain().cost == "direct"
+    r.close()
 
 
 def test_slot_vocabulary():
@@ -264,10 +296,8 @@ _PER_WORLD_NOISE: Final = frozenset({"quality", "reference"})
 
 @pytest.mark.parametrize("recipe_name", sorted(RECIPE_NAMES))
 def test_a_world_of_a_batch_renders_as_a_renderer_of_it_alone(scene, recipe_name: str) -> None:
-  """1 vs N worlds: the last world of a batch of 3 (its ball moved) renders bit for bit as a
-  one-world renderer of that state, and world 0 as one of world 0's (every recipe; with per-world
-  noise, world 0 only). Depth may differ by 1 ulp (the batch's structure build rounds a hit's
-  distance differently on some GPUs: L4); labels and colours are exact."""
+  """Bit for bit (with per-world noise, the colours of world 0 only); depth to 1 ulp, as the batch's
+  structure build rounds a hit's distance differently on some GPUs."""
   p = recipe(recipe_name)
   kw = {**{k: v for k, v in vars(p).items() if k != "outputs"}, "gi": rw.settings.GI(enabled=False)}
   kw["outputs"] = rw.Outputs.of("rgb", "depth", "seg")

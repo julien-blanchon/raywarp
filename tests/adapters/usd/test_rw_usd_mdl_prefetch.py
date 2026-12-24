@@ -57,8 +57,6 @@ def _images(tmp_path, cache=None):
 
 
 def test_prefetch_lanes_are_bit_identical_to_the_serial_path(tmp_path, monkeypatch):
-  """Many lanes, read repeatedly, give the serial conversion's images and materials bit for bit
-  (each lane works in its own transactions)."""
   _stage(tmp_path, n=12)
   monkeypatch.setattr(converter, "process_cores", lambda: 8)
   runs = [_images(tmp_path) for _ in range(3)]
@@ -72,8 +70,6 @@ def test_prefetch_lanes_are_bit_identical_to_the_serial_path(tmp_path, monkeypat
 
 
 def test_unbound_shaders_are_not_prefetched_and_add_no_image(tmp_path):
-  """A material no prim binds is neither baked nor imaged (the prefetch follows bindings; images
-  are added when a slot binds a bake)."""
   _stage(tmp_path, n=2, bound=False)
   stage = Usd.Stage.Open(str(tmp_path / "scene.usda"))
   bind(quad(stage, "/Q0"), UsdShade.Material(stage.GetPrimAtPath("/Looks/M0")))
@@ -84,8 +80,6 @@ def test_unbound_shaders_are_not_prefetched_and_add_no_image(tmp_path):
 
 
 def test_instances_convert_their_prototype_shader_once(tmp_path):
-  """Instance proxies of one prototype share its shader's conversion (memoised at the
-  prototype's path)."""
   _stage(tmp_path, n=1)
   stage = Usd.Stage.Open(str(tmp_path / "scene.usda"))
   for i in range(3):
@@ -98,9 +92,8 @@ def test_instances_convert_their_prototype_shader_once(tmp_path):
 
 
 def test_an_unsupported_step_is_a_reported_error_material_and_a_bug_raises(tmp_path, monkeypatch):
-  """A step failing with a material error (an MDL construct the evaluators cannot represent)
-  leaves the stage read going: the material is the magenta ERROR with
-  `mdl.unsupported:<message>(error)`. Any other exception (a programming error) raises."""
+  """An MDL construct the evaluators cannot represent is the ERROR material; any other exception
+  raises."""
   _stage(tmp_path, n=2)
 
   def unsupported(*args, **kwargs):
@@ -120,8 +113,7 @@ def test_an_unsupported_step_is_a_reported_error_material_and_a_bug_raises(tmp_p
 
 
 def test_prefetch_lanes_need_no_linux_affinity(monkeypatch):
-  """The lane count reads the process's cores on every platform the bundled SDK ships for: macOS
-  and Windows have no `os.sched_getaffinity`."""
+  """macOS and Windows have no `os.sched_getaffinity`."""
   import os
   import sys
 
@@ -131,8 +123,6 @@ def test_prefetch_lanes_need_no_linux_affinity(monkeypatch):
 
 
 def test_material_error_keys_are_one_format_on_every_path():
-  """A MaterialX error reports its own key (`mtlx.<key>`), whichever step raised it; an MDL
-  construct its message, cut."""
   from raywarp.formats.usd.materials.context import MaterialXError
 
   assert converter.error_key(MaterialXError("unknown_node:ND_x")) == "mtlx.unknown_node:ND_x"
@@ -140,8 +130,7 @@ def test_material_error_keys_are_one_format_on_every_path():
 
 
 def test_a_failed_or_corrupt_bake_is_reported_not_an_abort(tmp_path, monkeypatch):
-  """A corrupt cached bake is a miss (baked again); a bake whose texels the pipeline rejects is
-  `bake_failed` (the field unchanged), once."""
+  """A corrupt cached bake is baked again; texels the pipeline rejects are `bake_failed`, once."""
   cache = tmp_path / "cache"
   _stage(tmp_path, n=1)
   first, _ = _images(tmp_path, cache)
@@ -161,8 +150,7 @@ def test_a_failed_or_corrupt_bake_is_reported_not_an_abort(tmp_path, monkeypatch
 
 
 def test_a_cached_nonfinite_bake_is_still_reported(tmp_path, monkeypatch):
-  """A bake with NaN / inf texels is reported `bake_nonfinite` on the read that bakes it and on
-  every read of its cache file (the flag is stored with the entry)."""
+  """The flag is stored with the cache entry."""
   cache = tmp_path / "cache"
   _stage(tmp_path, n=1)
   monkeypatch.setattr(bake, "_finite", lambda texels: (texels, True))
@@ -177,8 +165,7 @@ def test_a_cached_nonfinite_bake_is_still_reported(tmp_path, monkeypatch):
 
 
 def test_bake_keys_follow_function_bodies_roots_and_the_sdk(tmp_path, monkeypatch):
-  """A module function's body edited, the same module name in two roots with different bodies,
-  or another SDK version: each is a new bake, not a stale or wrong one."""
+  """An edited function body or another SDK version is a new bake."""
   cache = tmp_path / "cache"
   _stage(tmp_path, n=1)
   first, _ = _images(tmp_path, cache)
@@ -194,7 +181,6 @@ def test_bake_keys_follow_function_bodies_roots_and_the_sdk(tmp_path, monkeypatc
 
 
 def test_one_module_name_in_two_roots_bakes_twice(tmp_path):
-  """Two roots shipping `::Plastic` with different function bodies in one read: two bakes."""
   stage = new_stage(tmp_path)
   write_png(tmp_path / "t.png", (np.arange(16).astype(np.uint8).reshape(4, 4) * 16).astype(np.uint8))
   for d, k in (("a", 1.0), ("b", 2.0)):
@@ -209,8 +195,7 @@ def test_one_module_name_in_two_roots_bakes_twice(tmp_path):
 
 
 def test_a_wide_gamut_input_bakes_with_its_transfer_and_is_reported(tmp_path):
-  """An input texture authored in g22_ap1 reaches the SDK with gamma 2.2 (from the color space
-  registry); the bake keeps AP1 primaries: reported."""
+  """A g22_ap1 input reaches the SDK with gamma 2.2; its AP1 primaries are reported."""
   stage = new_stage(tmp_path)
   write_png(tmp_path / "t.png", np.full((4, 4), 128, np.uint8))
   (tmp_path / "G.mdl").write_text(
@@ -227,8 +212,6 @@ def test_a_wide_gamut_input_bakes_with_its_transfer_and_is_reported(tmp_path):
 
 
 def test_an_unwritable_conversion_cache_warns_and_keeps_the_material(tmp_path, monkeypatch):
-  """A cache directory the conversion cache cannot write to is warned about; the material is
-  the cold read's."""
   _stage(tmp_path, n=1)
   cold = _material(raywarp.formats.usd.read(tmp_path / "scene.usda"), "/Looks/M0")
 
@@ -242,8 +225,7 @@ def test_an_unwritable_conversion_cache_warns_and_keeps_the_material(tmp_path, m
 
 
 def test_a_conversion_entry_that_does_not_replay_is_a_miss_and_removed(tmp_path):
-  """An entry of another schema (or with a bake file gone) converts live, never grey, and is
-  removed (then written again)."""
+  """An entry of another schema converts live and is written again."""
   cache = tmp_path / "cache"
   _stage(tmp_path, n=1)
   first = _material(raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache), "/Looks/M0")
@@ -255,7 +237,6 @@ def test_a_conversion_entry_that_does_not_replay_is_a_miss_and_removed(tmp_path)
 
 
 def test_conversion_entries_follow_the_converter_code(tmp_path, monkeypatch):
-  """The conversion cache is keyed on the digest of the converter's code (`shading.CODE`)."""
   from raywarp.formats.usd.materials.mdl import memo
 
   cache = tmp_path / "cache"
@@ -284,33 +265,24 @@ export material Loop() = let {
 """
 
 
-def test_a_function_reading_the_state_in_its_body_bakes_a_pattern(tmp_path):
-  """A non-inlined function (a loop) reading texture_coordinate in its body varies: baked over
-  the surface, not one texel."""
+@pytest.mark.parametrize("module", ["Loop.mdl", "nvidia/loops.mdl"])
+def test_a_function_reading_the_state_in_its_body_bakes_a_pattern(tmp_path, module):
+  """A loop reading texture_coordinate varies: baked over the surface, not one texel, also in a
+  `::nvidia::` module (the SDK's semantics count, not module names)."""
   stage = new_stage(tmp_path)
-  (tmp_path / "Loop.mdl").write_text(LOOP_BODY)
-  bind(quad(stage, "/A"), _shader(stage, "/Looks/L", "Loop.mdl", "Loop"))
-  stage.Save()
-  images, b = _images(tmp_path)
-  assert b.report.counts["mdl.baked"] == 1 and len(images) == 1 and np.ptp(images[0][..., 0]) > 50
-
-
-def test_a_nvidia_module_function_reading_the_state_bakes_a_pattern(tmp_path):
-  """The varying check reads the SDK's semantics, not module names: a plain MDL function of a
-  `::nvidia::` module (as vMaterials' helpers are) that reads the state bakes its pattern."""
-  stage = new_stage(tmp_path)
-  (tmp_path / "nvidia").mkdir()
-  body = LOOP_BODY.replace("import ::state::*;", "import ::state::*;\nimport ::nvidia::core_definitions::*;")
-  (tmp_path / "nvidia" / "loops.mdl").write_text(body.replace("export material Loop()", "export material Loop()"))
-  bind(quad(stage, "/A"), _shader(stage, "/Looks/L", "./nvidia/loops.mdl", "Loop"))
+  body = LOOP_BODY
+  if module != "Loop.mdl":
+    body = body.replace("import ::state::*;", "import ::state::*;\nimport ::nvidia::core_definitions::*;")
+  (tmp_path / module).parent.mkdir(exist_ok=True)
+  (tmp_path / module).write_text(body)
+  bind(quad(stage, "/A"), _shader(stage, "/Looks/L", f"./{module}", "Loop"))
   stage.Save()
   images, b = _images(tmp_path)
   assert b.report.counts["mdl.baked"] == 1 and len(images) == 1 and np.ptp(images[0][..., 0]) > 50
 
 
 def test_a_prefetch_failing_after_the_loads_raises(tmp_path, monkeypatch):
-  """A prefetch whose SDK commit raises is no material error: the read raises (never a material
-  silently converted another way)."""
+  """Never a material silently converted another way."""
   from raywarp.formats.usd.materials.mdl import load
 
   _stage(tmp_path, n=2)
@@ -324,8 +296,6 @@ def test_a_prefetch_failing_after_the_loads_raises(tmp_path, monkeypatch):
 
 
 def test_a_second_read_converts_only_what_changed(tmp_path, monkeypatch):
-  """Two reads with the disk cache: the second asks nothing of the converter; after an edit, the
-  third asks for the material edited."""
   cache = tmp_path / "cache"
   _stage(tmp_path, n=3)
   first = raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache)

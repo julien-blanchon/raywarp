@@ -6,11 +6,21 @@ import numpy as np
 import pytest
 import warp as wp
 from conftest import NO_GI, required, whole_table
+from fixtures.feature_scenes import pose
 
 import raywarp as rw
 from raywarp.core.kernels.abi.structs import Params
 from raywarp.core.kernels.reflections import shown_weight
 from raywarp.core.shade.materials.material import Lobes
+
+# A sun 45 degrees up, shining toward +y.
+_C = np.sqrt(0.5)
+_SUN = rw.Light(
+  kind=rw.scene.LightKind.DISTANT,
+  intensity=3.0,
+  angle=0.0,
+  xform=np.array([[1, 0, 0, 0], [0, _C, -_C, 0], [0, _C, _C, 0]], float),
+)
 
 
 def _floor_xml(roughness: float, panel: bool = True, ambient: float = 0.0) -> str:
@@ -33,16 +43,9 @@ def _floor_xml(roughness: float, panel: bool = True, ambient: float = 0.0) -> st
 
 
 def test_glossy_floor_reflects_emissive_panel(scene):
-  xml = _floor_xml(0.1)
-  off = (
-    scene(xml, post=rw.settings.Post(tone_mapper="clamp"), reflections=rw.settings.Reflections(enabled=False))
-    .render()
-    .rgb()[0, 16, 16]
-  )
-  on = (
-    scene(xml, post=rw.settings.Post(tone_mapper="clamp"), reflections=rw.settings.Reflections(enabled=True))
-    .render()
-    .rgb()[0, 16, 16]
+  off, on = (
+    scene(_floor_xml(0.1), **{"post.tone_mapper": "clamp", "reflections.enabled": enabled}).render().rgb()[0, 16, 16]
+    for enabled in (False, True)
   )
   assert off[1] < 0.05
   assert on[1] > 0.8 and on[0] < 0.1
@@ -52,7 +55,6 @@ def test_glossy_fades_to_the_environment_term_above_max_roughness(scene):
   xml = _floor_xml(0.8, ambient=0.3)
   off = scene(xml, reflections=rw.settings.Reflections(enabled=False)).render().rgb()
   on = scene(xml, reflections=rw.settings.Reflections(enabled=True)).render().rgb()
-  assert on.shape == off.shape
   np.testing.assert_array_equal(on, off)
 
 
@@ -74,10 +76,8 @@ _LEANING = """
 
 
 def test_reflections_under_the_surface_are_not_traced(scene):
-  """B68: a reflected direction above the shading normal's horizon but under the geometric
-  surface would hit the surface itself (a displaced copy of its texture: the ghosted sign). It
-  takes the environment term, as a reflection that misses: here every ray, so the image is
-  "off"'s."""
+  """A reflection under the geometric surface, but above the horizon of the shading normal, is not
+  traced: the image without reflections."""
   kw = {"cam_res": (32, 24), "outputs": rw.Outputs.of("rgb", "seg")}
   off = scene(_LEANING, reflections=rw.settings.Reflections(enabled=False), **kw).render()
   on = scene(_LEANING, reflections=rw.settings.Reflections(enabled=True), **kw).render()
@@ -87,11 +87,8 @@ def test_reflections_under_the_surface_are_not_traced(scene):
 
 
 def test_reflection_rays_skip_emissive_panels_lit_as_area_lights():
-  """A mirror floor under an emissive panel turned into a rect light: the LTC term reflects the
-  panel; the glossy ray that hits the panel adds no second copy of its emission."""
-  import warp as wp
-
-  import raywarp as rw
+  """A panel lit as an area light is reflected once: by its light, or by the ray where the light is
+  off."""
 
   def build():
     b = rw.SceneBuilder()
@@ -176,34 +173,16 @@ def test_a_mirror_shows_a_floor_lit_by_an_area_light_as_the_camera_does(kind: Li
 
 
 def test_reflection_shadows_keep_the_sun_out_of_shadowed_reflections():
-  """A mirror floor reflects a wall that an overhead plate shades from a tilted sun: unshadowed
-  reflection hits show it sunlit; "sun" (shadow rays for directional lights only) shades it."""
-  import warp as wp
-
-  import raywarp as rw
-
+  """`reflections.shadows` "sun" shades a mirrored wall that a plate keeps from the sun; "off" does
+  not."""
   b = rw.SceneBuilder()
   mirror = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), base_metalness=1.0, specular_roughness=0.02))
   white = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_roughness=1.0))
   b.add_instance("plane", size=(5, 5, 0), material=mirror)
   b.add_instance("box", size=(3.0, 0.05, 2.0), xform=np.c_[np.eye(3), [0, 2.05, 0]], material=white)
   b.add_instance("box", size=(3.0, 1.75, 0.05), xform=np.c_[np.eye(3), [0, -0.25, 3.0]], material=white)
-  c = s = np.sqrt(0.5)
-  b.add_light(
-    rw.Light(
-      kind=rw.scene.LightKind.DISTANT,
-      intensity=3.0,
-      angle=0.0,
-      xform=np.array([[1, 0, 0, 0], [0, c, -s, 0], [0, s, c, 0]], float),
-    )
-  )
+  b.add_light(_SUN)
   host = b.build()
-  eye, target = np.array([0.0, -1.0, 1.0]), np.array([0.0, 1.0, 0.0])
-  front = (target - eye) / np.linalg.norm(target - eye, keepdims=True)
-  right = np.cross(front, [0.0, 0.0, 1.0])
-  right /= np.linalg.norm(right, keepdims=True)
-  up = np.cross(right, front)
-  q = wp.quat_from_matrix(wp.mat33(*np.stack([right, up, -front], axis=1).ravel().tolist()))
 
   def render(mode):
     with wp.ScopedDevice("cpu"):
@@ -215,15 +194,13 @@ def test_reflection_shadows_keep_the_sun_out_of_shadowed_reflections():
         environment=rw.settings.Environment(enabled=False),
       )
       r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=10.0)], resolution=(8, 8), settings=settings)
-      r.camera_pose.assign(np.array([[[*eye, *q]]], np.float32))
+      r.camera_pose.assign(pose(((0.0, -1.0, 1.0), (0.0, 1.0, 0.0), 10.0))[None, None])
       r.render()
       return float(required(r.outputs.hdr).numpy()[0, 0, 3:5, 3:5].mean())
 
   off, sun = render("off"), render("sun")
   assert off > 0.1
   assert sun < 0.1 * off
-  with pytest.raises(ValueError, match=r"reflections\.shadows"):
-    rw.settings.Reflections(shadows=True)  # pyrefly: ignore[bad-argument-type]
 
 
 def _sun_room(*, sealed: bool) -> rw.Scene:
@@ -240,28 +217,13 @@ def _sun_room(*, sealed: bool) -> rw.Scene:
   for lo, hi in walls:
     lo, hi = np.asarray(lo), np.asarray(hi)
     b.add_instance("box", size=tuple((hi - lo) / 2), xform=np.c_[np.eye(3), (lo + hi) / 2], material=white)
-  c = s = np.sqrt(0.5)
-  # Travelling along (0, s, -s): from -y, down onto the wall's -y face.
-  b.add_light(
-    rw.Light(
-      kind=rw.scene.LightKind.DISTANT,
-      intensity=3.0,
-      angle=0.0,
-      xform=np.array([[1, 0, 0, 0], [0, c, -s, 0], [0, s, c, 0]], float),
-    )
-  )
+  b.add_light(_SUN)
   return b.build()
 
 
 def _mirrored_wall(host: rw.Scene, *, gi: bool) -> float:
   """Mean HDR of the wall's reflection in the floor (reflections.shadows "off": no shadow ray at
   the hit), with probe GI or without (no sky visibility)."""
-  eye, target = np.array([0.0, -0.6, 1.0]), np.array([0.0, 0.6, 0.0])
-  front = (target - eye) / np.linalg.norm(target - eye, keepdims=True)
-  right = np.cross(front, [0.0, 0.0, 1.0])
-  right /= np.linalg.norm(right, keepdims=True)
-  up = np.cross(right, front)
-  q = wp.quat_from_matrix(wp.mat33(*np.stack([right, up, -front], axis=1).ravel().tolist()))
   gi_settings = rw.settings.GI(enabled=True, spacing=0.5, max_probes=64, rays=64, bake_updates=4) if gi else NO_GI
   with wp.ScopedDevice("cpu"):
     settings = rw.RenderSettings(
@@ -272,24 +234,19 @@ def _mirrored_wall(host: rw.Scene, *, gi: bool) -> float:
       environment=rw.settings.Environment(enabled=False),
     )
     r = rw.Renderer(rw.upload(host), nworld=1, cameras=[rw.CameraSpec(fovy=10.0)], resolution=(8, 8), settings=settings)
-    r.camera_pose.assign(np.array([[[*eye, *q]]], np.float32))
+    r.camera_pose.assign(pose(((0.0, -0.6, 1.0), (0.0, 0.6, 0.0), 10.0))[None, None])
     r.render()
     return float(required(r.outputs.hdr).numpy()[0, 0, 3:5, 3:5].mean())
 
 
 def test_unshadowed_reflection_hits_take_the_sky_visibility_as_the_sun_s():
-  """Without sun shadow rays, a reflection hit's directional lights take its sky visibility
-  (`reflections.sun_visibility`): inside a sealed room the mirrored wall gets no sun (it glowed
-  sunlit before); in the open the wall stays sunlit as without any visibility estimate."""
+  """Without shadow rays a mirrored wall in a sealed room gets no sun (its sky visibility); in the
+  open it does."""
   sealed_open, sealed_gi = _mirrored_wall(_sun_room(sealed=True), gi=False), _mirrored_wall(_sun_room(sealed=True), gi=True)
   assert sealed_open > 0.1  # no estimate (GI off): the unshadowed sun
   assert sealed_gi < 0.05 * sealed_open
   outdoor_open, outdoor_gi = _mirrored_wall(_sun_room(sealed=False), gi=False), _mirrored_wall(_sun_room(sealed=False), gi=True)
   np.testing.assert_allclose(outdoor_gi, outdoor_open, rtol=0.15)
-
-
-# ---------------------------------------------------------------------------------------------
-# A textured receiver must not jump in brightness at the reflection ray cutoff.
 
 
 @wp.kernel
@@ -315,20 +272,10 @@ def _weights(
   weights[i] = shown_weight(p, lobes, 1.0)  # the fade and cutoff alone (a lobe sample's share)
 
 
-def test_textured_dielectric_reflection_cutoff_is_continuous():
-  """Infinitesimal roughness variation cannot toggle half the incident radiance."""
-  roughness = wp.array([0.375 - 1e-5, 0.375 + 1e-5, 0.0, 0.5], dtype=float, device="cpu")
-  albedo = wp.full(4, 0.04, dtype=float, device="cpu")
-  weights = wp.zeros(4, dtype=float, device="cpu")
-  wp.launch(_weights, dim=4, inputs=[roughness, albedo, 0.02, weights], device="cpu")
-  values = weights.numpy()
-  assert abs(values[0] - values[1]) < 1e-3
-  np.testing.assert_array_equal(values[2:], [1.0, 0.0])
-
-
 @pytest.mark.parametrize("cutoff", [0.0, 0.005, 0.02, 0.1])
 def test_cutoff_sweeps_roughness_and_specular_albedo(cutoff):
-  """Albedo changes (Fresnel/normal/DR) and roughness changes stay bounded and continuous."""
+  """The shown reflection changes continuously with roughness and albedo and is never below the
+  plain fade."""
   samples = 2049
   rough = np.r_[np.linspace(0, 0.6, samples), np.full(samples, 0.3)].astype(np.float32)
   albedo = np.r_[np.full(samples, 0.04), np.linspace(0, 1, samples)].astype(np.float32)

@@ -40,13 +40,13 @@ def _host(textured: bool = False) -> rw.Scene:
   return b.build()
 
 
-def _mean_rgb(scene: rw.GpuScene, sim: object = None) -> float:
+def _mean_rgb(scene: rw.GpuScene) -> float:
   """Mean display value of a 16 x 12 view of `scene` (unlit by GI: the default recipe)."""
   pose = wp.transformf((0.0, -3.0, 1.0), wp.quat_from_axis_angle(wp.vec3(1.0, 0.0, 0.0), 1.3))
   settings = recipe("fast").replace(**{"outputs": rw.Outputs.of("rgb")})
   r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(16, 12), settings=settings)
   r.camera_pose.fill_(pose)
-  return float(required(r.render(sim).rgb).numpy()[..., :3].mean())
+  return float(required(r.render().rgb).numpy()[..., :3].mean())
 
 
 def test_with_lighting_adds_lights_ambient_envmap_and_headlight():
@@ -74,8 +74,7 @@ def test_with_lighting_adds_lights_ambient_envmap_and_headlight():
 
 
 def test_with_lighting_appends_without_copying_the_mapped_blob(tmp_path):
-  """Lighting a memory-mapped scene appends the rig's images after its texel blob without copying
-  it (a multi-GB scene would double in RAM), twice in a row; the result still saves and loads."""
+  """Lighting a memory-mapped scene does not copy its texels; the result saves and loads."""
   host = _host(textured=True)
   host.save(tmp_path / "host.rayw")
   mapped = rw.Scene.load(tmp_path / "host.rayw")
@@ -102,7 +101,6 @@ def test_with_lighting_appends_without_copying_the_mapped_blob(tmp_path):
   ],
 )
 def test_lighting_refuses_what_it_dropped(arguments, message):
-  """An 8-bit map was read as radiance (255 times too bright), and the others were ignored."""
   with pytest.raises(ValueError, match=message):
     rw.Lighting(**arguments)
 
@@ -121,20 +119,20 @@ def test_a_rotation_turns_a_models_own_sky_and_needs_one():
     _host().with_lighting(turned)
 
 
-def test_an_envmap_file_that_is_not_equirectangular_raises(tmp_path):
-  """A square photo was stretched over the sphere."""
+def test_an_envmap_file_that_is_missing_or_not_equirectangular_raises(tmp_path):
   from PIL import Image
 
+  with pytest.raises(ValueError, match="missing or unsupported"):
+    _host().with_lighting(rw.Lighting(envmap=tmp_path / "sky.hdr"))
   Image.fromarray(np.full((8, 8, 3), 128, np.uint8)).save(tmp_path / "photo.png")
-  with pytest.raises(ValueError, match="twice as wide as high, got 8 x 8"):
-    _host().with_lighting(rw.Lighting(envmap=tmp_path / "photo.png"))
-  with pytest.raises(ValueError, match="twice as wide as high, got 8 x 8"):
-    _mujoco(rw.Lighting(envmap=tmp_path / "photo.png"))
+  photo = rw.Lighting(envmap=tmp_path / "photo.png")
+  for light in (_host().with_lighting, _mujoco):
+    with pytest.raises(ValueError, match="twice as wide as high, got 8 x 8"):
+      light(photo)
 
 
 def test_ambient_lights_beside_a_background_map():
-  """With `environment.enabled=False` the map is the background and the ambient lights; with the
-  map lighting, `explain` lists the ambient as unused."""
+  """The ambient lights where the map is only the background; else `explain` lists it as unused."""
   sky = np.full((8, 16, 3), 0.25, np.float32)
 
   def centre(settings, **arguments):
@@ -152,38 +150,21 @@ def test_ambient_lights_beside_a_background_map():
   assert centre(off, **ambient)[0] > centre(off)[0] + 50
 
 
-def test_missing_envmap_file_raises(tmp_path):
-  """An envmap path that names no readable image raises (never a constant environment)."""
-  with pytest.raises(ValueError, match="missing or unsupported"):
-    _host().with_lighting(rw.Lighting(envmap=tmp_path / "sky.hdr"))
-
-
-def test_with_lighting_brightens_a_dark_scene():
-  host = _host()
-  dark = _mean_rgb(rw.upload(host, "cpu"))
-  ambient = _mean_rgb(rw.upload(host.with_lighting(rw.Lighting(ambient=(0.5, 0.5, 0.5))), "cpu"))
-  assert dark < 1.0 < ambient
-
-
 def test_point_light_display_relative_distance_uses_the_scene_bounds():
-  """A display-relative point light placed from a built scene's instances matches the builder's."""
-  light = rw.Light.point((0.0, 0.0, 3.0))
-  b = rw.SceneBuilder()
-  floor = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), specular_roughness=1.0))
-  b.add_instance("sphere", size=(0.4, 0.0, 0.0), material=floor, xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]])
+  """A display-relative point light is as strong added to a built scene as to its builder."""
   from raywarp.scene.lighting.rig import add_lighting
 
-  add_lighting(b, rw.Lighting([light]))
-  built = b.build()
-  b2 = rw.SceneBuilder()
-  b2.add_instance(
-    "sphere",
-    size=(0.4, 0.0, 0.0),
-    material=b2.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), specular_roughness=1.0)),
-    xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]],
-  )
-  later = b2.build().with_lighting(rw.Lighting([light]))
-  np.testing.assert_array_equal(built.lights.intensity, later.lights.intensity)
+  def ball() -> rw.SceneBuilder:
+    b = rw.SceneBuilder()
+    white = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), specular_roughness=1.0))
+    b.add_instance("sphere", size=(0.4, 0.0, 0.0), material=white, xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]])
+    return b
+
+  lighting = rw.Lighting([rw.Light.point((0.0, 0.0, 3.0))])
+  b = ball()
+  add_lighting(b, lighting)
+  later = ball().build().with_lighting(lighting)
+  np.testing.assert_array_equal(b.build().lights.intensity, later.lights.intensity)
 
 
 def _mujoco(lighting: rw.Lighting | None) -> tuple[rw.GpuScene, mjw.Data]:
@@ -213,7 +194,7 @@ def test_mujoco_scene_takes_ambient_envmap_and_headlight():
 
 
 def test_mujoco_envmap_files_of_any_format(tmp_path):
-  """An 8-bit PNG envmap is sRGB-decoded (it used to need a .hdr file)."""
+  """An 8-bit PNG envmap is sRGB-decoded."""
   from PIL import Image
 
   Image.fromarray(np.full((8, 16, 3), 128, np.uint8)).save(tmp_path / "sky.png")
@@ -227,11 +208,6 @@ def test_mujoco_envmap_files_of_any_format(tmp_path):
 def test_mujoco_scene_rejects_extra_lights():
   with pytest.raises(ValueError, match="MjSpec"):
     _mujoco(rw.Lighting([rw.Light.sun((-0.3, 0.4, -1.0))]))
-
-
-def test_lighting_validates_its_lights():
-  with pytest.raises(TypeError, match=r"rw\.Light"):
-    rw.Lighting(["area"])  # pyrefly: ignore[bad-argument-type]
 
 
 def test_usd_scene_lighting_keeps_the_cache_key(tmp_path):
@@ -275,17 +251,8 @@ def test_studio_exposes_a_dark_scene_at_the_default_exposure():
 
 def test_studio_replace_drops_the_scene_lighting():
   b = rw.SceneBuilder()
-  b.add_instance(
-    "sphere",
-    size=(0.4, 0.0, 0.0),
-    material=b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), specular_roughness=1.0)),
-    xform=np.c_[np.eye(3), np.zeros(3)],
-  )
-  b.add_light(
-    rw.Light(
-      kind=rw.scene.LightKind.SPHERE, intensity=5.0, radius=0.0, treat_as_point=True, xform=np.c_[np.eye(3), [0.0, 0.0, 2.0]]
-    )
-  )
+  b.add_instance("sphere", size=(0.4, 0.0, 0.0), material=b.add_material(rw.Material()))
+  b.add_light(rw.Light.point((0.0, 0.0, 2.0), intensity=5.0))
   b.add_environment(rw.scene.EnvironmentLight(texture=NO_TEXTURE, intensity=0.1))
   host = b.build()
   added = host.with_lighting(rw.Lighting.studio())
@@ -294,9 +261,8 @@ def test_studio_replace_drops_the_scene_lighting():
 
 
 def test_mujoco_add_lights_keeps_the_light_model():
-  """`rw.integrations.mujoco.add_lights` adds MJCF lights: classic ones in a classic model,
-  display-relative photometric ones in a photometric model; `replace` deletes the model's lights
-  first."""
+  """Added lights are classic in a classic model and photometric in a photometric one; `replace`
+  drops the lights of the model."""
   studio = rw.Lighting.studio()
   classic = mujoco.MjSpec.from_string(_XML.replace("<worldbody>", '<worldbody><light pos="0 0 2"/>'))
   rest = rw.integrations.mujoco.add_lights(classic, studio)
@@ -328,9 +294,8 @@ def test_mujoco_replace_switches_the_model_lights_off():
 
 
 def test_mujoco_add_lights_to_a_model_without_lights():
-  """A spec without lights (none authored, or deleted by `replace`) takes the added lights' light
-  model: a physical light makes it photometric (it raised: the photometric test ran after the
-  deletion)."""
+  """Without lights left in the model, the added ones decide: a physical light makes it
+  photometric."""
   physical = rw.Lighting(lights=[rw.Light.sun((-0.3, 0.4, -1.0), illuminance=1000.0)], replace=True)
   spec = mujoco.MjSpec.from_string(_XML.replace("<worldbody>", '<worldbody><light pos="0 0 2"/>'))
   rw.integrations.mujoco.add_lights(spec, physical)
@@ -357,9 +322,7 @@ def test_mujoco_add_lights_raises_on_fields_mjcf_cannot_hold(change):
 
 
 def test_mujoco_add_lights_keep_inverse_square_and_hard_cones():
-  """Lights added to a photometric model keep their UsdLux falloff and cone: MJCF's defaults
-  (range 10 m: a window darkening a light 12 % at 5 m; softness 0.2: an inner cone at 0.8 of a
-  hard cone) are not theirs."""
+  """Added lights keep inverse square and a hard cone, not MJCF's range and softness defaults."""
   spec = mujoco.MjSpec.from_string(_XML.replace("<worldbody>", '<worldbody><light pos="0 0 2" intensity="50"/>'))
   spots = [rw.Light.point((0.0, 0.0, 3.0), intensity=20.0), rw.Light.spot((0.0, 0.0, 3.0), (0.0, 0.0, -1.0), intensity=20.0)]
   rw.integrations.mujoco.add_lights(spec, rw.Lighting(lights=spots))

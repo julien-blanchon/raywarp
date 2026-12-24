@@ -23,7 +23,7 @@ from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields, Hit, offset_floor, ray_offset
 from raywarp.core.kernels.abi.tables import batched, material_rgba, material_value
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.shade.materials import texture
+from raywarp.core.shade.materials import maps, texture
 from raywarp.core.shade.materials.layers import make_coat_frame, make_layer_frame, make_layer_inputs
 from raywarp.core.shade.materials.material import (
   MaterialTables,
@@ -141,6 +141,7 @@ def make_flex_maps(f: Features):
   emission) -> (surface, shading normal, emission) with the material's maps
   (`uv_maps.make_uv_maps`)."""
   uv_maps = make_uv_maps(f)
+  bound_roles = maps.make_bound_roles(f)
   taps = make_taps(f)
 
   @wp.func
@@ -172,6 +173,7 @@ def make_flex_maps(f: Features):
     cone = texture.surface_cone(width, normal, direction)
     return uv_maps(
       mats,
+      bound_roles(mats, surface.bits2, worldid, mat_id),
       worldid,
       mat_id,
       True,

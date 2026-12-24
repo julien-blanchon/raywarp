@@ -1,6 +1,4 @@
-"""The layered lobes' terms against independent closed forms and quadrature (Filament V3/V5/V6):
-anisotropic GGX (Heitz 2018's general form, its isotropic limit),
-the Charlie sheen and its cloth table, the coat's transmittance, reoriented normal mapping."""
+"""The layered lobes against closed forms and quadrature."""
 
 import math
 
@@ -12,19 +10,6 @@ from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.materials import brdf, material
 
 wp.set_module_options({"enable_backward": False})
-
-
-@wp.func
-def smith_g1_anisotropic(
-  # In:
-  tov: float,
-  bov: float,
-  nov: float,
-  alpha_t: float,
-  alpha_b: float,
-) -> float:
-  """Smith's anisotropic GGX masking G1 = 2 NoV / (NoV + |(alpha_t ToV, alpha_b BoV, NoV)|)."""
-  return 2.0 * nov / (nov + wp.length(wp.vec3(alpha_t * tov, alpha_b * bov, nov)))
 
 
 @wp.kernel
@@ -100,22 +85,6 @@ def test_openpbr_anisotropic_alpha_keeps_mean_roughness():
   np.testing.assert_allclose(at[:-1] ** 2 + ab[:-1] ** 2, 2 * 0.09, rtol=1e-5)  # OpenPBR 1.1 §Specular
   np.testing.assert_allclose(ab / at, np.maximum(1 - a, brdf.MIN_ANISOTROPIC_ALPHA / at), rtol=1e-5)
   assert at[0] == pytest.approx(0.3) and ab[0] == pytest.approx(0.3)
-
-
-def _albedo_quadrature(view: np.ndarray, at: float, ab: float, m: int = 1200) -> float:
-  """Single-scattering albedo of the white anisotropic GGX: int D G2 / (4 NoV) over l (midpoint
-  rule over (cos theta, phi))."""
-  mu = (np.arange(m) + 0.5) / m
-  phi = (np.arange(2 * m) + 0.5) / (2 * m) * 2 * np.pi
-  mu_g, phi_g = np.meshgrid(mu, phi, indexing="ij")
-  s = np.sqrt(1 - mu_g**2)
-  l = np.stack((s * np.cos(phi_g), s * np.sin(phi_g), mu_g), -1).reshape(-1, 3)
-  h = l + view
-  h /= np.linalg.norm(h, axis=1, keepdims=True)
-  ax, ay = np.full(len(l), at), np.full(len(l), ab)
-  g2 = 1.0 / (1.0 + _heitz_lambda(np.broadcast_to(view, l.shape), ax, ay) + _heitz_lambda(l, ax, ay))
-  f = _heitz_d(h, ax, ay) * g2 / (4.0 * view[2])  # f cos(l) / cos(l) cancelled: f = D G2 / (4 NoV NoL)
-  return float(np.sum(f) * (1.0 / m) * (2 * np.pi / (2 * m)))
 
 
 def test_charlie_is_normalised_and_cloth_table_matches_quadrature():

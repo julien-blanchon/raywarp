@@ -67,8 +67,7 @@ def test_periodic_rebuild_matches_a_fresh_renderer(scene, device):
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_every_frame_rebuild_keeps_hits(scene, device):
-  """Rebuilt on every refit while the boxes scatter: the hits equal a never-rebuilt renderer's
-  (the new topology is a valid tree with one leaf per box and correct world roots)."""
+  """Rebuilt on every refit while the boxes scatter: the hits of a never-rebuilt renderer."""
   kinds = {"outputs": rw.Outputs.of("depth", "seg"), "performance.traversal": "software"}
   with wp.ScopedDevice(device):
     s = scene(_XML, nworld=3, cam_res=(40, 40), per_world=_MOVING, **kinds, **{"performance.rebuild_every": 1})
@@ -87,8 +86,7 @@ def test_every_frame_rebuild_keeps_hits(scene, device):
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required")
 @pytest.mark.parametrize("rebuild_every", [64, 1])
 def test_rebuild_captures_in_a_graph(scene, rebuild_every):
-  """A CUDA graph of a software frame with periodic rebuilds captures (no allocation in the
-  rebuild) and its replays write the eager frames of the same poses."""
+  """A CUDA graph with periodic rebuilds replays the eager frames of the same poses."""
   kinds = {"outputs": rw.Outputs.of("depth", "seg"), "performance.traversal": "software"}
   with wp.ScopedDevice("cuda:0"):
     s = scene(_XML, nworld=2, cam_res=(32, 32), per_world=_MOVING, **kinds, **{"performance.rebuild_every": rebuild_every})
@@ -104,30 +102,22 @@ def test_rebuild_captures_in_a_graph(scene, rebuild_every):
       np.testing.assert_array_equal(s.depth(), ref.depth())
 
 
-def test_default_rebuilds_periodically(scene):
-  """The default schedule rebuilds the world BVH on every `rebuild_every`-th refit (periodic, not
-  refit forever), none before."""
+def test_the_default_rebuilds_periodically_and_0_never(scene):
   every = rw.settings.Performance().rebuild_every
   assert every > 0
   s = scene(_XML, cam_res=(8, 8), per_world=_MOVING, **{"performance.traversal": "software"})
-  for _ in range(every - 1):
+  never = scene(
+    _XML, cam_res=(8, 8), per_world=_MOVING, **{"performance.traversal": "software", "performance.rebuild_every": 0}
+  )
+  for frame in range(1, every + 1):
     s.render()
-    assert _due(s) == 0
-  s.render()
-  assert _due(s) == 1
-
-
-def test_no_rebuild_with_rebuild_every_0(scene):
-  s = scene(_XML, cam_res=(16, 16), per_world=_MOVING, **{"performance.traversal": "software", "performance.rebuild_every": 0})
-  for _ in range(3):
-    s.render()
-    assert _due(s) == 0  # the cadence never ticks: no rebuild launch
+    never.render()
+    assert (_due(s), _due(never)) == (int(frame == every), 0)
 
 
 @pytest.mark.parametrize("rebuild_every", [0, 1])
 def test_hidden_instances_are_points_in_the_world_bvh(scene, rebuild_every):
-  """An alpha-0 instance has a point box after the refit (rays skip it unread), also on rebuild
-  frames (a finite centroid); the other boxes keep theirs and the hits are unchanged."""
+  """An alpha-0 instance has a point box after a refit or a rebuild; the others keep theirs."""
   kinds = {"outputs": rw.Outputs.of("seg"), "performance.traversal": "software"}
   s = scene(_XML, nworld=2, cam_res=(48, 48), per_world=_MOVING, **kinds, **{"performance.rebuild_every": rebuild_every})
   _scatter(s, np.random.default_rng(1))
@@ -149,8 +139,7 @@ def test_hidden_instances_are_points_in_the_world_bvh(scene, rebuild_every):
 @pytest.mark.parametrize("device", _DEVICES)
 @pytest.mark.parametrize("rebuild_every", [0, 1])
 def test_hidden_then_shown_instance_gets_its_box_back(scene, device, rebuild_every):
-  """Hide a box (alpha 0: a point box in the world BVH), then show it again: its box and hits
-  come back (the frame after equals the frame before), in the refit and the rebuilt tree."""
+  """A box hidden and shown again gives the frame of before."""
   kinds = {"outputs": rw.Outputs.of("depth", "seg"), "performance.traversal": "software"}
   with wp.ScopedDevice(device):
     s = scene(_XML, nworld=2, cam_res=(48, 48), per_world=_MOVING, **kinds, **{"performance.rebuild_every": rebuild_every})
@@ -172,10 +161,8 @@ def test_hidden_then_shown_instance_gets_its_box_back(scene, device, rebuild_eve
 
 @pytest.mark.parametrize("distance", [0.5 * reach.NEAR_RADIUS, 1.5 * reach.NEAR_RADIUS])
 def test_a_box_beyond_near_radius_is_hidden_on_software(scene, distance):
-  """The software world tree applies the OptiX world cell's rule (`trace.accel.reach`): world 1's
-  box 3 moved `distance` along x, with world 1's camera above it. Within `reach.NEAR_RADIUS` of the
-  world's reference the box keeps its tree box and is seen; beyond, its box is a point (the
-  reference) and the camera sees the background. World 0 is unchanged."""
+  """Within `reach.NEAR_RADIUS` of the world's reference a box is seen; beyond, it is a point and
+  unseen."""
   kinds = {"outputs": rw.Outputs.of("seg"), "performance.traversal": "software"}
   s = scene(_XML, nworld=2, cam_res=(32, 32), per_world=_MOVING, **kinds)
   _scatter(s, np.random.default_rng(3))

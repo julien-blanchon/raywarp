@@ -187,13 +187,8 @@ WAVEFRONT_FEATURES: Final = Features(
   coat_normal_map=True,
   layered_maps=True,
   horizon_fade=True,
-  run_sampling=True,
-  run_counts=True,
   switches=toggles.ALL,
   bound=toggles.BOUND_ALL,
-  word=0,
-  out_word=0,
-  scene_free=True,
 )
 
 # Lean static subset for standard opaque PBR + clearcoat / OpenPBR coat scenes (no coat_normal/
@@ -1236,7 +1231,7 @@ def make_gi_light_evaluators():
     clearcoat=f.clearcoat,
     layers=(False, False, False, False),
     light_linking=True,
-    switches=toggles.switches_of(f),
+    switches=f.switches,
   )
   cam_source = cast(
     sources.Source[int],

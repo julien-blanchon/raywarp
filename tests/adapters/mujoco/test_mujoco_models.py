@@ -1,11 +1,5 @@
-"""Compatibility sweep: every MuJoCo `model/` example under $MJPBR_ASSET_DIR loads and renders.
-
-Each model is compiled by MuJoCo, put on the CPU by MuJoCo Warp, turned into a scene and rendered
-once (one world, 24 x 16, a free camera on the model's centre). A model MuJoCo or MuJoCo Warp
-cannot load is skipped with the reason (a file included by others, a missing plugin, an
-unsupported MuJoCo Warp feature); every model they load must render finite pixels, and see
-something. Skipped without the MuJoCo model gallery (`$MJPBR_ASSET_DIR/mujoco/model`).
-"""
+"""Every MuJoCo `model/` example MuJoCo Warp loads renders finite pixels and sees something. Needs
+the gallery ($MJPBR_ASSET_DIR/mujoco/model)."""
 
 from __future__ import annotations
 

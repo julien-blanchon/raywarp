@@ -1,6 +1,5 @@
-"""Isaac Lab end to end (runs only where Isaac Lab 3.0 is importable, on CUDA): a two-environment
-Newton-physics scene seen by two cameras, Isaac's own Newton Warp renderer and raywarp's; both
-render the same geometry (`conformance.measure`), in Isaac's output contract."""
+"""Isaac Lab end to end (needs Isaac Lab 3.0 and CUDA): raywarp and Isaac's Newton Warp renderer see
+the same geometry."""
 
 import numpy as np
 import pytest

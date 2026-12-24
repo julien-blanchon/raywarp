@@ -26,7 +26,7 @@ from __future__ import annotations
 import functools
 import inspect
 from collections.abc import Callable
-from typing import Final, NamedTuple, Protocol, cast
+from typing import Final, Protocol, cast
 
 import numpy as np
 import warp as wp
@@ -372,11 +372,9 @@ class GeometryFields(Protocol):
   # The run-time settings of a general kernel (`kernels/abi/toggles.py`; unread by a specialised
   # one).
   rt: Toggles
-  # The build word's geometry copy: every bound bit of an OptiX build (`Features.bound`,
-  # `kernels/abi/toggles.py`) the scene uses (`trace/optix/device/programs.build_word`); the OptiX
-  # module binds it (`trace/optix/device/params.bound_words`). 0 elsewhere (never read). Both halves
-  # (`toggles.store`): the material code reads the second from here (`Surface.bits2`; the carrier
-  # holds the first only).
+  # The build word's geometry copy (`kernels/abi/toggles.py`; 0 where no kernel reads it).
+  # Both halves (`toggles.store`): the material code reads the second from here
+  # (`Surface.bits2`; the carrier holds the first only).
   bits: int
   bits2: int
   # Data:
@@ -616,14 +614,6 @@ def widen[R](query: RayQuery[SoftwareFields, R] | RayQuery[OptixFields, R]) -> R
 
 # cast_ray(geo, worldid, ray) -> Hit: a scene-BVH traversal (`cast.py`, `ordered.py`).
 type CastRay = Callable[[SoftwareFields, int, Ray], Hit]
-
-
-class AlphaTest(NamedTuple):
-  """How the software queries alpha-test their candidates (`Features.alpha_cutout`): the texture
-  coordinates the opacity maps read (`cutout.make_cut_away`)."""
-
-  live_uv: bool  # Features.live_material_uv
-  world_uv: bool  # Features.world_uv
 
 
 @wp.kernel

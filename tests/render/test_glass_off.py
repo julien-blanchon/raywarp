@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import warp as wp
 from conftest import required, traversal_device
+from fixtures.poses import at
 
 import raywarp as rw
 
@@ -18,10 +19,6 @@ SIZE = (48, 32)
 OFF: dict[str, object] = {"transparency.enabled": False}
 FLOOR, BALL, MIRROR, BLEND, CUT, LIQUID, DARK = range(7)  # the instances that stay
 LIQUID_COLOR, DARK_COLOR = (0.1, 0.4, 0.9), (0.5, 0.17, 0.03)
-
-
-def _at(x: float, y: float, z: float) -> np.ndarray:
-  return np.c_[np.eye(3), [x, y, z]]
 
 
 def _scene(*, glass: bool = True, lamps: int = 2) -> rw.Scene:
@@ -45,26 +42,26 @@ def _scene(*, glass: bool = True, lamps: int = 2) -> rw.Scene:
     rw.Material(transmission_color=DARK_COLOR, **clear),
   ]
   ids = [b.add_material(m) for m in materials]
-  b.add_instance("box", size=(3.0, 3.0, 0.1), xform=_at(0.0, 0.0, -0.1), material=ids[FLOOR])
-  b.add_instance("sphere", size=(0.3, 0.0, 0.0), xform=_at(0.0, 0.0, 0.3), material=ids[BALL])
-  b.add_instance("box", size=(0.4, 0.4, 0.4), xform=_at(1.1, 0.0, 0.4), material=ids[MIRROR])
-  b.add_instance("box", size=(0.3, 0.3, 0.02), xform=_at(-1.1, 0.7, 0.6), material=ids[BLEND])
+  b.add_instance("box", size=(3.0, 3.0, 0.1), xform=at((0.0, 0.0, -0.1)), material=ids[FLOOR])
+  b.add_instance("sphere", size=(0.3, 0.0, 0.0), xform=at((0.0, 0.0, 0.3)), material=ids[BALL])
+  b.add_instance("box", size=(0.4, 0.4, 0.4), xform=at((1.1, 0.0, 0.4)), material=ids[MIRROR])
+  b.add_instance("box", size=(0.3, 0.3, 0.02), xform=at((-1.1, 0.7, 0.6)), material=ids[BLEND])
   square = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]]) * 0.3
   sheet = b.add_mesh(square, [[0, 1, 2], [0, 2, 3]], uvs=[[0, 0], [1, 0], [1, 1], [0, 1]])
-  b.add_instance("mesh", mesh=sheet, xform=_at(-1.1, -0.6, 0.6), material=ids[CUT])
-  b.add_instance("box", size=(0.2, 0.2, 0.2), xform=_at(0.5, 0.6, 0.2), material=ids[LIQUID])
-  b.add_instance("box", size=(0.2, 0.2, 0.2), xform=_at(0.5, -0.6, 0.2), material=ids[DARK])
+  b.add_instance("mesh", mesh=sheet, xform=at((-1.1, -0.6, 0.6)), material=ids[CUT])
+  b.add_instance("box", size=(0.2, 0.2, 0.2), xform=at((0.5, 0.6, 0.2)), material=ids[LIQUID])
+  b.add_instance("box", size=(0.2, 0.2, 0.2), xform=at((0.5, -0.6, 0.2)), material=ids[DARK])
   if glass:
     pane = b.add_material(rw.Material(transmission_color=(0.86, 0.95, 0.92), extras=volume, **clear))
-    b.add_instance("box", size=(1.8, 1.4, 0.02), xform=_at(0.0, 0.0, 1.3), material=pane)
+    b.add_instance("box", size=(1.8, 1.4, 0.02), xform=at((0.0, 0.0, 1.3)), material=pane)
     ball = b.add_material(rw.Material(**clear))
-    b.add_instance("sphere", size=(0.4, 0.0, 0.0), xform=_at(0.0, 0.0, 0.35), material=ball)
-    b.add_instance("cylinder", size=(0.3, 0.3, 0.3), xform=_at(0.5, 0.6, 0.3), material=ball)
-    b.add_instance("box", size=(0.5, 0.05, 0.5), xform=_at(0.0, -0.7, 0.5), material=ball)
+    b.add_instance("sphere", size=(0.4, 0.0, 0.0), xform=at((0.0, 0.0, 0.35)), material=ball)
+    b.add_instance("cylinder", size=(0.3, 0.3, 0.3), xform=at((0.5, 0.6, 0.3)), material=ball)
+    b.add_instance("box", size=(0.5, 0.05, 0.5), xform=at((0.0, -0.7, 0.5)), material=ball)
   for i in range(lamps):
     a = 2.0 * np.pi * i / lamps
     b.add_light(rw.Light.point((1.5 * np.cos(a), 1.5 * np.sin(a), 2.2), intensity=20.0))
-  b.add_camera("cam", rw.scene.Camera(xform=_at(0.0, 0.0, 4.5)))
+  b.add_camera("cam", rw.scene.Camera(xform=at((0.0, 0.0, 4.5))))
   return b.build()
 
 

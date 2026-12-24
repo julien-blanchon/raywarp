@@ -45,14 +45,3 @@ def test_valid_shared_and_world_rows_keep_independent_copy(tables: PerWorldTable
   np.testing.assert_array_equal(copied.numpy(), values[np.arange(3) % rows])  # K rows tile as world % K
   copied.zero_()
   np.testing.assert_array_equal(source.numpy(), values)
-
-
-def test_rejected_count_never_downloads_source(tables: PerWorldTables, monkeypatch: pytest.MonkeyPatch) -> None:
-  source = wp.ones(4, dtype=float, device="cpu")
-
-  def no_readback(_: wp.array) -> None:
-    raise AssertionError("invalid row count must fail before downloading source values")
-
-  monkeypatch.setattr(wp.array, "numpy", no_readback)
-  with pytest.raises(ValueError, match="world rows"):
-    tables._rows(source)

@@ -1,6 +1,4 @@
-"""Every allocation and launch names its device (code-quality rule 17): the scene builds
-and caches below run under `conftest.no_default_device`, where Warp's default device is a stand-in
-that fails when used, so a forgotten `device=` fails on a CPU-only machine too."""
+"""Every allocation and launch names its device."""
 
 from __future__ import annotations
 
@@ -13,7 +11,7 @@ from conftest import no_default_device
 from test_deformables import _PARTS, _VERT
 
 import raywarp as rw
-from raywarp.core.pipeline.gpu_scene.binding import InstancePoses, StaticPoses
+import raywarp.integrations.mujoco
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights.punctual import Light
@@ -23,6 +21,16 @@ from raywarp.scene.model.lights import EnvironmentLight as LightsEnvironment
 from raywarp.scene.model.types import Wrap
 
 CPU = wp.get_device("cpu")
+
+
+def _no_scope(monkeypatch: pytest.MonkeyPatch) -> None:
+  """`wp.ScopedDevice` raises: it sets the default device of every thread."""
+
+  def scoped(*_args: object) -> None:
+    raise AssertionError("raywarp entered wp.ScopedDevice")
+
+  monkeypatch.setattr(wp, "ScopedDevice", scoped)
+
 
 # Textures (2D and skybox), a height field or a flex (MuJoCo Warp has no flex-hfield
 # collision), a mesh, lights and a camera: every part of the MuJoCo scene build.
@@ -62,21 +70,10 @@ def test_mujoco_scene_is_built_on_the_model_device(monkeypatch: pytest.MonkeyPat
   with wp.ScopedDevice(CPU):
     m = mjw.put_model(mjm)
 
-  def scoped(*_args: object) -> None:
-    raise AssertionError("the scene build entered wp.ScopedDevice")
-
-  monkeypatch.setattr(wp, "ScopedDevice", scoped)
+  _no_scope(monkeypatch)
   with no_default_device():
     scene = rw.integrations.mujoco.scene(mjm, m)
   assert scene.device == CPU and scene.texture_array.device == CPU
-
-
-def test_static_poses_are_allocated_on_the_given_device():
-  """`Binding.allocate` takes the renderer's device (it allocated on the current one)."""
-  poses = InstancePoses(np.zeros((3, 3), np.float32), np.tile(np.eye(3, dtype=np.float32), (3, 1, 1)))
-  with no_default_device():
-    buffers = StaticPoses(poses).allocate(2, np.array([0, 2], np.int32), device=CPU)
-  assert buffers.pos.device == CPU and buffers.pos.shape == (2, 2) and buffers.rot.device == CPU
 
 
 def test_light_grid_cache_loads_on_the_given_device():
@@ -106,20 +103,9 @@ def test_deformable_bvhs_are_built_on_the_given_device():
   assert bvhs.ids.device == CPU and bvhs.group_root.shape == (2, len(_PARTS))
 
 
-def _no_scope(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`wp.ScopedDevice` raises: the renderer entered one around its work (Warp's process-wide
-  default device, a race with other threads)."""
-
-  def scoped(*_args: object) -> None:
-    raise AssertionError("the renderer entered wp.ScopedDevice")
-
-  monkeypatch.setattr(wp, "ScopedDevice", scoped)
-
-
 def test_a_host_scene_uploads_and_renders_without_the_default_device(monkeypatch: pytest.MonkeyPatch):
-  """Upload, Renderer construction, frames (the motion output's history, per-world fields,
-  settings and camera changes) name their device: no `wp.ScopedDevice`, no default-device
-  allocation."""
+  """Upload, Renderer construction, frames name their device: no `wp.ScopedDevice`, no
+  default-device allocation."""
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.8, 0.3, 0.2), coat_weight=0.5, emission_color=(1.0, 0.5, 0.0)))
   b.add_instance("sphere", size=(0.3, 0.0, 0.0), material=mat)

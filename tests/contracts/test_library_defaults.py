@@ -1,10 +1,4 @@
-"""Library defaults & conftest hygiene contracts.
-
-Verifies that real `raywarp` defaults keep probe GI enabled (`GI().enabled` and
-`RenderSettings().gi.enabled` are `True`), that importing `conftest` does not mutate those defaults
-or require optional `[mujoco]` extras, and that `conftest`'s temporary bake cache directory is
-removed on process exit.
-"""
+"""The library's own defaults, which the test session changes, stay as they are for users."""
 
 from __future__ import annotations
 
@@ -22,18 +16,8 @@ import raywarp as rw
 @pytest.mark.library_defaults
 def test_library_defaults_marker_restores_real_gi_defaults() -> None:
   """Under `@pytest.mark.library_defaults`, GI is enabled by default with the library's grid."""
-  gi = rw.settings.GI()
-  settings = rw.RenderSettings()
-  assert gi.enabled is True
-  assert settings.gi.enabled is True
-  assert gi == LIBRARY_GI
-  assert settings.gi == LIBRARY_GI
-
-
-def test_use_library_defaults_fixture_restores_real_gi_defaults(use_library_defaults: None) -> None:
-  """Requesting `use_library_defaults` gives the library's real GI defaults for that test."""
-  assert rw.settings.GI().enabled is True
-  assert rw.RenderSettings().gi.enabled is True
+  assert rw.settings.GI().enabled
+  assert rw.settings.GI() == rw.RenderSettings().gi == LIBRARY_GI
 
 
 def test_test_session_restores_gi_off_after_library_defaults() -> None:

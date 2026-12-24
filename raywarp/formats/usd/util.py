@@ -11,6 +11,7 @@ import contextvars
 import os
 import warnings
 from collections.abc import Callable, Generator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from typing import Final, final
 
 import numpy as np
@@ -30,7 +31,7 @@ type Color = tuple[float, float, float]
 type Time = Usd.TimeCode
 # A value read from USD: Python scalars, strings, Gf vectors / matrices, asset paths, arrays.
 type UsdValue = object
-# USD's own threads during a stage read (`few_threads`).
+# USD's own threads during a stage read (`with_few_threads`).
 READ_THREADS: Final = 4
 _VECTORS: Final = (Gf.Vec2f, Gf.Vec3f, Gf.Vec4f, Gf.Vec2d, Gf.Vec3d, Gf.Vec4d)
 
@@ -51,16 +52,21 @@ def open_stage(path: str | os.PathLike[str]) -> Usd.Stage:
   return stage
 
 
-@contextlib.contextmanager
-def few_threads() -> Generator[None]:
-  """Limits USD's own threads meanwhile: its reads are many tiny parallel tasks, 4 times slower on
-  the 192 threads of a server than on these."""
-  threads = Work.GetConcurrencyLimit()
-  Work.SetConcurrencyLimit(min(threads, READ_THREADS))
-  try:
-    yield
-  finally:
-    Work.SetConcurrencyLimit(threads)
+def with_few_threads[R](work: Callable[[], R]) -> R:
+  """The result of `work`, with few of USD's own threads: its reads are many tiny parallel tasks, 7
+  times slower on the 192 threads of a server. In a thread of its own: USD ignores a new limit in a
+  thread that has opened a stage."""
+
+  def limited() -> R:
+    threads = Work.GetConcurrencyLimit()
+    Work.SetConcurrencyLimit(min(threads, READ_THREADS))
+    try:
+      return work()
+    finally:
+      Work.SetConcurrencyLimit(threads)
+
+  with ThreadPoolExecutor(1, thread_name_prefix="rw_usd") as pool:
+    return pool.submit(contextvars.copy_context().run, limited).result()
 
 
 def _authored_first(prim: Usd.Prim, names: Sequence[str], time: Time) -> UsdValue:

@@ -1,5 +1,4 @@
-"""`core/trace/accel/reach.py`: the per-world draw rule both traversals apply (reference position,
-reach, CELL_LIMIT)."""
+"""Which far instances are drawn, by the rule both traversals apply."""
 
 import numpy as np
 import pytest
@@ -55,9 +54,8 @@ def _run(positions: list) -> tuple[np.ndarray, list[int]]:
   ],
 )
 def test_reference_is_the_box_centre_or_the_lower_median(positions: list, expected: tuple, drawn: list) -> None:
-  """A world at most `reach.NEAR_RADIUS` wide takes its placed instance positions' box centre as
-  its reference, a wider one their per-axis lower median (to `reach.MEDIAN_RESOLUTION`); an
-  instance beyond `reach.NEAR_RADIUS` of it, or beyond `reach.CELL_LIMIT`, is not drawn."""
+  """The reference is the centre of a world up to `NEAR_RADIUS` wide, the median of a wider one;
+  what is farther from it, or beyond `CELL_LIMIT`, is not drawn."""
   ref, flags = _run(positions)
   np.testing.assert_allclose(ref, expected, atol=reach.MEDIAN_RESOLUTION)
   assert flags == drawn

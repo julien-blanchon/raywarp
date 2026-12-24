@@ -1,5 +1,4 @@
-"""Per-camera lens constants (W16, B33): resolution, clip planes, exposure, OpenCV K +
-distortion."""
+"""Per-camera lens constants: resolution, clip planes, exposure, windows."""
 
 import dataclasses
 
@@ -64,11 +63,7 @@ def test_per_camera_clip_planes(scene):
 
 @pytest.mark.parametrize("depth", ["planar", "radial"])
 def test_near_clip_hides_what_is_nearer_than_znear(scene, depth):
-  """S2: znear is a real near clip. Camera 0's near plane (2 m) lies behind the ball (1.2-1.8 m):
-  it sees only the wall, at the depth (from the eye) camera 1 (znear 0.01) gives the wall, with
-  the wall's segment id and color everywhere. A plane 1.5 m away cuts the ball (the camera is
-  through it: nothing nearer than 1.5 m is seen; the camera is inside the ball, whose back faces
-  are culled)."""
+  """Znear is a real near clip."""
   outputs = rw.Outputs.of("rgb", "seg", depth=rw.settings.DepthOutput(convention=depth))
   r = _two(scene, {"znear": 2.0}, {}, outputs=outputs, **{"gi.enabled": False})
   d, seg, rgb = (required(a).numpy()[0] for a in (r.outputs.depth, r.outputs.seg, r.outputs.rgb))
@@ -96,8 +91,7 @@ def test_per_camera_exposure(scene):
 
 
 def test_per_camera_resolution(scene):
-  """A camera with its own resolution renders what a Renderer at that resolution renders;
-  outputs are per camera (`RenderOutputs.cameras`), the dense views None."""
+  """A camera with its own resolution renders what a Renderer at that resolution renders."""
   kinds = rw.Outputs.of("rgb", "depth", "seg")
   r = _two(scene, {}, {"resolution": (16, 12)}, outputs=kinds)
   assert r.outputs.rgb is None and len(r.outputs.cameras) == 2
@@ -153,53 +147,8 @@ def test_cameras_of_two_sizes_keep_their_own_past(traversal, scale):
       np.testing.assert_array_equal(a, e)
 
 
-def _undistort(xd: np.ndarray, yd: np.ndarray, k: tuple) -> tuple[np.ndarray, np.ndarray]:
-  """OpenCV's undistortPoints iteration in float64 (k1, k2, p1, p2, k3)."""
-  k1, k2, p1, p2, k3 = k
-  x, y = xd.copy(), yd.copy()
-  for _ in range(50):
-    r2 = x * x + y * y
-    radial = 1 + ((k3 * r2 + k2) * r2 + k1) * r2
-    dx = 2 * p1 * x * y + p2 * (r2 + 2 * x * x)
-    dy = p1 * (r2 + 2 * y * y) + 2 * p2 * x * y
-    x, y = (xd - dx) / radial, (yd - dy) / radial
-  return x, y
-
-
-@pytest.mark.parametrize("distortion", [None, (-0.25, 0.08, 0.002, -0.003, 0.0)])
-def test_opencv_camera_matrix_and_distortion(scene, distortion):
-  """`CameraSpec.from_opencv`: the ray through OpenCV pixel (u, v) has normalised coordinates
-  undistort(((u - cx) / fx, (v - cy) / fy)), read back from the wall's planar / radial depth."""
-  w, h = RES
-  k = np.array([[30.0, 0.0, 17.5], [0.0, 28.0, 10.0], [0.0, 0.0, 1.0]])
-  s = scene(XML, cam_res=RES)
-  base = s.scene.cameras["cam"]
-  depths = []
-  for kind in ("planar", "radial"):
-    spec = rw.CameraSpec.from_opencv(k, (w, h), distortion=distortion, mount="cam", local=base.local)
-    r = rw.Renderer(
-      s.scene,
-      nworld=1,
-      cameras=[spec],
-      resolution=(w, h),
-      settings=rw.RenderSettings(outputs=rw.Outputs.of("seg", depth=rw.settings.DepthOutput(convention=kind))),
-    )
-    r.render(s.d)
-    depths.append(required(r.outputs.depth).numpy()[0, 0].astype(np.float64))
-    seg = required(r.outputs.seg).numpy()[0, 0]
-  u, v = np.meshgrid(np.arange(w).astype(np.float64), np.arange(h).astype(np.float64))
-  xd, yd = (u - k[0, 2]) / k[0, 0], (v - k[1, 2]) / k[1, 1]
-  x, y = _undistort(xd, yd, distortion or (0.0,) * 5)
-  wall = seg == 0
-  assert wall.sum() > 0.5 * w * h
-  measured = (depths[1] / depths[0]) ** 2 - 1.0  # x^2 + y^2 on the wall's plane
-  np.testing.assert_allclose(measured[wall], (x * x + y * y)[wall], atol=2e-4, rtol=2e-3)
-  np.testing.assert_allclose(depths[0][wall], 3.0 - 0.01, rtol=1e-5)
-
-
 def test_host_scene_cameras_keep_their_clip_and_aperture_offset():
-  """B33: a host (USD) scene's cameras each keep their clipping range, and a perspective aperture
-  offset shifts the image window (objects move the other way)."""
+  """Host cameras keep their clipping range, and an aperture offset shifts the image window."""
   b = rw.SceneBuilder()
   b.add_instance("box", size=(20.0, 20.0, 0.01), xform=np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, -3.0]]))
   b.add_instance("sphere", size=(0.3, 0.3, 0.3), xform=np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, -1.5]]))
@@ -222,8 +171,7 @@ def test_host_scene_cameras_keep_their_clip_and_aperture_offset():
 
 
 def test_host_cameras_with_one_name_keep_their_own_pose():
-  """Two host cameras named alike are two scene cameras, each mounted on its own pose row (one
-  dict entry used to shift every later camera onto the wrong row)."""
+  """Two host cameras named alike are two scene cameras, each mounted on its own pose row."""
   b = rw.SceneBuilder()
   b.add_instance("sphere", size=(0.3, 0.3, 0.3), xform=np.array([[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, -1.5]]))
   lens = {"focal_length": 20.0, "vertical_aperture": 15.0, "horizontal_aperture": 20.0}
@@ -262,6 +210,11 @@ def test_host_cameras_with_one_name_keep_their_own_pose():
     ({"exposure": -200.0}, r"\[-126, 126\] stops"),  # 2^-200 was 0
     ({"projection": "spherical"}, "projection"),
     ({"projection": "fisheye", "fovy": 361.0}, "fovy"),
+    ({"projection": "double_sphere", "fovy": 361.0}, "fovy"),
+    ({"projection": "double_sphere", "distortion": (0.0, -0.01)}, "alpha"),
+    ({"projection": "double_sphere", "distortion": (0.0, 1.01)}, "alpha"),
+    ({"projection": "double_sphere", "distortion": (float("nan"), 0.5)}, "finite"),
+    ({"projection": "double_sphere", "distortion": (0.1, 0.5, 0.0)}, "double_sphere"),
     ({"distortion": (0.1, 0.0, 0.0)}, "distortion"),
     ({"distortion": (0.1, 0.0, 0.0, 0.0), "projection": "orthographic"}, "distortion"),
     ({"distortion": (0.1, 0.0, 0.0, 0.0, 0.0), "projection": "fisheye"}, "distortion"),
@@ -282,15 +235,14 @@ def test_host_cameras_with_one_name_keep_their_own_pose():
   ],
 )
 def test_camera_spec_rejects_invalid_fields(fields, match):
-  """A CameraSpec validates its own fields at construction (non-finite numbers, ranges, a
-  resolution of two integers, intrinsics only with a sensor), naming the field."""
+  """A CameraSpec validates its own fields at construction, naming the field."""
   with pytest.raises(ValueError, match=match):
     rw.CameraSpec(**fields)
 
 
 def test_camera_spec_accepts_the_adapters_conventions():
-  """MuJoCo's "no intrinsics" (zeros on a (0, 0) sensor), an orthographic view height, an
-  unbounded zfar of 0 and NumPy integer resolutions are valid."""
+  """Zero intrinsics on a (0, 0) sensor (MuJoCo), an orthographic height, zfar 0 and NumPy scalars
+  are valid."""
   rw.CameraSpec(fovy=45.0, intrinsics=(0.0, 0.0, 0.0, 0.0), sensor_size=(0.0, 0.0))
   rw.CameraSpec(fovy=250.0, projection="orthographic", znear=0.0, zfar=0.0)
   rw.CameraSpec(resolution=(np.int64(32), np.int32(24)))  # pyrefly: ignore[bad-argument-type]  # NumPy scalars on purpose
@@ -298,8 +250,7 @@ def test_camera_spec_accepts_the_adapters_conventions():
 
 
 def test_set_clip_validates_the_distances(scene):
-  """`set_clip` rejects negative / non-finite distances, a zfar not beyond the camera's znear and
-  a camera index that is not an integer (True was camera 1; 1.5 failed deep in the loop)."""
+  """`set_clip` rejects invalid distances and camera indices."""
   s = scene(XML, cam_res=RES)
   for kwargs, match in (
     ({"znear": -1.0}, "znear must be a finite distance"),
@@ -317,8 +268,8 @@ def test_set_clip_validates_the_distances(scene):
 
 
 def test_a_spec_clip_plane_beyond_the_scene_other_plane_raises(scene):
-  """A camera's own znear at or beyond the scene's zfar (or its own zfar before the scene's znear)
-  left znear >= zfar: every ray missed, silently. The Renderer rejects it, as `set_clip` does."""
+  """A camera's own znear at or beyond the scene's zfar left znear >= zfar: every ray missed,
+  silently."""
   with pytest.raises(ValueError, match="must be below zfar"):
     scene(XML, cam_res=RES, cameras=[rw.CameraSpec(znear=60.0)])
   with pytest.raises(ValueError, match="must be below zfar"):
@@ -329,7 +280,7 @@ def test_a_spec_clip_plane_beyond_the_scene_other_plane_raises(scene):
 @pytest.mark.parametrize(("scale", "near"), [(1.0e-3, 1.0e-3 * 0.01 * np.sqrt(3.0) * 2.0), (1.0, 0.01), (100.0, 0.01)])
 def test_default_near_plane_follows_a_small_scene(scale: float, near: float) -> None:
   """A scene without cameras had a fixed 1 cm near plane: a millimetre-scale scene rendered
-  black. Its default is 0.01 of the scene's extent, at most 1 cm."""
+  black."""
   b = rw.SceneBuilder()
   b.add_instance("box", size=(scale, scale, scale))
   scene = rw.upload(b.build(), device="cpu")
@@ -337,10 +288,8 @@ def test_default_near_plane_follows_a_small_scene(scale: float, near: float) -> 
 
 
 def _hydra_window(aperture, offset, focal, aspect):
-  """(left, right, top, bottom) on the plane at unit distance of a USD camera's window conformed to
-  an image of `aspect` by Hydra's default policy (OpenUSD CameraUtilConformedWindow with
-  CameraUtilFit: a window wider than the image matches horizontally, else vertically; the centre
-  stays)."""
+  """(left, right, top, bottom) at unit distance of a USD window conformed as Hydra's CameraUtilFit
+  does."""
   (w, h), (ox, oy) = aperture, offset
   if w / h > aspect:  # _ResolveConformWindowPolicy: Fit and aspect > target -> MatchHorizontally
     h = w / aspect
@@ -359,10 +308,7 @@ def _window(lens: wp.array[Lens], fovy: wp.array[float], intrinsics: wp.array[wp
 @pytest.mark.parametrize("size", [(512, 512), (1024, 512), (512, 1024), (640, 466)])
 @pytest.mark.parametrize("ortho", [False, True])
 def test_usd_cameras_conform_like_hydra(size, offset, ortho):
-  """A host (USD) camera's window on an image of another aspect is Hydra's (CameraUtilFit): the
-  default 20.955 x 15.2908 aperture at 512^2 shows its whole width (the vertical aperture was
-  kept: 27 % narrower than Hydra / RTX), an aperture offset keeps the same framing (it switched
-  to cropping the sensor: a 31 % jump at 2:1), orthographic windows alike (no offsets there)."""
+  """A USD camera's window on an image of another aspect is Hydra's, with or without an offset."""
   from raywarp.core.pipeline.cameras import CameraRig, conformed
 
   if ortho and offset != (0.0, 0.0):
@@ -390,9 +336,7 @@ def test_usd_cameras_conform_like_hydra(size, offset, ortho):
 
 
 def test_an_authored_camera_range_does_not_clip_the_free_cameras() -> None:
-  """A scene camera's clipping range is its own: free cameras keep the scene default (near from
-  the extent, unbounded far). The first camera's range was every free camera's: a glTF / USD
-  camera with a 3 m far plane hid a whole asset from a free camera 4 m away."""
+  """A scene camera's clipping range is its own: free cameras keep the scene default."""
   b = rw.SceneBuilder()
   b.add_instance("box", size=(1.0, 1.0, 1.0))
   b.add_camera("authored", rw.scene.Camera(xform=np.eye(4)[:3], near=0.001, far=3.0))

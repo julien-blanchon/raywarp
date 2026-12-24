@@ -26,7 +26,7 @@ def lights(stage, **options) -> rw.Scene:
 
 
 def test_a_light_texture_is_reported_as_dropped(tmp_path):
-  """A rect light's image is not rendered: the light stays, the load report names the texture."""
+  """A rect light's image is not rendered: the light stays, the report names the texture."""
   stage = new_stage(tmp_path)
   UsdLux.RectLight.Define(stage, "/Screen").CreateTextureFileAttr("screen.png")
   s = lights(stage)
@@ -74,8 +74,7 @@ def test_light_kinds_sizes_and_units(tmp_path):
 
 
 def test_primary_ray_visibility_follows_omniverse(tmp_path):
-  """`visibleInPrimaryRay` (Omniverse RTX, un-namespaced) flags a light seen by camera rays; unset,
-  an area light is unseen (RTX's default), and the attribute is consumed, not reported dropped."""
+  """`visibleInPrimaryRay` flags a light seen by camera rays; unset, an area light is unseen."""
   stage = new_stage(tmp_path)
   UsdLux.SphereLight.Define(stage, "/Plain").CreateRadiusAttr(0.2)
   shown = UsdLux.RectLight.Define(stage, "/Shown").GetPrim()
@@ -89,9 +88,8 @@ def test_primary_ray_visibility_follows_omniverse(tmp_path):
 
 @pytest.mark.parametrize("namespaced", [True, False], ids=["inputs:shadow:enable", "shadow:enable"])
 def test_shadow_api_enable_reaches_the_device_cast_shadow_row(tmp_path, namespaced):
-  """UsdLux ShadowAPI `inputs:shadow:enable = 0` (Blender's "Cast Shadow" off; pre-21.02 name
-  `shadow:enable`) clears the light's CAST_SHADOW flag and its `light.cast_shadow` device row;
-  unauthored, a light casts shadows (the schema's default)."""
+  """ShadowAPI `shadow:enable = 0` (either name) reaches the device row; unauthored, a light casts
+  shadows."""
   stage = new_stage(tmp_path)
   UsdLux.SphereLight.Define(stage, "/Plain")
   off = UsdLux.RectLight.Define(stage, "/Off").GetPrim()
@@ -158,8 +156,6 @@ def test_dome_light_environment(tmp_path, version):
 
 
 def test_dome_inputs_an_environment_cannot_hold_are_reported(tmp_path):
-  """A DomeLight's diffuse / specular scales, shadow switch and portals are reported, not
-  silently dropped (the environment lights both lobes of every surface); its read inputs are not."""
   stage = new_stage(tmp_path)
   write_hdr(tmp_path / "sky.hdr", np.full((4, 8, 3), 0.5))
   dome = UsdLux.DomeLight.Define(stage, "/Dome")
@@ -176,8 +172,7 @@ def test_dome_inputs_an_environment_cannot_hold_are_reported(tmp_path):
 
 
 def test_pre_2102_shaping_names_shape_the_light(tmp_path):
-  """A cone authored with the pre-21.02 input names (`shaping:cone:angle`, no `inputs:` prefix and
-  no ShapingAPI applied) shapes the light like the current names."""
+  """A cone authored without the `inputs:` prefix and ShapingAPI shapes the light."""
   stage = new_stage(tmp_path)
   light = UsdLux.SphereLight.Define(stage, "/Spot")
   light.GetPrim().CreateAttribute("shaping:cone:angle", Sdf.ValueTypeNames.Float).Set(30.0)
@@ -186,7 +181,6 @@ def test_pre_2102_shaping_names_shape_the_light(tmp_path):
 
 
 def test_dome_texture_follows_its_authored_color_space(tmp_path):
-  """A dome texture's authored colorSpace decides its decoding (unauthored: by file type)."""
   stage = new_stage(tmp_path)
   write_hdr(tmp_path / "sky.hdr", np.full((4, 8, 3), 0.5))
   dome = UsdLux.DomeLight.Define(stage, "/Dome")
@@ -208,8 +202,8 @@ def test_dome_texture_follows_its_authored_color_space(tmp_path):
   ids=["usdlux", "kit-omni-layer", "kit-settings", "kit-naming-only", "old-naming-only"],
 )
 def test_distant_light_dialect_is_detected(tmp_path, layer_data, names, expected, ambiguous):
-  """Without an authored `omni:rtx:usdluxVersion`, a distant light follows UsdLux unless its layer
-  was saved by Kit (RTX legacy: lux); attribute naming alone is ambiguous: reported and warned."""
+  """UsdLux unless Kit saved the layer (RTX legacy: lux); attribute naming alone is ambiguous:
+  reported and warned."""
   stage = new_stage(tmp_path)
   stage.GetRootLayer().customLayerData = layer_data
   sun = stage.DefinePrim("/Sun", "DistantLight")
@@ -224,9 +218,8 @@ def test_distant_light_dialect_is_detected(tmp_path, layer_data, names, expected
 
 
 def test_a_referenced_kit_layer_keeps_its_dialect(tmp_path):
-  """A Kit asset referenced into a UsdLux stage: its lights keep the Kit layer's dialect. An
-  override authored in the UsdLux stage, or a light of a non-Kit sublayer of a Kit stage, has
-  mixed evidence: RTX legacy, reported as ambiguous."""
+  """A Kit asset's lights keep its dialect in a UsdLux stage; an override there is ambiguous: RTX
+  legacy, reported."""
   kit = new_stage(tmp_path, "kit.usda")
   kit.GetRootLayer().customLayerData = {"omni_layer": {}}
   kit.SetDefaultPrim(kit.DefinePrim("/Asset", "Xform"))
@@ -246,8 +239,7 @@ def test_a_referenced_kit_layer_keeps_its_dialect(tmp_path):
 
 
 def test_a_kit_stage_with_lights_in_a_plain_sublayer_is_ambiguous(tmp_path):
-  """A Kit stage (root customLayerData) whose light is defined in a sublayer without Kit metadata
-  renders in RTX legacy: read so, reported and warned (never silently as the spec)."""
+  """Read as RTX legacy, reported and warned."""
   sub = new_stage(tmp_path, "lights.usda")
   UsdLux.DistantLight.Define(sub, "/Sun").CreateIntensityAttr(1000.0)
   sub.Save()
@@ -264,7 +256,6 @@ def test_a_kit_stage_with_lights_in_a_plain_sublayer_is_ambiguous(tmp_path):
 
 @pytest.mark.parametrize("value", [(Sdf.ValueTypeNames.String, "2505"), (Sdf.ValueTypeNames.Float, float("nan"))])
 def test_an_invalid_rtx_version_is_reported_not_fatal(tmp_path, value):
-  """A non-numeric or NaN `omni:rtx:usdluxVersion` is reported and ignored (detection decides)."""
   stage = new_stage(tmp_path)
   sun = UsdLux.DistantLight.Define(stage, "/Sun")
   sun.CreateIntensityAttr(1000.0)
@@ -277,8 +268,7 @@ def test_an_invalid_rtx_version_is_reported_not_fatal(tmp_path, value):
 
 
 def test_lux_dialect_option_reads_unmarked_lights(tmp_path):
-  """`usd.Options(lux_dialect=RTX_LEGACY)`: a stage built live in Kit (no layer marks) reads as
-  RTX legacy; an authored version still wins."""
+  """`Options(lux_dialect=)` reads a stage without layer marks; an authored version still wins."""
   stage = new_stage(tmp_path)
   UsdLux.DistantLight.Define(stage, "/Sun").CreateIntensityAttr(1000.0)
   marked = UsdLux.DistantLight.Define(stage, "/Marked")
@@ -292,8 +282,7 @@ def test_lux_dialect_option_reads_unmarked_lights(tmp_path):
 
 @pytest.mark.parametrize("invisible_lights", [False, True])
 def test_lights_inside_instances_under_an_invisible_prim(tmp_path, invisible_lights):
-  """A light inside an instanceable asset under an invisible prim is found (instance proxies):
-  kept with `invisible_lights`, else reported off; never silently lost."""
+  """Kept with `invisible_lights`, else reported off; never silently lost."""
   asset = new_stage(tmp_path, "lamp.usda")
   asset.SetDefaultPrim(asset.DefinePrim("/Lamp", "Xform"))
   UsdLux.SphereLight.Define(asset, "/Lamp/Bulb").CreateIntensityAttr(10.0)
@@ -333,23 +322,25 @@ def test_light_inside_prototype_is_instanced(tmp_path):
   np.testing.assert_allclose(sorted(s.lights.xform[:, 0, 3]), [0, 1, 2])
 
 
-def test_cone_softness_beyond_one_is_clamped(tmp_path):
-  """Content authors cone softness past UsdLux's [0, 1] (the Office's spots: 80): the stage
-  loads, the softness is clamped to 1 and the clamp is reported (it used to fail at add_light)."""
+@pytest.mark.parametrize(
+  ("angle", "softness", "loaded", "clamped"),
+  [(40.0, 80.0, (40.0, 1.0), {"coneSoftness"}), (math.nan, math.nan, (180.0, 0.0), {"coneAngle", "coneSoftness"})],
+  ids=["softness-above-1", "nan"],
+)
+def test_invalid_cones_are_clamped_and_reported(tmp_path, angle, softness, loaded, clamped):
+  """Real files author a cone softness of 80; NaN loads as no cone."""
   stage = new_stage(tmp_path)
-  spot = UsdLux.SphereLight.Define(stage, "/Spot")
-  shaping = UsdLux.ShapingAPI.Apply(spot.GetPrim())
-  shaping.CreateShapingConeAngleAttr(40.0)
-  shaping.CreateShapingConeSoftnessAttr(80.0)
+  shaping = UsdLux.ShapingAPI.Apply(UsdLux.SphereLight.Define(stage, "/Spot").GetPrim())
+  shaping.CreateShapingConeAngleAttr(angle)
+  shaping.CreateShapingConeSoftnessAttr(softness)
   s = lights(stage)
-  assert s.lights.cone_softness[0] == pytest.approx(1.0)
-  assert s.report.approximated["ShapingAPI.coneSoftness.clamped"] == 1
+  assert (s.lights.cone_angle[0], s.lights.cone_softness[0]) == pytest.approx(loaded)
+  assert bool(derive_lights(s.lights).flags[0] & rw.scene.LightFlags.SHAPED) == (angle == 40.0)
+  assert {k for k in s.report.approximated if k.startswith("ShapingAPI.")} == {f"ShapingAPI.{c}.clamped" for c in clamped}
 
 
 def test_distant_light_angle_beyond_180_is_clamped(tmp_path):
-  """SimReady thumbnail rigs author a DistantLight `angle` of 260 deg (past UsdLux's angular
-  diameter range): the stage loads, the angle is clamped to 180 deg and the clamp is reported;
-  `check_light` still rejects such a record built by hand."""
+  """Real thumbnail rigs author 260 degrees; `add_light` rejects such a light built by hand."""
   stage = new_stage(tmp_path)
   UsdLux.DistantLight.Define(stage, "/Sun").CreateAngleAttr(260.0)
   s = lights(stage)
@@ -359,23 +350,8 @@ def test_distant_light_angle_beyond_180_is_clamped(tmp_path):
     rw.SceneBuilder().add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, angle=260.0))
 
 
-def test_nan_cone_and_softness_are_no_cone(tmp_path):
-  """A NaN ShapingAPI cone angle / softness loads as no cone / no softness (reported), not an
-  abort."""
-  stage = new_stage(tmp_path)
-  shaping = UsdLux.ShapingAPI.Apply(UsdLux.SphereLight.Define(stage, "/Spot").GetPrim())
-  shaping.CreateShapingConeAngleAttr(math.nan)
-  shaping.CreateShapingConeSoftnessAttr(math.nan)
-  s = lights(stage)
-  assert s.lights.cone_angle[0] == 180.0 and s.lights.cone_softness[0] == 0.0
-  assert not derive_lights(s.lights).flags[0] & rw.scene.LightFlags.SHAPED
-  assert s.report.approximated["ShapingAPI.coneAngle.clamped"] == 1
-  assert s.report.approximated["ShapingAPI.coneSoftness.clamped"] == 1
-
-
 def test_an_invalid_light_is_dropped_and_the_stage_loads(tmp_path):
-  """One bad authored light (a negative intensity, a NaN color, a negative focus, a negative
-  rect size) is dropped and reported; the stage's other lights load."""
+  """One bad light is dropped and reported; the stage's other lights load."""
   stage = new_stage(tmp_path)
   UsdLux.SphereLight.Define(stage, "/Bad").CreateIntensityAttr(-5.0)
   UsdLux.DistantLight.Define(stage, "/Nan").CreateColorAttr(Gf.Vec3f(math.nan, 1.0, 1.0))
@@ -385,14 +361,6 @@ def test_an_invalid_light_is_dropped_and_the_stage_loads(tmp_path):
   s = lights(stage)
   assert list(s.lights.paths) == ["/Good"]
   assert s.report.dropped["light.invalid"] == 4
-
-
-def test_infinite_far_clip_is_unbounded(tmp_path):
-  """A camera clipping range with an infinite far plane loads as far 0 (unbounded): the builder
-  rejects non-finite values."""
-  stage = new_stage(tmp_path)
-  UsdGeom.Camera.Define(stage, "/Cam").CreateClippingRangeAttr(Gf.Vec2f(0.1, math.inf))
-  assert lights(stage).camera("/Cam").far == 0.0
 
 
 def test_camera(tmp_path):
@@ -408,12 +376,13 @@ def test_camera(tmp_path):
   assert (c.near, c.far) == pytest.approx((0.1, 10.0))
   np.testing.assert_allclose(c.xform[:, 3], [0, 0, 2])
   np.testing.assert_allclose(c.xform[:, :3], np.eye(3), atol=1e-6)  # scale removed
+  cam.CreateClippingRangeAttr(Gf.Vec2f(10.0, math.inf))  # unbounded: far 0
+  assert lights(stage).camera("/Cam").far == 0.0
 
 
 @pytest.mark.parametrize("name", ["inputs:texture:file", "texture:file"])
 def test_a_missing_dome_texture_raises_under_either_input_name(tmp_path, name):
-  """A DomeLight whose texture file does not resolve raises (or is reported, when asked), whether
-  it uses the current input name or the pre-21.02 one (both are read)."""
+  """Or is reported, when asked."""
   stage = new_stage(tmp_path)
   dome = UsdLux.DomeLight.Define(stage, "/Dome")
   dome.GetPrim().CreateAttribute(name, Sdf.ValueTypeNames.Asset).Set(Sdf.AssetPath("missing.hdr"))
@@ -424,8 +393,7 @@ def test_a_missing_dome_texture_raises_under_either_input_name(tmp_path, name):
 
 
 def test_declared_inputs_without_values_are_not_reported(tmp_path):
-  """Kit declares every input of an applied schema without a value (McUsd's DomeLight with
-  ShapingAPI): nothing is authored, nothing is reported; an authored value still is."""
+  """Kit declares every input of an applied schema: only an authored value is reported."""
   stage = new_stage(tmp_path)
   dome = UsdLux.DomeLight.Define(stage, "/Dome")
   UsdLux.ShapingAPI.Apply(dome.GetPrim())

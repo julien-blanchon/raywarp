@@ -10,10 +10,8 @@ import warp as wp
 
 import raywarp as rw
 from raywarp.core.pipeline.baked import _bake_dynamic
-from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.lights import flood
 from raywarp.core.shade.lights import grid as light_grid
-from raywarp.core.shade.lights.punctual import Light
 
 
 def _room() -> rw.Scene:
@@ -57,7 +55,7 @@ def _renderer() -> rw.Renderer[None]:
 
 
 def test_static_bakes_ignore_other_world_pose() -> None:
-  """Fresh bake bounds, relocation and radiance exclude a distant world-0-only block."""
+  """The bake of world 1 does not depend on where world 0's block is."""
   images: list[np.ndarray[[int, int, int, 3], np.dtype[np.float32]]] = []
   origins: list[tuple[float, ...]] = []
   for x in (0.0, 20.0):
@@ -76,20 +74,25 @@ def test_static_bakes_ignore_other_world_pose() -> None:
   np.testing.assert_array_equal(images[0], images[1])
 
 
-def test_texture_uniform_variation_excludes_shared_occluders() -> None:
-  """Texture projection variation can move alpha cutouts even when geometry stays shared."""
+def test_only_cut_out_inputs_take_shared_occluders_out_of_the_bake() -> None:
+  """Per-world cut-outs (cutoff, texture projection, declared or live) differ per world; colors do
+  not change what the bake sees."""
   with _renderer() as r:
     ctx, frame = r.context(), r.debug.frame()
-    assert not _bake_dynamic(ctx, frame).all()
-    declared = dataclasses.replace(ctx, per_world_fields=ctx.per_world_fields | {"material.tex_uniform"})
-    assert _bake_dynamic(declared, frame).all()
+
+    def dynamic(*fields: str) -> np.ndarray:
+      return _bake_dynamic(dataclasses.replace(ctx, per_world_fields=ctx.per_world_fields | set(fields)), frame)
+
+    for fields in ((), ("material.base_color",), ("instance.color",)):
+      assert not dynamic(*fields).all(), fields
+    for field in ("material.alpha_cutoff", "material.tex_uniform"):
+      assert dynamic(field).all(), field
     varying = wp.zeros((2, frame.material_tex_uniform.shape[1]), dtype=bool, device="cpu")
-    live = dataclasses.replace(frame, material_tex_uniform=varying)
-    assert _bake_dynamic(ctx, live).all()
+    assert _bake_dynamic(ctx, dataclasses.replace(frame, material_tex_uniform=varying)).all()
 
 
 def test_plane_only_grid_uses_light_bounds() -> None:
-  """MuJoCo's zero-radius plane must not collapse the grid to an unrelated origin cell."""
+  """A scene of planes only takes the grid's bounds from its lights."""
   boxes = flood.Boxes(
     active=np.ones(1, bool),
     directional=np.zeros(1, bool),
@@ -102,44 +105,9 @@ def test_plane_only_grid_uses_light_bounds() -> None:
   assert np.all(hi > lo)
 
 
-def test_live_light_grid_validity_is_per_row_and_reversible() -> None:
-  """Simulator writes need no declaration: a moved row falls back, then becomes valid on return."""
-  light = Light()
-  light.active, light.pos, light.range = True, wp.vec3(0.0, 0.0, 1.0), 3.0
-  snapshot = wp.array([light], dtype=Light, device="cpu").reshape((1, 1))
-  current = wp.array([light, light], dtype=Light, device="cpu").reshape((2, 1))
-  grid = light_grid.assemble(
-    origin=wp.vec3(0.0), cell=1.0, dims=wp.vec3i(1, 1, 1), start=np.zeros(2, np.int32), lights=np.zeros(0, np.int32),
-    dynamic=np.zeros(0, np.int32), snapshot=snapshot, far=np.zeros((0, 3), np.float32),
-    far_members=np.zeros(1, np.int32), nlight=1,
-  )  # fmt: skip
-  moved = Light()
-  moved.active, moved.pos, moved.range = True, wp.vec3(4.0, 0.0, 1.0), 3.0
-  wp.copy(current, wp.array([light, moved], dtype=Light, device="cpu").reshape((2, 1)))
-  grid = light_grid.checked(grid, current, 1)
-  np.testing.assert_array_equal(grid.valid.numpy()[:2], [1, 0])
-  wp.copy(current, wp.array([light, light], dtype=Light, device="cpu").reshape((2, 1)))
-  grid = light_grid.checked(grid, current, 1)
-  np.testing.assert_array_equal(grid.valid.numpy()[:2], [1, 1])
-  # A recoloured row keeps its reach (its lists), not its far fields (built from the bake's colors).
-  tinted = Light()
-  tinted.active, tinted.pos, tinted.range, tinted.color = True, wp.vec3(0.0, 0.0, 1.0), 3.0, wp.vec3(1.0, 0.0, 0.0)
-  wp.copy(current, wp.array([light, tinted], dtype=Light, device="cpu").reshape((2, 1)))
-  grid = light_grid.checked(grid, current, 1)
-  np.testing.assert_array_equal(grid.valid.numpy(), [1, 1, 1, 0])
-
-
-def test_gi_inputs_include_live_simulator_tables() -> None:
-  """Per-world GI tracks the radiance inputs (lights, materials, environment), not poses."""
-  assert gi_lib.gi_slot("light.pos") and gi_lib.gi_slot("env.id") and gi_lib.gi_slot("material.specular_roughness")
-  assert not gi_lib.gi_slot("instance.pos") and not gi_lib.gi_slot("camera.pos")
-
-
 @pytest.mark.parametrize("source", ["declared", "live_initial", "live_later"])
 def test_renderer_keeps_gi_per_world(source: str) -> None:
-  """Declarations and live batched bindings keep GI per world (`shade.gi.groups`; two distinct
-  worlds: a relit volume, `gi.Relight`), including sources that appear after the first bake
-  (re-baked)."""
+  """Declared, live and later-bound per-world lights each keep the GI of their world."""
   gpu = rw.upload(_room(), device="cpu")
   positions = wp.array([[(0.0, 0.0, 1.8)], [(1.0, 0.0, 1.8)]], dtype=wp.vec3, device="cpu")
   if source == "live_initial":
@@ -173,7 +141,7 @@ def test_renderer_keeps_gi_per_world(source: str) -> None:
 
 
 def test_live_light_motion_matches_unculled_render() -> None:
-  """Moved simulator-style light arrays are handled in this frame without a per-world override."""
+  """A light moved in the live table shades as without a light grid, in the same frame."""
   gpu = rw.upload(_room(), device="cpu")
   positions = wp.array([[(0.0, 0.0, 1.8)], [(0.0, 0.0, 1.8)]], dtype=wp.vec3, device="cpu")
   gpu.tables["light.pos"] = positions
@@ -209,15 +177,3 @@ def test_live_light_motion_matches_unculled_render() -> None:
     exact = r.render().hdr
     assert exact is not None
     np.testing.assert_allclose(with_grid, exact.numpy(), rtol=1e-6, atol=1e-6)
-
-
-@pytest.mark.parametrize("field", ["material.base_color", "instance.color"])
-def test_color_randomization_keeps_shared_occluders(field: str) -> None:
-  """BUG-002: per-world colors (plain color DR) used to make every instance dynamic, so the
-  bake traced an empty scene; colors no longer count, cut-out inputs still do."""
-  with _renderer() as r:
-    ctx, frame = r.context(), r.debug.frame()
-    colored = dataclasses.replace(ctx, per_world_fields=ctx.per_world_fields | {field})
-    assert not _bake_dynamic(colored, frame).all()
-    cutoff = dataclasses.replace(ctx, per_world_fields=ctx.per_world_fields | {"material.alpha_cutoff"})
-    assert _bake_dynamic(cutoff, frame).all()

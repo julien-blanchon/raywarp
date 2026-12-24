@@ -1,8 +1,5 @@
-"""Display-relative emission on lit materials (`MaterialFlags.DISPLAY_EMISSION`, BUG-681: glTF's
-emissive factor): the emission shows as authored at any exposure (1: the brightest LDR value),
-where the same emission as a radiance (1 nit) follows the exposure; the surface stays lit. Unlit
-materials (`MaterialFlags.UNLIT`: glTF KHR_materials_unlit, MaterialX surface_unlit) show their
-base color the same way, unlit."""
+"""Display-relative emission on lit materials: the emission shows as authored at any exposure, where
+the same emission as a radiance follows the exposure; the surface stays lit."""
 
 import numpy as np
 import warp as wp
@@ -15,8 +12,7 @@ _RES = 48
 
 def _scene(sun: float, *, unlit: bool = False) -> rw.Scene:
   """Two emissive quads (1, 0.5, 0) side by side: display-relative (left), 1 nit (right); black
-  bases, a sun of illuminance `sun`, a grey floor. `unlit`: the left quad is an unlit material of
-  base color (1, 0.5, 0) instead (no emission)."""
+  bases, a sun of illuminance `sun`, a grey floor."""
   b = rw.SceneBuilder()
   flags = rw.scene.RaywarpExt(flags=rw.scene.MaterialFlags.DISPLAY_EMISSION)
   kw = {"base_color": (0.0, 0.0, 0.0), "emission_luminance": 1.0, "emission_color": (1.0, 0.5, 0.0)}
@@ -36,8 +32,8 @@ def _scene(sun: float, *, unlit: bool = False) -> rw.Scene:
 
 
 def _patches(sun: float, ev: float, *, unlit: bool = False) -> tuple[np.ndarray, np.ndarray]:
-  """(display-relative or unlit quad, 1-nit quad) mean 8-bit rgb of their centres, seen from
-  above (`_scene`)."""
+  """(display-relative or unlit quad, 1-nit quad) mean 8-bit rgb of their centres, seen from above
+  (`_scene`)."""
   s = rw.RenderSettings().replace(
     **{"exposure.mode": "manual", "exposure.ev100": ev, "post.tone_mapper": "clamp"}, outputs=rw.Outputs.of("rgb")
   )
@@ -59,9 +55,8 @@ def _patches(sun: float, ev: float, *, unlit: bool = False) -> tuple[np.ndarray,
 
 
 def test_display_relative_emission_shows_as_authored():
-  """The flagged quad shows sRGB(1, 0.5, 0) at two exposures and two sun strengths (plus the
-  sun's specular off its black base: lit); the 1-nit quad is near black at EV 10 and follows the
-  exposure."""
+  """The flagged quad shows sRGB at two exposures and two sun strengths; the 1-nit quad is near
+  black at EV 10 and follows the exposure."""
   rows = {(sun, ev): _patches(sun, ev) for sun, ev in ((3.0, 10.0), (30.0, 10.0), (3.0, 6.0))}
   for key, (display, _nits) in rows.items():
     np.testing.assert_allclose(display[:2], [255.0, 188.0], atol=3.0, err_msg=str(key))
@@ -71,9 +66,8 @@ def test_display_relative_emission_shows_as_authored():
 
 
 def test_unlit_material_shows_its_base_color():
-  """An unlit material (`MaterialFlags.UNLIT`) shows sRGB of its base color (1, 0.5, 0) at two
-  exposures and two sun strengths: no light, no specular reaches it (a lit glossy surface would
-  show the sun's highlight and follow the exposure)."""
+  """An unlit material shows sRGB of its base color at two exposures and two sun strengths: no
+  light, no specular reaches it."""
   for sun, ev in ((3.0, 10.0), (30.0, 10.0), (3.0, 6.0)):
     unlit, _nits = _patches(sun, ev, unlit=True)
     np.testing.assert_allclose(unlit, [255.0, 188.0, 0.0], atol=3.0, err_msg=str((sun, ev)))

@@ -10,7 +10,7 @@ traversal's structures into its `SoftwareScene`). The contract, in frame order:
   `device_reason(caps)` / `scene_reason(scene)` (None when it can run on that device / trace
   `scene`, else why not), `preferred(caps)` (traversal="auto" picks it on that device: the
   device's capability decides, never the scene), what the Renderer resolves differently for it
-  (`mesh_frames`, `supersamples`) and the Warp kernels of its own that a frame
+  (`mesh_frames`) and the Warp kernels of its own that a frame
   launches (`first_frame_kernels`, compiled ahead by `core/pipeline/warmup.py`);
 - `configure(ctx)` after the Features changed, `prepare(ctx, wait=)` (compiles, structure builds;
   `wait=False` from the constructor), then per frame `refit(ctx, frame)` and
@@ -67,11 +67,6 @@ class TraceBackend(Protocol):
   name: ClassVar[str]
   # The meshes are traced through the reframed software mesh BVHs (`Features.mesh_frames`).
   mesh_frames: ClassVar[bool]
-  # spp > 1 renders one supersampled image (the temporal features then need spp 1).
-  supersamples: ClassVar[bool]
-  # The instance shapes it traces (besides deformables): what a scene-free build compiles
-  # (`core/build/variants/tiers.py` SCENE_FREE "shape_types").
-  shape_types: ClassVar[tuple[int, ...]]
   # The background compile of the current kernels (`warmup.start`; None before `prepare`).
   warm: Warmup | None
 

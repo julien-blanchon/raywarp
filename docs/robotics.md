@@ -1,18 +1,17 @@
 # Robotics
 
-A simulator keeps its state on the GPU. raywarp reads it there on every `render(state)` and writes
-the images there too, so nothing passes through the CPU. For which images you can ask for and what
-they hold, see [outputs](cameras.md#outputs).
+Render the cameras of a simulation and train on the images. The simulator keeps its state on the GPU, raywarp reads
+it there and writes the images there, so nothing passes through the CPU.
 
-| simulator | scene | state for `render` |
-| --- | --- | --- |
-| MuJoCo Warp | `rw.integrations.mujoco.scene(mjm, m)` | the `mjw.Data` |
-| MuJoCo Warp, with the looks of a USD file | `rw.integrations.mujoco.from_usd(mjm, m, "scene.usd", d)` | the `mjw.Data` |
-| Newton | `rw.integrations.newton.scene(model)` | the `newton.State` |
-| mjlab | a camera sensor, see [below](#mjlab) | |
-| Isaac Lab | a setting of its cameras, see [below](#isaac-lab) | |
+| simulator | how to connect it |
+| --- | --- |
+| [MuJoCo Warp](#a-loop-with-mujoco-warp) | `rw.integrations.mujoco.scene(mjm, m)`, then `render(d)` |
+| [Newton](#newton) | `rw.integrations.newton.scene(model)`, then `render(state)` |
+| [mjlab](#mjlab) | `RaywarpCameraSensorCfg` instead of `CameraSensorCfg` |
+| [Isaac Lab](#isaac-lab) | `renderer_cfg=RaywarpRendererCfg()` in the camera's config |
+| [MuJoCo on the CPU](#other-ways-to-use-mujoco), robosuite, dm_control | copy the poses into an `mjw.Data` |
 
-## MuJoCo Warp
+## A loop with MuJoCo Warp
 
 ```python
 import mujoco
@@ -37,13 +36,96 @@ mjw.forward(m, d)
 scene = rw.integrations.mujoco.scene(mjm, m)
 settings = rw.RenderSettings().replace(rw.FAST).replace(outputs=rw.Outputs.of("rgb", "depth"))
 r = rw.Renderer(scene, nworld=NWORLD, cameras=["overhead"], resolution=(64, 64), settings=settings)
-r.render(d)
+for _ in range(3):
+  mjw.step(m, d)
+  out = r.render(d)  # out.rgb and out.depth: (worlds, cameras, height, width), on the GPU
 ```
 
-raywarp uses the arrays of the model `m` directly. Give `m.geom_rgba`, `m.mat_rgba` or `m.cam_fovy` one row per
-world and each world shows its own values ([randomisation](domain_randomisation.md#mujoco-warp-and-mjlab)).
+For training with thousands of worlds:
 
-If your code already uses MuJoCo Warp's renderer, change the import. The functions and arguments
+- Start from `rw.FAST` and add back what the policy has to see ([which preset](settings.md#presets)).
+- Request only the outputs that the policy reads. Depth or labels without colour are much cheaper than colour.
+- Use one renderer with many worlds, not several renderers.
+- Keep the images on the GPU, as below. If memory runs out, see [use less memory](performance.md#use-less-memory).
+
+To give each world its own colours or lights, see [randomisation](domain_randomisation.md#mujoco-warp).
+
+## Observations in torch
+
+```python
+# docs: requires torch
+obs = r.render(d).torch()  # the renderer's own memory, no copy
+rgb = obs["rgb"][..., :3]  # (worlds, cameras, height, width, 3) uint8
+depth = obs["depth"]  # (worlds, cameras, height, width) float32
+```
+
+The tensors point at the same memory every frame. Create them once, and copy an image that you want to keep.
+
+A policy often wants the channels first, as floats. raywarp can write that directly into the policy's own tensor:
+
+```python
+# docs: requires torch
+import torch
+
+planar = rw.settings.ColorOutput(channels=3, planar=True, dtype="float16")
+r2 = rw.Renderer(
+  scene,
+  nworld=NWORLD,
+  cameras=["overhead"],
+  resolution=(64, 64),
+  settings=rw.RenderSettings().replace(rw.FAST).replace(outputs=rw.Outputs(rgb=planar)),
+)
+policy_input = torch.zeros((NWORLD, 3, 64, 64), dtype=torch.float16, device=str(r2.device))
+r2.bind_outputs(rgb=wp.from_torch(policy_input.view(-1)))
+r2.render(d)  # fills policy_input with values from 0 to 1
+```
+
+**JAX.** `raywarp.integrations.mujoco.mjx` copies the poses of an MJX state to the renderer (`feed`) and returns
+the outputs as JAX arrays (`to_jax`), all on the device.
+
+## Episode resets and finished worlds
+
+```python
+r.reset_worlds([0, 3])  # ids, an array of ids, or a boolean mask; no argument: every world
+r.render(d, active=wp.array([0, 2], dtype=wp.int32))  # only these worlds
+```
+
+- **`reset_worlds`:** call it when an episode restarts. raywarp then forgets the earlier frames of these worlds: the
+  temporal filter, motion, the measured exposure and the noise sequence. It accepts device arrays and does not wait
+  for the GPU.
+- **`active`:** renders only the listed worlds, and the time of the frame follows their number. It is a device array of
+  world ids; entries of -1 are skipped, so its length can stay fixed.
+
+<p align="center"><img src="figures/batch_mask.svg" alt="render with active ids draws only the listed worlds; the others keep their last image" width="100%"></p>
+
+## Physics and rendering in one graph
+
+`r.render` alone already runs almost without Python from the third frame on. To do the same for the whole loop,
+`r.capture(step, sim)` records the simulation step and the render as CUDA graphs. `launch` replays them without
+waiting for the GPU.
+
+```python
+# docs: requires cuda
+graph = r.capture(lambda: mjw.step(m, d), sim=d)
+for _ in range(100):
+  graph.launch(d)
+```
+
+To run a policy inside the same graph, pass `after=policy_step`: a function that reads `r.outputs` and writes the
+actions into the simulator's arrays. Name the arrays it uses in `arrays=lambda: {"ctrl": d.ctrl}`, so that raywarp
+can check them on each launch.
+
+| situation | what happens |
+| --- | --- |
+| you write new values into the state, per-world tables, camera poses, `active` ids or the seed | the next launch uses them |
+| you replace an array or change most settings | `launch` raises `rw.StaleBinding`; capture again ([which settings](settings.md#change-settings-while-running)) |
+| `capture` itself | runs the step once before it records. Reset the simulation afterwards if that matters. |
+| your own `wp.ScopedCapture` | do not call `render` inside it: CUDA cannot record OptiX calls, so raywarp splits its graph around them |
+| Newton, which swaps two states on each step | capture an even number of steps |
+
+## Other ways to use MuJoCo
+
+**MuJoCo Warp's own render functions.** If your code already uses them, change the import. The functions and arguments
 are the same, plus `settings=`:
 
 ```python
@@ -53,10 +135,13 @@ rc = render.create_render_context(mjm, nworld=NWORLD, cam_res=(64, 48), render_r
 render.render(m, d, rc)
 ```
 
-For MuJoCo on the CPU, robosuite and dm_control, copy the poses of each `MjData` into an
-`mjw.Data`: [`examples/mujoco_cpu.py`](../examples/mujoco_cpu.py) is a complete script.
+**MuJoCo on the CPU, robosuite, dm_control.** Copy the poses of each `MjData` into an `mjw.Data`.
+[`examples/mujoco_cpu.py`](../examples/mujoco_cpu.py) is a complete script.
 
-### mjlab
+**The looks of a USD file.** `rw.integrations.mujoco.from_usd(mjm, m, "scene.usd", d)` moves the objects with MuJoCo and
+draws them with the meshes and materials of the USD file.
+
+## mjlab
 
 `RaywarpCameraSensorCfg` replaces mjlab's `CameraSensorCfg`. Its `data.rgb` (uint8), `data.depth` (metres) and
 `data.segmentation` have the same shapes as mjlab's. Tested with mjlab 1.6.2; the main branch of mjlab is not.
@@ -99,16 +184,18 @@ from mjlab.sensor import CameraSensorCfg
 cfg.scene.sensors = tuple(RaywarpCameraSensorCfg(**vars(s)) if isinstance(s, CameraSensorCfg) else s for s in cfg.scene.sensors)
 ```
 
-- **Options:** `settings=` takes `RenderSettings`. They have to agree with mjlab's `use_shadows` (on by default here)
-  and `use_textures`, otherwise the sensor raises. `lighting=` adds lights, and `per_world=` declares what varies.
-- **When it renders:** once, when `data` is first read after a step or a reset. The next render overwrites the
-  tensors; `clone_data=True` keeps them. If a reward or termination term reads the camera, mjlab 1.6.2 gives that
-  same image to the observation, one physics substep old.
-- **Fixed objects:** by default every entity with a fixed base has its own pose per environment. For a room that
-  never moves, name only what does: `per_world=rw.PerWorld(pose=["robot/*"])`. The room is then stored
-  once and gives indirect light.
-- **Many cameras:** every sensor has its own renderer and its own copy of the textures and meshes. On a heavy scene,
-  use one plain renderer for all cameras. It also gives you every raywarp output:
+| topic | what to know |
+| --- | --- |
+| settings | `settings=` takes `RenderSettings`. They have to agree with mjlab's `use_shadows` (on by default here) and `use_textures`, otherwise the sensor raises. |
+| lights and randomisation | `lighting=` adds lights. `per_world=` declares what varies besides mjlab's own model fields ([randomisation](domain_randomisation.md#mjlab)). |
+| when it renders | Once, when `data` is first read after a step or a reset. If a reward or termination term reads the camera, mjlab 1.6.2 gives that same image to the observation, one physics substep old. |
+| keeping an image | The next render overwrites the tensors. `clone_data=True` gives you copies. |
+| a room that never moves | By default every entity with a fixed base is stored once per environment and gives no indirect light. Name only what moves, `per_world=rw.PerWorld(pose=["robot/*"])`: the room is then stored once and gives indirect light. |
+
+### Several cameras on a heavy scene
+
+Every sensor has its own renderer and its own copy of the textures and meshes. To save that memory, use one plain
+renderer for all cameras. It also gives you every raywarp [output](cameras.md#outputs):
 
 ```python
 # docs: requires mjlab cuda
@@ -150,11 +237,13 @@ view.camera_pose.fill_(eye)
 view.render(state)
 ```
 
-`rw.integrations.newton.scene(model)` is the shorter way when the plain colours of the shapes are enough
-([quickstart](quickstart.md#newton)). Worlds may contain different shapes. Cloth and soft bodies
-are drawn from the particles of the state.
+If the plain colours of the shapes are enough, `rw.integrations.newton.scene(model)` is shorter
+([quickstart](quickstart.md#newton)). Worlds may contain different shapes. Cloth and soft bodies are drawn from
+the particles of the state.
 
-raywarp also has drop-in versions of two Newton classes:
+### Replace Newton's camera or viewer
+
+`SensorCamera` has the interface of Newton's class with the same name:
 
 ```python
 from raywarp.integrations.newton.sensor import SensorCamera  # was: from newton.sensors import SensorCamera
@@ -165,12 +254,13 @@ color = camera.allocate_image_color(2, 64, 48)
 camera.update(state, wp.array([eye] * 2, dtype=wp.transformf), rays, color_image=color)
 ```
 
-`raywarp.integrations.newton.headless.ViewerRaywarpHeadless` replaces Newton's viewer and draws each frame without a window.
+`raywarp.integrations.newton.headless.ViewerRaywarpHeadless` replaces Newton's viewer and draws each frame without
+a window.
 
 ## Isaac Lab
 
-raywarp can render the cameras of Isaac Lab. Tested with version 3.1.0, without Kit and with Newton physics. PhysX and Kit are not
-tested.
+raywarp can render the cameras of Isaac Lab: set `renderer_cfg` in the camera's config. This is tested with version
+3.1.0, Newton physics and no Kit. PhysX and Kit are not tested.
 
 ```bash
 uv pip install --extra-index-url https://pypi.nvidia.com --index-strategy unsafe-best-match "isaaclab==3.1.0" raywarp
@@ -193,85 +283,9 @@ camera = CameraCfg(
 )
 ```
 
-- Data types: `rgb`, `rgba`, `rgb_hdr`, `albedo`, `depth`, `distance_to_image_plane`,
-  `distance_to_camera`, `normals`, `instance_segmentation`, `semantic_segmentation`.
-- Works per environment: camera poses and intrinsics, different assets, resets, and `randomize_visual_material`
-  events for colour, roughness, metalness and OmniPBR's specular level. Roughness and metalness change only materials
-  without textures.
-- Not supported: motion vectors, coloured segmentation, simple shading modes, distorted cameras and deformable bodies.
-  Events that change textures, lights or the sky are not applied.
-
-## Observations in torch
-
-```python
-# docs: requires torch
-obs = r.render(d).torch()  # the renderer's own memory, no copy
-rgb = obs["rgb"][..., :3]  # (worlds, cameras, height, width, 3) uint8
-depth = obs["depth"]  # (worlds, cameras, height, width) float32
-```
-
-The views point at the same memory every frame, so make them once, and copy an image that you want to keep.
-
-A policy often wants the channels first, as floats. raywarp can write that into the policy's own
-tensor:
-
-```python
-# docs: requires torch
-import torch
-
-planar = rw.settings.ColorOutput(channels=3, planar=True, dtype="float16")
-r2 = rw.Renderer(
-  scene,
-  nworld=NWORLD,
-  cameras=["overhead"],
-  resolution=(64, 64),
-  settings=rw.RenderSettings().replace(rw.FAST).replace(outputs=rw.Outputs(rgb=planar)),
-)
-policy_input = torch.zeros((NWORLD, 3, 64, 64), dtype=torch.float16, device=str(r2.device))
-r2.bind_outputs(rgb=wp.from_torch(policy_input.view(-1)))
-r2.render(d)  # fills policy_input with values from 0 to 1
-```
-
-**JAX.** `raywarp.integrations.mujoco.mjx` copies the poses of an MJX state to the renderer (`feed`) and
-returns its outputs as JAX arrays (`to_jax`), all on the device.
-
-## Episode resets and finished worlds
-
-```python
-r.reset_worlds([0, 3])  # ids, an array of ids, or a boolean mask; no argument: every world
-r.render(d, active=wp.array([0, 2], dtype=wp.int32))  # only these worlds; the others keep their last image
-```
-
-- `reset_worlds` clears what raywarp remembers of earlier frames: the temporal filter, motion, the
-  measured exposure and the noise sequence. Call it when an episode restarts. It accepts device
-  arrays without waiting for the GPU.
-- `active` is an array of world ids on the device; -1 entries are skipped. The time of a frame follows the
-  number of worlds listed.
-
-<p align="center"><img src="figures/batch_mask.svg" alt="render with active ids draws only the listed worlds; the others keep their last image" width="100%"></p>
-
-## Physics and rendering in one graph
-
-`r.capture(step, sim)` records the simulation step and the render as CUDA graphs. `launch` replays them
-with almost no Python work and without waiting for the GPU.
-
-```python
-# docs: requires cuda
-graph = r.capture(lambda: mjw.step(m, d), sim=d)
-for _ in range(100):
-  graph.launch(d)
-```
-
-To run a policy inside the same graph, pass `after=policy_step`: a function that reads
-`r.outputs` and writes the actions into the simulator's arrays. List the arrays it uses in
-`arrays=lambda: {"ctrl": d.ctrl}`, so that raywarp can check them on each launch.
-
-- Values may change in place between launches: the state, per-world tables, camera poses, the
-  `active` ids, the seed.
-- If an array is replaced, or the settings change, `launch` raises `rw.StaleBinding`. Capture again.
-- `capture` runs the step once before recording. Reset the simulation afterwards if that matters.
-- OptiX calls cannot be recorded by CUDA. raywarp splits the graph around them, so do not put
-  `render` inside your own `wp.ScopedCapture`.
-- Newton swaps two states on each step. Capture an even number of steps.
-
-`r.render` without a capture already records and replays its own part from the third frame.
+| topic | what works |
+| --- | --- |
+| data types | `rgb`, `rgba`, `rgb_hdr`, `albedo`, `depth`, `distance_to_image_plane`, `distance_to_camera`, `normals`, `instance_segmentation`, `semantic_segmentation` |
+| can differ per environment | camera poses and intrinsics, assets, and the colour, roughness, metalness and OmniPBR specular level that `randomize_visual_material` events write. Roughness and metalness change only materials without textures. |
+| not applied | events that change textures, lights or the sky |
+| not supported | motion vectors, coloured segmentation, simple shading modes, distorted cameras, deformable bodies |

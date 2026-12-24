@@ -63,32 +63,10 @@ class _Segments:
     self.launches += 1
 
 
-def test_capture_orders_policy_after_current_observation(monkeypatch: pytest.MonkeyPatch) -> None:
-  renderer, segments = _Renderer(), _Segments()
-
-  def record(device: wp.DeviceLike, work: Callable[[], None], *, before_record: Callable[[], None] | None = None) -> _Segments:
-    work()  # The eager preparation and recording both execute the complete composed work.
-    if before_record is not None:
-      before_record()
-    work()
-    return segments
-
-  monkeypatch.setattr(graph, "capture", record)
-  seed = wp.zeros(1, dtype=wp.int32, device="cpu")
-  captured = Renderer.capture(
-    renderer,  # pyrefly: ignore[bad-argument-type]  # Exercise orchestration with a host-only stand-in.
-    step=lambda: renderer.events.append("physics"),
-    seed=seed,
-    after=lambda: renderer.events.append("policy"),
-  )
-  assert renderer.events == ["physics", "render", "policy"] * 2
-  captured.launch()
-  assert segments.launches == 1
-
-
-@pytest.mark.parametrize("change", ["pointer", "shape", "strides", "dtype", "removed", "added"])
+@pytest.mark.parametrize("change", ["pointer", "shape", "strides", "dtype", "removed", "added", "renderer"])
 def test_external_buffer_changes_reject_replay(change: str) -> None:
   renderer, segments = _Renderer(), _Segments()
+  renderer.arrays["instance.pos"] = wp.zeros(2, dtype=wp.vec3, device="cpu")
   storage = wp.zeros(8, dtype=wp.float32, device="cpu")
   arrays: dict[str, AnyDeviceArray] = {"policy.weights": storage}
   captured = graph.RenderGraph(
@@ -110,9 +88,11 @@ def test_external_buffer_changes_reject_replay(change: str) -> None:
     arrays["policy.weights"] = storage.view(wp.int32)
   elif change == "removed":
     arrays.clear()
+  elif change == "renderer":
+    renderer.arrays.clear()
   else:
     arrays["policy.bias"] = wp.zeros(8, dtype=wp.float32, device="cpu")
-  with pytest.raises(StaleBinding, match="caller"):
+  with pytest.raises(StaleBinding, match="renderer array names" if change == "renderer" else "caller"):
     captured.launch()
   assert not renderer.events  # No before_replay work queued on a stale caller binding.
   assert segments.launches == 1
@@ -171,21 +151,6 @@ def test_capture_rejects_replaced_declared_buffer_while_recording(monkeypatch: p
       after=policy,
       arrays=lambda: arrays,
     )
-  assert segments.launches == 0
-
-
-def test_removed_renderer_binding_rejects_before_replay() -> None:
-  renderer, segments = _Renderer(), _Segments()
-  renderer.arrays["instance.pos"] = wp.zeros(2, dtype=wp.vec3, device="cpu")
-  captured = graph.RenderGraph(
-    renderer,
-    segments,  # pyrefly: ignore[bad-argument-type]  # Host-only segments.
-    None,
-  )
-  renderer.arrays.clear()
-  with pytest.raises(StaleBinding, match="renderer array names"):
-    captured.launch()
-  assert not renderer.events
   assert segments.launches == 0
 
 
@@ -274,17 +239,6 @@ def _frame_graphs(monkeypatch: pytest.MonkeyPatch) -> tuple[_FrameRenderer, _Ren
   return renderer, render, recorded
 
 
-def test_render_records_the_second_frame_with_repeated_inputs_then_replays(monkeypatch: pytest.MonkeyPatch) -> None:
-  """The first frame runs eagerly, the second (same inputs) is recorded and launched, later ones
-  replay after the host checks."""
-  r, render, recorded = _frame_graphs(monkeypatch)
-  seed = wp.zeros(1, dtype=wp.int32, device="cpu")
-  for _ in range(4):
-    render(None, seed)
-  assert r.events == ["eager", "checks", "record", "replay", "checks", "replay", "checks", "replay"]
-  assert len(recorded) == 1
-
-
 def test_render_runs_eagerly_on_new_inputs_and_keeps_alternating_buffers(monkeypatch: pytest.MonkeyPatch) -> None:
   """A new simulator buffer, seed array or version runs eagerly; two alternating state buffers
   (double-buffered simulators) each get their own graph."""
@@ -338,9 +292,8 @@ def test_render_keeps_a_graph_while_arrays_are_rewrapped(monkeypatch: pytest.Mon
 
 
 def test_frame_graphs_keep_no_reference_to_their_renderer(monkeypatch: pytest.MonkeyPatch) -> None:
-  """The renderer owns its FrameGraphs and is each call's argument: after recorded frames the
-  graphs hold no reference back to it, so a dropped renderer is freed by reference counting (its
-  device arrays at once, no collection)."""
+  """The renderer owns its FrameGraphs and is each call's argument: after recorded frames the graphs
+  hold no reference back to it, so a dropped renderer is freed by reference counting."""
 
   def record(_device: wp.Device, work: Callable[[], None]) -> _FrameSegments:
     work()

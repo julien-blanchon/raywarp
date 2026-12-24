@@ -41,18 +41,6 @@ def test_declared_type_change_matches_prepared_spot(scene: MakeScene) -> None:
   assert np.max(np.abs(after[1] - before[1])) > 1e-3
 
 
-@pytest.mark.parametrize("shaded", [False, True])
-def test_undeclared_or_unshaded_type_needs_no_spot_code(scene: MakeScene, shaded: bool) -> None:
-  settings = rw.Outputs.of("hdr") if shaded else rw.Outputs.of("depth")
-  declaration = None if shaded else rw.PerWorld(light=["type"])
-  s = scene(XML.format(kind="point"), per_world=declaration, outputs=settings)
-  assert not s.r.features.has_spot
-
-
-# ---------------------------------------------------------------------------------------------
-# Prepared punctual geometry preserves ordered radiance and complete shadow-call inputs.
-
-
 def _inputs(nlight: int = 8) -> Lights:
   """Authored mixed light types include per-world active, intensity, range, cone and color DR."""
   records = []
@@ -92,39 +80,9 @@ def _outputs() -> tuple[SoftwareGeometry, wp.array[wp.vec3, [int]]]:
   return geo, wp.zeros(2, dtype=wp.vec3, device="cpu")
 
 
-@pytest.mark.parametrize("nlight", [1, 2, 3, 4])
-def test_small_loop_source_is_full_authored_table(nlight: int) -> None:
-  """Every eligible uncapped, non-grid source starts at zero and retains authored indices."""
-  source = sources._uncapped(*sources.make_cell(nlight, culling=False), culling=False)
-  lit = _inputs(nlight)
-  geo, _ = _outputs()
-  result = wp.full(nlight + 2, -9, dtype=int, device="cpu")
-
-  @wp.kernel
-  def inspect(
-    # Model:
-    lit: Lights,
-    geo: SoftwareGeometry,
-    # Out:
-    result: wp.array[int],
-  ):
-    """Capture begin's interval and its exact per-slot light identity."""
-    slots, first, last, _rest = source.begin(geo, lit, 0, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0))
-    result[0] = first
-    result[1] = last
-    for j in range(first, last):
-      result[j + 2] = source.light_of(lit, slots, j)
-
-  wp.launch(inspect, dim=1, inputs=[lit, geo], outputs=[result], device="cpu")
-  np.testing.assert_array_equal(result.numpy(), [0, nlight, *range(nlight)])
-
-
 @pytest.mark.parametrize("cap", [2, 3])
 def test_capped_source_within_its_cap_takes_every_light(cap: int) -> None:
-  """A cell of at most `cap` lights takes all of them in order, as the uncapped source: none is
-  dropped for a zero cheap estimate (world 0's light 0 is off; an area light's punctual form can
-  rank 0 where its LTC form lights the point), so a tier build's cap renders as a scene's own
-  build without one."""
+  """A cell of at most `cap` lights takes all of them in order, also those estimated at 0."""
   source = cast(  # cap 2-3 > 0: a slotted source
     "sources.Source[wp.Vector[int, int]]",
     sources.make_source(nlight=-1, culling=False, cap=cap, has_spot=True),

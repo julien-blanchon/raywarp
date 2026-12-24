@@ -142,9 +142,8 @@ def flex_primitive[G: SoftwareFields](
 @specialize
 def make_tree_on(*, bound: int):
   """tree_on(geo, tree) -> whether the traversal walks BVH `tree` (`WORLD_TREE`, `SHARED_TREE`):
-  the build word's structure bit where `bound` (Features.bound) binds it (`toggles.GEO_WORLD`,
-  `GEO_SHARED`: a build compiling both trees for every scene, `kernels/probe.relight_features`),
-  else every tree compiled in (a constant the compiler folds)."""
+  the build word's structure bit where `bound` (Features.bound) has it (`toggles.GEO_WORLD`,
+  `GEO_SHARED`), else every tree compiled in (a constant the compiler folds)."""
   gate = toggles.bound_on(bound)
 
   @wp.func(inline=True)

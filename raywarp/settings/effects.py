@@ -37,9 +37,10 @@ class Reflections:
       hit chosen by a ray cone widened by the roughness); off: no reflection ray (C). MuJoCo's
       mirror `reflectance` is not drawn, on or off (the load report counts it): give the material
       a low roughness instead.
-    max_roughness: perceptual roughness above which no reflection ray is traced; the traced
-      reflection fades to the environment's specular term from half of it, and contributions of
-      a faded specular albedo below `core.kernels.reflections.MIN_WEIGHT` fade out (no ray) (R).
+    max_roughness: surfaces rougher than this get no reflected ray: their perceptual roughness
+      (`specular_roughness`) counts; the traced reflection fades to the environment's specular
+      term from half of it, and contributions of a faded specular albedo below
+      `core.kernels.reflections.MIN_WEIGHT` fade out (no ray) (R).
     shadows: shadow rays at the reflection hits: "sun" (directional lights only, e.g. `env_sun`:
       what keeps sunlight out of indoor reflections; the other lights unshadowed) or "off" (every
       light unshadowed) (C).
@@ -74,7 +75,7 @@ class Transparency:
       rays follow the layers too.
   """
 
-  enabled: Tri = "auto"
+  enabled: Tri = rebuild_field("auto", rebuild="all")  # noqa: RUF009  # a dataclasses.field
   max_layers: int = runtime_field(4, rebuild="gi", ge=1)
 
   def __post_init__(self) -> None:

@@ -1,5 +1,5 @@
-"""MDL through the MDL SDK: library and variant materials, distilled lobes, bakes and their
-domains, the disk cache, the module search, the fallback without the SDK."""
+"""MDL through the MDL SDK: distilled lobes, bakes and their domains, the disk cache, the module
+search."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from PIL import Image
 from rw_helpers import bind, new_stage, quad, texel, write_png
 from rw_helpers import material_named as _material
 from rw_helpers import mdl_material as _shader
@@ -21,6 +22,7 @@ from pxr import Sdf, UsdShade
 import raywarp as rw
 import raywarp.formats.usd
 from raywarp.formats.usd.materials.mdl.converter import ERROR
+from raywarp.scene.images import colorspace
 
 S = rw.scene.Slot
 F = Sdf.ValueTypeNames.Float
@@ -31,8 +33,8 @@ def _read(stage):
 
 
 def test_library_material_distills_to_its_constants(tmp_path):
-  """OmniPBR from raywarp's library: authored constants, the level 0.5 as F0 0.04, the
-  emission as exitance / pi; the library origin is reported."""
+  """OmniPBR from raywarp's library (reported): constants, F0 0.04, the emission as exitance /
+  pi."""
   stage = new_stage(tmp_path)
   inputs = {
     "diffuse_color_constant": (Sdf.ValueTypeNames.Color3f, (0.6, 0.2, 0.1)),
@@ -56,10 +58,8 @@ def test_library_material_distills_to_its_constants(tmp_path):
 
 
 def test_an_mdl_source_asset_wins_over_a_stale_preview_info_id(tmp_path):
-  """UsdShade's rule: `info:id` names the shader only when `info:implementationSource` is "id".
-  Isaac Sim's collected robots (Go2, ANYmal C) author `info:id = "UsdPreviewSurface"` beside
-  their OmniPBR source asset: the MDL is baked (its colour), not read as an input-less preview
-  surface (0.18 grey)."""
+  """Isaac Sim robots author `info:id = "UsdPreviewSurface"` beside their OmniPBR source asset: the
+  MDL is read."""
   stage = new_stage(tmp_path)
   inputs = {"diffuse_color_constant": (Sdf.ValueTypeNames.Color3f, (0.6, 0.2, 0.1))}
   mat = _shader(stage, "/Looks/P", "OmniPBR.mdl", "OmniPBR", **inputs)
@@ -96,8 +96,8 @@ def test_absent_dielectric_layer_does_not_remove_independent_metal(tmp_path: Pat
 
 
 def test_variant_and_called_material(tmp_path):
-  """`V(*) = OmniPBR(...)` keeps its defaults under authored inputs; a material calling another
-  module's material takes the call's arguments."""
+  """A variant keeps its defaults under authored inputs; a called material takes the call's
+  arguments."""
   stage = new_stage(tmp_path)
   (tmp_path / "Red.mdl").write_text(
     "mdl 1.6;\nimport ::OmniPBR::*;\nexport material Red(*) = ::OmniPBR::OmniPBR(diffuse_color_constant: color(0.8, 0.1, 0.1), metallic_constant: 0.25);\n"
@@ -111,21 +111,6 @@ def test_variant_and_called_material(tmp_path):
   red, wrap = _material(builder, "/Looks/R"), _material(builder, "/Looks/W")
   assert red.base_color == pytest.approx((0.8, 0.1, 0.1), abs=1e-6) and red.specular_roughness == pytest.approx(0.2)
   assert wrap.base_color == pytest.approx((0.8, 0.1, 0.1), abs=1e-6) and wrap.specular_roughness == pytest.approx(0.3)
-
-
-def test_textured_base_color_binds_the_file_through_its_tiling(tmp_path):
-  """An OmniPBR diffuse texture is the file itself, read through texture_scale (no bake)."""
-  stage = new_stage(tmp_path)
-  write_png(tmp_path / "t.png", np.full((4, 4, 3), 200, np.uint8))
-  inputs = {
-    "diffuse_texture": (Sdf.ValueTypeNames.Asset, Sdf.AssetPath("t.png")),
-    "texture_scale": (Sdf.ValueTypeNames.Float2, (4.0, 2.0)),
-  }
-  bind(quad(stage, "/A"), _shader(stage, "/Looks/T", "OmniPBR.mdl", "OmniPBR", **inputs))
-  builder = _read(stage)
-  ref = _material(builder, "/Looks/T").texture(S.BASE_COLOR)
-  assert ref is not None and ref.uv_xform == ((4.0, 0.0, 0.0), (0.0, 2.0, 0.0))
-  assert "mdl.baked" not in builder.report.counts
 
 
 _UDIM_BODY = """mdl 1.6;
@@ -143,8 +128,7 @@ export material Tiles(uniform texture_2d T = texture_2d(), uniform texture_2d P 
 @pytest.mark.parametrize("tiles", [(1001, 1002, 1011, 1012), (1001, 1002, 1004, 1011)])
 @pytest.mark.parametrize("factor", ["", " * tex::lookup_color(P, UV)"])
 def test_a_udim_set_on_an_input_shows_each_tile_in_its_place(tmp_path, tiles, factor):
-  """Bound as its atlas, or baked with a texture that repeats in every tile; tile numbers may
-  have gaps."""
+  """Bound as its atlas, or baked with a repeating texture; tile numbers may have gaps."""
   colors = dict(zip(tiles, [(255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0)], strict=True))
   for tile, rgb in colors.items():
     write_png(tmp_path / f"wood.{tile}.png", np.full((32, 32, 3), rgb, np.uint8))
@@ -179,9 +163,7 @@ def test_an_input_texture_that_does_not_decode_is_unreadable(tmp_path):
 
 
 def test_a_repaired_input_texture_is_read_again(tmp_path):
-  """The conversion kept on disk did not depend on the damaged file: the error outlived it."""
-  from PIL import Image
-
+  """The cached conversion depends on the damaged file: its error does not outlive it."""
   stage = new_stage(tmp_path)
   (tmp_path / "bad.png").write_bytes(b"not an image")
   file = (Sdf.ValueTypeNames.Asset, "./bad.png")
@@ -203,6 +185,7 @@ def test_glass_and_coat_lobes(tmp_path):
   builder = _read(stage)
   glass, clear = _material(builder, "/Looks/G"), _material(builder, "/Looks/C")
   assert glass.transmission_weight == 1.0 and glass.specular_ior == pytest.approx(1.2)
+  assert glass.specular_roughness == 0.0 and glass.base_metalness == 0.0
   assert clear.coat_weight > 0.0 and clear.ext.flags & rw.scene.MaterialFlags.COAT_GLTF
 
 
@@ -223,8 +206,8 @@ export material {name}(uniform texture_2d T = texture_2d("./t.png", ::tex::{gamm
 
 
 def test_tiled_lookups_bake_exactly_and_hit_the_disk_cache(tmp_path):
-  """Two lookups of one texture at integer tilings bake exactly over the coarser map's window;
-  the second read takes the bake from the disk cache."""
+  """Lookups at integer tilings bake exactly over the coarser map's window; a second read hits the
+  cache."""
   stage = new_stage(tmp_path)
   img = np.zeros((4, 4), np.uint8)
   img[:, :2] = 255
@@ -244,10 +227,6 @@ def test_tiled_lookups_bake_exactly_and_hit_the_disk_cache(tmp_path):
 
 
 def test_one_file_in_two_color_spaces_stays_two_textures(tmp_path):
-  """One body over one file read as linear and as sRGB binds two textures, one per space (the
-  file is read directly: roughness alpha = texel^2)."""
-  from raywarp.scene.images import colorspace
-
   stage = new_stage(tmp_path)
   img = np.full((4, 4), 128, np.uint8)
   img[:, 2:] = 0
@@ -321,8 +300,8 @@ export material World(uniform texture_2d T = texture_2d("./t.png", ::tex::gamma_
 
 @pytest.mark.parametrize("mpu", [1.0, 0.01])
 def test_world_space_lookup_becomes_a_world_projection(tmp_path, mpu):
-  """A world-position lookup is baked in the map's own window and read as a UV_SET_WORLD map in
-  scene metres, u = -100 x / S, v = 1 + 100 y / S, whatever the stage units."""
+  """Baked in the map's own window, read in scene metres (u = -100 x / S), whatever the stage
+  units."""
   stage = new_stage(tmp_path, mpu=mpu)
   write_png(tmp_path / "t.png", np.tile(np.array([[0, 255]], np.uint8), (2, 1)))
   (tmp_path / "World.mdl").write_text(WORLD_BODY)
@@ -353,9 +332,7 @@ export material Road(uniform texture_2d T = texture_2d("./t.png", ::tex::gamma_l
 
 
 def test_incommensurate_world_lookups_bake_the_finest_world_window(tmp_path):
-  """World lookups of incommensurate periods are baked over the finest one's window and read
-  through the world projection (its detail at its own density; reported), not over the mesh's UV
-  square with the position read as (u, v, 0) (the detail stretched over the whole mesh)."""
+  """Read through the world projection (reported), not stretched over the mesh's UV square."""
   stage = new_stage(tmp_path)
   write_png(tmp_path / "t.png", np.tile(np.array([[0, 255]], np.uint8), (2, 1)))
   write_png(tmp_path / "n.png", np.array([[0, 255], [255, 0]], np.uint8))
@@ -383,10 +360,8 @@ def test_unresolved_module_and_unknown_material_are_errors(tmp_path):
 
 
 def test_a_parameter_without_default_takes_its_zero_value(tmp_path):
-  """BUG-746: SimPBR_RoadPaint's `TileOrigin` / `TileSize` have no default and no stage authors
-  them: the SDK refused the call (the road markings were the magenta error material). Such a
-  parameter takes its type's default-constructed value (as Omniverse RTX renders it), reported;
-  the authored inputs keep their values."""
+  """An unauthored parameter without default takes its type's zero (as Omniverse), reported: no
+  error material."""
   stage = new_stage(tmp_path)
   (tmp_path / "Paint.mdl").write_text(
     "mdl 1.6;\nimport ::df::*;\n"
@@ -435,8 +410,8 @@ export material Edge(uniform texture_2d N = texture_2d("./n.png", ::tex::gamma_l
 
 
 def test_edge_values_are_clamped_unpacked_normals_bound_and_emission_peaks_lift(tmp_path):
-  """Out-of-range colors are clamped and reported (never a stage error); a normal map's z
-  rebuilt from x, y binds the map; a baked emission is normalised, its peak in the luminance."""
+  """Out-of-range colors are clamped and reported; a normal's rebuilt z binds the map; a baked
+  emission's peak is its luminance."""
   stage = new_stage(tmp_path)
   write_png(tmp_path / "n.png", np.full((2, 2, 3), (128, 128, 255), np.uint8))
   (tmp_path / "Edge.mdl").write_text(EDGE_BODY)
@@ -451,10 +426,7 @@ def test_edge_values_are_clamped_unpacked_normals_bound_and_emission_peaks_lift(
 
 
 def test_a_webp_texture_input_is_baked(tmp_path):
-  """A WebP input (a Pillow format the SDK's image plugins may not read: raywarp then decodes it
-  for the SDK's bake) is baked with its texels."""
-  from PIL import Image
-
+  """raywarp decodes the formats the SDK's image plugins may not read."""
   texels = np.zeros((4, 8, 4), np.uint8)
   texels[:, :4] = (200, 100, 50, 254)
   texels[:, 4:] = (10, 220, 130, 128)
@@ -577,8 +549,8 @@ export material L(uniform texture_2d T = texture_2d("./m.png", ::tex::gamma_line
 
 
 def test_a_bake_depends_on_every_texture_below_it(tmp_path):
-  """The files of a baked expression are dependencies and bake-key inputs, read by the
-  expression reader or not: an edited texture re-bakes."""
+  """The files of a baked expression are dependencies and bake-key inputs: an edited texture re-
+  bakes."""
   cache = tmp_path / "cache"
   write_png(tmp_path / "m.png", np.array([[0, 255], [255, 0]], np.uint8))
   write_png(tmp_path / "c.png", np.full((2, 2, 3), (255, 0, 0), np.uint8))
@@ -598,8 +570,7 @@ def test_a_bake_depends_on_every_texture_below_it(tmp_path):
 
 
 def test_a_bake_of_a_small_texture_is_its_size(tmp_path):
-  """A bake of an expression the reader cannot read takes the domain of its lookups: a 4 x 4
-  texture's own size, not the procedural size."""
+  """An expression the reader cannot read bakes at its lookups' size, not the procedural size."""
   stage = new_stage(tmp_path)
   write_png(tmp_path / "t.png", (np.arange(16).astype(np.uint8).reshape(4, 4) * 16))
   (tmp_path / "Sin.mdl").write_text(UV_BODY.format(name="Sin", gamma="gamma_linear", expr="float(int(A.x * 1.5)) * 0.5 + 0.25"))
@@ -646,9 +617,8 @@ export material Lobes(double gloss = 0.3)
 
 
 def test_coat_tint_anisotropy_and_double_inputs(tmp_path):
-  """A coat's tint is coat_color; its anisotropy is reported (the core's coat is isotropic), the
-  base's becomes OpenPBR's (alphas 0.6 along, 1.2 across tangent_u: stretched a quarter turn
-  from it); a double parameter takes its authored value."""
+  """The coat's tint is coat_color, its anisotropy reported; the base's becomes OpenPBR's; a double
+  input takes its value."""
   stage = new_stage(tmp_path)
   (tmp_path / "Lobes.mdl").write_text(LOBES_BODY)
   bind(quad(stage, "/A"), _shader(stage, "/Looks/L", "Lobes.mdl", "Lobes", gloss=(Sdf.ValueTypeNames.Double, 0.6)))
@@ -689,8 +659,8 @@ _TURNED = "math::cos(0.5) * state::texture_tangent_u(0) + math::sin(0.5) * state
   ],
 )
 def test_anisotropic_ggx_becomes_openpbr_anisotropy(tmp_path, u, v, tangent, rotation):
-  """Constant GGX alphas (along, across tangent_u) map exactly to OpenPBR's (alpha_t, alpha_b),
-  the stretch direction's angle from the UV tangent to ext.anisotropy_rotation."""
+  """Constant GGX alphas map exactly to OpenPBR's; the stretch direction is
+  ext.anisotropy_rotation."""
   stage = new_stage(tmp_path)
   (tmp_path / "Aniso.mdl").write_text(ANISO_BODY.format(u=u, v=v, t=tangent))
   bind(quad(stage, "/A"), _shader(stage, "/Looks/A", "Aniso.mdl", "Aniso"))
@@ -704,8 +674,7 @@ def test_anisotropic_ggx_becomes_openpbr_anisotropy(tmp_path, u, v, tangent, rot
 
 
 def test_anisotropy_with_a_varying_tangent_is_reported(tmp_path):
-  """A tangent_u that varies over the surface: the alphas still map, the UV tangent is used
-  (reported)."""
+  """The alphas still map; the UV tangent is used."""
   stage = new_stage(tmp_path)
   t = "math::normalize(float3(1.0, state::texture_coordinate(0).x, 0.0))"
   (tmp_path / "Aniso.mdl").write_text(ANISO_BODY.format(u="0.3", v="0.1", t=t))
@@ -718,8 +687,7 @@ def test_anisotropy_with_a_varying_tangent_is_reported(tmp_path):
 
 
 def test_saturate_is_kept_around_float_texels():
-  """saturate / min / max of an affine texel sum are dropped for 8-bit texels only: float
-  texels (EXR, HDR) exceed [0, 1]."""
+  """Dropped for 8-bit texels only: float texels exceed [0, 1]."""
   from raywarp.formats.usd.materials.mdl import ops
   from raywarp.formats.usd.materials.mdl.values import Lin, Node, TexDecl, TexTerm, UvMap
 
@@ -731,8 +699,7 @@ def test_saturate_is_kept_around_float_texels():
 
 
 def test_a_module_not_found_depends_on_where_it_would_be(tmp_path):
-  """A read with a module that does not resolve depends on the files it would be found at: one
-  added later makes the read stale."""
+  """A module added later makes the read stale."""
   stage = new_stage(tmp_path)
   bind(quad(stage, "/A"), _shader(stage, "/Looks/U", "Later.mdl", "Later"))
   stage.Save()
@@ -749,8 +716,8 @@ export material Skin() = material(
 
 
 def test_a_subsurface_takes_its_volume_albedo(tmp_path):
-  """A diffuse transmission over a scattering volume (OmniSurface skin) is approximated by the
-  base colour: the volume's multiple-scattering albedo (van de Hulst), not the white tint."""
+  """A diffuse transmission over a scattering volume takes the volume's multiple-scattering albedo
+  (van de Hulst)."""
   stage = new_stage(tmp_path)
   (tmp_path / "Skin.mdl").write_text(SKIN_BODY)
   bind(quad(stage, "/A"), _shader(stage, "/Looks/S", "Skin.mdl", "Skin"))
@@ -759,8 +726,7 @@ def test_a_subsurface_takes_its_volume_albedo(tmp_path):
 
 
 def test_a_conversion_is_replayed_from_the_disk_cache_until_its_files_change(tmp_path):
-  """A second read with the disk cache replays each MDL conversion (no SDK load or distill):
-  the same material, textures and reports; a changed texture file makes it a miss."""
+  """The same material, textures and reports; a changed texture file is a miss."""
   stage = new_stage(tmp_path)
   img = np.zeros((4, 4), np.uint8)
   img[:, :2] = 255
@@ -784,9 +750,7 @@ def test_a_conversion_is_replayed_from_the_disk_cache_until_its_files_change(tmp
 
 @pytest.mark.parametrize("flip", [True, False])
 def test_omnipbr_normal_maps_take_the_compiled_tangent_signs(tmp_path, flip):
-  """OmniPBR's normal map binds its compiled affine as is: the default `flip_tangent_v = true`
-  negates y (a DirectX map), `false` keeps it; `bump_factor` scales x and y
-  (scene.model.normal_map)."""
+  """`flip_tangent_v` (default true) negates y; `bump_factor` scales x and y."""
   stage = new_stage(tmp_path)
   write_png(tmp_path / "n.png", np.full((2, 2, 3), (128, 128, 255), np.uint8))
   inputs = {
@@ -811,9 +775,7 @@ def _normal_pngs(tmp_path: Path) -> None:
 
 @pytest.mark.parametrize("flatten", [1.0, 0.0])
 def test_omnipbr_clearcoat_normals(tmp_path, flatten):
-  """OmniPBR_ClearCoat over a normal map: the base binds its own map (the distiller's blend
-  toward the coat's normal undone, no bake); a flattened coat (the default 1) has the unmapped
-  normal (no flag), an unflattened one the base's (COAT_BASE_NORMAL)."""
+  """The base binds its own map without a bake; only an unflattened coat has the base's normal."""
   stage = new_stage(tmp_path)
   _normal_pngs(tmp_path)
   inputs = {
@@ -833,8 +795,6 @@ def test_omnipbr_clearcoat_normals(tmp_path, flatten):
 
 
 def test_omnisurface_coat_normal_is_its_own_map(tmp_path):
-  """OmniSurface's coat_normal_image: the coat's own normal map (`geometry_coat_normal`), the
-  base keeps geometry_normal_image; no COAT_BASE_NORMAL."""
   stage = new_stage(tmp_path)
   _normal_pngs(tmp_path)
   inputs = {
@@ -853,8 +813,7 @@ def test_omnisurface_coat_normal_is_its_own_map(tmp_path):
 
 
 def test_symbolic_rnm_matches_reference_formula():
-  """`ops.rnm` over texel terms (the distiller's add_detail_normal of two maps) evaluates to
-  reoriented normal mapping of the decoded maps."""
+  """`ops.rnm` over texel terms is reoriented normal mapping of the decoded maps."""
   from raywarp.formats.usd.materials.mdl import ops
   from raywarp.formats.usd.materials.mdl.bake_eval import Numeric, TexelPlanes
   from raywarp.formats.usd.materials.mdl.values import Lin, TexDecl, TexTerm, UvMap
@@ -875,9 +834,7 @@ def test_symbolic_rnm_matches_reference_formula():
 
 
 def test_a_process_exits_cleanly_after_an_mdl_read(tmp_path: Path) -> None:
-  """A process that read MDL materials (the SDK started, the baker's session and its committed
-  transactions alive) exits with status 0: the SDK is shut down at exit, before its own teardown
-  (which crashed with SIGSEGV)."""
+  """The SDK is shut down at exit, before its own teardown (which crashed with SIGSEGV)."""
   script = """
 import sys
 from pathlib import Path
@@ -904,8 +861,7 @@ print("distilled", kept.report.counts["mdl.distilled"])
 
 
 def test_empty_texture_inputs_are_no_texture_and_unresolved_ones_are_named(tmp_path):
-  """OmniPBR slots authored `@@` (SimReady writes every unused slot so) are "no texture", the
-  parameter default, and not reported; a file that does not resolve is reported by input."""
+  """`@@` is no texture, not reported; a file that does not resolve is reported by input."""
   stage = new_stage(tmp_path)
   asset = Sdf.ValueTypeNames.Asset
   inputs = {
@@ -923,8 +879,7 @@ def test_empty_texture_inputs_are_no_texture_and_unresolved_ones_are_named(tmp_p
 
 
 def test_node_key_tells_a_files_colour_spaces_apart():
-  """`node_key` (the identity the MDL conversion compares lookups by) distinguishes the same
-  file read in two colour spaces, or as a cube map: they hold different values."""
+  """Also a file read as a cube map."""
   from raywarp.formats.usd.materials.mdl.bake_eval import node_key
   from raywarp.formats.usd.materials.mdl.values import Lin, TexDecl, TexTerm, UvMap
   from raywarp.scene.images.colorspace import ColorSpace
@@ -939,8 +894,7 @@ def test_node_key_tells_a_files_colour_spaces_apart():
 
 
 def test_uv_map_rejects_a_world_z_term():
-  """A texture coordinate reading the world z axis has no UV-map column (row[2] is the constant):
-  uv_map raises instead of overwriting the offset."""
+  """It has no UV-map column: raises instead of overwriting the offset."""
   from raywarp.formats.usd.materials.mdl.values import WORLD_SET, Lin, UnsupportedError, UvTerm, uv_map
 
   u = Lin({UvTerm(WORLD_SET, 2): 1.0}, c=0.5)

@@ -60,16 +60,6 @@ def test_dynamic_texture_layouts_dtypes_and_immutable_handle() -> None:
   np.testing.assert_allclose(tex._linear[0].numpy()[0, 0], [0.2, 0.4, 0.8, 1.0], atol=1e-4)
 
 
-def test_dynamic_texture_odd_mips_linear_average() -> None:
-  tex = DynamicTexture(5, 3, dtype="float32", srgb=False, mipmaps=True, device="cpu")
-  img = np.zeros((3, 5, 4), dtype=np.float32)
-  img[..., 0] = np.linspace(0.0, 1.0, 5, dtype=np.float32)[None, :]
-  img[..., 3] = 1.0
-  tex.update(wp.array(img, dtype=wp.float32, device="cpu"))
-  # Full-extent area box filter preserves exact mean at the 1x1 mip level!
-  np.testing.assert_allclose(tex._linear[-1].numpy()[0, 0, 0], float(img[..., 0].mean()), atol=1e-4)
-
-
 def test_dynamic_texture_live_render_and_omm_exclusion() -> None:
   sb = SceneBuilder()
   pts = np.array([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], dtype=np.float32)
@@ -214,10 +204,8 @@ def _sample_levels(tex: DynamicTexture) -> list[np.ndarray]:
 
 
 def _assert_stored(tex: DynamicTexture, got: np.ndarray, want: np.ndarray) -> None:
-  """`got` (read) equals linear `want` once stored as `tex` stores it: 8-bit codes within one
-  code (sRGB-encoded color for an sRGB texture), float16 within one unit in the last place,
-  float32 within float32 rounding, each plus the bilinear filter's error at a texel centre
-  (1e-5 relative: the CPU sampler finds the centre in float32 on any side length)."""
+  """`got` is `want` as `tex` stores it: within one 8-bit code, one half-float step or float32
+  rounding, plus the filter's error at a texel centre (1e-5: its float32 position)."""
   if tex.stored_dtype == "uint8":
     encode = _srgb_encode if tex.srgb else (lambda x: np.clip(x, 0.0, 1.0))
     want_codes = np.rint(np.concatenate([encode(want[..., :3]), np.clip(want[..., 3:], 0.0, 1.0)], axis=-1) * 255.0)
@@ -235,10 +223,7 @@ def _assert_stored(tex: DynamicTexture, got: np.ndarray, want: np.ndarray) -> No
 @pytest.mark.parametrize("shape", [(1, 1), (13, 37), (64, 64)])
 @pytest.mark.parametrize("kind", list(KINDS))
 def test_dynamic_texture_reads_each_frame_and_its_linear_mips(kind: str, shape: tuple[int, int], mipmaps: bool) -> None:
-  """Every level of a dynamic texture reads its last update's image, filtered in linear values
-  (area means on odd sides) and stored as the texture stores it, through in-order, repeated and
-  reversed updates on one texture handle (8-bit sRGB color is decoded by the texture unit on
-  CUDA, stored as linear float16 elsewhere)."""
+  """Every level shows the last update, averaged in linear values, whatever the order of updates."""
   dtype, srgb, source = KINDS[kind]
   h, w = shape
   rng = np.random.default_rng(5)
@@ -259,8 +244,7 @@ def test_dynamic_texture_reads_each_frame_and_its_linear_mips(kind: str, shape: 
 
 @CUDA
 def test_cuda_dynamic_textures_are_freed() -> None:
-  """Dropping dynamic textures frees their device memory (texture arrays and staging levels),
-  8-bit sRGB ones included: making and dropping them again does not grow the device's use."""
+  """Making and dropping them again does not grow the device's memory."""
 
   def cycle() -> None:
     texs = [DynamicTexture(512, 512, dtype=dtype, srgb=srgb, device=DEVICE) for dtype, srgb, _ in KINDS.values()]

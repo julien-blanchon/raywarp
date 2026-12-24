@@ -131,7 +131,7 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
   # relight, and light-grid visibility through thin tracers without per-scene monolithic compiles.
   gi = ctx.effective.gi
   culling = ctx.effective.culling
-  need_relight = gi and ctx.relight is not None and _relights(ctx)
+  need_relight = gi and _relights(ctx)
   if (gi and ctx.settings.gi.update_every > 0) or ctx.settings.performance.rebuild_every > 0:
     default.append(kernel(cadence.tick))  # periodic GI updates / BVH rebuilds
   world_tree = bool(np.asarray(ctx.layout.per_world, bool).any() or ctx.scene.deformables.count)

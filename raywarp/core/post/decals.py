@@ -23,6 +23,7 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.kernels.abi.structs import WANT_RGB, Lens
+from raywarp.core.post.display.helpers import unit_camera
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 
 if TYPE_CHECKING:
@@ -153,22 +154,17 @@ def eval_decal_at(
 def _clear_tiles(
   # In:
   worlds: wp.array1d[int],
-  ncam: int,
+  cam: int,
   # Out:
   tile_counts: wp.array2d[int],
 ) -> None:
   """Zeroes per-world (or per-`(world, cam)`) 16x16 decal tile counts for active launch units."""
   uc, t = wp.tid()
-  if ncam > 1:
-    unit = uc // ncam
-    c_id = uc - unit * ncam
-  else:
-    unit = uc
-    c_id = 0
+  unit, c_id = unit_camera(uc, cam)
   w = _unit_world(worlds, unit)
   if w < 0:
     return
-  row = w * ncam + c_id if ncam > 1 else w
+  row = wp.where(cam < 0, w * -cam + c_id, w)
   tile_counts[row, t] = 0
 
 
@@ -206,92 +202,6 @@ def _camera_projection(
 def _bin_decals(
   # In:
   decals: wp.array2d[Decal],
-  cam_pos: wp.array1d[wp.vec3],
-  cam_rot: wp.array1d[wp.mat33],
-  cam_fovy_deg: wp.array1d[float],
-  cam_intrinsics: wp.array1d[wp.vec4],
-  sensor_w: float,
-  sensor_h: float,
-  conservative_full: int,
-  worlds: wp.array1d[int],
-  world_skip: wp.array1d[wp.bool],
-  use_skip: int,
-  width: int,
-  height: int,
-  tiles_x: int,
-  tiles_y: int,
-  # Out:
-  tile_counts: wp.array2d[int],
-  tile_ids: wp.array3d[int],
-) -> None:
-  """Projects decal `(w, di)` OBB corners into screen space and bins it into 16x16 tiles."""
-  unit, di = wp.tid()
-  w = _unit_world(worlds, unit)
-  if w < 0 or decals.shape[0] <= 0 or di >= decals.shape[1]:
-    return
-  if use_skip != 0 and world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]:
-    return
-  d = decals[w % decals.shape[0], di]
-  if d.color[3] <= 0.0:
-    return
-  if conservative_full != 0 or cam_pos.shape[0] <= 0 or cam_rot.shape[0] <= 0 or cam_fovy_deg.shape[0] <= 0:
-    tx0, tx1, ty0, ty1 = 0, tiles_x - 1, 0, tiles_y - 1
-  else:
-    cpos = cam_pos[w % cam_pos.shape[0]]
-    crot_t = wp.transpose(cam_rot[w % cam_rot.shape[0]])
-    intr_v = cam_intrinsics[w % cam_intrinsics.shape[0]] if cam_intrinsics.shape[0] > 0 else wp.vec4(0.0)
-    proj = _camera_projection(
-      cam_fovy_deg[w % cam_fovy_deg.shape[0]],
-      intr_v,
-      sensor_w,
-      sensor_h,
-      width,
-      height,
-    )
-    min_x, max_x, min_y, max_y = float(width), float(-1.0), float(height), float(-1.0)
-    any_front, any_behind = int(0), int(0)
-    for k in range(8):
-      sx = wp.where((k & 1) != 0, 1.0, -1.0)
-      sy = wp.where((k & 2) != 0, 1.0, -1.0)
-      sz = wp.where((k & 4) != 0, 1.0, -1.0)
-      pc = crot_t @ (d.center + d.axis_x * sx + d.axis_y * sy + d.axis_z * sz - cpos)
-      z = -pc[2]
-      if z > 1.0e-4:
-        any_front = 1
-        px = proj[2] + (pc[0] / z) * proj[0]
-        py = proj[3] - (pc[1] / z) * proj[1]
-        min_x = wp.min(min_x, px)
-        max_x = wp.max(max_x, px)
-        min_y = wp.min(min_y, py)
-        max_y = wp.max(max_y, py)
-      else:
-        any_behind = 1
-    if any_front == 0:
-      return
-    if any_behind != 0:
-      min_x, max_x, min_y, max_y = 0.0, float(width - 1), 0.0, float(height - 1)
-    if max_x < 0.0 or min_x >= float(width) or max_y < 0.0 or min_y >= float(height):
-      return
-    cl_x0 = wp.clamp(min_x, 0.0, float(width - 1))
-    cl_x1 = wp.clamp(max_x, 0.0, float(width - 1))
-    cl_y0 = wp.clamp(min_y, 0.0, float(height - 1))
-    cl_y1 = wp.clamp(max_y, 0.0, float(height - 1))
-    tx0 = wp.clamp(int(wp.floor(cl_x0)) // wp.static(DECAL_TILE), 0, tiles_x - 1)
-    tx1 = wp.clamp(int(wp.floor(cl_x1)) // wp.static(DECAL_TILE), 0, tiles_x - 1)
-    ty0 = wp.clamp(int(wp.floor(cl_y0)) // wp.static(DECAL_TILE), 0, tiles_y - 1)
-    ty1 = wp.clamp(int(wp.floor(cl_y1)) // wp.static(DECAL_TILE), 0, tiles_y - 1)
-  for ty in range(ty0, ty1 + 1):
-    for tx in range(tx0, tx1 + 1):
-      tidx = ty * tiles_x + tx
-      slot = wp.atomic_add(tile_counts, w, tidx, 1)
-      if slot < wp.static(MAX_DECALS_PER_TILE):
-        tile_ids[w, tidx, slot] = di
-
-
-@wp.kernel
-def _bin_decals_batched(
-  # In:
-  decals: wp.array2d[Decal],
   cam_pos: wp.array2d[wp.vec3],
   cam_rot: wp.array2d[wp.mat33],
   cam_fovy_deg: wp.array2d[float],
@@ -299,7 +209,7 @@ def _bin_decals_batched(
   lens: wp.array1d[Lens],
   sensor_sizes: wp.array1d[wp.vec2],
   conservative_flags: wp.array1d[int],
-  ncam: int,
+  cam: int,
   worlds: wp.array1d[int],
   world_skip: wp.array1d[wp.bool],
   use_skip: int,
@@ -311,10 +221,9 @@ def _bin_decals_batched(
   tile_counts: wp.array2d[int],
   tile_ids: wp.array3d[int],
 ) -> None:
-  """Batched multi-camera variant of `_bin_decals` over `(nunit * ncam, ndecal)`."""
+  """Projects the corners of decal `di`'s box onto the image and lists it in the tiles they span."""
   uc, di = wp.tid()
-  unit = uc // ncam
-  c_id = uc - unit * ncam
+  unit, c_id = unit_camera(uc, cam)
   w = _unit_world(worlds, unit)
   if w < 0 or decals.shape[0] <= 0 or di >= decals.shape[1] or (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
@@ -323,7 +232,7 @@ def _bin_decals_batched(
   d = decals[w % decals.shape[0], di]
   if d.color[3] <= 0.0:
     return
-  row = w * ncam + c_id
+  row = wp.where(cam < 0, w * -cam + c_id, w)
   if (
     conservative_flags[c_id] != 0
     or cam_pos.shape[0] <= 0
@@ -395,7 +304,7 @@ def _bin_decals_batched(
 def _sort_tiles(
   # In:
   worlds: wp.array1d[int],
-  ncam: int,
+  cam: int,
   tile_counts: wp.array2d[int],
   # Out:
   tile_ids: wp.array3d[int],
@@ -403,16 +312,11 @@ def _sort_tiles(
   """Sorts each 16x16 tile's binned decal indices in ascending `di` order so overlapping
   non-commutative alpha blends are 100% deterministic across parallel GPU threads."""
   uc, tidx = wp.tid()
-  if ncam > 1:
-    unit = uc // ncam
-    c_id = uc - unit * ncam
-  else:
-    unit = uc
-    c_id = 0
+  unit, c_id = unit_camera(uc, cam)
   w = _unit_world(worlds, unit)
   if w < 0:
     return
-  row = w * ncam + c_id if ncam > 1 else w
+  row = wp.where(cam < 0, w * -cam + c_id, w)
   raw_count = tile_counts[row, tidx]
   if raw_count <= 1 or raw_count > wp.static(MAX_DECALS_PER_TILE):
     return
@@ -431,64 +335,10 @@ def _apply_decals(
   decals: wp.array2d[Decal],
   tile_counts: wp.array2d[int],
   tile_ids: wp.array3d[int],
-  position: wp.array3d[wp.vec3],
-  normal: wp.array3d[wp.vec3],
-  worlds: wp.array1d[int],
-  world_skip: wp.array1d[wp.bool],
-  use_skip: int,
-  tiles_x: int,
-  write_roughness: int,
-  # Out:
-  color_buf: wp.array3d[wp.vec3],
-  roughness_buf: wp.array3d[float],
-) -> None:
-  """Applies all decals binned into pixel `(x, y)`'s 16x16 tile onto `color_buf` (and optionally
-  `roughness_buf`)."""
-  unit, y, x = wp.tid()
-  w = _unit_world(worlds, unit)
-  if w < 0 or decals.shape[0] <= 0:
-    return
-  if use_skip != 0 and world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]:
-    return
-  tidx = (y // wp.static(DECAL_TILE)) * tiles_x + (x // wp.static(DECAL_TILE))
-  raw_count = tile_counts[w, tidx]
-  if raw_count <= 0:
-    return
-  overflow = raw_count > wp.static(MAX_DECALS_PER_TILE)
-  count = decals.shape[1] if overflow else raw_count
-  nrm = normal[w, y, x]
-  if wp.length_sq(nrm) < 1.0e-6:
-    return
-  nrm = wp.normalize(nrm)
-  pos = position[w, y, x]
-  c = color_buf[w, y, x]
-  r = float(0.0)
-  if write_roughness != 0:
-    r = roughness_buf[w, y, x]
-  for k in range(count):
-    di = k if overflow else tile_ids[w, tidx, k]
-    d = decals[w % decals.shape[0], di]
-    hit, _uv, alpha = eval_decal_at(d, pos, nrm)
-    if hit:
-      dc = wp.vec3(d.color[0], d.color[1], d.color[2])
-      c = c + (dc - c) * alpha
-      if write_roughness != 0 and d.roughness >= 0.0:
-        r = r + (d.roughness - r) * alpha
-  color_buf[w, y, x] = c
-  if write_roughness != 0:
-    roughness_buf[w, y, x] = r
-
-
-@wp.kernel
-def _apply_decals_flat_batched(
-  # In:
-  decals: wp.array2d[Decal],
-  tile_counts: wp.array2d[int],
-  tile_ids: wp.array3d[int],
   position: wp.array2d[wp.vec3],
   normal: wp.array2d[wp.vec3],
   lens: wp.array1d[Lens],
-  ncam: int,
+  cam: int,
   worlds: wp.array1d[int],
   world_skip: wp.array1d[wp.bool],
   use_skip: int,
@@ -499,16 +349,15 @@ def _apply_decals_flat_batched(
   color_buf: wp.array2d[wp.vec3],
   roughness_buf: wp.array2d[float],
 ) -> None:
-  """Batched multi-camera flat variant of `_apply_decals` over `(nunit * ncam, height, width)`."""
+  """Applies the decals of pixel `(x, y)`'s tile onto `color_buf` (and `roughness_buf`)."""
   uc, y, x = wp.tid()
-  unit = uc // ncam
-  c_id = uc - unit * ncam
+  unit, c_id = unit_camera(uc, cam)
   w = _unit_world(worlds, unit)
   if w < 0 or decals.shape[0] <= 0 or (lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return
   if use_skip != 0 and world_skip.shape[0] > 0 and world_skip[w % world_skip.shape[0]]:
     return
-  row = w * ncam + c_id
+  row = wp.where(cam < 0, w * -cam + c_id, w)
   tidx = (y // wp.static(DECAL_TILE)) * tiles_x + (x // wp.static(DECAL_TILE))
   raw_count = tile_counts[row, tidx]
   if raw_count <= 0:
@@ -559,85 +408,12 @@ class DecalPass[NWorld: IntVar, H: IntVar, W: IntVar]:
     self.ntile = self.tiles_x * self.tiles_y
     self.tile_counts = wp.zeros((nworld, self.ntile), dtype=int, device=self.device)
     self.tile_ids = wp.zeros((nworld, self.ntile, MAX_DECALS_PER_TILE), dtype=int, device=self.device)
-    self._no_roughness: wp.array[float, [int, int, int]] = wp.zeros((1, 1, 1), dtype=float, device=self.device)
-    self._no_roughness_2d: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=self.device)
-    self._no_intrinsics: wp.array[wp.vec4, [int]] = wp.zeros((1,), dtype=wp.vec4, device=self.device)
-    self._no_intrinsics_2d: wp.array[wp.vec4, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4, device=self.device)
+    self._no_roughness: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=self.device)
+    self._no_intrinsics: wp.array[wp.vec4, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4, device=self.device)
     self._no_skip: wp.array[wp.bool, [int]] = wp.zeros((1,), dtype=wp.bool, device=self.device)
     self._no_worlds: wp.array[int, [int]] = wp.zeros(0, dtype=int, device=self.device)
 
-  def apply[NRow: IntVar, NDecal: IntVar](  # noqa: PLR0913  # decal pass buffers and camera parameters
-    self,
-    decals: wp.array[Decal, [NRow, NDecal]],
-    *,
-    cam_pos: wp.array[wp.vec3, [int]],
-    cam_rot: wp.array[wp.mat33, [int]],
-    cam_fovy_deg: wp.array[float, [int]],
-    position: wp.array[wp.vec3, [NWorld, H, W]],
-    normal: wp.array[wp.vec3, [NWorld, H, W]],
-    color_buf: wp.array[wp.vec3, [NWorld, H, W]],
-    roughness_buf: wp.array[float, [NWorld, H, W]] | None = None,
-    cam_intrinsics: wp.array[wp.vec4, [int]] | None = None,
-    sensor_size: tuple[float, float] = (0.0, 0.0),
-    conservative_full: bool = False,
-    world_skip: wp.array[wp.bool, [int]] | None = None,
-    worlds: wp.array[int, [int]] | None = None,
-  ) -> None:
-    """Bins per-world `decals` (shape `(1 or nworld, ndecal)`) into 16x16 tiles and composites them
-    in-place onto `color_buf` (and optional `roughness_buf`). Zero launches if `ndecal == 0`."""
-    ndecal = decals.shape[1]
-    if decals.shape[0] <= 0 or ndecal <= 0:
-      return
-    intr = self._no_intrinsics if (cam_intrinsics is None or cam_intrinsics.shape[0] <= 0) else cam_intrinsics
-    has_skip = world_skip is not None and world_skip.shape[0] > 0
-    use_skip = 1 if has_skip else 0
-    skip_buf = world_skip if (has_skip and world_skip is not None) else self._no_skip
-    w_arr = self._no_worlds if worlds is None else worlds
-    nunit = w_arr.shape[0] or self.nworld
-    if nunit < 1 or nunit > self.nworld:
-      raise ValueError(f"DecalPass.apply: nunit={nunit} out of range [1, {self.nworld}]")
-    wp.launch(_clear_tiles, dim=(nunit, self.ntile), inputs=[w_arr, 1], outputs=[self.tile_counts], device=self.device)
-    wp.launch(
-      _bin_decals,
-      dim=(nunit, ndecal),
-      inputs=[
-        decals,
-        cam_pos,
-        cam_rot,
-        cam_fovy_deg,
-        intr,
-        float(sensor_size[0]),
-        float(sensor_size[1]),
-        1 if conservative_full else 0,
-        w_arr,
-        skip_buf,
-        use_skip,
-        self.width,
-        self.height,
-        self.tiles_x,
-        self.tiles_y,
-      ],
-      outputs=[self.tile_counts, self.tile_ids],
-      device=self.device,
-    )
-    wp.launch(
-      _sort_tiles,
-      dim=(nunit, self.ntile),
-      inputs=[w_arr, 1, self.tile_counts],
-      outputs=[self.tile_ids],
-      device=self.device,
-    )
-    use_r = 0 if roughness_buf is None else 1
-    rbuf = self._no_roughness if roughness_buf is None else roughness_buf
-    wp.launch(
-      _apply_decals,
-      dim=(nunit, self.height, self.width),
-      inputs=[decals, self.tile_counts, self.tile_ids, position, normal, w_arr, skip_buf, use_skip, self.tiles_x, use_r],
-      outputs=[color_buf, rbuf],
-      device=self.device,
-    )
-
-  def apply_batched_flat[NRow: IntVar, NDecal: IntVar](  # noqa: PLR0913  # batched multi-cam decal pass
+  def apply[NRow: IntVar, NDecal: IntVar](  # noqa: PLR0913  # the images and cameras
     self,
     decals: wp.array[Decal, [NRow, NDecal]],
     *,
@@ -647,7 +423,7 @@ class DecalPass[NWorld: IntVar, H: IntVar, W: IntVar]:
     lens: wp.array[Lens, [int]],
     sensor_sizes: wp.array[wp.vec2, [int]],
     conservative_flags: wp.array[int, [int]],
-    ncam: int,
+    cam: int,
     position: wp.array[wp.vec3, [int, int]],
     normal: wp.array[wp.vec3, [int, int]],
     color_buf: wp.array[wp.vec3, [int, int]],
@@ -656,14 +432,13 @@ class DecalPass[NWorld: IntVar, H: IntVar, W: IntVar]:
     world_skip: wp.array[wp.bool, [int]] | None = None,
     worlds: wp.array[int, [int]] | None = None,
   ) -> None:
-    """Batched uniform-resolution multi-camera decal pass (`4` launches total for all `ncam`)."""
+    """Lists the (1 or nworld, ndecal) `decals` in the tiles of `cam`'s images (`unit_camera`) and
+    composites them in place onto `color_buf` (and `roughness_buf`)."""
     ndecal = decals.shape[1]
     if decals.shape[0] <= 0 or ndecal <= 0:
       return
-    if ncam < 1:
-      raise ValueError(f"DecalPass.apply_batched_flat: ncam must be >= 1, got {ncam}")
     intr = (
-      self._no_intrinsics_2d
+      self._no_intrinsics
       if (cam_intrinsics is None or cam_intrinsics.shape[0] <= 0 or cam_intrinsics.shape[1] <= 0)
       else cam_intrinsics
     )
@@ -671,13 +446,13 @@ class DecalPass[NWorld: IntVar, H: IntVar, W: IntVar]:
     use_skip = 1 if has_skip else 0
     skip_buf = world_skip if (has_skip and world_skip is not None) else self._no_skip
     w_arr = self._no_worlds if worlds is None else worlds
-    nunit = w_arr.shape[0] or (self.nworld // ncam)
-    n_rows = nunit * ncam
+    ncam = max(-cam, 1)
+    n_rows = (w_arr.shape[0] or self.nworld // ncam) * ncam
     if n_rows < 1 or n_rows > self.nworld:
-      raise ValueError(f"DecalPass.apply_batched_flat: n_rows={n_rows} out of range [1, {self.nworld}]")
-    wp.launch(_clear_tiles, dim=(n_rows, self.ntile), inputs=[w_arr, ncam], outputs=[self.tile_counts], device=self.device)
+      raise ValueError(f"DecalPass.apply: n_rows={n_rows} out of range [1, {self.nworld}]")
+    wp.launch(_clear_tiles, dim=(n_rows, self.ntile), inputs=[w_arr, cam], outputs=[self.tile_counts], device=self.device)
     wp.launch(
-      _bin_decals_batched,
+      _bin_decals,
       dim=(n_rows, ndecal),
       inputs=[
         decals,
@@ -688,7 +463,7 @@ class DecalPass[NWorld: IntVar, H: IntVar, W: IntVar]:
         lens,
         sensor_sizes,
         conservative_flags,
-        ncam,
+        cam,
         w_arr,
         skip_buf,
         use_skip,
@@ -703,14 +478,14 @@ class DecalPass[NWorld: IntVar, H: IntVar, W: IntVar]:
     wp.launch(
       _sort_tiles,
       dim=(n_rows, self.ntile),
-      inputs=[w_arr, ncam, self.tile_counts],
+      inputs=[w_arr, cam, self.tile_counts],
       outputs=[self.tile_ids],
       device=self.device,
     )
     use_r = 0 if roughness_buf is None else 1
-    rbuf = self._no_roughness_2d if roughness_buf is None else roughness_buf
+    rbuf = self._no_roughness if roughness_buf is None else roughness_buf
     wp.launch(
-      _apply_decals_flat_batched,
+      _apply_decals,
       dim=(n_rows, self.height, self.width),
       inputs=[
         decals,
@@ -719,7 +494,7 @@ class DecalPass[NWorld: IntVar, H: IntVar, W: IntVar]:
         position,
         normal,
         lens,
-        ncam,
+        cam,
         w_arr,
         skip_buf,
         use_skip,

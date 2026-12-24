@@ -137,18 +137,25 @@ def read(
   report = builder.report
   report.describe = util.describe  # prims named by their paths
   baker = SdkBaker(mdl_cache)
-  with util.few_threads(), util.asset_cache() as assets:
-    if not isinstance(stage, Usd.Stage):
+
+  def read_stage() -> tuple[Usd.Stage, StageReader, set[str]]:
+    """The open stage, its reader when done, and the files it did not find."""
+    if isinstance(stage, Usd.Stage):
+      opened = stage
+      report.source = report.source or opened.GetRootLayer().identifier
+    else:
       report.source = os.fspath(stage)
       with report.timer("usd.open"):
-        stage = util.open_stage(stage)
-    else:
-      report.source = report.source or stage.GetRootLayer().identifier
-    reader = StageReader(stage, adapter, baker, builder, max_texture_size=options.max_texture_size)
-    reader.read()
-  deps = {layer.realPath for layer in stage.GetUsedLayers() if layer.realPath}
+        opened = util.open_stage(stage)
+    with util.asset_cache() as assets:
+      reader = StageReader(opened, adapter, baker, builder, max_texture_size=options.max_texture_size)
+      reader.read()
+    return opened, reader, assets.missing
+
+  opened, reader, missing = util.with_few_threads(read_stage)
+  deps = {layer.realPath for layer in opened.GetUsedLayers() if layer.realPath}
   deps |= set(baker.dependencies()) | udim.tile_files(reader.shade.udims)
-  builder.dependencies |= deps | assets.missing
+  builder.dependencies |= deps | missing
   builder.meta.update(
     source=report.source,
     adapter="usd",

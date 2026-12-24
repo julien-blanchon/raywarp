@@ -1,9 +1,5 @@
-"""B52: emissive fixtures that are not one flat rectangle (the Isaac Hospital's ceiling lights).
-
-The Hospital's 104 troffers emit from two fluorescent tubes inside an open-bottom housing (one
-mesh, one material) and its 49 downlights from a round diffuser: before B52 neither became a
-light, so the corridors were lit by the dome through the windows only.
-"""
+"""Glowing meshes that are not one flat rectangle (tubes in a housing, round diffusers) light the
+scene."""
 
 from __future__ import annotations
 
@@ -105,8 +101,7 @@ def _bulb(radius, stretch, n=24):
 
 
 def test_a_light_bulb_is_a_sphere_light_of_its_power():
-  """A round bulb lit nothing: only flat emitters and tubes became lights. Its light is the sphere
-  around it (shadow rays end before the bulb), with the bulb's power."""
+  """The light is the sphere around it (shadow rays end before the bulb)."""
   points, tris = _bulb(0.03, 1.0)
   b = rw.SceneBuilder()
   glow = b.add_material(rw.Material(emission_luminance=1000.0, emission_color=(1, 1, 1)))
@@ -154,9 +149,8 @@ def test_shapes_reject_bars_and_split_parts():
 
 
 def test_box_panel_thickness_ratio_matches_meshes():
-  """A box is a panel when thinner than `max_thickness` (0.02) x its largest side, as meshes are;
-  a thicker one gets a light per face carrying >= MIN_PART_POWER of its power (its two large
-  faces here, not its 0.03 m edges)."""
+  """A box thinner than 0.02 of its largest side is one panel; a thicker one gets a light per
+  face with enough of its power."""
   b = rw.SceneBuilder()
   glow = b.add_material(
     rw.Material(base_color=(1.0, 1.0, 1.0), specular_roughness=1.0, emission_luminance=500.0, emission_color=(1, 1, 1))
@@ -168,8 +162,7 @@ def test_box_panel_thickness_ratio_matches_meshes():
 
 
 def test_zero_thickness_box_and_degenerate_plane_load():
-  """A box of zero thickness (size 0 across it) is a two-sided panel, a plane flattened to a line
-  by its transform none: neither stops the load with a degenerate light frame."""
+  """A box of no thickness is a two-sided panel, a plane flattened to a line no light."""
   b = rw.SceneBuilder()
   glow = _glow(b)
   flat = b.add_instance("box", size=(0.5, 0.25, 0.0), material=glow)
@@ -196,9 +189,7 @@ def _rotation(angle: float) -> np.ndarray[[3, 3], np.dtype[np.float64]]:
 
 
 def test_fits_in_the_mesh_frame_equal_world_fits():
-  """A fixture placed by a similarity (scale x rotation + translation) is fitted once per (mesh,
-  material, scale) in its own frame and placed: the lights equal those of the same geometry
-  fitted in world space; a non-uniform scale is fitted in world space."""
+  """A fixture fitted in its own frame and placed gives the lights of the placed geometry."""
   points, tris = _troffer()
   disk_points, disk_tris = _disk(0.1)
   points, disk_points = 100.0 * points, 100.0 * disk_points  # authored in cm, placed in m
@@ -271,8 +262,7 @@ def _mesh(*parts: tuple[np.ndarray, np.ndarray]) -> tuple[np.ndarray, np.ndarray
 
 
 def test_back_light_into_the_own_housing_is_dropped():
-  """A two-sided diffuser inside its fixture's open-bottom housing (one emissive mesh) lights only
-  down: its back faces the housing's top. Without the housing it lights both ways."""
+  """A two-sided diffuser under its housing lights only down; without the housing both ways."""
   diffuser = _quad(0.0, 0.0, 0.25, 0.01, double=True)
   for housing, emits in ((True, [[0, 0, -1]]), (False, [[0, 0, -1], [0, 0, 1]])):
     b = rw.SceneBuilder()
@@ -284,9 +274,7 @@ def test_back_light_into_the_own_housing_is_dropped():
 
 
 def test_coplanar_parts_that_fill_a_rectangle_are_one_light():
-  """Four 0.4 m squares 0.1 m apart (a diffuser split by frame bars: the faces cover 79 % of the
-  0.9 m square, below the one-rectangle fill) become one 0.9 m light emitting their power; two
-  squares 1 m apart stay two lights."""
+  """Four squares split by narrow bars are one light of their power, two far ones stay two."""
   grid = _mesh(*(_quad(x, y, 0.2, 0.0, double=False) for x in (-0.25, 0.25) for y in (-0.25, 0.25)))
   apart = _mesh(_quad(-0.7, 0.0, 0.2, 0.0, double=False), _quad(0.7, 0.0, 0.2, 0.0, double=False))
   for (points, tris), n in ((grid, 1), (apart, 2)):
@@ -309,10 +297,8 @@ def _square(x: float, half: float) -> shapes.Panel:
 
 
 def test_repeated_merges_count_the_source_area_not_the_merged_rectangles():
-  """Eight 1 m squares 0.4 m apart in a row: neighbours fill 83 % of their rectangle, all eight
-  only 74 % (8 / 10.8 m^2), below MERGE_FILL. Counting merged rectangles as cover drifted up and
-  made them one light; every merged light now holds at least MERGE_FILL of source area, and the
-  power is kept."""
+  """Neighbours in a row fill their rectangle, all eight do not: every merged light holds at least
+  MERGE_FILL of source area."""
   items: list[tuple[shapes.Emitter, shapes.Vec3]] = [(_square(1.4 * k, 0.5), np.ones(3)) for k in range(8)]
   out = fixtures.merge_coplanar(items)
   assert 1 < len(out) < 8
@@ -340,9 +326,7 @@ def test_parallel_ray_culling_and_chunks_match_the_full_test(monkeypatch):
 
 
 def test_open_sides_of_a_million_triangle_fixture_stays_small():
-  """A two-sided diffuser under a 1M-triangle housing ceiling (a 708 x 708 quad grid, 4 x 4 m)
-  lights only down; the side test culls the triangles off its footprint, so it allocates far less
-  than the 16 rays x 1M triangles x 3 float64 (384 MB per array) of an unculled test."""
+  """The test for open sides skips the triangles off its footprint (all of them took 384 MB)."""
   import tracemalloc
 
   n = 708
@@ -364,8 +348,7 @@ def test_open_sides_of_a_million_triangle_fixture_stays_small():
 
 
 def test_a_repeat_fit_is_remembered_and_follows_its_inputs(tmp_path, monkeypatch):
-  """The fit of a scene is remembered on disk: a repeat fits nothing and returns the same lights
-  and report entries; moving the fixture or changing its emission fits again."""
+  """A second fit reads the disk; a moved fixture or another emission fits again."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
 
   def scene(z: float, luminance: float = 500.0) -> rw.Scene:
@@ -393,9 +376,7 @@ def test_a_repeat_fit_is_remembered_and_follows_its_inputs(tmp_path, monkeypatch
 
 
 def test_textured_two_sided_emitter_matches_the_untextured_one():
-  """A double-layer 0.5 m diffuser (faces both ways: two lights back to back) emits the same
-  radiance per side whether its emission is a constant (untextured) or a constant white texture:
-  the faces' power spreads over both emitting sides, not over one side's area (2x radiance)."""
+  """The power spreads over both sides, not over one (twice the light)."""
   points, tris = _quad(0.0, 0.0, 0.25, 0.0, double=True)
   uvs = (points[:, :2] + 0.25) / 0.5
   radiance = []
@@ -417,8 +398,7 @@ def test_textured_two_sided_emitter_matches_the_untextured_one():
 
 
 def test_world_projected_emission_texture_is_factor_only():
-  """A world-projected emission texture (UV_SET_WORLD) is not read through the mesh's own UVs:
-  the light uses the emission factor alone, reported as an approximation."""
+  """It is not read through the mesh's UVs, and the report says so."""
   points, tris = _quad(0.0, 0.0, 0.25, 0.0, double=False)
   uvs = np.array([[0.0, 0.0], [0.1, 0.0], [0.1, 0.1], [0.0, 0.1]])  # inside the texture's dark half
   b = rw.SceneBuilder()
@@ -473,9 +453,7 @@ def _closed_box_mesh(hx: float, hy: float, hz: float) -> tuple[np.ndarray, np.nd
 
 
 def test_closed_emissive_mesh_box_extracts_panel_lights_and_rejects_open_housing():
-  """Closed rectangular emissive meshes thicker than `max_thickness` (e.g. a 4 cm Blender ceiling
-  panel exported as a triangle mesh) extract into `RectLight` faces with exact radiance, while an
-  open 5-sided housing is rejected by `mesh_box`."""
+  """A thick closed glowing box lights by its faces; an open housing is no box."""
   pts, tris = _closed_box_mesh(0.6, 0.4, 0.02)  # 1.2 x 0.8 x 0.04 m closed panel (thickness = 4 cm > 2 cm)
   faces = shapes.mesh_box(pts.astype(np.float64), tris.astype(np.int64), min_fill=0.85)
   # Two 1.2x0.8 main faces + two 1.2x0.04 long edges (>= 2% power); short 0.8x0.04 edges omitted.
@@ -512,8 +490,7 @@ def _strip_lights(cover: rw.Material, z: float, mirror: float = 1.0) -> list[flo
 
 
 def test_a_panel_light_hidden_by_another_mesh_is_dropped():
-  """The back light of an LED strip was placed inside the channel the strip is fixed to: it lit
-  nothing and cost a light. It stays when the cover is above the light, below the face, or glass."""
+  """The back light of an LED strip inside its channel lit nothing and cost a light."""
   aluminium, glass = rw.Material(base_metalness=1.0), rw.Material(transmission_weight=1.0)
   assert _strip_lights(aluminium, 1.0025) == [-1.0]
   assert _strip_lights(aluminium, 1.0025, mirror=-1.0) == [-1.0]  # a mirrored copy

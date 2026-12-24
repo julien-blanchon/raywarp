@@ -69,10 +69,8 @@ def test_constants_follow_the_mapping_table():
 
 
 def test_texture_roles_bind_the_slots_the_device_reads():
-  """`texture=` is an rgb layer (BASE_COLOR; untextured emission follows the textured base:
-  EMISSION_COLOR); orm reads red / green / blue into occlusion / roughness / metalness; opacity its
-  red channel; texrepeat / texuniform reach the UV transform and UV_WORLD; a cut-out ignores the
-  rgba alpha (the device tests the opacity layer only)."""
+  """`texture=` is BASE_COLOR; orm splits by channel; opacity reads red; texrepeat / texuniform
+  reach the UVs."""
   _, (_, glow, layered, cut) = _materials()
   assert glow.texture(Slot.BASE_COLOR) is not None
   assert glow.texture(Slot.EMISSION_COLOR) == glow.texture(Slot.BASE_COLOR)
@@ -151,10 +149,8 @@ _MODELS = (
 
 @pytest.mark.parametrize("path", _MODELS, ids=lambda p: p.stem)
 def test_alias_identity_of_the_device_tables(path):
-  """The aliased device tables hold the derived quantities of the canonical materials
-  (`core/pipeline/derive/materials.py`): reflectance = m.mat_specular and base = m.mat_rgba exactly;
-  the emitted radiance (peak x tint) is MuJoCo's m.mat_emission x the rgb, which the core computes
-  by scaling the base color with the aliased m.mat_emission. Cut-outs (MASK) keep only the rgb."""
+  """The aliased tables are m.mat_specular, m.mat_rgba and m.mat_emission x rgb exactly; cut-outs
+  keep only the rgb."""
   if not path.exists():
     pytest.skip(f"{path} missing (downloaded assets under $MJPBR_ASSET_DIR)")
   _check_alias_identity(mujoco.MjModel.from_xml_path(str(path)))
@@ -207,11 +203,8 @@ _CUTOUTS = """
   ],
 )
 def test_cutouts_follow_the_device(name, reports, cutout):
-  """A cut-out as the device draws it (it tests the opacity layer's texel against the cutoff and
-  draws what passes opaque): (A) rgba alpha 0.2 with an opacity layer cuts on the layer alone;
-  (B) an rgba layer without an opacity layer and (C) a < cutoff without any layer are opaque, not
-  cut. The device cutoff table keeps the authored value (pixel-neutral); the reports say what is
-  ignored."""
+  """A cut-out tests the opacity layer alone; without that layer the material is opaque; the ignored
+  alpha is reported."""
   import mujoco_warp as mjw
   import warp as wp
 

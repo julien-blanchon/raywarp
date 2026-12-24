@@ -1,26 +1,15 @@
 """The test jobs' compile cache: a warm snapshot per kernel-code digest; where a suite compiles.
 
-A CPU test job's kernels (Warp's CPU modules, the megakernels, the OptiX programs' PTX compiled
-by NVRTC on the CPU) are keyed by their code. The job's generic `warp` cache family is ~25 GB of
-every tree's modules (1.5-2 min to restore, too large to save: BUG-289), so a suite started
-cold. Here a test job keeps its own snapshot, keyed by the digest of the code that makes kernels
-(`key`: `raywarp/`, `tests/`, `tools/` sources and the Warp release), holding only what the
-suite loaded:
+A CPU test job's compiled kernels are keyed by their code. The job keeps a snapshot of what its
+suite loaded, keyed by the digest of the code that makes kernels (`key`):
 
-  python -m tests.kernel_snapshot restore DIR    # DIR/tests.<key>.tar, else the newest (a near
-  tree) python -m pytest -p tests.kernel_snapshot ...  # records each Warp module load, PTX build
-  ($LOG_ENV) python -m tests.kernel_snapshot save DIR       # the loaded modules ->
-  DIR/tests.<key>.tar
+  python -m tests.kernel_snapshot restore DIR        # DIR/tests.<key>.tar, else the newest
+  python -m pytest -p tests.kernel_snapshot ...      # records each module load and PTX build
+  python -m tests.kernel_snapshot save DIR           # the loaded modules -> DIR/tests.<key>.tar
+  python -m tests.kernel_snapshot report             # compile seconds per module family and test
 
-DIR is the job's cache key directory on the bucket (`/data/cache/<env>-cpu-warp<version>`: the
-`tests` family of `tools.hf cache`; the newest `KEEP` are kept).
-  python -m tests.kernel_snapshot report          # compile seconds per module family and per test
-  file
-
-A rerun of the same tree restores its own snapshot (every module a load); a changed tree restores
-the newest snapshot, whose unchanged modules still load. (No CPU test of the render and contracts
-areas compiles an OptiX programs' PTX: 0 of 1 597 loads, `w10r-suite-cold`; the recorder counts
-any that does.)
+DIR is the job's cache key directory on the bucket (the `tests` family of `tools.hf cache`). A
+rerun of the same tree loads every module; a changed tree still loads the unchanged ones.
 """
 
 from __future__ import annotations

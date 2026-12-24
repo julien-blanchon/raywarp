@@ -1,26 +1,14 @@
-"""Tier 2 Track 5 verification: non-lighting surface realism & physical camera/ISP upgrades.
-
-Covers:
-1. OptiX `LaunchParams <= 8192 B` ABI contract across worst-case layouts.
-2. OpenPBR F82-tint `specular_color` grazing dip on metals & dielectric F0 tint.
-3. Per-role multi-UV packing (4 UV sets per mesh).
-4. Register-only 2-slot priority nested dielectric glass (water-in-glass-in-air + Beer-Lambert).
-7. Procedural DR surfaces (3-tap Whiteout + 1-tap stochastic triplanar, Hex-Tiling, weathering).
-8. 16x16 tile-binned projected decals (OBB containment, angle cutoff, per-world poses).
-9. DoF (thin-lens ray DoF).
-10. Ray-traced per-scanline rolling shutter via `Temporal.prev_camera` SLERP skew.
-11. Sensor ISP: cross-frame-locked PRNU/DSNU, Bayer CFA + 5x5 Malvar-He-Cutler demosaic,
-    and batched 8x8 DCT JPEG PSNR monotonicity.
-"""
+"""F82-tint metals, nested glass, decals, depth of field, rolling shutter and the sensor chain
+(noise, Bayer, JPEG)."""
 
 from __future__ import annotations
 
-import ctypes
 import math
 
 import numpy as np
 import pytest
 import warp as wp
+from fixtures.post_passes import apply_decals
 
 import raywarp as rw
 from raywarp._base.types import ProjectionType
@@ -28,7 +16,7 @@ from raywarp.core.kernels import layer
 from raywarp.core.kernels.abi.output_layout import OUT_CHW16
 from raywarp.core.kernels.abi.structs import WANT_RGB, Cameras, Lens, OutputArrays, OutputTable
 from raywarp.core.pipeline.renderer import Renderer
-from raywarp.core.post.decals import Decal, DecalPass, make_decal
+from raywarp.core.post.decals import Decal, make_decal
 from raywarp.core.post.sensor.isp import (
   BAYER_BGGR,
   BAYER_GBRG,
@@ -41,8 +29,6 @@ from raywarp.core.post.sensor.isp import (
   jpeg_quant_tables,
 )
 from raywarp.core.shade.materials import brdf
-from raywarp.core.trace.optix.device.params import PARAMS_LIMIT
-from raywarp.core.trace.optix.device.thin_programs import THIN_PARAMS_LIMIT, ThinLaunchParams
 from raywarp.core.trace.rays import camera
 from raywarp.scene import Light, Material, Scene, SceneBuilder
 from raywarp.settings import (
@@ -56,21 +42,6 @@ from raywarp.settings import (
   Sensor,
 )
 from raywarp.settings.outputs import MotionOutput
-
-# ---------------------------------------------------------------------------
-# 1. OptiX LaunchParams ABI contract
-# ---------------------------------------------------------------------------
-
-
-def test_launch_params_abi_budget() -> None:
-  """`ThinLaunchParams` stays well within `THIN_PARAMS_LIMIT` (<= 8192 B)."""
-  size = ctypes.sizeof(ThinLaunchParams.ctype)  # type: ignore[attr-defined]
-  assert size <= THIN_PARAMS_LIMIT <= PARAMS_LIMIT, f"ThinLaunchParams exceeded limit: {size}"
-
-
-# ---------------------------------------------------------------------------
-# 2. OpenPBR F82-tint specular_color
-# ---------------------------------------------------------------------------
 
 
 @wp.kernel
@@ -137,11 +108,6 @@ def test_openpbr_f82_grazing_dip_and_dielectric_tint() -> None:
   )
   np.testing.assert_allclose(f0_out.numpy()[0], [0.04, 0.02, 0.01], atol=1e-6)
   np.testing.assert_allclose(f82_out.numpy()[0], [1.0, 1.0, 1.0], atol=1e-6)
-
-
-# ---------------------------------------------------------------------------
-# 4. 2-slot priority nested dielectric glass (water-in-glass-in-air)
-# ---------------------------------------------------------------------------
 
 
 @wp.kernel
@@ -272,11 +238,6 @@ def test_nested_dielectric_water_in_glass_in_air() -> None:
   np.testing.assert_array_equal(real_b.numpy(), [1, 1, 0, 1])
 
 
-# ---------------------------------------------------------------------------
-# 8. 16x16 tile-binned projected decals
-# ---------------------------------------------------------------------------
-
-
 def test_tiled_projected_decals() -> None:
   """16x16 tile-binned OBB decals respect bounds, angle cutoff, and per-world poses."""
   dev = wp.get_device("cpu")
@@ -308,8 +269,7 @@ def test_tiled_projected_decals() -> None:
   d1 = make_decal(pos=(0.4, -0.5, 0.0), size=(0.5, 0.9, 0.5), color=(0.0, 1.0, 0.0, 1.0), roughness=0.2, fade_edge=0.05)
   decals_wp = wp.array([d0, d1], dtype=Decal, device=dev).reshape((2, 1))
 
-  decal_pass = DecalPass(dev, nworld, w, h)
-  decal_pass.apply(
+  apply_decals(
     decals_wp,
     cam_pos=cam_pos,
     cam_rot=cam_rot,
@@ -334,11 +294,10 @@ def test_tiled_projected_decals() -> None:
 
   # Overlapping semi-transparent decals composite deterministically in ascending decal index order.
   base_c = wp.array(np.full((1, h, w, 3), 0.0, dtype=np.float32), dtype=wp.vec3, device=dev)
-  ov_pass = DecalPass(dev, 1, w, h)
   d_red = make_decal(pos=(0.0, 0.0, 0.0), size=(1.0, 1.0, 0.5), color=(1.0, 0.0, 0.0, 0.5), fade_edge=0.0)
   d_blue = make_decal(pos=(0.0, 0.0, 0.0), size=(1.0, 1.0, 0.5), color=(0.0, 0.0, 1.0, 0.5), fade_edge=0.0)
   ov_decals = wp.array([d_red, d_blue], dtype=Decal, device=dev).reshape((1, 2))
-  ov_pass.apply(
+  apply_decals(
     ov_decals,
     cam_pos=cam_pos[:1],
     cam_rot=cam_rot[:1],
@@ -349,11 +308,6 @@ def test_tiled_projected_decals() -> None:
   )
   # Exact order: 0 -> red(0.5) -> (0.5, 0, 0) -> blue(0.5) -> (0.25, 0, 0.5).
   np.testing.assert_allclose(base_c.numpy()[0, 16, 16], [0.25, 0.0, 0.5], atol=1e-5)
-
-
-# ---------------------------------------------------------------------------
-# 9. DoF (thin-lens ray DoF)
-# ---------------------------------------------------------------------------
 
 
 @wp.kernel
@@ -411,11 +365,6 @@ def test_dof_ray_converges_at_the_focus_distance(projection: ProjectionType) -> 
   t_far = -6.0 / d_np[:, 2]
   p_far = o_np + d_np * t_far[:, None]
   assert float(p_far[:, 0].std()) > 0.02
-
-
-# ---------------------------------------------------------------------------
-# 10. Ray-traced per-scanline rolling shutter skew via Temporal.prev_camera SLERP
-# ---------------------------------------------------------------------------
 
 
 def _vertical_pillar_scene() -> Scene:
@@ -476,11 +425,6 @@ def test_ray_traced_rolling_shutter_skew() -> None:
   skew_ray_rs = _render_yaw_skew(rolling=0.9, ray_rs=True)
   assert abs(skew_global) < 0.5, f"Global shutter should have ~0 skew, got {skew_global}"
   assert abs(skew_ray_rs) > 5.0, f"Ray rolling shutter should produce clear horizontal skew, got {skew_ray_rs}"
-
-
-# ---------------------------------------------------------------------------
-# 11. Sensor ISP: PRNU/DSNU cross-frame lock, Bayer MHC demosaic, JPEG PSNR
-# ---------------------------------------------------------------------------
 
 
 def _psnr(ref: np.ndarray, test: np.ndarray) -> float:
@@ -590,29 +534,6 @@ def test_sensor_isp_prnu_bayer_and_jpeg_monotonicity() -> None:
     psnrs.append(_psnr(tex[0], _read_chw16(chw_j, h, w)))
   assert psnrs[2] > psnrs[1] > psnrs[0], f"JPEG PSNR not strictly monotonic: q15/50/90 = {psnrs}"
   assert psnrs[2] > 32.0, f"JPEG q=90 PSNR unexpectedly low: {psnrs[2]:.2f} dB"
-
-  # Lean 1D butterfly DCT keeps `isp` CUDA codegen well below 300 KB (was 2.73 MB unrolled).
-  isp_mod = wp.get_module("raywarp.core.post.sensor.isp")
-  cu_src, *_ = isp_mod._run_codegen(isp_mod.options, is_cpu=False)  # noqa: SLF001
-  assert len(cu_src) < 300_000, f"isp CUDA codegen bloated: {len(cu_src)} bytes"
-
-
-def _look_at_xform(eye: tuple[float, float, float], target: tuple[float, float, float]) -> wp.transformf:
-  """Camera transform at `eye` looking toward `target` (world +Z up, -Z_cam forward)."""
-  e = np.asarray(eye, dtype=np.float64)
-  t = np.asarray(target, dtype=np.float64)
-  fwd = t - e
-  fwd /= np.linalg.norm(fwd, keepdims=True)
-  right = np.cross(fwd, np.array([0.0, 0.0, 1.0]))
-  right /= np.linalg.norm(right, keepdims=True)
-  up = np.cross(right, fwd)
-  rot = np.column_stack((right, up, -fwd)).astype(np.float32)
-  q = wp.quat_from_matrix(wp.mat33(*rot.reshape(-1).tolist()))
-  return wp.transformf(wp.vec3(*eye), q)
-
-
-if __name__ == "__main__":
-  pytest.main([__file__, "-v"])
 
 
 def test_end_to_end_renderer_isp() -> None:

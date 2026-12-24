@@ -12,7 +12,7 @@
                            1 - shininess / 0, glTF)
   mat_emission e           emission_luminance = e in MuJoCo's display-relative unit
                            (`Capabilities.physical_emission` False); emission_color = rgb with the
-                           base texture (the core scales the textured base color), or the
+                           base texture (the core scales the textured base colour), or the
                            role="emissive" texture (white constant)
   mat_texid[role]          rgb -> BASE_COLOR (wins over rgba); rgba -> BASE_COLOR + GEOMETRY_OPACITY
                            (alpha); opacity -> GEOMETRY_OPACITY (red; with an rgba layer the device

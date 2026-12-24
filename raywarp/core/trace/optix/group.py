@@ -168,7 +168,7 @@ class InstanceGroup:
     primitive_types: custom-primitive types present, in SBT order.
     tri_instance, curve_instance, prim_instance: device copies of the member lists.
     prim_code: (rows, nprim) the instance of each custom primitive, -1 - instance when hidden (its
-      intersection program's input: `hits.make_intersection`).
+      intersection program's input).
     built: built once (later frames may refit).
     handle: the IAS's traversable handle (0: no member).
   """

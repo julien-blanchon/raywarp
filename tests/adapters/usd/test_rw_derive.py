@@ -1,5 +1,4 @@
-"""The derived GPU material table (`core/pipeline/upload/materials.py`) and the canonical material's
-validation (`checks.material`): exactness properties of canonical_design.md §2.2 / §2.4."""
+"""The derived GPU material table and the canonical material's validation."""
 
 from __future__ import annotations
 
@@ -10,7 +9,7 @@ import pytest
 
 pytest.importorskip("hypothesis")
 
-from hypothesis import given, settings
+from hypothesis import given
 from hypothesis import strategies as st
 
 import raywarp as rw
@@ -35,8 +34,7 @@ def _derive(*mats: Material) -> tuple[materials.DerivedMaterials, rw.scene.LoadR
 
 @given(s=f32s, ior=st.floats(1.0078125, 3.0, width=32))
 def test_reflectance_is_exact_for_a_level(s, ior):
-  """w = 4 s^2 with s a float32 level: r = s x 5 |ior - 1| / (ior + 1), the legacy reflectance,
-  exactly (4 s^2 / 4 = s^2 and sqrt(fl(s^2)) = s in IEEE arithmetic)."""
+  """w = 4 s^2 with s a float32 level gives r = s x 5 |ior - 1| / (ior + 1) exactly."""
   d, _ = _derive(Material(specular_weight=4.0 * s * s, specular_ior=ior))
   ior64 = float(np.asarray(ior, np.float32))
   assert d.reflectance[0] == np.asarray(min(s * (5.0 * abs(ior64 - 1.0) / (ior64 + 1.0)), 2.5), np.float32)
@@ -52,8 +50,7 @@ def test_full_transmission_takes_the_transmission_color_exactly(base, tint):
 
 @given(weight=units, roughness=units, coat_roughness=units)
 def test_gltf_coat_is_unchanged_at_ior_1_5(weight, roughness, coat_roughness):
-  """A COAT_GLTF coat at coat_ior 1.5 (q = 1): the device coat weight is `coat_weight` and the
-  base keeps its roughness and F0."""
+  """The device coat weight is `coat_weight`; the base keeps its roughness and F0."""
   mat = Material(
     specular_roughness=roughness,
     coat_weight=weight,
@@ -68,19 +65,12 @@ def test_gltf_coat_is_unchanged_at_ior_1_5(weight, roughness, coat_roughness):
 
 @given(weight=st.floats(0.015625, 1.0, width=32), roughness=units, coat_roughness=units, ior=st.floats(1.25, 2.0, width=32))
 def test_openpbr_coat_roughens_the_base(weight, roughness, coat_roughness, ior):
-  """A coupled coat roughens an untextured base (min(1, 2 c^4 + r^4)^(1/4), mixed by the weight);
-  its weight stays the authored one (its IOR is its own: the device's F0((n - 1) / (n + 1))²)."""
+  """min(1, 2 c^4 + r^4)^(1/4), mixed by the weight; the weight stays the authored one."""
   d, _ = _derive(Material(specular_roughness=roughness, coat_weight=weight, coat_roughness=coat_roughness, coat_ior=ior))
   r, c, w = (float(np.asarray(x, np.float32)) for x in (roughness, coat_roughness, weight))
   under = min(1.0, 2.0 * c**4 + r**4) ** 0.25
   assert d.specular_roughness[0] == pytest.approx(r + (under - r) * w, rel=1e-6, abs=1e-7)
   assert d.coat[0] == w
-
-
-def test_property_tests_have_no_deadline():
-  """The suite's Hypothesis profile has no per-example deadline: one stall of a busy worker
-  (a full collection of its heap) must not fail a property test as flaky."""
-  assert settings().deadline is None
 
 
 def test_textured_roughness_is_not_roughened():
@@ -138,8 +128,7 @@ _BLEND = RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND)  # a partial opacity ne
 
 @given(name=st.sampled_from(_CORE_FLOATS), value=st.floats(), f32=st.booleans())
 def test_material_floats_accepted_exactly_in_their_range(name, value, f32):
-  """`checks.material` accepts a float input iff it is finite and in its range, a Python float
-  or a numpy float32 alike (a numpy scalar is not skipped)."""
+  """Accepted iff finite and in range, a Python float or a NumPy float32 alike."""
   v = np.asarray(value, np.float32)[()] if f32 else value  # [()]: the NumPy scalar
   _check_float(name, v, replace_named(Material(ext=_BLEND), {name: v}))
 

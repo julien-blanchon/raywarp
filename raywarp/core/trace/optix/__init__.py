@@ -12,12 +12,12 @@ headers (github.com/NVIDIA/optix-dev) are bundled with raywarp by its build.
 - `instances.py`: Warp kernels writing the build inputs (cell bounds, instances, curves, boxes);
   `mesh_inputs.py`: the static GASes' (packed face normals, the unit cube).
 - `device/`: the device code: `trace.py` (`trace_closest` / `trace_any` over OptiX and the world
-  cells), `hits.py` (what the hit and intersection programs compute), `programs.py` (the
-  programs of a build, one Warp module), `params.py` (their launch parameters), `intrinsics.py`
-  (the OptiX device intrinsics' C++ preamble, registered as builtins by `core/kernels/native.py`).
+  cells), `hits.py` (the hit and intersection programs), `closest.py` (the closest-hit ray),
+  `thin_programs.py`, `thin_fast_programs.py`, `thin_fast_rich_programs.py` (the ray generation
+  programs), `params.py` (their launch parameters), `intrinsics.py` (the OptiX device intrinsics'
+  C++ preamble, registered as builtins by `core/kernels/native.py`).
 - `pipeline.py`: PTX compile, pipelines, SBTs and (chunked) launches; `modules.py`: the OptiX
   modules, created once per machine and driver.
-- `supersample.py`: spp > 1 as a supersampled image, downsampled.
 - `api.py`: the OptiX host API through ctypes (the driver's function table and its structs).
 - `context.py`: the OptiX device context (one per device), its objects, parallel module compile
   and the PTX target.

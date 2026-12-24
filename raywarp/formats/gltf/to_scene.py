@@ -50,7 +50,6 @@ from raywarp.scene.model.types import (
   CHANNEL_G,
   CHANNEL_R,
   CHANNEL_RGB,
-  NO_MATERIAL,
   NO_TEXTURE,
   AlphaMode,
   Camera,
@@ -69,6 +68,9 @@ from raywarp.scene.model.types import (
 from raywarp.scene.model.xform import orthonormalize
 
 type Matrix4 = np.ndarray[[4, 4], np.dtype[np.float64]]
+type _Rgba8 = np.ndarray[[int, int, 4], np.dtype[np.uint8]]
+# A baked specular-glossiness material: (base color and alpha, metalness).
+type _SpecGlossMaps = tuple[_Rgba8, np.ndarray[[int, int], np.dtype[np.uint8]]]
 type UvRows = tuple[tuple[float, float, float], tuple[float, float, float]]
 
 # glTF primitive modes (glTF 2.0 §3.7.2.1).
@@ -230,6 +232,52 @@ def _linear_to_srgb_u8[H: IntVar, W: IntVar, C: IntVar](
   return np.clip(enc * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
 
 
+def _rgba8(image: Path | np.ndarray[[int, int, int], np.dtype[np.uint8 | np.float32]]) -> _Rgba8:
+  """A decoded image (or an image file) as contiguous RGBA uint8."""
+  if isinstance(image, Path):
+    with Image.open(image) as img:
+      return np.ascontiguousarray(np.asarray(convert_pil_image(img, "RGBA"), np.uint8))
+  if image.dtype == np.uint8:
+    u8 = np.ascontiguousarray(image, np.uint8)
+  else:
+    u8 = np.clip(image * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
+  if u8.shape[2] == 4:
+    return cast("_Rgba8", u8)
+  rgb = np.repeat(u8[..., :1], 3, axis=2) if u8.shape[2] == 1 else u8[..., :3]
+  alpha = np.full((*u8.shape[:2], 1), 255, np.uint8)
+  return np.ascontiguousarray(np.concatenate([rgb, alpha], axis=2), np.uint8)
+
+
+def _tinted_linear(
+  image: _Rgba8 | None, factor: list[float], size: tuple[int, int]
+) -> tuple[np.ndarray[[int, int, 3], np.dtype[np.float32]], _Rgba8 | None]:
+  """(linear rgb of the sRGB `image` times `factor`, the image) at `size` (no image: the factor)."""
+  tint = np.asarray(factor[:3], np.float32)
+  if image is None:
+    return np.broadcast_to(tint, (*size, 3)).copy(), None
+  if image.shape[:2] != size:
+    image = np.asarray(Image.fromarray(image).resize(size[::-1], Image.Resampling.BILINEAR), np.uint8)
+  return _srgb_to_linear_u8(image[..., :3]) * tint, image
+
+
+def _bake_spec_gloss_maps(
+  d_arr: _Rgba8 | None, s_arr: _Rgba8 | None, diffuse: list[float], spec: list[float]
+) -> _SpecGlossMaps:
+  """`KHR_materials_pbrSpecularGlossiness` maps and factors per texel as (base color and alpha,
+  metalness), at the larger size of the two images."""
+  shapes = [a.shape[:2] for a in (d_arr, s_arr) if a is not None]
+  size = (max(h for h, _ in shapes), max(w for _, w in shapes))
+  d_lin, d_arr = _tinted_linear(d_arr, diffuse, size)
+  s_lin, _ = _tinted_linear(s_arr, spec, size)
+  if d_arr is not None:
+    alpha = d_arr[..., 3:4]
+  else:
+    alpha = np.full((*size, 1), round(np.clip(diffuse[3], 0.0, 1.0) * 255.0), np.uint8)
+  metallic, base = _specular_to_metallic_arrays(d_lin, s_lin)
+  base_rgba = np.ascontiguousarray(np.concatenate([_linear_to_srgb_u8(base), alpha], axis=2), np.uint8)
+  return base_rgba, np.ascontiguousarray(np.clip(metallic * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8))
+
+
 @final
 @dataclasses.dataclass
 class _PrimEntry:
@@ -251,10 +299,8 @@ class _SceneReader:
     self.report = builder.report
     self.max_texture_size = max_texture_size
     self._decoded_images: dict[int, Path | np.ndarray[[int, int, int], np.dtype[np.uint8 | np.float32]]] = {}
-    self._spec_gloss_baked: dict[
-      int, tuple[np.ndarray[[int, int, 4], np.dtype[np.uint8]], np.ndarray[[int, int], np.dtype[np.uint8]]]
-    ] = {}
-    self._materials: dict[tuple[int, bool], MaterialId] = {}
+    self._spec_gloss_baked: dict[int, _SpecGlossMaps] = {}
+    self._materials: dict[tuple[int | None, bool], MaterialId] = {}
     self._meshes: dict[int, list[_PrimEntry]] = {}
 
   def _checked_index(self, index: int, size: int, kind: str) -> int:
@@ -310,52 +356,14 @@ class _SceneReader:
       jobs.append((m_idx, d_src, s_src, df, sf))
     return jobs, sources
 
-  def _to_rgba_cached(self, src_idx: int) -> np.ndarray[[int, int, 4], np.dtype[np.uint8]]:
-    """Converts a prefetched image source to contiguous RGBA uint8."""
-    arr = self._decoded_images[src_idx]
-    if isinstance(arr, Path):
-      with Image.open(arr) as img:
-        return np.ascontiguousarray(np.asarray(convert_pil_image(img, "RGBA"), np.uint8))
-    if arr.dtype == np.uint8:
-      u8 = np.ascontiguousarray(arr, np.uint8)
-    else:
-      u8 = np.clip(arr * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-    if u8.shape[2] == 4:
-      return cast("np.ndarray[[int, int, 4], np.dtype[np.uint8]]", u8)
-    rgb = np.repeat(u8[..., :1], 3, axis=2) if u8.shape[2] == 1 else u8[..., :3]
-    alpha = np.full((*u8.shape[:2], 1), 255, np.uint8)
-    return np.ascontiguousarray(np.concatenate([rgb, alpha], axis=2), np.uint8)
-
-  def _bake_spec_gloss_job(
-    self,
-    job: tuple[int, int | None, int | None, list[float], list[float]],
-  ) -> tuple[int, np.ndarray[[int, int, 4], np.dtype[np.uint8]], np.ndarray[[int, int], np.dtype[np.uint8]]] | None:
-    """Bakes one `KHR_materials_pbrSpecularGlossiness` material's `(base_rgba, metal_u8)`."""
-    m_idx, d_src, s_src, diffuse, spec = job
+  def _bake_spec_gloss_job(self, job: tuple[int, int | None, int | None, list[float], list[float]]) -> _SpecGlossMaps | None:
+    """The maps of one material whose images are prefetched (None: an image did not decode)."""
+    _, d_src, s_src, diffuse, spec = job
     if (d_src is not None and d_src not in self._decoded_images) or (s_src is not None and s_src not in self._decoded_images):
       return None
-    d_arr = self._to_rgba_cached(d_src) if d_src is not None else None
-    s_arr = self._to_rgba_cached(s_src) if s_src is not None else None
-    h = max(d_arr.shape[0] if d_arr is not None else 1, s_arr.shape[0] if s_arr is not None else 1)
-    w = max(d_arr.shape[1] if d_arr is not None else 1, s_arr.shape[1] if s_arr is not None else 1)
-    if d_arr is not None:
-      if d_arr.shape[:2] != (h, w):
-        d_arr = np.asarray(Image.fromarray(d_arr).resize((w, h), Image.Resampling.BILINEAR), np.uint8)
-      d_lin = _srgb_to_linear_u8(d_arr[..., :3]) * np.asarray(diffuse[:3], np.float32)
-      alpha = d_arr[..., 3:4]
-    else:
-      d_lin = np.broadcast_to(np.asarray(diffuse[:3], np.float32), (h, w, 3)).copy()
-      alpha = np.full((h, w, 1), round(np.clip(diffuse[3], 0.0, 1.0) * 255.0), np.uint8)
-    if s_arr is not None:
-      if s_arr.shape[:2] != (h, w):
-        s_arr = np.asarray(Image.fromarray(s_arr).resize((w, h), Image.Resampling.BILINEAR), np.uint8)
-      s_lin = _srgb_to_linear_u8(s_arr[..., :3]) * np.asarray(spec[:3], np.float32)
-    else:
-      s_lin = np.broadcast_to(np.asarray(spec[:3], np.float32), (h, w, 3)).copy()
-    metallic, base = _specular_to_metallic_arrays(d_lin, s_lin)
-    base_rgba = np.ascontiguousarray(np.concatenate([_linear_to_srgb_u8(base), alpha], axis=2), np.uint8)
-    metal_u8 = np.ascontiguousarray(np.clip(metallic * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8))
-    return m_idx, base_rgba, metal_u8
+    d_arr = _rgba8(self._decoded_images[d_src]) if d_src is not None else None
+    s_arr = _rgba8(self._decoded_images[s_src]) if s_src is not None else None
+    return _bake_spec_gloss_maps(d_arr, s_arr, diffuse, spec)
 
   def _prefetch_images_and_spec_gloss(self) -> None:
     """Prefetches eager glTF images in parallel via `Gltf.decode_images`, then bakes textured
@@ -390,9 +398,9 @@ class _SceneReader:
           except (OSError, ValueError):
             pass
     if len(sg_jobs) >= 2:
-      for res in parallel_map(self._bake_spec_gloss_job, sg_jobs):
-        if res is not None:
-          self._spec_gloss_baked[res[0]] = (res[1], res[2])
+      for job, maps in zip(sg_jobs, parallel_map(self._bake_spec_gloss_job, sg_jobs), strict=True):
+        if maps is not None:
+          self._spec_gloss_baked[job[0]] = maps
 
   # Images & textures -------------------------------------------------------------------------
 
@@ -483,14 +491,15 @@ class _SceneReader:
   # Materials ---------------------------------------------------------------------------------
 
   def material(self, index: int | None, *, vertex_color: bool = False) -> MaterialId:
-    """Canonical OpenPBR `MaterialId` for glTF material `index` keyed by `(index, vertex_color)`."""
-    if index is None:
-      return NO_MATERIAL
-    index = self._checked_index(index, len(self.doc.materials), "material")
+    """Canonical OpenPBR `MaterialId` for glTF material `index` keyed by `(index, vertex_color)`;
+    None: the default material (glTF 2.0 3.7.2.1)."""
     key = (index, vertex_color)
     if key in self._materials:
       return self._materials[key]
-    m = self.doc.materials[index]
+    if index is None:
+      m = schema.Material(name="default")
+    else:
+      m = self.doc.materials[self._checked_index(index, len(self.doc.materials), "material")]
     ext = m.extensions or {}
     name = m.name or f"mat{index}"
     alpha_mode_str = m.alphaMode or "OPAQUE"
@@ -513,7 +522,9 @@ class _SceneReader:
 
     sg = obj(ext, "KHR_materials_pbrSpecularGlossiness")
     if sg:
-      mat = self._read_specular_glossiness(mat, sg, alpha_mode_str, m.alphaCutoff, name, material_index=index)
+      mat = self._read_specular_glossiness(
+        mat, sg, alpha_mode_str, m.alphaCutoff, name, material_index=-1 if index is None else index
+      )
     else:
       mat = self._read_metallic_roughness(mat, m, alpha_mode_str, name)
 
@@ -615,18 +626,7 @@ class _SceneReader:
     src = self._image_source(idx, where)
     if src is None:
       raise ValueError(f"texture {idx} failed to decode")
-    if isinstance(src, Path):
-      with Image.open(src) as img:
-        return np.ascontiguousarray(np.asarray(convert_pil_image(img, "RGBA"), np.uint8))
-    if src.dtype == np.uint8:
-      u8 = np.ascontiguousarray(src, np.uint8)
-    else:
-      u8 = np.clip(src * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8)
-    if u8.shape[2] == 4:
-      return cast("np.ndarray[[int, int, 4], np.dtype[np.uint8]]", u8)
-    rgb = np.repeat(u8[..., :1], 3, axis=2) if u8.shape[2] == 1 else u8[..., :3]
-    alpha = np.full((*u8.shape[:2], 1), 255, np.uint8)
-    return np.ascontiguousarray(np.concatenate([rgb, alpha], axis=2), np.uint8)
+    return _rgba8(src)
 
   def _bake_spec_gloss(  # noqa: PLR0913  # specular-glossiness conversion inputs
     self,
@@ -647,7 +647,6 @@ class _SceneReader:
     prebaked = self._spec_gloss_baked.get(material_index)
     if prebaked is not None:
       base_rgba, metal_u8 = prebaked
-      has_diff = diff_info is not None
     else:
       try:
         d_arr = self._load_rgba_array(diff_info, name) if diff_info is not None else None
@@ -655,31 +654,12 @@ class _SceneReader:
       except (OSError, ValueError):
         self.report.drop("gltf.KHR_materials_pbrSpecularGlossiness.bake_failed", name)
         return mat
-      has_diff = d_arr is not None
-      h = max(d_arr.shape[0] if d_arr is not None else 1, s_arr.shape[0] if s_arr is not None else 1)
-      w = max(d_arr.shape[1] if d_arr is not None else 1, s_arr.shape[1] if s_arr is not None else 1)
-      if d_arr is not None:
-        if d_arr.shape[:2] != (h, w):
-          d_arr = np.asarray(Image.fromarray(d_arr).resize((w, h), Image.Resampling.BILINEAR), np.uint8)
-        d_lin = _srgb_to_linear_u8(d_arr[..., :3]) * np.asarray(diffuse[:3], np.float32)
-        alpha = d_arr[..., 3:4]
-      else:
-        d_lin = np.broadcast_to(np.asarray(diffuse[:3], np.float32), (h, w, 3)).copy()
-        alpha = np.full((h, w, 1), round(np.clip(diffuse[3], 0.0, 1.0) * 255.0), np.uint8)
-      if s_arr is not None:
-        if s_arr.shape[:2] != (h, w):
-          s_arr = np.asarray(Image.fromarray(s_arr).resize((w, h), Image.Resampling.BILINEAR), np.uint8)
-        s_lin = _srgb_to_linear_u8(s_arr[..., :3]) * np.asarray(spec[:3], np.float32)
-      else:
-        s_lin = np.broadcast_to(np.asarray(spec[:3], np.float32), (h, w, 3)).copy()
-      metallic, base = _specular_to_metallic_arrays(d_lin, s_lin)
-      base_rgba = np.ascontiguousarray(np.concatenate([_linear_to_srgb_u8(base), alpha], axis=2), np.uint8)
-      metal_u8 = np.ascontiguousarray(np.clip(metallic * 255.0 + 0.5, 0.0, 255.0).astype(np.uint8))
+      base_rgba, metal_u8 = _bake_spec_gloss_maps(d_arr, s_arr, diffuse, spec)
     uv_set, uv_xform = self._uv_props(ref_info, where=f"{name}.specGloss")
     wrap = self._sampler_wrap(ref_index)
     base_tex = self.builder.add_texture(base_rgba, colorspace=ColorSpace.SRGB_REC709, wrap=wrap, max_size=self.max_texture_size)
     metal_tex = self.builder.add_texture(metal_u8, colorspace=ColorSpace.LIN_REC709, wrap=wrap, max_size=self.max_texture_size)
-    opacity = 1.0 if not has_diff and base_tex != NO_TEXTURE else mat.geometry_opacity
+    opacity = 1.0 if diff_info is None and base_tex != NO_TEXTURE else mat.geometry_opacity
     mat = dataclasses.replace(
       mat,
       base_color=(1.0, 1.0, 1.0),
@@ -1120,22 +1100,23 @@ class _SceneReader:
     intensity = num(spec, "intensity", 1.0)
     rgb = nums(spec, "color", (1.0, 1.0, 1.0))
     color = (rgb[0], rgb[1], rgb[2])
-    xform, scales = orthonormalize(world)
+    xform, _ = orthonormalize(world)  # the node's scale changes no property of the light
     if float(np.linalg.det(xform[:, :3])) < 0.0:
       xform[:, 0] *= -1.0
-    scale = float(np.cbrt(np.prod(scales))) or 1.0
     light_range = num(spec, "range", 0.0)
-    ext = LightExt(range=light_range * scale if light_range > 0.0 else None)
+    ext = LightExt(range=light_range if light_range > 0.0 else None)
     if kind == "directional":
       self.builder.add_light(
         Light(kind=LightKind.DISTANT, intensity=intensity, color=color, angle=0.53, xform=xform, path=path)
       )
-    elif kind == "spot":
-      spot = obj(spec, "spot")
-      outer = num(spot, "outerConeAngle", math.pi / 4)
-      inner = num(spot, "innerConeAngle", 0.0)
-      softness = 1.0 - inner / outer if outer > 0.0 else 0.0
-      shaping = Shaping(cone_angle=math.degrees(outer), cone_softness=min(max(softness, 0.0), 1.0))
+    else:
+      shaping = None
+      if kind == "spot":
+        spot = obj(spec, "spot")
+        outer = num(spot, "outerConeAngle", math.pi / 4)
+        inner = num(spot, "innerConeAngle", 0.0)
+        softness = 1.0 - inner / outer if outer > 0.0 else 0.0
+        shaping = Shaping(cone_angle=math.degrees(outer), cone_softness=min(max(softness, 0.0), 1.0))
       self.builder.add_light(
         Light(
           kind=LightKind.SPHERE,
@@ -1149,29 +1130,15 @@ class _SceneReader:
           ext=ext,
         )
       )
-    else:
-      self.builder.add_light(
-        Light(
-          kind=LightKind.SPHERE,
-          intensity=intensity,
-          color=color,
-          radius=0.0,
-          treat_as_point=True,
-          xform=xform,
-          path=path,
-          ext=ext,
-        )
-      )
     self.report.count("lights")
 
   def _add_camera(self, index: int, world: Matrix4, path: str) -> None:
     """Adds a perspective or orthographic glTF camera at `world` (Z-up, metres)."""
     spec = self.doc.cameras[self._checked_index(index, len(self.doc.cameras), "camera")]
-    xform, scales = orthonormalize(world)
+    xform, _ = orthonormalize(world)  # a camera ignores its node's scale (glTF 2.0 3.10.2)
     if float(np.linalg.det(xform[:, :3])) < 0.0:
       self.report.approx("Camera.xform.mirrored(image not mirrored)", path)
       xform[:, 0] *= -1.0
-    scale = float(np.cbrt(np.prod(scales))) or 1.0
     if spec.type == "perspective" and spec.perspective is not None:
       p = spec.perspective
       aspect = float(p.aspectRatio or _ASPECT)
@@ -1180,8 +1147,8 @@ class _SceneReader:
         self.report.drop("camera.invalid", f"{path}: perspective yfov must be in (0, pi), got {yfov}")
         return
       focal = 0.5 * _APERTURE_MM / math.tan(0.5 * yfov)
-      near = float(p.znear if p.znear is not None else _NEAR_M) * scale
-      far = float(p.zfar) * scale if p.zfar is not None and math.isfinite(p.zfar) and p.zfar > 0.0 else 0.0
+      near = float(p.znear if p.znear is not None else _NEAR_M)
+      far = float(p.zfar) if p.zfar is not None and math.isfinite(p.zfar) and p.zfar > 0.0 else 0.0
       cam = Camera(
         xform=xform.astype(np.float32),
         projection=Projection.PERSPECTIVE,
@@ -1193,14 +1160,14 @@ class _SceneReader:
       )
     elif spec.type == "orthographic" and spec.orthographic is not None:
       o = spec.orthographic
-      near = float(o.znear if o.znear is not None else _NEAR_M) * scale
-      far = float(o.zfar) * scale if o.zfar is not None and math.isfinite(o.zfar) and o.zfar > 0.0 else 0.0
+      near = float(o.znear if o.znear is not None else _NEAR_M)
+      far = float(o.zfar) if o.zfar is not None and math.isfinite(o.zfar) and o.zfar > 0.0 else 0.0
       cam = Camera(
         xform=xform.astype(np.float32),
         projection=Projection.ORTHOGRAPHIC,
         focal_length=50.0,
-        horizontal_aperture=2.0 * float(o.xmag) * scale,
-        vertical_aperture=2.0 * float(o.ymag) * scale,
+        horizontal_aperture=2.0 * float(o.xmag),
+        vertical_aperture=2.0 * float(o.ymag),
         near=near,
         far=far,
       )

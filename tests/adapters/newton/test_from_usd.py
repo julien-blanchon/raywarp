@@ -9,8 +9,9 @@ import warp as wp
 newton = pytest.importorskip("newton")
 pxr = pytest.importorskip("pxr")
 
-from pxr import UsdGeom, UsdPhysics
+from pxr import Gf, Usd, UsdGeom, UsdLux, UsdPhysics
 
+import raywarp as rw
 import raywarp.integrations.newton as rw_newton
 from raywarp.integrations.newton.from_usd import usd_tables
 
@@ -81,8 +82,7 @@ def test_static_placement_follows_the_import_transform_most_bodies_agree_on(tmp_
 
 
 def test_one_row_tables_of_a_multi_world_model(tmp_path):
-  """A 2-world model whose USD body matches in world 0 only (a robot added to one world): the
-  tables have one row (no body replicated), `local` included (it had one row per world)."""
+  """A USD body matched in world 0 only (no body replicated): every table has one row."""
   stage = _stage(tmp_path / "s.usda", {"/Robot/Link": (0.0, 0.0, 1.0)})
   builder = newton.ModelBuilder()
   for w in range(2):
@@ -102,10 +102,8 @@ def test_one_row_tables_of_a_multi_world_model(tmp_path):
 
 
 def test_non_usd_procedural_shapes_merge_onto_cached_usd_stage(tmp_path):
-  """Adding a procedural Newton shape (e.g. a ground plane) still loads the USD stage through its
-  `.rayw` cache on warm start and appends the procedural shape cleanly."""
-  import raywarp as rw
-
+  """A procedural shape (a ground plane) is appended to the stage, also when it loads from its
+  cache."""
   stage = _stage(tmp_path / "s.usda", {"/Robot/Link": (0.0, 0.0, 1.0)})
   builder = newton.ModelBuilder()
   builder.add_ground_plane()
@@ -131,10 +129,7 @@ def test_non_usd_procedural_shapes_merge_onto_cached_usd_stage(tmp_path):
 
 
 def test_world_offsets_work_with_per_world_static_instances_without_merge_worlds():
-  """Replicated static shapes placed in per-world columns via `PerWorld(pose=["*"])` accept
-  `StateView.world_offsets` without requiring `merge_worlds=True`."""
-  import raywarp as rw
-
+  """Static shapes posed per world (`PerWorld(pose=["*"])`) take `StateView.world_offsets`."""
   item = newton.ModelBuilder()
   item.add_shape_box(-1, xform=wp.transform((0.0, 0.0, 0.0), wp.quat_identity()), hx=0.5, hy=0.5, hz=0.5)
   builder = newton.ModelBuilder()
@@ -162,10 +157,7 @@ def test_world_offsets_work_with_per_world_static_instances_without_merge_worlds
 
 
 def test_load_usd_applies_import_transform_to_domelight_and_camera(tmp_path):
-  """`load_usd` applies `T_import` (e.g. Y-up stage imported into Z-up Newton) to stage `DomeLight`
-  environment rotations and stage `Camera` transforms."""
-  from pxr import Gf, Usd, UsdGeom, UsdLux
-
+  """A Y-up stage in a Z-up model: its dome light and camera follow the import transform."""
   stage_path = tmp_path / "yup_env_cam.usda"
   stage = Usd.Stage.CreateNew(str(stage_path))
   UsdGeom.SetStageUpAxis(stage, UsdGeom.Tokens.y)
@@ -183,7 +175,6 @@ def test_load_usd_applies_import_transform_to_domelight_and_camera(tmp_path):
   builder.add_usd(str(stage_path))
   model = builder.finalize(device="cpu")
 
-  # Load USD into Z-up Newton model with T_import applied to DomeLight and Camera.
   host = rw_newton.load_usd(model, str(stage_path))
   # Y-up (0, 2, 5) rotated +90 deg around X into Z-up becomes (0, -5, 2).
   assert host.cameras is not None and len(host.cameras.names) == 1

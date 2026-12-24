@@ -1,6 +1,6 @@
 """The per-instance optics rows the camera rays read at transmissive layers (`kernels/layer.py`
-`transmit_step`, `absorb_exit`): run-time data, no kernel key. Each instance has `OPTICS_ROWS`
-vec4 rows, its material's.
+`nested_dielectric_step_tir`, `medium_absorb`): run-time data, no kernel key.
+Each instance has `OPTICS_ROWS` vec4 rows, its material's.
 
 - `ROW_MEDIUM`: (sigma_r, sigma_g, sigma_b, ior). ior: the refraction index of a solid
   transmissive material (`specular_ior`: a transmission weight of 1, not thin-walled), 0 for a

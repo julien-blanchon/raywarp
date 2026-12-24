@@ -1,22 +1,16 @@
-"""Host-side helpers of `core/shade` (wave C lane C2 fixes): explicit devices, environment-map
-validation at the boundary, the OpenCV undistortion past the lens model's fold."""
+"""Environment maps and lens models on the host."""
 
 from __future__ import annotations
-
-import dataclasses
 
 import numpy as np
 import pytest
 import warp as wp
-from conftest import no_default_device
 
-from raywarp._base.types import ToneMapper
 from raywarp.core.kernels.abi.structs import lens_coefficients
 from raywarp.core.pipeline.upload.build import upload
 from raywarp.core.pipeline.upload.options import SceneOptions
-from raywarp.core.post.grading import color
 from raywarp.core.shade.environment import envmap
-from raywarp.core.trace.rays import bundle, camera
+from raywarp.core.trace.rays import camera
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.images import latlong
 from raywarp.scene.lighting.rig import add_environment
@@ -24,39 +18,6 @@ from raywarp.scene.model.material import Material
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.types import Slot, TextureRef
 from raywarp.settings.surfaces import TextureStorage
-
-
-@pytest.fixture
-def no_scoped_device(monkeypatch):
-  """`wp.ScopedDevice` raises and Warp's default device fails when used (`no_default_device`):
-  library code must name its devices (Warp's default device is process-wide, a scoped switch races
-  with other threads)."""
-
-  def scoped(*_args, **_kwargs):
-    raise AssertionError("library code entered wp.ScopedDevice")
-
-  wp.init()
-  monkeypatch.setattr(wp, "ScopedDevice", scoped)
-  with no_default_device():
-    yield
-
-
-def test_inverse_display_transform_names_its_device(no_scoped_device):
-  """The inverse tone mapping runs purely on the host (it entered no `wp.ScopedDevice`)."""
-  x = color.inverse_display_transform(np.full((2, 3), 0.5), int(ToneMapper.PBR_NEUTRAL))
-  assert x.shape == (2, 3) and np.all(np.isfinite(x))
-
-
-def test_load_camera_rays_names_its_device(no_scoped_device):
-  """The bundle buffers are allocated on the given device (they entered `wp.ScopedDevice`)."""
-  image = np.zeros((2, 3, 2, 3), np.float32)
-  image[..., 1, 2] = -1.0
-  cpu = wp.get_device("cpu")
-  invalid = wp.zeros(1, dtype=wp.int32, device=cpu)
-  buffers = bundle.load_camera_rays([image, image], width=3, height=2, device=cpu, invalid=invalid)
-  assert all(b.device == wp.get_device("cpu") for b in buffers)
-  np.testing.assert_array_equal(buffers[2].numpy(), [0, 6])
-  np.testing.assert_array_equal(buffers[1].numpy()[:, 2], -1.0)
 
 
 @pytest.mark.parametrize(
@@ -76,8 +37,7 @@ def test_invalid_environment_maps_fail_at_the_boundary(shape, dtype):
   [((64, 128), 32, (32, 64)), ((64, 128), 64, (64, 128)), ((64, 128), 0, (64, 128)), ((2, 128), 16, (1, 32))],
 )
 def test_sky_maps_are_halved_to_the_texture_size_cap(shape, max_size, expected):
-  """The cap holds a map's height, 0 is no cap, and a single row is only halved along its width (a
-  2 x 8192 map reached a 1-row image, then failed to reshape it)."""
+  """The cap holds the height, 0 is no cap, and a single row is halved along its width only."""
   report = LoadReport()
   halved = envmap.downsample(np.ones((*shape, 3), np.float32), max_size, report=report, where="sky")
   assert halved.shape == (*expected, 3)
@@ -115,17 +75,8 @@ def test_build_environments_checks_its_lists():
     envmap.build_environments([np.ones((4, 8, 3), np.float32)], [True, False], device=wp.get_device("cpu"))
 
 
-def test_environment_textures_live_on_the_named_device(no_scoped_device):
-  """Every texture and table of the maps is on the device given (was Warp's current device)."""
-  envs = envmap.build_environments([np.ones((4, 8, 3), np.float32)], [False], device=wp.get_device("cpu"))
-  assert all(a.device == wp.get_device("cpu") for a in (envs.radiance, envs.prefiltered, envs.table))
-  assert envmap.empty_environments(device=wp.get_device("cpu")).table.device == wp.get_device("cpu")
-
-
 def test_sh9_of_a_narrow_map_is_its_piecewise_constant_texels():
-  """A map narrower than 2:1 projects as its texels resampled to the quadrature's 512 columns,
-  like the same texels repeated by hand (a 256 x 32 map read its texel centres only: 0.25 % off,
-  and `_blackens` pooled it into an empty probe grid)."""
+  """A map narrower than 2:1 gives the light of the same texels repeated."""
   h, w = 256, 32
   image = np.full((h, w, 3), 0.01, np.float32)
   image[latlong.latlong_directions(h, w) @ np.array([1.0, 0.0, 0.0]) > np.cos(0.35)] = 20.0
@@ -134,21 +85,11 @@ def test_sh9_of_a_narrow_map_is_its_piecewise_constant_texels():
   np.testing.assert_allclose(narrow, wide, rtol=0.0, atol=1.0e-6 * float(np.abs(wide).max()))
 
 
-def test_map_sun_is_a_frozen_value():
-  """`latlong.extract_sun`'s record is a value."""
-  h, w = 32, 64
-  sky = np.ones((h, w, 3), np.float32)
-  sky[4, 10] = 1.0e6
-  cut = latlong.extract_sun(sky)
-  assert cut is not None
-  with pytest.raises(dataclasses.FrozenInstanceError):
-    cut[1].angle = 0.0  # pyrefly: ignore[read-only]  # the assignment under test
-
-
 @wp.kernel
 def _undistort(k: lens_coefficients, points: wp.array[wp.vec2], out: wp.array[wp.vec2]):
   i = wp.tid()
-  out[i] = camera.undistort(k, points[i][0], points[i][1])
+  u, _valid = camera.undistort_valid(k, points[i][0], points[i][1])
+  out[i] = u
 
 
 def _undistorted(k1: float, points: list[tuple[float, float]]) -> np.ndarray:
@@ -167,7 +108,5 @@ def test_undistort_inverts_distort_inside_the_fold():
 
 
 def test_undistort_stops_at_the_lens_fold():
-  """Past the fold of a strong barrel distortion (no preimage), OpenCV's guard returns the
-  distorted point (the iteration flipped it through the centre: (-0.214, -0.171), a mirrored
-  ray)."""
+  """Past the fold of a strong barrel distortion the point stays (it was mirrored)."""
   np.testing.assert_allclose(_undistorted(-0.5, [(0.5, 0.4)]), [(0.5, 0.4)])

@@ -28,7 +28,7 @@ _ROOMS = """<mujoco><worldbody>
 
 def _render(device: str, *steps: tuple[float, ...], lamp: str = _LAMP) -> tuple[np.ndarray, bool]:
   """The indirect light of the last frame, and whether the worlds share their shadow rays: before
-  frame k, world w's lamp is put at x = steps[k][w]. World w's walls are its own."""
+  frame k, world w's lamp is put at x = steps[k][w]."""
   nworld = len(steps[0])
   with wp.ScopedDevice(device):
     mjm = mujoco.MjModel.from_xml_string(_ROOMS.replace("{lamp}", lamp))
@@ -70,8 +70,7 @@ def _render(device: str, *steps: tuple[float, ...], lamp: str = _LAMP) -> tuple[
 @pytest.mark.parametrize("device", ["cpu", _CUDA])
 def test_each_world_has_the_shadows_of_its_own_lamps(device: str, monkeypatch: pytest.MonkeyPatch) -> None:
   """A lamp on the other side of the wall lights the other half: shadow rays traced once for all
-  worlds would light the half of world 0's lamp. Lamps that stand still share them, for the same
-  image as with rays of their own; one put elsewhere later counts two frames after."""
+  worlds would light the half of world 0's lamp."""
   still, moved = (-1.0, -1.0, -1.0), (-1.0, 1.0, 0.9)
   runs = ((moved,), (still,), (still, moved, moved))
   images = [_render(device, *steps) for steps in runs]

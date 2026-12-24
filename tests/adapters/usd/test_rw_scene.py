@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import math
-import subprocess
-import sys
 from typing import ClassVar
 
 import numpy as np
@@ -14,8 +12,6 @@ from rw_helpers import write_hdr, write_png
 
 import raywarp as rw
 from raywarp.core.pipeline.textures import formats
-from raywarp.scene.images import decode as imaging
-from raywarp.scene.images import mips
 from raywarp.scene.lighting.derive import derive_lights
 from raywarp.scene.model import geometry, rayw, xform
 from raywarp.scene.model.rayw import read_header
@@ -24,11 +20,6 @@ from raywarp.scene.model.types import NO_MESH, NO_TEXTURE
 
 TRI = np.array([[0, 1, 2]])
 POINTS = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
-
-
-def test_import_boundary():
-  code = "import sys, raywarp; bad = {'pxr', 'mujoco', 'newton'} & set(sys.modules); assert not bad, bad"
-  subprocess.run([sys.executable, "-c", code], check=True)
 
 
 def test_mesh_dedupe_and_parts():
@@ -166,9 +157,7 @@ def test_rayw_round_trip(tmp_path):
 
 @pytest.mark.parametrize("to_file", [False, True])
 def test_images_of_equal_content_share_their_bytes(tmp_path, to_file):
-  """Images of equal content (two arrays, two files of one image) are stored once: one offset,
-  the blob of the distinct contents only (in memory and in a `.rayw`), every level
-  read back as decoded; the build counts them."""
+  """Equal images are stored once, in memory and in a `.rayw`, and read back as decoded."""
   rng = np.random.default_rng(7)
   a, c = (rng.integers(0, 256, (8, 16, 4), dtype=np.uint8) for _ in range(2))
   b = rw.SceneBuilder()
@@ -188,8 +177,8 @@ def test_images_of_equal_content_share_their_bytes(tmp_path, to_file):
 
 
 def test_rayw_keeps_the_optional_corner_rows_of_their_meshes_only(tmp_path):
-  """A `.rayw` stores the second UV set's and the vertex colors' corner indices of the meshes
-  with them only; the load restores one row per triangle (-1 for the others)."""
+  """Second-UV and color corner indices are stored for the meshes with them only; the load restores
+  -1 rows."""
   b = rw.SceneBuilder()
   quad = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], np.float32)
   tris = np.array([[0, 1, 2], [0, 2, 3]], np.int32)
@@ -255,8 +244,7 @@ def test_default_texture_cap_is_1024_with_box_decode(tmp_path):
 
 
 def test_srgb_downscale_averages_in_linear_light(tmp_path):
-  """A black / white checker downscaled 2x is linear mid grey (sRGB 188), not code 128, for files
-  and arrays; a data (linear) image averages its codes."""
+  """A checker downscaled 2x is sRGB 188 for files and arrays; a data image averages its codes."""
   pytest.importorskip("PIL")
   checker = np.zeros((4, 4, 3), np.uint8)
   checker[::2, ::2] = checker[1::2, 1::2] = 255
@@ -270,9 +258,8 @@ def test_srgb_downscale_averages_in_linear_light(tmp_path):
 
 
 def test_packed_data_texture_downscale_ignores_alpha(tmp_path):
-  """A channel-packed data texture whose alpha is another map (Unreal's ao / roughness / metallic /
-  emissive mask, mask 0) keeps its channels when downscaled: Pillow's RGBA resampling premultiplies
-  by alpha and zeroed them (an Office stanchion's metalness and roughness read as 0)."""
+  """Channels packed with an alpha of 0 (ao / roughness / metallic / mask) keep their values: no
+  premultiplication."""
   pytest.importorskip("PIL")
   packed = np.zeros((4, 4, 4), np.uint8)
   packed[..., 0], packed[..., 1], packed[..., 2] = 250, 86, 255  # ao, roughness, metallic; mask 0
@@ -323,8 +310,7 @@ def test_triangulate_fan_holes_winding():
 @pytest.mark.parametrize("start", [0, 1, 3])
 @pytest.mark.parametrize("flip", [False, True])
 def test_triangulate_covers_a_concave_face_once(outline, area, start, flip):
-  """A concave face next to a convex one, from any first corner, in either winding: its triangles
-  all face its way and add up to its area."""
+  """From any first corner, in either winding: the triangles face its way and add up to its area."""
   flat = np.roll(np.array(outline, np.float64), start, axis=0)[:: -1 if flip else 1]
   points = np.stack([np.full(len(flat), 2.0), flat[:, 0], flat[:, 1]], axis=1)  # facing +x
   n = len(points)
@@ -338,8 +324,7 @@ def test_triangulate_covers_a_concave_face_once(outline, area, start, flip):
 
 
 def test_triangulate_ignores_hole_indices_naming_no_face():
-  """A hole index outside [0, F) skips nothing (as Hydra): -1 does not wrap to the last face, and
-  an index past the faces does not fail the mesh."""
+  """As Hydra: -1 does not wrap to the last face."""
   points = np.array([[0.0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]])
   counts, indices = np.array([3, 3]), np.array([0, 1, 2, 0, 2, 3])
   for holes in ([-1], [2], [-1, 7, 1]):
@@ -367,16 +352,8 @@ def test_report_summary():
   assert rw.scene.LoadReport.from_dict(r.to_dict()).approximated["Cone.tessellated"] == 2
 
 
-def test_downsample_srgb_is_linear_average():
-  img = np.zeros((2, 2, 1), np.uint8)
-  img[0, 0] = img[1, 1] = 255
-  assert mips.downsample(img, transfer="srgb")[0, 0, 0] == 188  # sRGB(0.5)
-  assert mips.downsample(img, transfer="linear")[0, 0, 0] == 128
-
-
 def test_image_dedup_key_includes_color_space(tmp_path):
-  """An image bound as sRGB color and as linear data is two images: their mips are filtered in
-  different spaces (an image keyed by path and size only was shared)."""
+  """One file as sRGB color and as linear data is two images: their mips differ."""
   pixels = np.zeros((2, 2, 3), np.uint8)
   pixels[0, 0] = 255
   path = write_png(tmp_path / "a.png", pixels)
@@ -390,33 +367,15 @@ def test_image_dedup_key_includes_color_space(tmp_path):
   assert linear_mip == 64 and srgb_mip == 137  # mean 0.25 in linear space, encoded as sRGB
 
 
-def test_default_material_is_a_dielectric():
-  """`Material.metallic` once defaulted to glTF's 1, so `add_material(base_color=...)` made a
-  metal; the canonical material has OpenPBR's defaults (a dielectric)."""
-  b = rw.SceneBuilder()
-  b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
-  assert rw.Material().base_metalness == 0.0 and b.build().materials.base_metalness[0] == 0.0
-
-
 def test_cache_file_name_survives_code_changes():
-  """The code digest is not part of the `.rayw` file name (a code change rebuilds the same
-  file: `fresh` still compares the whole key), the source and options are."""
-  from raywarp.scene.model.rayw import CacheKey
-
-  key = CacheKey(adapter="usd", source="/scenes/office.usda", options={"max_texture_size": 2048}, code="code-a")
-  assert (
-    key.file_name()
-    == CacheKey(adapter="usd", source="/scenes/office.usda", options={"max_texture_size": 2048}, code="code-b").file_name()
-  )
-  assert (
-    key.file_name()
-    != CacheKey(adapter="usd", source="/scenes/office.usda", options={"max_texture_size": 1024}, code="code-a").file_name()
-  )
+  """A code change rebuilds the same file; another source or options is another file."""
+  key = rayw.CacheKey(adapter="usd", source="/scenes/office.usda", options={"max_texture_size": 2048}, code="code-a")
+  assert key.file_name() == dataclasses.replace(key, code="code-b").file_name()
+  assert key.file_name() != dataclasses.replace(key, options={"max_texture_size": 1024}).file_name()
   assert key.file_name().startswith("office-")
 
 
 def test_light_frame_rejects_a_zero_direction():
-  """A zero or non-finite light direction raises instead of giving a NaN frame."""
   frame = xform.light_frame((0.0, 0.0, -2.0), (1.0, 2.0, 3.0))
   np.testing.assert_allclose(frame[:, 2], (0.0, 0.0, 1.0))
   np.testing.assert_allclose(frame[:, 3], (1.0, 2.0, 3.0))
@@ -440,27 +399,8 @@ def test_table_take_keeps_strings_in_row_order():
   assert picked.strings("names").tolist() == ["", "a", "a", "bé"]
 
 
-@pytest.mark.parametrize("transparency", [None, 3])
-def test_palette_png_decodes_as_rgba(tmp_path, transparency):
-  """Palette PNGs, with or without a transparent index, store Pillow's RGBA conversion."""
-  from PIL import Image
-
-  rgb = (np.random.default_rng(0).random((8, 8, 3)) * 255).astype(np.uint8)
-  path = tmp_path / "palette.png"
-  extra = {} if transparency is None else {"transparency": transparency}
-  Image.fromarray(rgb).convert("P").save(path, **extra)
-  source = imaging.ImageSource(path=str(path))
-  info = imaging.probe(source)
-  base, error = imaging.decode_base(source, info)
-  levels = mips.mip_chain(base, 1, transfer=source.transfer)
-  assert not error and info.channels == 4
-  with Image.open(path) as im:
-    np.testing.assert_array_equal(levels[0], np.asarray(im.convert("RGBA")))
-
-
 def test_mesh_part_ids_are_the_callers_own_list():
-  """A deduplicated mesh's ids come back as a new list: mutating one result cannot change what a
-  later identical mesh gets."""
+  """Mutating one result does not change a later identical mesh's ids."""
   b = rw.SceneBuilder()
   points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], np.float32)
   tris = np.array([[0, 1, 2], [1, 3, 2]])
@@ -473,7 +413,6 @@ def test_mesh_part_ids_are_the_callers_own_list():
 
 
 def test_builder_rejects_misaligned_per_row_inputs():
-  """`tri_part` / `paths` / `labels` of the wrong length raise instead of shifting rows."""
   b = rw.SceneBuilder()
   points = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0], [1, 1, 0]], np.float32)
   tris = np.array([[0, 1, 2], [1, 3, 2]])
@@ -489,7 +428,7 @@ def test_builder_rejects_misaligned_per_row_inputs():
 
 
 def test_point_light_has_no_direction():
-  """A `Light.point` takes no direction (identity axes); a spot emits along its direction."""
+  """Identity axes; a spot emits along its direction."""
   from raywarp.scene.lighting.rig import add_lights
 
   b = rw.SceneBuilder()

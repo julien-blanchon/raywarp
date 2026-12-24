@@ -19,7 +19,6 @@ from __future__ import annotations
 import warp as wp
 
 from raywarp.core.kernels import native
-from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import Hit, Ray, SoftwareFields, blocks_light, no_hit
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.accel.instances import (
@@ -243,7 +242,6 @@ def make_shadow_cast(
   two_sided: bool,
   cut_away: CutAway | None,
   bound: int = 0,
-  switch_translucent: bool = False,
 ):
   """cast_shadow(geo, worldid, ray, see_through) -> (RGB transmittance, distance of the opaque
   blocker, -1: none): the any-hit walk of `make_cast_ray`. With `see_through`, translucent
@@ -294,9 +292,6 @@ def make_shadow_cast(
             break
           hit = candidate(geo, worldid, tree, prim, ray, ray.max_dist)
           if hit.dist >= 0.0 and hit.dist < ray.max_dist and blocks_light(geo, hit.instance_id, ray.links):
-            if wp.static(switch_translucent):
-              if (geo.rt.flags & wp.static(toggles.TRANSLUCENT_SHADOWS)) == 0:
-                return wp.vec3(0.0), hit.dist
             pass_through = False
             if see_through and hit.instance_id >= 0:
               pass_through = translucent_caster(geo, hit.instance_id)

@@ -1,7 +1,4 @@
-"""`Renderer.render` on CUDA replays its own graphs (`graph.FrameGraphs`): every frame equals the
-eager frame bit for bit (temporal state, moving geometry, a settings change in between), and the
-periodic BVH rebuild recorded as a conditional body (`trace.accel.lbvh.Rebuild` under capture)
-builds the same tree as eagerly."""
+"""`Renderer.render` on CUDA replays its own graphs."""
 
 import gc
 from typing import Literal, TypedDict
@@ -36,8 +33,8 @@ def _shift(
   # Out:
   geom_xpos_out: wp.array2d[wp.vec3],
 ) -> None:
-  """Moves geom 2 (the ball: MuJoCo lists the world body's plane and box first) of every world by
-  dx along x (the box is static scenery, which may not move)."""
+  """Moves geom 2 (the ball: MuJoCo lists the world body's plane and box first) of every world by dx
+  along x (the box is static scenery, which may not move)."""
   w = wp.tid()
   geom_xpos_out[w, 2] = geom_xpos_out[w, 2] + wp.vec3(dx, 0.0, 0.0)
 
@@ -69,7 +66,7 @@ def _scenes(scene: MakeScene, traversal: str) -> tuple[MjScene, MjScene]:
 
 @pytest.mark.parametrize("traversal", ["software", "optix"])
 def test_render_graph_frames_equal_eager_frames(scene: MakeScene, traversal: Literal["software", "optix"]) -> None:
-  """render() (recorded on its second frame, then replayed) against forced eager frames: equal
+  """`render()` (recorded on its second frame, then replayed) against forced eager frames: equal
   outputs every frame; a settings change drops the graph, the next frames record a new one."""
   with wp.ScopedDevice("cuda:0"):
     graphed, eager = _scenes(scene, traversal)
@@ -93,8 +90,8 @@ def test_render_graph_frames_equal_eager_frames(scene: MakeScene, traversal: Lit
 
 
 def test_render_records_again_for_a_new_simulator_state(scene: MakeScene) -> None:
-  """Another mjw.Data (other arrays) runs eagerly, then records its own graph; the first one is
-  kept for the original state."""
+  """Another mjw.Data (other arrays) runs eagerly, then records its own graph; the first one is kept
+  for the original state."""
   with wp.ScopedDevice("cuda:0"):
     s, _ = _scenes(scene, "optix")
     other = mjw.put_data(s.mjm, s.mjd, nworld=2)

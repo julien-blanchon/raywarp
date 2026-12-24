@@ -458,22 +458,17 @@ def world_references(
     reference_out[worldid] = ref
 
 
-@wp.kernel
-def world_bounds(
+@wp.func
+def _centre_box(
   # In:
-  due: wp.array1d[int],
+  w: int,
+  lane: int,
   group_size: int,
   lower: wp.array1d[wp.vec3],
   upper: wp.array1d[wp.vec3],
-  # Out:
-  low_out: wp.array1d[wp.vec3],
-  inv_out: wp.array1d[wp.vec3],
-):
-  """World w's box of its primitives' finite centres: its lower corner and inverse extent,
-  reduced across one block per world (`REDUCE_BLOCK` threads)."""
-  w, lane = wp.tid()
-  if due[0] == 0:
-    return
+) -> tuple[wp.vec3, wp.vec3]:
+  """(lower corner, inverse extent) of the box of world w's finite primitive centres, reduced across
+  the block (thread `lane`)."""
   lanes = wp.block_dim()
   lo = wp.vec3(wp.static(_BIG))
   hi = wp.vec3(-wp.static(_BIG))
@@ -493,17 +488,51 @@ def world_bounds(
     wp.tile_max(wp.tile(hi[1]))[0],
     wp.tile_max(wp.tile(hi[2]))[0],
   )
+  if r_lo[0] > r_hi[0]:
+    r_lo = wp.vec3(0.0)
+    r_hi = wp.vec3(0.0)
+  extent = r_hi - r_lo
+  return r_lo, wp.vec3(
+    wp.where(extent[0] > 0.0, 1.0 / extent[0], 0.0),
+    wp.where(extent[1] > 0.0, 1.0 / extent[1], 0.0),
+    wp.where(extent[2] > 0.0, 1.0 / extent[2], 0.0),
+  )
+
+
+@wp.func
+def _morton_code(
+  # In:
+  centre: wp.vec3,
+  low: wp.vec3,
+  inv: wp.vec3,
+) -> int:
+  """30-bit Morton code of `centre` in its world's centre box (0: not finite)."""
+  if not _finite(centre):
+    return 0
+  u = wp.cw_mul(centre - low, inv)
+  return (_part1by2(_cell(u[2])) << 2) | (_part1by2(_cell(u[1])) << 1) | _part1by2(_cell(u[0]))
+
+
+@wp.kernel
+def world_bounds(
+  # In:
+  due: wp.array1d[int],
+  group_size: int,
+  lower: wp.array1d[wp.vec3],
+  upper: wp.array1d[wp.vec3],
+  # Out:
+  low_out: wp.array1d[wp.vec3],
+  inv_out: wp.array1d[wp.vec3],
+):
+  """World w's box of its primitives' finite centres: its lower corner and inverse extent,
+  reduced across one block per world (`REDUCE_BLOCK` threads)."""
+  w, lane = wp.tid()
+  if due[0] == 0:
+    return
+  low, inv = _centre_box(w, lane, group_size, lower, upper)
   if lane == 0:
-    if r_lo[0] > r_hi[0]:
-      r_lo = wp.vec3(0.0)
-      r_hi = wp.vec3(0.0)
-    extent = r_hi - r_lo
-    low_out[w] = r_lo
-    inv_out[w] = wp.vec3(
-      wp.where(extent[0] > 0.0, 1.0 / extent[0], 0.0),
-      wp.where(extent[1] > 0.0, 1.0 / extent[1], 0.0),
-      wp.where(extent[2] > 0.0, 1.0 / extent[2], 0.0),
-    )
+    low_out[w] = low
+    inv_out[w] = inv
 
 
 @wp.kernel
@@ -525,11 +554,7 @@ def morton_codes(
   if due[0] == 0:
     return
   w = i // group_size
-  c = 0.5 * (lower[i] + upper[i])
-  code = int(0)
-  if _finite(c):
-    u = wp.cw_mul(c - low[w], inv[w])
-    code = (_part1by2(_cell(u[2])) << 2) | (_part1by2(_cell(u[1])) << 1) | _part1by2(_cell(u[0]))
+  code = _morton_code(0.5 * (lower[i] + upper[i]), low[w], inv[w])
   keys_out[i] = (wp.uint64(w) << wp.uint64(30)) | wp.uint64(code)
   vals_out[i] = wp.int32(i)
 
@@ -625,36 +650,10 @@ def stagger_world_bounds(
   w = slot * batch + local_w
   if w >= nworld:
     return
-  lanes = wp.block_dim()
-  lo = wp.vec3(wp.static(_BIG))
-  hi = wp.vec3(-wp.static(_BIG))
-  base = w * group_size
-  for k in range(lane, group_size, lanes):
-    c = 0.5 * (lower[base + k] + upper[base + k])
-    if _finite(c):
-      lo = wp.min(lo, c)
-      hi = wp.max(hi, c)
-  r_lo = wp.vec3(
-    wp.tile_min(wp.tile(lo[0]))[0],
-    wp.tile_min(wp.tile(lo[1]))[0],
-    wp.tile_min(wp.tile(lo[2]))[0],
-  )
-  r_hi = wp.vec3(
-    wp.tile_max(wp.tile(hi[0]))[0],
-    wp.tile_max(wp.tile(hi[1]))[0],
-    wp.tile_max(wp.tile(hi[2]))[0],
-  )
+  low, inv = _centre_box(w, lane, group_size, lower, upper)
   if lane == 0:
-    if r_lo[0] > r_hi[0]:
-      r_lo = wp.vec3(0.0)
-      r_hi = wp.vec3(0.0)
-    extent = r_hi - r_lo
-    low_out[local_w] = r_lo
-    inv_out[local_w] = wp.vec3(
-      wp.where(extent[0] > 0.0, 1.0 / extent[0], 0.0),
-      wp.where(extent[1] > 0.0, 1.0 / extent[1], 0.0),
-      wp.where(extent[2] > 0.0, 1.0 / extent[2], 0.0),
-    )
+    low_out[local_w] = low
+    inv_out[local_w] = inv
 
 
 @wp.kernel
@@ -684,11 +683,7 @@ def stagger_morton_codes(
     vals_out[tid] = wp.int32(-1)
     return
   i = w * group_size + local_k
-  c = 0.5 * (lower[i] + upper[i])
-  code = int(0)
-  if _finite(c):
-    u = wp.cw_mul(c - low[local_w], inv[local_w])
-    code = (_part1by2(_cell(u[2])) << 2) | (_part1by2(_cell(u[1])) << 1) | _part1by2(_cell(u[0]))
+  code = _morton_code(0.5 * (lower[i] + upper[i]), low[local_w], inv[local_w])
   keys_out[tid] = (wp.uint64(local_w) << wp.uint64(30)) | wp.uint64(code)
   vals_out[tid] = i
 

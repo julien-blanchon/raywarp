@@ -37,16 +37,11 @@ class CompileOptions:
 
 def compile_options(
   *,
-  has_curves: bool,
-  has_custom: bool,
   max_registers: int,
   bound: params_lib.BoundWords = (),
 ) -> CompileOptions:
   """The compile options of an OptiX module (`max_registers` 0: OptiX's default). Every module
-  allows opacity micromaps: that costs no frame time where a scene has none."""
-  flags = api.PRIMITIVE_TYPE_FLAGS_TRIANGLE
-  flags |= api.PRIMITIVE_TYPE_FLAGS_CUSTOM if has_custom else 0
-  flags |= api.PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR if has_curves else 0
+  allows curves, custom primitives and opacity micromaps, so that all scenes share it."""
   pco = api.PipelineCompileOptions(
     usesMotionBlur=0,
     traversableGraphFlags=api.TRAVERSABLE_GRAPH_FLAG_ALLOW_SINGLE_LEVEL_INSTANCING,
@@ -54,7 +49,9 @@ def compile_options(
     numAttributeValues=device.NUM_ATTRIBUTE,
     exceptionFlags=api.EXCEPTION_FLAG_NONE,
     pipelineLaunchParamsVariableName=b"params",
-    usesPrimitiveTypeFlags=flags,
+    usesPrimitiveTypeFlags=api.PRIMITIVE_TYPE_FLAGS_TRIANGLE
+    | api.PRIMITIVE_TYPE_FLAGS_CUSTOM
+    | api.PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR,
     allowOpacityMicromaps=1,
   )
   # Payload type 0: camera / closest / occlusion traces; 1: translucent shadow traces.
@@ -98,21 +95,17 @@ class ModuleRecord:
   """Compile options for one OptiX module of a PTX (`record_options`).
 
   Attributes:
-    has_curves, has_custom, max_registers: as `compile_options`.
+    max_registers: as `compile_options`.
     bound: bound launch-parameter words, `(offset in bytes, hex bytes)`.
   """
 
-  has_curves: bool
-  has_custom: bool
   max_registers: int
-  bound: tuple[tuple[int, str], ...]
+  bound: tuple[tuple[int, str], ...] = ()
 
 
 def record_options(record: ModuleRecord) -> CompileOptions:
   """The compile options of a `ModuleRecord`."""
   return compile_options(
-    has_curves=record.has_curves,
-    has_custom=record.has_custom,
     max_registers=record.max_registers,
     bound=tuple((offset, bytes.fromhex(value)) for offset, value in record.bound),
   )

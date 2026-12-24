@@ -49,11 +49,11 @@ from raywarp.core.shade.lights.ies_table import IesTable
 from raywarp.core.shade.lights.linking import LightLinks
 from raywarp.core.shade.lights.punctual import Light, LightHot, Lights
 from raywarp.core.trace.accel.instances import closer
-from raywarp.core.trace.accel.primitives import ray_cylinder, ray_ellipsoid
-from raywarp.core.trace.optix.device import hits
-from raywarp.core.trace.optix.device import trace as rt_trace
 
 # Common base fields copied from `WavefrontGeo` into `FastOptixGeometry` / `RichOptixGeometry`.
+# Bound `trace_flags` bit: the scene has deformables (beyond the `THIN_*` bits).
+FAST_FLEX: Final = 1 << 28
+
 COMMON_GEO_FIELDS: Final[tuple[str, ...]] = (
   "instance_type",
   "instance_mesh",
@@ -635,67 +635,37 @@ def merge_hit(best: Hit, candidate: Hit) -> Hit:
 
 @wp.func(inline=True)
 @device_generic
-def curve_hit[G: OptixFields](
-  geo: G,
-  indices: wp.array1d[int],
-  is_shared: bool,
-  prim_index: int,
-  ray_org: wp.vec3,
-  ray_dir: wp.vec3,
-  ray_tmax: float,
-) -> tuple[float, wp.vec3, int]:
-  """Exact sphere/capsule linear-curve hit directly from `__constant__` `geo`."""
-  if is_shared:
-    gi = indices[prim_index]
-    pos, rot = optix_pose(geo, 0, gi)
-    size = batched(geo.instance_size, 0, gi)
-  else:
-    worldid, gi = hits.world_instance(prim_index, indices)
-    p0, rot = optix_pose(geo, worldid, gi)
-    pos = rt_trace.to_cell(geo.rt_cell, worldid, p0)
-    size = batched(geo.instance_size, worldid, gi) * rt_trace.world_scale(geo.rt_cell, worldid)
-  d, n = hits._curve_hit_at(geo, gi, pos, rot, size, ray_org, ray_dir, ray_tmax)
-  return d, n, gi
-
-
-@wp.func(inline=True)
-@device_generic
-def prim_hit[G: OptixFields](
-  geo: G,
-  worldid: int,
-  gi: int,
-  pnt: wp.vec3,
-  vec: wp.vec3,
-  is_ellipsoid: bool,
-  is_shared: bool,
-) -> tuple[float, wp.vec3]:
-  """Exact ellipsoid/cylinder custom-primitive hit directly from `__constant__` `geo`."""
-  pos, rot = optix_pose(geo, worldid, gi)
-  size = batched(geo.instance_size, worldid, gi)
-  scale = float(1.0)
-  if not is_shared:
-    scale = rt_trace.world_scale(geo.rt_cell, worldid)
-    pnt = (pnt - rt_trace.to_cell(geo.rt_cell, worldid, pos)) / scale
-    pos = wp.vec3(0.0)
-  if is_ellipsoid:
-    d, n = ray_ellipsoid(pos, rot, size, pnt, vec)
-  else:
-    d, n = ray_cylinder(pos, rot, size, pnt, vec)
-  if d >= 0.0:
-    d = d * scale
-  return d, n
-
-
-@wp.func(inline=True)
-@device_generic
-def gi_bounce[E: EnvFields](
+def lobe_ambient[E: EnvFields](
   env: E,
   worldid: int,
   normal: wp.vec3,
+  view: wp.vec3,
+  nov: float,
+  alpha: float,
+  perceptual_roughness: float,
+  fill: wp.vec3,
   probes: wp.vec4,
-) -> wp.vec3:
-  """Indirect GI bounce radiance with directional sky separated (`ambient.gi_bounce_radiance`)."""
-  return ambient.gi_bounce_radiance(env, worldid, normal, probes)
+  gi_bounce: wp.vec3,
+  ao_micro: float,
+  ao_macro: float,
+  spread: float,
+) -> tuple[wp.vec3, wp.vec3]:
+  """(occluded, unoccluded) ambient light one GGX lobe reflects: prefiltered sky and the bounced
+  light of the probes. `gi_bounce` and `ao_macro` come from the caller: the base and coat lobes
+  share them."""
+  rt = env.params.rt
+  gi_active = (env.bits & wp.static(toggles.SETTING_GI)) != 0 and (rt.flags & wp.static(toggles.GI)) != 0
+  occlusion = ambient.specular_occlusion(nov, ao_micro * ao_macro, alpha)
+  if (env.bits & wp.static(toggles.SETTING_ENV_LIT)) != 0 and (rt.flags & wp.static(toggles.ENV_LIT)) != 0:
+    e, yaw, scale = kernel_structs.env_lookup(env, worldid)
+    sky = ambient.prefiltered_at(env, e, yaw, view, normal, alpha, perceptual_roughness, spread) * scale
+    if gi_active:
+      return (sky * probes[3] + gi_bounce) * occlusion, sky
+    return (fill + sky) * occlusion, fill + sky
+  if gi_active:
+    probe = wp.vec3(probes[0], probes[1], probes[2])
+    return probe * occlusion, probe
+  return fill * occlusion, fill
 
 
 @wp.func(inline=True)
@@ -745,7 +715,6 @@ def diffuse_ambient[E: EnvFields](
 def write_geometry_core[O: OutputCore](
   out: O,
   trace_flags: int,
-  flex_flag: int,
   worldid: int,
   adr: int,
   want_depth: bool,
@@ -759,7 +728,7 @@ def write_geometry_core[O: OutputCore](
   if want_seg and out_on(out.bits, wp.static(OUT_SEG)):
     semantic = out_on(out.bits, wp.static(OUT_SEG_SEMANTIC))
     seg = wp.where(semantic, 0, -1)
-    if (trace_flags & flex_flag) != 0 and hit.instance_id == wp.static(FLEX_HIT):
+    if (trace_flags & wp.static(FAST_FLEX)) != 0 and hit.instance_id == wp.static(FLEX_HIT):
       seg = out.table.flex_segment + wp.where(semantic, 0, hit.mesh_id)
     elif hit.instance_id != -1:
       seg = batched(out.table.segment_id, worldid, hit.instance_id)

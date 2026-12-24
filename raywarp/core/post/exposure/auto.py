@@ -34,6 +34,7 @@ import warp as wp
 
 from raywarp.core.kernels.abi.structs import WANT_RGB
 from raywarp.core.kernels.abi.tables import exposure_at
+from raywarp.core.post.display.helpers import camera_launches, unit_camera
 from raywarp.core.post.exposure import source
 from raywarp.core.post.exposure.source import Source, fetch_raw
 from raywarp.core.post.grading import color
@@ -189,15 +190,9 @@ def meter(
 ):
   """One block of one image's metered cells: its shared histogram, then one atomic add per bin
   (nothing for a locked view that has its EV; launch_tiled over (launch units, blocks), block
-  `BLOCK`; pass `cam = -1` to batch all `ncam` uniform-resolution cameras over
-  `(nunit * ncam, blocks)`)."""
+  `BLOCK`; `cam`: `unit_camera`)."""
   row_id, block, lane = wp.tid()
-  if cam < 0:
-    unit = row_id // ncam
-    c_id = row_id - unit * ncam
-  else:
-    unit = row_id
-    c_id = cam
+  unit, c_id = unit_camera(row_id, cam)
   w = source.unit_world(src, unit)
   if w < 0 or source.is_skipped(src, w) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
     return  # a hole/skipped world or non-RGB camera (uniform across the block)
@@ -502,34 +497,19 @@ class AutoExposure:
 
   def run(self, src: Source, sizes: list[tuple[int, int]], nunit: int) -> None:
     """Meters every view of the frame's `nunit` launch units (`Source.worlds`) and solves its
-    exposure (`sizes`: each camera's (W, H)). Uniform-resolution multi-camera rigs batch metering
-    into a single launch."""
-    if len(sizes) >= 2 and all(sz == sizes[0] for sz in sizes):
-      width, height = sizes[0]
+    exposure (`sizes`: each camera's (W, H))."""
+    for cam, first, rows in camera_launches(sizes):
+      width, height = sizes[first]
       stride = meter_stride(width, height)
       cells = -(-width // stride) * -(-height // stride)
-      blocks = -(-cells // (BLOCK * PIXELS_PER_THREAD))
       wp.launch_tiled(
         meter,
-        dim=(nunit * self.ncam, blocks),
-        inputs=[src, self.metering, -1, width, height, stride, self.ncam, self.valid],
+        dim=(nunit * rows, -(-cells // (BLOCK * PIXELS_PER_THREAD))),
+        inputs=[src, self.metering, cam, width, height, stride, self.ncam, self.valid],
         outputs=[self.histogram],
         block_dim=BLOCK,
         device=self.device,
       )
-    else:
-      for cam, (width, height) in enumerate(sizes):
-        stride = meter_stride(width, height)
-        cells = -(-width // stride) * -(-height // stride)
-        blocks = -(-cells // (BLOCK * PIXELS_PER_THREAD))
-        wp.launch_tiled(
-          meter,
-          dim=(nunit, blocks),
-          inputs=[src, self.metering, cam, width, height, stride, self.ncam, self.valid],
-          outputs=[self.histogram],
-          block_dim=BLOCK,
-          device=self.device,
-        )
     wp.launch(
       _solve,
       dim=(nunit, self.ncam),

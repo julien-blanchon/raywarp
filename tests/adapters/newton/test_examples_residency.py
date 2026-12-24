@@ -1,13 +1,6 @@
-"""GPU residency across Newton's examples: SensorCamera and the PBR viewer on
-`newton.examples`.
-
-Each example runs with its own simulation; after two warm-up frames a steady-state frame of
-`SensorCamera.update` (and of `ViewerRaywarpHeadless`) allocates nothing and copies nothing but the
-camera poses (device -> device) and the validation flag word (`core/pipeline/worlds/validator.py`).
-On CPU every copy is a host copy, so the test checks what is copied; on CUDA (GPU checkpoint) it
-also checks that no copy crosses the host / device boundary and that `update()` captures in one CUDA
-graph with the physics step.
-"""
+"""Newton's examples: after two warm-up frames a render allocates nothing and copies only the camera
+poses and the validation flag; on CUDA no copy crosses the host boundary and `update()` captures
+with the physics step."""
 
 from __future__ import annotations
 

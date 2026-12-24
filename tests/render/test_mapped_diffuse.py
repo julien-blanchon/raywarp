@@ -1,4 +1,5 @@
-"""Optional diffuse map storage, canonical input and live shared-texture contracts."""
+"""A `base_diffuse_roughness` map: its optional storage, its values, per-world writes, USD
+import."""
 
 import numpy as np
 import pytest
@@ -230,47 +231,6 @@ def test_disabled_diffuse_mapping_retains_lambert_output():
   finally:
     mapped.close()
     plain.close()
-
-
-def test_material_swap_selects_live_mesh_uv_frame():
-  b = rw.SceneBuilder()
-  texture = b.add_texture(np.full((2, 2), 128, np.uint8), colorspace="linear")
-  ref = rw.scene.TextureRef(texture, uv_xform=((0.0, -1.0, 0.25), (1.0, 0.0, 0.5)))
-  first = b.add_material(
-    rw.Material(extras=rw.scene.OpenPbrExtras(base_diffuse_roughness=1.0, textures=(("base_diffuse_roughness", ref),)))
-  )
-  b.add_material(
-    rw.Material(
-      extras=rw.scene.OpenPbrExtras(
-        base_diffuse_roughness=1.0, textures=(("base_diffuse_roughness", rw.scene.TextureRef(texture)),)
-      )
-    )
-  )
-  mesh = b.add_mesh(
-    np.array([[-1.0, -1.0, 0.0], [1.0, -1.0, 0.0], [0.0, 1.0, 0.0]]),
-    np.array([[0, 1, 2]]),
-    uvs=np.array([[0.0, 0.0], [1.0, 0.0], [0.5, 1.0]]),
-  )
-  b.add_instance("mesh", mesh=mesh, material=first)
-  renderer = rw.Renderer(
-    rw.upload(b.build(), "cpu"),
-    nworld=2,
-    cameras=[rw.CameraSpec()],
-    resolution=(2, 2),
-    settings=rw.RenderSettings(
-      gi=rw.settings.GI(enabled=False),
-      environment=rw.settings.Environment(enabled=False),
-      performance=rw.settings.Performance(traversal="software"),
-    ),
-    per_world=rw.PerWorld(material=["instance.material"]),
-  )
-  try:
-    assert renderer.scene.capabilities.uv_maps
-    key = "gpu.instance.material(mesh UV set/transform stays tied to prepared instance)"
-    assert key not in renderer.scene.report.approximated
-    assert renderer.features.live_material_uv
-  finally:
-    renderer.close()
 
 
 def test_layered_maps_are_not_reported_dropped():

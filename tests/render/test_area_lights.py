@@ -1,4 +1,4 @@
-"""F2 area lights: LTC integrals, LTC vs Monte Carlo, the switch, host lights, emissive panels."""
+"""Area lights: their integrals, host lights and emissive panels."""
 
 from __future__ import annotations
 
@@ -60,6 +60,14 @@ def _quads(q: wp.array2d[wp.vec3], out: wp.array[float]):
   out[i] = ltc.quad_integral(q[i, 0], q[i, 1], q[i, 2], q[i, 3])
 
 
+def _check_quads(quads: list, atol: float) -> None:
+  """`ltc.quad_integral` of the quads is the exact integral."""
+  q = np.array(quads, np.float32)
+  out = wp.zeros(len(q), dtype=float, device="cpu")
+  wp.launch(_quads, dim=len(q), inputs=[wp.array(q, dtype=wp.vec3, device="cpu"), out], device="cpu")
+  np.testing.assert_allclose(out.numpy(), [_polygon_integral(p.astype(np.float64)) for p in q], atol=atol)
+
+
 def test_quad_integral_clips_exactly():
   rng = np.random.default_rng(0)
   quads = []
@@ -71,26 +79,17 @@ def test_quad_integral_clips_exactly():
     ey /= np.linalg.norm(ey, keepdims=True)
     w, h = rng.uniform(0.2, 1.0, 2)
     quads.append([c - ex * w - ey * h, c + ex * w - ey * h, c + ex * w + ey * h, c - ex * w + ey * h])
-  quads = np.array(quads, np.float32)
-  out = wp.zeros(len(quads), dtype=float, device="cpu")
-  wp.launch(_quads, dim=len(quads), inputs=[wp.array(quads, dtype=wp.vec3, device="cpu"), out], device="cpu")
-  ref = [_polygon_integral(q.astype(np.float64)) for q in quads]
-  np.testing.assert_allclose(out.numpy(), ref, atol=1e-4)
+  _check_quads(quads, 1e-4)
 
 
 def test_quad_integral_of_a_panel_at_the_receiver_is_exact():
-  """A panel crossing the horizon millimetres in front of the receiver (glossy receivers next to
-  a rect light, after the LTC transform): the two horizon crossings are nearly opposite, where the
-  edge fit's 1 / sin(theta) lost float32 precision (off by 0.08 here)."""
+  """A panel crossing the horizon millimetres in front of the receiver: the two horizon crossings
+  are nearly opposite, where the edge fit's 1 / sin lost float32 precision."""
   quads = []
   for d in (1.0e-4, 3.0e-4, 1.0e-3, 0.0025):
     for tilt in (0.0, 0.3):
       quads.append([[-0.5, d, -0.5 + tilt], [0.5, d, -0.5 - tilt], [0.5, d, 0.5], [-0.5, d, 0.5]])
-  quads = np.array(quads, np.float32)
-  out = wp.zeros(len(quads), dtype=float, device="cpu")
-  wp.launch(_quads, dim=len(quads), inputs=[wp.array(quads, dtype=wp.vec3, device="cpu"), out], device="cpu")
-  ref = [_polygon_integral(q.astype(np.float64)) for q in quads]
-  np.testing.assert_allclose(out.numpy(), ref, atol=2e-3)
+  _check_quads(quads, 2e-3)
 
 
 @wp.kernel
@@ -104,10 +103,8 @@ def _bulbs(radius: wp.array[float], out: wp.array[float]):
 
 
 def test_small_ellipses_take_the_small_source_limit():
-  """GPU-3: the ellipse cubic is ill-conditioned for small sources (CUDA's fast math: a 2 cm bulb
-  at 1 m was 4.9 % bright). Under ltc.SMALL_ELLIPSE the form factor is the small-source limit,
-  within SMALL_ELLIPSE (relative) of a sphere's exact cos(theta) sin^2(alpha), on both sides of the
-  switch."""
+  """The ellipse cubic is ill-conditioned for small sources (CUDA's fast math: a 2 cm bulb at 1 m
+  was 4.9 % bright)."""
   radius = np.array([0.01, 0.02, 0.05, 0.0625, 0.0640, 0.07, 0.1, 0.3], np.float32)
   out = wp.zeros(len(radius), dtype=float, device="cpu")
   wp.launch(_bulbs, dim=len(radius), inputs=[wp.array(radius, device="cpu"), out], device="cpu")
@@ -190,8 +187,7 @@ XML = """
 
 def test_area_light_without_range_has_no_falloff(scene):
   """A MuJoCo point light of range 0 has no falloff (`punctual.eval_light`): its sphere (LTC) form
-  windowed it to nothing (black with area_lights="ltc"). It stays a point light: "ltc" renders it
-  as "point" does, with and without the light grid."""
+  windowed it to nothing (black with area_lights="ltc")."""
   xml = XML.format(r=0.05).replace('range="10"', 'range="0"')
   out = {}
   for form in ("ltc", "point"):
@@ -429,10 +425,8 @@ def _panel_ceiling(size: float, height: float, n: int, step: float) -> rw.Scene:
 
 @pytest.mark.parametrize(("size", "height", "n", "step"), [(2.0, 0.5, 3, 2.4), (1.2, 0.3, 5, 1.4)])
 def test_capped_area_lights_remainder_stays_close_to_exact(size: float, height: float, n: int, step: float) -> None:
-  """Under a ceiling of large, near rect lights, the default cap (`lighting.max_exact` 4: the
-  strongest by the point form, the rest through the diffuse lobe unshadowed) stays within 2 % of
-  every light shaded by LTC, pixel by pixel: the near panels, whose point form overestimates
-  them most, rank into the exact set; the far ones' point form is close to their form factor."""
+  """Under a ceiling of large, near rect lights, the default cap stays within 2 % of every light
+  shaded by LTC, pixel by pixel."""
   host = _panel_ceiling(size, height, n, step)
   fovy = 2.0 * math.degrees(math.atan(0.5 * n * step / 4.0))
   out = {}

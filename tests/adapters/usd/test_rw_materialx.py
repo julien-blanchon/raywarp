@@ -1,13 +1,10 @@
-"""MaterialX materials through the official MaterialX library and its MDL generator
-(`formats/usd/materials/materialx.py`), converted by the MDL SDK baker.
-
-The generator tests need MaterialX only; the conversion tests need the MDL SDK wheel too. Example
-materials: the OpenPBR repository's `examples/open_pbr_{gold,carpaint,glass,brick}.mtlx` (values in
-ACEScg as authored there) and MaterialX's Standard Surface / glTF PBR examples (tests/data/mtlx).
-"""
+"""MaterialX materials through the MaterialX library and its MDL generator, converted by the MDL
+SDK. Examples: OpenPBR's (ACEScg values) and MaterialX's (tests/data/mtlx)."""
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -27,13 +24,11 @@ mx = pytest.importorskip("MaterialX")
 from pxr import Sdf, Usd, UsdShade  # after the skips
 
 from raywarp.formats.usd.materials import materialx
+from raywarp.formats.usd.materials.mdl import sdk
+from raywarp.formats.usd.materials.mdl.converter import ERROR
 from raywarp.scene.model.report import LoadReport
 
 S = rw.scene.Slot
-
-
-def _sdk() -> None:
-  """Skips without the MDL SDK wheel (MaterialX converts through it)."""
 
 
 def _material(builder: rw.SceneBuilder, name: str) -> rw.Material:
@@ -66,6 +61,16 @@ def _network_stage(tmp_path: Path, *, texture: str | None = None, uv: str | None
   mat.CreateSurfaceOutput("mtlx").ConnectToSource(surface.CreateOutput("out", Sdf.ValueTypeNames.Token))
   bind(quad(stage, "/Q"), mat)
   return stage, surface
+
+
+def _noise_stage(tmp_path: Path):
+  """The network with a procedural base color (baked by the SDK), and its noise node."""
+  stage, surface = _network_stage(tmp_path)
+  noise = UsdShade.Shader.Define(stage, "/Looks/M/Noise")
+  noise.CreateIdAttr("ND_noise2d_color3")
+  noise.CreateInput("amplitude", Sdf.ValueTypeNames.Float3).Set((0.5, 0.5, 0.5))
+  surface.GetInput("base_color").ConnectToSource(noise.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
+  return stage, noise
 
 
 # -- generation (MaterialX only) ---------------------------------------------------------------
@@ -104,8 +109,8 @@ def test_uv_primvar_reads_become_texcoord_reads(tmp_path):
 
 
 def test_a_connection_to_one_output_of_a_multi_output_node_names_it(tmp_path):
-  """Exporters author only the connected output of a multi-output node (`outg` of separate3):
-  the MaterialX input still names it (else it connects to a missing default `out`)."""
+  """Exporters author only the connected output (`outg` of separate3): the MaterialX input still
+  names it."""
   stage, surface = _network_stage(tmp_path)
   split = UsdShade.Shader.Define(stage, "/Looks/M/Split")
   split.CreateIdAttr("ND_separate3_color3")
@@ -175,8 +180,7 @@ _DATA_IMAGES = """<?xml version="1.0"?>
 
 
 def test_only_color_images_are_color_managed(tmp_path):
-  """A document in srgb_texture: its color image is read as sRGB, its roughness and normal maps
-  (float / vector3 images: data) as linear, as MaterialX color-manages only color3 / color4."""
+  """In a srgb_texture document, float / vector3 images are linear data."""
   for name in ("c.png", "r.png", "n.png"):  # a document image that names no file is left out
     write_png(tmp_path / name, np.zeros((2, 2, 3), np.uint8))
   doc = materialx.new_document()
@@ -217,9 +221,6 @@ def test_udim_files_of_documents_are_reported_unbound(tmp_path):
 
 def test_a_preview_stage_never_imports_materialx(tmp_path):
   """MaterialX is imported only when a stage has a MaterialX network."""
-  import subprocess
-  import sys
-
   stage = new_stage(tmp_path)
   mat, shader = preview_material(stage, "/Looks/Preview")  # a UsdPreviewSurface with a texture
   texture = UsdShade.Shader.Define(stage, "/Looks/Preview/Texture")
@@ -242,9 +243,7 @@ def test_a_preview_stage_never_imports_materialx(tmp_path):
 
 
 def test_extension_inputs_survive_the_generator():
-  """raywarp's extensions authored on open_pbr_surface (not MaterialX inputs): the wrapped
-  diffuse is carried past the MDL conversion, not reported."""
-  _sdk()
+  """raywarp's wrapped diffuse, not a MaterialX input, is carried past the MDL conversion."""
   scenes = DATA.parents[1] / "tests" / "data" / "scenes"
   fuzz = rw.formats.usd.read(str(scenes / "layered_fuzz.usda"))
   assert _material(fuzz, "/World/Looks/WrapR05").ext.wrap == pytest.approx(0.5)
@@ -252,7 +251,6 @@ def test_extension_inputs_survive_the_generator():
 
 
 def test_constants_convert_through_the_mdl_sdk(tmp_path):
-  _sdk()
   stage, _ = _network_stage(tmp_path)
   builder = rw.formats.usd.read(stage)
   m = _material(builder, "/Looks/M")
@@ -263,7 +261,6 @@ def test_constants_convert_through_the_mdl_sdk(tmp_path):
 
 @pytest.mark.parametrize("uv", [None, "st", "st1"])
 def test_textures_bind_slots_and_their_uv_set(tmp_path, uv):
-  _sdk()
   write_png(tmp_path / "t.png", np.full((2, 2, 3), 200, np.uint8))
   stage, _ = _network_stage(tmp_path, texture="t.png", uv=uv)
   builder = rw.formats.usd.read(stage)
@@ -274,10 +271,7 @@ def test_textures_bind_slots_and_their_uv_set(tmp_path, uv):
 
 
 def test_a_textured_metal_keeps_its_maps_and_averages_nothing(tmp_path):
-  """An OpenPBR metal with textured base colour and roughness (Blender's Classroom desk legs):
-  both maps bound as textures; the distiller's weightless layers (its F0-0 edge over the metal,
-  the dielectric of weight 0) are no coat and are not averaged (no `(texture mean)` report)."""
-  _sdk()
+  """The distiller's weightless layers are no coat and are not averaged."""
   rng = np.random.default_rng(1)
   write_png(tmp_path / "t.png", rng.integers(0, 255, (8, 8, 3), dtype=np.uint8))
   write_png(tmp_path / "r.png", rng.integers(0, 255, (8, 8), dtype=np.uint8))
@@ -298,7 +292,6 @@ def test_a_textured_metal_keeps_its_maps_and_averages_nothing(tmp_path):
 @pytest.mark.parametrize("kind", ["png", "webp", "usdz"])
 def test_a_udim_set_in_a_graph_shows_each_tile_in_its_place(tmp_path, kind, bound):
   """Baked, or bound as it is; also tiles the MDL SDK does not open itself (WebP, packaged)."""
-  _sdk()
   suffix = "webp" if kind == "webp" else "png"
   colors = {1001: (255, 0, 0), 1002: (0, 255, 0), 1011: (0, 0, 255), 1012: (200, 90, 120)}
   for tile, rgb in colors.items():
@@ -330,12 +323,7 @@ def test_a_udim_set_in_a_graph_shows_each_tile_in_its_place(tmp_path, kind, boun
 
 
 def test_a_procedural_graph_is_baked(tmp_path):
-  _sdk()
-  stage, surface = _network_stage(tmp_path)
-  noise = UsdShade.Shader.Define(stage, "/Looks/M/Noise")
-  noise.CreateIdAttr("ND_noise2d_color3")
-  noise.CreateInput("amplitude", Sdf.ValueTypeNames.Float3).Set((0.5, 0.5, 0.5))
-  surface.GetInput("base_color").ConnectToSource(noise.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
+  stage, _ = _noise_stage(tmp_path)
   builder = rw.formats.usd.read(stage)
   assert _material(builder, "/Looks/M").texture(S.BASE_COLOR) is not None
   assert builder.report.counts["mdl.baked"] >= 1
@@ -343,9 +331,7 @@ def test_a_procedural_graph_is_baked(tmp_path):
 
 @pytest.mark.parametrize("node", ["ND_noise3d_color3", "ND_triplanarprojection_color3"])
 def test_a_bake_that_reads_the_position_is_reported_as_such(tmp_path, node):
-  """A 3D noise of the position or a triplanar projection is baked over the mesh UV square, the
-  position read as (u, v, 0) (the SDK's bake state): reported as that, never as an exact UV bake."""
-  _sdk()
+  """The position is read as (u, v, 0): never reported as an exact UV bake."""
   write_png(tmp_path / "t.png", np.full((2, 2, 3), 200, np.uint8))
   stage, surface = _network_stage(tmp_path)
   shader = UsdShade.Shader.Define(stage, "/Looks/M/P")
@@ -359,9 +345,6 @@ def test_a_bake_that_reads_the_position_is_reported_as_such(tmp_path, node):
 
 
 def test_a_network_the_library_rejects_is_the_error_material(tmp_path):
-  _sdk()
-  from raywarp.formats.usd.materials.mdl.converter import ERROR
-
   stage, surface = _network_stage(tmp_path)
   image = UsdShade.Shader.Define(stage, "/Looks/M/Bad")
   image.CreateIdAttr("ND_no_such_node_color3")
@@ -373,34 +356,18 @@ def test_a_network_the_library_rejects_is_the_error_material(tmp_path):
 
 
 def test_without_the_mdl_sdk_a_materialx_stage_raises(tmp_path, monkeypatch):
-  from raywarp.formats.usd.materials.mdl import sdk
-
   def missing() -> sdk.Api:
     raise sdk.MdlSdkError("no SDK (test)")
 
   monkeypatch.setattr(sdk, "api", missing)
-  stage, surface = _network_stage(tmp_path)
-  noise = UsdShade.Shader.Define(stage, "/Looks/M/Noise")
-  noise.CreateIdAttr("ND_noise2d_color3")
-  noise.CreateInput("amplitude", Sdf.ValueTypeNames.Float3).Set((0.5, 0.5, 0.5))
-  surface.GetInput("base_color").ConnectToSource(noise.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
+  stage, _ = _noise_stage(tmp_path)
   with pytest.raises(sdk.MdlSdkError):
     rw.formats.usd.read(stage)
 
 
 def test_a_network_converted_once_needs_neither_the_sdk_nor_materialx(tmp_path, monkeypatch):
-  """A second read with the disk cache replays a network the library converted; an edited input is
-  another conversion."""
-  _sdk()
-  import sys
-
-  from raywarp.formats.usd.materials.mdl import sdk
-
-  stage, surface = _network_stage(tmp_path)
-  noise = UsdShade.Shader.Define(stage, "/Looks/M/Noise")
-  noise.CreateIdAttr("ND_noise2d_color3")
-  noise.CreateInput("amplitude", Sdf.ValueTypeNames.Float3).Set((0.5, 0.5, 0.5))
-  surface.GetInput("base_color").ConnectToSource(noise.CreateOutput("out", Sdf.ValueTypeNames.Color3f))
+  """The disk cache replays it; an edited input is another conversion."""
+  stage, noise = _noise_stage(tmp_path)
   first = rw.formats.usd.read(stage, mdl_cache=tmp_path / "cache")
   monkeypatch.setattr(sdk, "api", lambda: pytest.fail("the SDK is not needed"))
   monkeypatch.setitem(sys.modules, "MaterialX", None)
@@ -414,9 +381,7 @@ def test_a_network_converted_once_needs_neither_the_sdk_nor_materialx(tmp_path, 
 
 @pytest.mark.parametrize("path", sorted((DATA / "mtlx").glob("*/*.mtlx")), ids=lambda p: p.stem)
 def test_every_example_document_generates(path):
-  """MaterialX's and OpenPBR's example materials: each generates an MDL module, nothing dropped by
-  the generator (a stage reaches them through a MaterialX network inside it; a `.mtlx` layer
-  itself is reported as dropped)."""
+  """MaterialX's and OpenPBR's example materials: nothing dropped by the generator."""
   doc = materialx.new_document()
   mx.readFromXmlFile(doc, str(path))
   name = doc.getMaterialNodes()[0].getName()
@@ -490,8 +455,6 @@ def _rec709(c: float | bool | tuple[float, float, float]) -> tuple[float, float,
 
 def _add_mtlx_surface(stage, mat, shader_id: str, color=(0.1, 0.9, 0.1)):
   """Adds a MaterialX surface `shader_id` on the `mtlx` context of material `mat`."""
-  from pxr import Sdf, UsdShade
-
   shader = UsdShade.Shader.Define(stage, f"{mat.GetPath()}/Mtlx")
   shader.CreateIdAttr(shader_id)
   color_input = "emission_color" if shader_id.startswith("ND_surface_unlit") else "base_color"
@@ -501,8 +464,6 @@ def _add_mtlx_surface(stage, mat, shader_id: str, color=(0.1, 0.9, 0.1)):
 
 
 def _mtlx_and_mdl_stage(tmp_path, shader_id: str):
-  from pxr import Sdf
-
   stage = new_stage(tmp_path)
   inputs = {"diffuse_color_constant": (Sdf.ValueTypeNames.Color3f, (0.9, 0.1, 0.1))}
   mat = mdl_material(stage, "/Looks/Both", "OmniPBR.mdl", "OmniPBR", **inputs)
@@ -516,7 +477,6 @@ def _mtlx_and_mdl_stage(tmp_path, shader_id: str):
   [(None, True), (("mtlx", "mdl"), True), (("mdl", "mtlx"), False)],
 )
 def test_materialx_and_mdl_order_follows_the_option(tmp_path, contexts, green):
-  _sdk()
   adapter = rw.formats.usd.Options() if contexts is None else rw.formats.usd.Options(material_contexts=contexts)
   builder = rw.formats.usd.read(_mtlx_and_mdl_stage(tmp_path, "ND_open_pbr_surface_surfaceshader"), adapter=adapter)
   m = _material(builder, "/Looks/Both")
@@ -524,9 +484,7 @@ def test_materialx_and_mdl_order_follows_the_option(tmp_path, contexts, green):
 
 
 def test_every_materialx_surface_is_taken(tmp_path):
-  """Any surfaceshader nodedef converts (`surface_unlit` too): the MaterialX surface wins in the
-  default order."""
-  _sdk()
+  """Any surfaceshader nodedef converts (`surface_unlit` too)."""
   builder = rw.formats.usd.read(_mtlx_and_mdl_stage(tmp_path, "ND_surface_unlit"))
   assert builder.report.counts["mtlx.direct"] == 1
   m = _material(builder, "/Looks/Both")  # unlit: its emission is its color, no base to light
@@ -534,7 +492,6 @@ def test_every_materialx_surface_is_taken(tmp_path):
 
 
 def test_universal_openpbr_surface(tmp_path):
-  _sdk()
   stage = new_stage(tmp_path)
   mat = UsdShade.Material.Define(stage, "/Looks/U")
   shader = UsdShade.Shader.Define(stage, "/Looks/U/S")
@@ -561,8 +518,6 @@ def _brick_png(path: Path) -> Path:
 
 
 def _openpbr_shader(stage, path: str, inputs, texture: str | None = None):
-  from pxr import Sdf, UsdShade
-
   mat = UsdShade.Material.Define(stage, path)
   shader = UsdShade.Shader.Define(stage, f"{path}/OpenPBR")
   shader.CreateIdAttr("ND_open_pbr_surface_surfaceshader")
@@ -592,8 +547,6 @@ def _openpbr_shader(stage, path: str, inputs, texture: str | None = None):
 
 def _preview_shader(stage, path: str, name: str, texture: str | None = None):
   """The UsdPreviewSurface an author would write for the same example."""
-  from pxr import Sdf, UsdShade
-
   inputs = EXAMPLES["Brick" if name == BRICK_TEXTURED else name]
   mat = UsdShade.Material.Define(stage, path)
   shader = UsdShade.Shader.Define(stage, f"{path}/Preview")
@@ -660,10 +613,7 @@ def _render(host, settings: rw.RenderSettings | None = None) -> np.ndarray:
 
 
 def test_usd_openpbr_networks_convert_to_their_examples(tmp_path):
-  """The OpenPBR examples' main inputs survive the MDL distillation: gold is a metal of its color,
-  the brick a rough dielectric of its color, the glass transmissive, the car paint coated; the
-  textured brick binds its base color."""
-  _sdk()
+  """The OpenPBR examples' main inputs survive the MDL distillation."""
   builder = rw.formats.usd.read(_stage(tmp_path, "openpbr"))
   mats = {m.name: m for m in builder.materials}
   gold, brick, glass, paint = (mats[f"/Looks/{n}"] for n in ("Gold", "Brick", "Glass", "Car_Paint"))
@@ -679,13 +629,8 @@ def test_usd_openpbr_networks_convert_to_their_examples(tmp_path):
 
 
 def test_usd_openpbr_renders_close_to_preview_surface(tmp_path):
-  """ꟻLIP per sphere of the OpenPBR stage against its UsdPreviewSurface twin: the same where the
-  mapping is exact (gold; brick and textured brick with Lambert diffuse: their
-  base_diffuse_roughness 1 is EON's rough diffuse, which preview surfaces cannot express); the
-  car paint differs by OpenPBR's coat semantics (no base specular under an equal-IOR coat, a
-  stronger coat at IOR 1.6, the coat's darkening of the base) and the glass by transmission (a
-  specular-only alpha layer) against preview opacity."""
-  _sdk()
+  """ꟻLIP per sphere against the UsdPreviewSurface twin: the same where the mapping is exact; the
+  car paint differs by OpenPBR's coat, the glass by transmission."""
   flip_evaluator = pytest.importorskip("flip_evaluator")
   openpbr = rw.formats.usd.read(_stage(tmp_path, "openpbr")).build()
   ref = _render(rw.formats.usd.read(_stage(tmp_path, "preview")).build())
@@ -714,9 +659,7 @@ def test_usd_openpbr_renders_close_to_preview_surface(tmp_path):
 
 
 def test_fuzz_over_a_constant_base_keeps_the_base_color() -> None:
-  """OpenPBR fuzz over a constant base (the feature scene's cloth): the base is read under the
-  sheen, not the distiller's diffuse with the fuzz tint folded in (it read pink, (0.51, 0.21,
-  0.33), for a pink fuzz over a dark red base); the fuzz keeps its color and roughness."""
+  """The base is read under the sheen, without the fuzz tint folded in."""
   path = Path(__file__).resolve().parents[3] / "tests" / "data" / "scenes" / "layered_fuzz.usda"
   builder = rw.formats.usd.read(str(path))
   for name in ("/World/Looks/PinkR03", "/World/Looks/BlueR06", "/World/Looks/WhiteR03"):

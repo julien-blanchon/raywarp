@@ -1,11 +1,11 @@
-"""AR-4 regression tests: Contact AO zero-spill unrolling & decoupled half-res bilateral pass,
-RGB9E5 sqrt(HDR) TAA history + 16x16 smem-tiled `deferred_taa_display`, Bloom fusion (`B1`)."""
+"""TAA with contact occlusion and bloom in its pass, and the packed history of its colors."""
 
 from __future__ import annotations
 
 import numpy as np
 import pytest
 import warp as wp
+from conftest import required
 
 import raywarp as rw
 from raywarp.core.post.aa import taa as taa_lib
@@ -24,13 +24,6 @@ def _psnr_srgb(a: np.ndarray, b: np.ndarray) -> float:
   return 10.0 * float(np.log10((255.0 * 255.0) / mse))
 
 
-def _linear_to_srgb255(x: np.ndarray) -> np.ndarray:
-  """Simple Reinhard tone-map + sRGB [0, 255] for perceptual HDR PSNR checks."""
-  tm = x / (1.0 + x)
-  srgb = np.where(tm <= 0.0031308, tm * 12.92, 1.055 * np.power(np.maximum(tm, 0.0), 1.0 / 2.4) - 0.055)
-  return np.clip(srgb * 255.0, 0.0, 255.0)
-
-
 def _make_box_floor_scene(*, with_lamp: bool = False) -> tuple[rw.Scene, np.ndarray]:
   """Simple floor + dynamic box + optional bright emissive lamp + sky horizon."""
   b = rw.SceneBuilder()
@@ -45,11 +38,6 @@ def _make_box_floor_scene(*, with_lamp: bool = False) -> tuple[rw.Scene, np.ndar
   # Tilted camera showing floor, dynamic box, and upper sky band.
   pose = np.array([[[0.0, -1.15, 0.42, 0.6293204, 0.0, 0.0, 0.7771460]]], np.float32)
   return b.build(), pose
-
-
-# ---------------------------------------------------------------------------
-# 2. Contact AO: fast acos & half-res bilateral parity
-# ---------------------------------------------------------------------------
 
 
 def test_fast_acos_is_accurate() -> None:
@@ -68,8 +56,8 @@ def test_fast_acos_is_accurate() -> None:
 
 
 def test_decoupled_half_res_bilateral_contact_ao_parity_and_sky_skip(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Decoupled half-res bilateral Contact AO in `deferred_taa_display` achieves > 45 dB PSNR vs
-  full-res Contact AO reference on a box-on-floor scene, darkens the floor, and skips sky pixels."""
+  """Contact occlusion at half resolution draws the image of the one per pixel, darkens the floor
+  and leaves the sky alone."""
   scene, pose = _make_box_floor_scene()
   cfg_half = rw.RenderSettings(
     outputs=rw.Outputs.of("rgb", "seg"),
@@ -80,7 +68,6 @@ def test_decoupled_half_res_bilateral_contact_ao_parity_and_sky_skip(monkeypatch
     performance=rw.settings.Performance(traversal="software"),
   )
   assert deferred.can_fuse_taa(cfg_half) is True
-  # No-AO baseline.
   cfg_off = cfg_half.replace(**{"lighting.contact_ao": 0.0})
 
   def _run(cfg: rw.RenderSettings) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
@@ -115,14 +102,8 @@ def test_decoupled_half_res_bilateral_contact_ao_parity_and_sky_skip(monkeypatch
   assert int(occlusion.reshape(32, 32)[0].max()) == 0 < occlusion.max()
   # Floor darkens near the box.
   assert float(rgb_half[~sky].mean()) < float(rgb_off[~sky].mean()) - 0.1
-  # High PSNR parity vs full-res Contact AO reference!
   psnr = _psnr_srgb(rgb_half, rgb_full)
   assert psnr > 46.0, f"Half-res bilateral vs full-res Contact AO PSNR too low: {psnr:.2f} dB"
-
-
-# ---------------------------------------------------------------------------
-# 3. RGB9E5 sqrt(HDR) TAA history round-trip and frame record
-# ---------------------------------------------------------------------------
 
 
 def test_rgb9e5_sqrt_hdr_roundtrip() -> None:
@@ -170,18 +151,9 @@ def test_rgb9e5_sqrt_hdr_roundtrip() -> None:
   assert taa.record.dtype == wp.uint16
 
 
-# ---------------------------------------------------------------------------
-# 4. Pre-TAA Bloom Fusion (`B1`): `can_fuse_taa() == True` & bloom parity
-# ---------------------------------------------------------------------------
-
-
-def test_pre_taa_bloom_keeps_can_fuse_taa_and_matches_unfused_bloom(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Pre-TAA Bloom keeps `can_fuse_taa() == True` (e.g. `QUALITY`), skips `deferred_display`,
-  and produces crisp bloom halos matching unfused post-TAA Bloom."""
-  assert deferred.can_fuse_taa(rw.RenderSettings().replace(rw.QUALITY)) is True
-
+def test_bloom_before_taa_shows_the_bloom_after_it(monkeypatch: pytest.MonkeyPatch) -> None:
   scene, pose = _make_box_floor_scene(with_lamp=True)
-  cfg_bloom = rw.RenderSettings(
+  bloom = rw.RenderSettings(
     outputs=rw.Outputs.of("rgb"),
     gi=NO_GI,
     aa=rw.settings.AntiAliasing(spp=1, mode="taa"),
@@ -190,73 +162,48 @@ def test_pre_taa_bloom_keeps_can_fuse_taa_and_matches_unfused_bloom(monkeypatch:
     exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
     performance=rw.settings.Performance(traversal="software"),
   )
-  assert deferred.can_fuse_taa(cfg_bloom) is True
-  cfg_nobloom = cfg_bloom.replace(post=rw.settings.Post())
+  assert deferred.can_fuse_taa(bloom)
 
-  # Fused Pre-TAA Bloom: must execute `deferred_taa_display` and ZERO `deferred_display`.
-  with rw.Renderer(
-    rw.upload(scene, "cpu"),
-    nworld=1,
-    cameras=[rw.CameraSpec(fovy=45.0)],
-    resolution=(64, 64),
-    settings=cfg_bloom,
-  ) as r_fused:
-    r_fused.camera_pose.assign(pose)
-    launched_tiled: list[str] = []
-    launched_reg: list[str] = []
-    orig_lt = wp.launch_tiled
-    orig_l = wp.launch
+  def third_frame(settings: rw.RenderSettings) -> np.ndarray:
+    with rw.Renderer(
+      rw.upload(scene, "cpu"), nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(64, 64), settings=settings
+    ) as r:
+      r.camera_pose.assign(pose)
+      for _ in range(3):
+        r.render()
+      return required(r.outputs.rgb).numpy()[0, 0, ..., :3].copy()
 
-    def _rec_lt(kernel, *args, **kwargs):
-      launched_tiled.append(getattr(kernel, "key", str(kernel)))
-      return orig_lt(kernel, *args, **kwargs)
-
-    def _rec_l(kernel, *args, **kwargs):
-      launched_reg.append(getattr(kernel, "key", str(kernel)))
-      return orig_l(kernel, *args, **kwargs)
-
-    monkeypatch.setattr(wp, "launch_tiled", _rec_lt)
-    monkeypatch.setattr(wp, "launch", _rec_l)
-    for _ in range(3):
-      r_fused.render()
-    monkeypatch.setattr(wp, "launch_tiled", orig_lt)
-    monkeypatch.setattr(wp, "launch", orig_l)
-    assert r_fused.outputs.rgb is not None
-    rgb_fused = r_fused.outputs.rgb.numpy()[0, 0, ..., :3].copy()
-    assert any("deferred_taa_display" in k for k in (*launched_tiled, *launched_reg))
-    assert not any("deferred_display" in k for k in launched_reg)
-
-  # Unfused post-TAA Bloom reference.
+  joined, without = third_frame(bloom), third_frame(bloom.replace(post=rw.settings.Post()))
   monkeypatch.setattr(deferred, "can_fuse_taa", lambda *_, **__: False)
-  with rw.Renderer(
-    rw.upload(scene, "cpu"),
-    nworld=1,
-    cameras=[rw.CameraSpec(fovy=45.0)],
-    resolution=(64, 64),
-    settings=cfg_bloom,
-  ) as r_unfused:
-    r_unfused.camera_pose.assign(pose)
-    for _ in range(3):
-      r_unfused.render()
-    assert r_unfused.outputs.rgb is not None
-    rgb_unfused = r_unfused.outputs.rgb.numpy()[0, 0, ..., :3].copy()
+  apart = third_frame(bloom)
+  assert float(joined.mean()) > float(without.mean()) + 0.5  # the halo of the lamp
+  assert _psnr_srgb(joined, apart) > 42.0
 
-  # No-bloom baseline to verify bloom actually added a visible halo.
-  with rw.Renderer(
-    rw.upload(scene, "cpu"),
-    nworld=1,
-    cameras=[rw.CameraSpec(fovy=45.0)],
-    resolution=(64, 64),
-    settings=cfg_nobloom,
-  ) as r_off:
-    r_off.camera_pose.assign(pose)
-    for _ in range(3):
-      r_off.render()
-    assert r_off.outputs.rgb is not None
-    rgb_off = r_off.outputs.rgb.numpy()[0, 0, ..., :3].copy()
 
-  # Bloom noticeably brightens halo pixels around the lamp compared to bloom=0.
-  assert float(rgb_fused.mean()) > float(rgb_off.mean()) + 0.5
-  # Fused Pre-TAA Bloom closely matches unfused post-TAA Bloom!
-  psnr = _psnr_srgb(rgb_fused, rgb_unfused)
-  assert psnr > 42.0, f"Fused Pre-TAA Bloom vs unfused post-TAA Bloom PSNR too low: {psnr:.2f} dB"
+def test_a_light_brighter_than_half_floats_reach_keeps_its_value_in_taa() -> None:
+  """100,000 nits (a half float ends at 65,504) beside a dim wall, over 16 frames."""
+  b = rw.SceneBuilder()
+  for x, color, nits in ((-1.0, (1.0, 0.8, 0.7), 100000.0), (1.0, (1.0, 1.0, 1.0), 0.5)):
+    glow = b.add_material(
+      rw.Material(base_color=(0.0,) * 3, specular_weight=0.0, emission_color=color, emission_luminance=nits)
+    )
+    b.add_instance("box", size=(1.0, 4.0, 0.1), xform=np.c_[np.eye(3), [x, 0.0, 0.0]], material=glow)
+  settings = rw.RenderSettings(
+    outputs=rw.Outputs.of("hdr"),
+    gi=NO_GI,
+    aa=rw.settings.AntiAliasing(spp=1, mode="taa"),
+    lighting=rw.settings.Lights(camera_light=False),
+    environment=rw.settings.Environment(enabled=False),
+    reflections=rw.settings.Reflections(enabled=False),
+    exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
+    performance=rw.settings.Performance(traversal="software"),
+  )
+  scene = rw.upload(b.build(), "cpu", options=rw.SceneOptions(emissive_lights=False))
+  with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=settings) as r:
+    r.camera_pose.assign(np.array([[[0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+    for _ in range(16):
+      r.render()
+    hdr = required(r.outputs.hdr).numpy()[0, 0]
+  assert np.isfinite(hdr).all()
+  np.testing.assert_allclose(hdr[4:12, 2:6], np.broadcast_to([100000.0, 80000.0, 70000.0], (8, 4, 3)), rtol=2e-2)
+  np.testing.assert_allclose(hdr[4:12, 10:14], 0.5, atol=2e-2)

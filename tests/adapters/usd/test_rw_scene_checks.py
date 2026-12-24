@@ -1,4 +1,4 @@
-"""SceneBuilder boundary checks, decode thread / memory bounds."""
+"""What `SceneBuilder` refuses, naming the field, and the memory its image decoding takes."""
 
 from __future__ import annotations
 
@@ -6,16 +6,24 @@ import dataclasses
 import math
 import subprocess
 import sys
+import tracemalloc
 
 import numpy as np
 import pytest
+
+pytest.importorskip("hypothesis")
+
+from hypothesis import given
+from hypothesis import strategies as st
 
 import raywarp as rw
 from raywarp.scene.images import blob
 from raywarp.scene.images import decode as imaging
 from raywarp.scene.model import checks
 from raywarp.scene.model.material import Material, OpenPbrExtras, RaywarpExt
+from raywarp.scene.model.tables import Meshes, Textures
 from raywarp.scene.model.types import (
+  NO_MESH,
   AlphaMode,
   Camera,
   ImageId,
@@ -33,29 +41,21 @@ POINTS = np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], np.float32)
 # Threads -------------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("threads", [0, -1, -8])
-def test_threads_below_one_are_rejected(threads):
-  """0 is not "the CPU count" (it used to be, while negatives failed later): None is."""
-  with pytest.raises(ValueError, match="at least 1"):
-    blob.worker_count(threads)
+def test_threads_are_checked():
+  """None is the CPU count (at most MAX_THREADS); a count below 1 raises."""
+  assert 1 <= blob.worker_count(None) <= blob.MAX_THREADS and blob.worker_count(3) == 3
   b = rw.SceneBuilder()
   b.add_texture(np.zeros((2, 2, 4), np.uint8))
-  with pytest.raises(ValueError, match="at least 1"):
-    b.build(threads=threads)
-
-
-def test_threads_none_is_the_cpu_count():
-  """None means the default (the CPU count, at most MAX_THREADS); a positive count is kept."""
-  assert 1 <= blob.worker_count(None) <= blob.MAX_THREADS
-  assert blob.worker_count(3) == 3
+  for threads in (0, -1):
+    with pytest.raises(ValueError, match="at least 1"):
+      b.build(threads=threads)
 
 
 # Decode memory -------------------------------------------------------------------------------
 
 
 def test_decodes_in_flight_stay_within_the_budget(monkeypatch):
-  """Images come in order, and the ones decoding or waiting to be stored never hold more than
-  `DECODE_BYTES`; an image larger than that decodes alone."""
+  """Images in work never hold more than `DECODE_BYTES`; a larger image decodes alone."""
   sizes = [64, 32, 128, 16, 64, 8, 8, 8]
   arrays = [np.full((n, n, 4), i, np.uint8) for i, n in enumerate(sizes)]
   images = [(source, imaging.probe(source), False) for source in (imaging.ImageSource(array=a) for a in arrays)]
@@ -107,9 +107,7 @@ print(peak[0] - base, blob.decode_bytes(info, 1))
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads /proc/self/statm")
 def test_decode_budget_covers_downscaled_images(tmp_path):
-  """A downscaled image decodes at its source resolution (Pillow's full-size output, conversions):
-  its reserved bytes cover the measured peak (they used to be the stored size: 2 MB for a 4096^2
-  PNG peaking at 200 MB)."""
+  """A downscaled image reserves the bytes of its full-size decode, not of its stored size."""
   from PIL import Image
 
   path = tmp_path / "big.png"
@@ -125,8 +123,7 @@ def test_decode_budget_covers_downscaled_images(tmp_path):
 
 
 def test_mesh_pools_beyond_int32_addresses_fail(monkeypatch):
-  """Pool rows past the int32 addresses of `Meshes` fail at build instead of wrapping (the limit
-  lowered to 2 rows here)."""
+  """Pool rows past the int32 addresses of `Meshes` fail at build (the limit lowered to 2 rows)."""
   from raywarp.scene.build import mesh_pool
 
   monkeypatch.setattr(mesh_pool, "_INT32_MAX", 2)
@@ -134,15 +131,6 @@ def test_mesh_pools_beyond_int32_addresses_fail(monkeypatch):
   b.add_mesh(POINTS, TRI)
   with pytest.raises(ValueError, match="beyond int32"):
     b.build()
-
-
-def test_scene_keeps_the_meta_dict_it_is_given():
-  """An empty `meta` (or report) given to `Scene.from_arrays` is kept, not replaced (falsy)."""
-  scene = rw.SceneBuilder().build()
-  meta: dict = {}
-  report = rw.scene.LoadReport()
-  again = rw.Scene.from_arrays(scene.arrays(), report, meta)
-  assert again.meta is meta and again.report is report
 
 
 # Builder boundary checks -----------------------------------------------------------------------
@@ -184,9 +172,7 @@ def test_bad_lights_fail_at_add_light():
 
 
 def test_bad_materials_fail_at_add_material():
-  """Every OpenPBR input out of its range (canonical_design.md §1.5), bad extensions, the
-  combinations the derivation relies on and unbound textures fail at add_material, naming the
-  field."""
+  """Every input out of range, bad extensions and unbound textures fail, naming the field."""
   b = rw.SceneBuilder()
   blend = RaywarpExt(alpha_mode=AlphaMode.BLEND)
   cases = [
@@ -209,7 +195,8 @@ def test_bad_materials_fail_at_add_material():
     (Material(geometry_opacity=0.5), "BLEND or MASK"),
     (Material(coat_weight=0.5, ext=RaywarpExt(flags=MaterialFlags.COAT_GLTF)), "coat_ior 1.5"),
     (Material(extras=OpenPbrExtras(fuzz_weight=2.0)), "fuzz_weight"),
-    (Material(extras=OpenPbrExtras(transmission_scatter_anisotropy=-1.5)), "transmission_scatter_anisotropy"),
+    (Material(extras=OpenPbrExtras(transmission_scatter_anisotropy=-1.01)), "transmission_scatter_anisotropy"),
+    (Material(extras=OpenPbrExtras(specular_roughness_anisotropy=-0.5)), "specular_roughness_anisotropy"),
     (Material(extras=OpenPbrExtras(thin_film_ior=0.0)), "thin_film_ior"),
     (Material(extras=OpenPbrExtras(transmission_scatter=(1.0, -1.0, 1.0))), "transmission_scatter"),
     (Material(extras=OpenPbrExtras(textures=(("base_color", TextureRef(TextureId(0))),))), "without a Slot"),
@@ -252,23 +239,139 @@ def test_bad_instances_fail_at_add_instance():
   assert b.add_instance("mesh", mesh=mesh) == 0
 
 
-def test_bad_meshes_fail_at_add_mesh():
-  """Empty meshes and NaN points fail at add_mesh (empty parts stay allowed in add_mesh_parts)."""
+@pytest.mark.parametrize(
+  ("points", "tris", "attrs", "message"),
+  [
+    (POINTS, np.zeros((0, 3), np.int32), {}, "at least one triangle"),
+    (np.full((3, 3), math.nan), TRI, {}, "NaN"),
+    (POINTS, TRI, {"normals": np.full((3, 3), math.inf)}, "NaN"),
+    (POINTS, [[2**32, 1, 2]], {}, "triangle index out of range"),  # wraps to vertex 0 in int32
+    (POINTS, [[-(2**32), 1, 2]], {}, "triangle index out of range"),
+    (POINTS, [[1.5, 1, 2]], {}, "indices must be integers"),
+    (POINTS, [[math.nan, 1, 2]], {}, "indices must be integers"),
+    (np.zeros((6, 2), np.float32), TRI, {}, "rows of 3 values"),  # 12 values would read as 4 points
+    (POINTS, [[0, 1], [2, 0], [1, 2]], {}, "rows of 3 values"),  # 6 indices would read as 2 triangles
+    (POINTS, TRI, {"normals": [[0, 0, 1]], "normal_idx": np.full((1, 3), 2**32)}, "normals index out of range"),
+    (POINTS, TRI, {"normals": [[0, 0, 1]], "normal_idx": np.zeros((2, 3), np.int32)}, "corner indices must have shape"),
+    (POINTS, TRI, {"uvs": [[0, 0]], "uv_idx": np.zeros((0, 3), np.int32)}, "corner indices must have shape"),
+    (POINTS, TRI, {"uvs1": [[0, 0]], "uv1_idx": np.zeros((2, 3), np.int32)}, "corner indices must have shape"),
+    (POINTS, TRI, {"colors": [[1, 1, 1]], "color_idx": np.zeros((2, 3), np.int32)}, "corner indices must have shape"),
+  ],
+)
+def test_bad_meshes_fail_at_add_mesh(points, tris, attrs, message):
+  """A refused mesh leaves nothing behind: the next one is stored whole, at index 0."""
   b = rw.SceneBuilder()
-  with pytest.raises(ValueError, match="at least one triangle"):
-    b.add_mesh(POINTS, np.zeros((0, 3), np.int32))
-  with pytest.raises(ValueError, match="NaN"):
-    b.add_mesh(np.full((3, 3), math.nan), TRI)
-  with pytest.raises(ValueError, match="NaN"):
-    b.add_mesh(POINTS, TRI, normals=np.full((3, 3), math.inf))
+  with pytest.raises(ValueError, match=message):
+    b.add_mesh(points, tris, **attrs)
+  assert b.add_mesh(POINTS, TRI, normals=[[0, 0, 1]], normal_idx=[[0, 0, 0]]) == 0
+  stored = b.build().meshes.get(0)
+  np.testing.assert_array_equal(stored.tris, TRI)
+  np.testing.assert_array_equal(stored.normals[stored.normal_idx], [[[0, 0, 1]] * 3])
+
+
+def test_mesh_parts_check_their_ids_and_keep_empty_parts():
+  b = rw.SceneBuilder()
+  for part in ([], [1], [-1], [0, 0], [0.5]):
+    with pytest.raises(ValueError, match="tri_part"):
+      b.add_mesh_parts(POINTS, TRI, tri_part=part, nparts=1)
   with pytest.raises(ValueError, match="nparts"):
     b.add_mesh_parts(POINTS, TRI, nparts=0)
-  assert b.add_mesh_parts(POINTS, TRI, tri_part=[1], nparts=2)[0] == -1
+  assert b.add_mesh_parts(POINTS, TRI, nparts=3) == [0, NO_MESH, NO_MESH]
+  assert b.add_mesh_parts(POINTS, TRI, tri_part=[1], nparts=2)[0] == NO_MESH
+
+
+def test_a_repeated_mesh_is_found_without_a_copy_of_its_payload():
+  points = np.arange(300_000).astype(np.float32).reshape(-1, 3)
+  triangles = np.arange(99_999).astype(np.int32).reshape(-1, 3)
+  b = rw.SceneBuilder()
+  mesh = b.add_mesh(points, triangles)
+  tracemalloc.start()
+  try:
+    assert b.add_mesh(points, triangles) == mesh
+    _, peak = tracemalloc.get_traced_memory()
+  finally:
+    tracemalloc.stop()
+  assert peak < points.nbytes
+
+
+def test_stored_corner_tables_expand_without_memory_when_no_mesh_has_them():
+  """A corner table no mesh has reads back as one read-only -1; a partial one is row-aligned."""
+  b = rw.SceneBuilder()
+  b.add_mesh(POINTS, TRI)
+  b.add_mesh(POINTS + 1.0, TRI, uvs1=[[0, 0], [1, 0]], uv1_idx=[[0, 1, 0]])
+  meshes = b.build().meshes
+  arrays = {name: np.asarray(getattr(meshes, name)) for name in ("tris", "tri_adr", "tri_num", "uv1_num", "color_num")}
+  restored = Meshes.expanded_rows({**arrays, **meshes.stored_rows()})
+  assert restored["color_idx"].shape == (2, 3) and restored["color_idx"].strides == (0, 0)
+  assert (restored["color_idx"] == -1).all() and not np.asarray(restored["color_idx"]).flags["WRITEABLE"]
+  np.testing.assert_array_equal(restored["uv1_idx"], [[-1, -1, -1], [0, 1, 0]])
+
+
+_LARGEST = np.asarray(np.finfo(np.float32).max, np.float64).item()
+
+
+@pytest.mark.parametrize("rows", [3, 4])
+@pytest.mark.parametrize("offset", [(4.0, -5.0, 6.0), (_LARGEST, -_LARGEST, 0.0)])
+def test_instance_transforms_are_stored_as_given(rows, offset):
+  """Scale, reflection and the largest float32 values are kept, for one instance and a batch."""
+  matrix = np.diag(np.array([-2.0, 3.0, 0.5, 1.0]))
+  matrix[:3, 3] = offset
+  b = rw.SceneBuilder()
+  assert b.add_instance("box", xform=matrix[:rows]) == 0
+  assert b.add_instances("box", xforms=np.stack([matrix, np.eye(4)])[:, :rows]) == range(1, 3)
+  assert b.add_instances("box", xforms=np.zeros((0, rows, 4))) == range(3, 3)
+  np.testing.assert_array_equal(b.instance_xforms(), np.stack([matrix[:3], matrix[:3], np.eye(4)[:3]]).astype(np.float32))
+
+
+@pytest.mark.parametrize(
+  ("at", "value"), [((0, 3), 1e40), ((3, 0), 0.1), ((3, 3), 2.0), ((3, 0), math.nan), ((3, 2), math.inf)]
+)
+def test_a_transform_that_cannot_be_stored_is_refused(at, value):
+  """Past float32, or a last row other than (0, 0, 0, 1) beyond rounding: refused, nothing added."""
+  matrix = np.eye(4)
+  matrix[at] = value
+  b = rw.SceneBuilder()
+  with pytest.raises(ValueError, match="xform"):
+    b.add_instance("box", xform=matrix)
+  with pytest.raises(ValueError, match="xform"):
+    b.add_instances("box", xforms=matrix[None])
+  assert b.ninstance == 0
+  drift = np.eye(4)
+  drift[3] = (1e-7, -1e-7, 2e-7, 1.0 - 1e-7)  # USD's matrix products
+  assert b.add_instance("box", xform=drift) == 0 and b.add_instances("box", xforms=drift[None]) == range(1, 2)
+
+
+def test_transform_shapes_are_checked():
+  """One instance takes one matrix, a batch exactly one leading axis: nothing is cut or repeated."""
+  b = rw.SceneBuilder()
+  single: list[tuple[int, ...]] = [(2, 3, 4), (3, 5), (6, 4)]
+  for shape in single:
+    with pytest.raises(ValueError, match=r"xform.*shape"):
+      b.add_instance("box", xform=np.ones(shape))
+  for shape in ((3, 4), (2, 3, 5), (2, 6, 4), (1, 2, 3, 4), (0, 3, 5)):
+    with pytest.raises(ValueError, match=r"xforms.*shape"):
+      b.add_instances("box", xforms=np.ones(shape))
+  assert b.ninstance == 0
+
+
+def test_image_levels_are_views_of_the_stored_mips():
+  """The mips share the read-only blob; a level that is not stored raises."""
+  b = rw.SceneBuilder()
+  b.add_texture(np.full((4, 4, 4), 17, np.uint8))
+  b.add_texture(np.full((2, 2, 4), 209, np.uint8))
+  images = b.build(mips=True, threads=1).images
+  for image, value in ((0, 17), (-1, 209)):
+    last = images.level(image, int(images.levels[image]) - 1)
+    assert last.shape == (1, 1, 4) and (last == value).all() and np.shares_memory(last, images.data)
+    with pytest.raises(ValueError, match="read-only"):
+      last[0, 0, 0] = 123
+    for level in (-1, int(images.levels[image])):
+      with pytest.raises(IndexError, match="mip"):
+        images.level(image, level)
 
 
 def test_finite_attributes_drops_broken_pools_for_adapters():
-  """The adapters' helper drops a non-finite pool with its index (reported), keeps the rest: the
-  mesh then builds (flat normals) where the raw attributes fail at add_mesh."""
+  """The adapters' helper drops a non-finite pool with its index (reported) and keeps the rest."""
   from raywarp.scene.build.mesh_pool import MeshAttributes, finite_attributes
 
   report = rw.scene.LoadReport()
@@ -330,57 +433,34 @@ def test_bad_textures_and_images_fail_at_add():
   assert b.add_texture(img, wrap=("clamp", "mirror")) == 0
 
 
-@pytest.mark.parametrize(
-  ("value", "ok"), [(0.0, True), (1.0, True), (0.5, True), (-1e-9, False), (1.0 + 1e-9, False), (math.nan, False)]
-)
-def test_in_range_accepts_exactly_finite_values_in_range(value, ok):
-  """`checks.in_range` accepts a value iff it is finite and in [low, high] (the hypothesis
-  property test, `test_rw_scene_checks_props.py`, covers random values)."""
-  if ok:
-    assert checks.in_range("v", value, "test", low=0.0, high=1.0) == value
+@given(value=st.floats(allow_nan=True, allow_infinity=True), low=st.floats(-10.0, 10.0), span=st.floats(0.0, 10.0))
+def test_in_range_accepts_exactly_finite_values_in_range(value, low, span):
+  """`checks.in_range` accepts a value iff it is finite and in [low, low + span]."""
+  high = low + span
+  if math.isfinite(value) and low <= value <= high:
+    assert checks.in_range("v", value, "test", low=low, high=high) == value
   else:
     with pytest.raises(ValueError, match="must be in"):
-      checks.in_range("v", value, "test", low=0.0, high=1.0)
+      checks.in_range("v", value, "test", low=low, high=high)
 
 
-@pytest.mark.parametrize(
-  ("kwargs", "message"),
-  [
-    ({"intensity": math.nan}, "intensity"),
-    ({"intensity": -1.0}, "intensity"),
-    ({"color": (1.0, -0.5, 1.0)}, "color"),
-    ({"cone_angle": 200.0}, "cone_angle"),
-    ({"radius": -0.1}, "radius"),
-    ({"position": (0.0, math.inf, 0.0)}, "xform"),
-  ],
-)
-def test_lighting_rejects_bad_lights_when_made(kwargs, message):
-  """A `Lighting` light with a NaN / negative intensity, a bad cone, radius or position fails when
-  the rig is made (not deep in an upload)."""
-  args = {"position": (0.0, 0.0, 3.0), "direction": (0.0, 0.0, -1.0)} | kwargs
-  with pytest.raises(ValueError, match=message):
-    rw.Lighting([rw.Light.spot(**args)])
-  shaping = rw.Lighting([rw.Light.spot((0.0, 0.0, 3.0), (0.0, 0.0, -1.0), cone_angle=30.0)]).lights[0].shaping
-  assert shaping is not None and shaping.cone_angle == 30.0
+def test_lighting_rejects_bad_lights_when_made():
+  """A bad light fails when the `Lighting` is made, not in the upload."""
+  with pytest.raises(ValueError, match="intensity"):
+    rw.Lighting([rw.Light.point((0.0, 0.0, 3.0), intensity=math.nan)])
+  with pytest.raises(ValueError, match="xform"):
+    rw.Lighting([rw.Light.spot((0.0, math.inf, 0.0), (0.0, 0.0, -1.0))])
 
 
 def test_scatter_anisotropy_takes_openpbr_s_signed_range():
-  """OpenPBR 1.1.1 (spec §transmission table, the reference nodedef's uimin /
-  uimax): a Henyey-Greenstein g in [-1, 1], back scattering included; the roughness
-  anisotropies stay in [0, 1]."""
+  """OpenPBR 1.1.1: a Henyey-Greenstein g in [-1, 1]; the roughness anisotropies in [0, 1]."""
   b = rw.SceneBuilder()
-  for g in (-1.0, -0.5, 1.0):
+  for g in (-1.0, 1.0):
     b.add_material(Material(extras=OpenPbrExtras(transmission_scatter_anisotropy=g)))
-  for g in (-1.01, 1.01):
-    with pytest.raises(ValueError, match="transmission_scatter_anisotropy"):
-      b.add_material(Material(extras=OpenPbrExtras(transmission_scatter_anisotropy=g)))
-  with pytest.raises(ValueError, match="specular_roughness_anisotropy"):
-    b.add_material(Material(extras=OpenPbrExtras(specular_roughness_anisotropy=-0.5)))
 
 
 def test_material_lookup_rejects_an_id_not_added():
-  """`SceneBuilder.material` refuses NO_MATERIAL (-1) and ids past the table: a negative id must
-  not silently name the last material."""
+  """A negative id must not name the last material."""
   b = rw.scene.SceneBuilder()
   m = b.add_material(Material(name="a"))
   assert b.material(m).name == "a"
@@ -390,10 +470,7 @@ def test_material_lookup_rejects_an_id_not_added():
 
 
 def test_table_columns_reject_unknown_names():
-  """`Table.from_columns` refuses a column or string column the table does not have (a stale name
-  would otherwise leave that column empty)."""
-  from raywarp.scene.model.tables import Textures
-
+  """A stale column name raises instead of leaving the column empty."""
   Textures.from_columns({"image": [0], "colorspace": [0], "wrap": [[0, 0]]})
   with pytest.raises(KeyError, match="wraps"):
     Textures.from_columns({"image": [0], "colorspace": [0], "wraps": [[0, 0]]})

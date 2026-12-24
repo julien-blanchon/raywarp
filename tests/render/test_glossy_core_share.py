@@ -4,7 +4,6 @@ projected mass within the core slope, integrated numerically (CPU)."""
 from __future__ import annotations
 
 import numpy as np
-import pytest
 import warp as wp
 
 from raywarp.core.kernels import reflections
@@ -25,19 +24,12 @@ def _ggx_projected_mass(alpha: float, slope: float) -> float:
   return float(np.sum((f[1:] + f[:-1]) * 0.5 * np.diff(theta)))
 
 
-@pytest.mark.parametrize("roughness", [0.05, 0.15, 0.25, 0.3, 0.45])
-def test_core_share_is_the_ggx_mass_within_the_core(roughness: float):
-  alpha = roughness * roughness
-  out = wp.zeros(1, dtype=float, device="cpu")
-  wp.launch(_shares, dim=1, inputs=[wp.array([alpha], dtype=float, device="cpu")], outputs=[out], device="cpu")
-  expected = _ggx_projected_mass(alpha, reflections.CORE_SLOPE)
-  assert out.numpy()[0] == pytest.approx(expected, abs=1e-4)
-
-
-def test_mirror_finishes_keep_the_ray_and_rough_metals_blur():
-  """Chrome keeps its mirror, a 0.25 steel is mostly the blurred environment term."""
-  alphas = np.array([0.05, 0.25], np.float32) ** 2
-  out = wp.zeros(2, dtype=float, device="cpu")
-  wp.launch(_shares, dim=2, inputs=[wp.array(alphas, dtype=float, device="cpu")], outputs=[out], device="cpu")
-  chrome, steel = out.numpy()
-  assert chrome > 0.99 and steel < 0.5
+def test_core_share_is_the_ggx_mass_within_the_core():
+  """The reflection ray's share is the lobe's mass near the mirror direction: all of a polished
+  one."""
+  alphas = np.array([0.05, 0.15, 0.25, 0.3, 0.45], np.float32) ** 2
+  out = wp.zeros(5, dtype=float, device="cpu")
+  wp.launch(_shares, dim=5, inputs=[wp.array(alphas, dtype=float, device="cpu")], outputs=[out], device="cpu")
+  shares = out.numpy()
+  np.testing.assert_allclose(shares, [_ggx_projected_mass(a, reflections.CORE_SLOPE) for a in alphas.tolist()], atol=1e-4)
+  assert shares[0] > 0.99 and shares[2] < 0.5  # chrome mirrors, a satin steel blurs

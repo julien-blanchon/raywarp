@@ -159,9 +159,10 @@ def _corner_index(interp: str, indices: Faces | None, nvalues: int, topo: Topolo
   return base if nvalues >= expected else None
 
 
-def _primvar(api: UsdGeom.PrimvarsAPI, name: str, time: Time) -> Primvar | None:
-  """An authored, non-empty primvar (values reshaped to (n, components) in float32)."""
-  pv = api.GetPrimvar(name)
+def _primvar(api: UsdGeom.PrimvarsAPI, name: str, time: Time, *, inherited: bool = False) -> Primvar | None:
+  """An authored, non-empty primvar (values reshaped to (n, components) in float32); `inherited`:
+  else the constant one of the nearest ancestor."""
+  pv = api.FindPrimvarWithInheritance(name) if inherited else api.GetPrimvar(name)
   if not pv or not pv.HasAuthoredValue():
     return None
   values = pv.Get(time)
@@ -306,6 +307,13 @@ def _normals(read: _Read, mesh: UsdGeom.Mesh, p: Points) -> tuple[Normals | None
   return normals, normal_idx
 
 
+def _shown(primvar: Primvar | None) -> PrimvarValues:
+  """The values `primvar` has on its mesh: those its indices name."""
+  if primvar is None or primvar.indices is None:
+    return np.zeros((0, 1)) if primvar is None else primvar.values
+  return primvar.values[primvar.indices[(primvar.indices >= 0) & (primvar.indices < len(primvar.values))]]
+
+
 def display(
   api: UsdGeom.PrimvarsAPI, time: Time, report: LoadReport, *, prototype: bool = False
 ) -> tuple[Color | None, float | None]:
@@ -317,9 +325,9 @@ def display(
   """
   prim = api.GetPrim()
   color = opacity = None
-  dc = _primvar(api, DISPLAY_COLOR, time)
-  if dc is not None and len(dc.values):
-    mean = dc.values[:, :3].astype(np.float64).mean(axis=0)
+  dc = _primvar(api, DISPLAY_COLOR, time, inherited=True)
+  if dc is not None and len(colors := _shown(dc)):
+    mean = colors[:, :3].astype(np.float64).mean(axis=0)
     if not np.isfinite(mean).all():
       report.drop("Mesh.primvars:displayColor.non_finite", prim)
     else:
@@ -329,9 +337,8 @@ def display(
       color = (float(mean[0]), float(mean[1]), float(mean[2]))
     if prototype and dc.interpolation != "constant" and len(dc.values) > 1:
       report.approx("Mesh.primvars:displayColor.averaged(prototype fallback)", prim)
-  do = _primvar(api, "displayOpacity", time)
-  if do is not None and len(do.values):
-    value = float(do.values.astype(np.float64).mean())
+  if len(opacities := _shown(_primvar(api, "displayOpacity", time, inherited=True))):
+    value = float(opacities.astype(np.float64).mean())
     if not math.isfinite(value):
       report.drop("Mesh.primvars:displayOpacity.non_finite", prim)
     elif not 0.0 <= value <= 1.0:

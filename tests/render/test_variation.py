@@ -87,8 +87,7 @@ def test_zero_variation_is_bit_identical_and_offsets_of_one_period_too():
 
 def test_offset_and_rotation_move_the_texture():
   """Half an offset renders as the texture rolled by half its size, a half turn as the texture
-  turned by 180 degrees (both unambiguous whatever the axes' directions); both move the green
-  corner."""
+  turned."""
   checker = _checker()
   img = _render(checker, [None, np.array([0.5, 0.5, 0.0, 0.0], np.float32), np.array([0.0, 0.0, np.pi, 0.0], np.float32)])
   green = [np.unravel_index(np.argmax(im[..., 1] - im[..., 0] - im[..., 2]), im.shape[:2]) for im in img]
@@ -115,11 +114,7 @@ def _encode(nx: np.ndarray, ny: np.ndarray) -> np.ndarray:
 
 
 def test_uv_rotation_turns_the_normal_map_relief():
-  """A UV rotation of +pi / 2 renders the normals of the normal map turned on the host: its texels
-  turned a quarter turn clockwise (`np.rot90(k=-1)`: a UV rotation by +theta shows the texture
-  turned by -theta) and their tangent-space slopes turned alike ((x, y) -> (y, -x) in the image's
-  +Y-up axes). The rotation used to move the texels only: the relief was read in the unturned
-  tangent frame (it rendered as the texels turned with their slopes kept)."""
+  """A UV rotation turns the slopes of a normal map with its texels."""
   img = _normal_field()
   nx, ny = img[..., 0] * 2.0 - 1.0, img[..., 1] * 2.0 - 1.0
   turned = _encode(np.rot90(ny, -1), np.rot90(-nx, -1))
@@ -131,8 +126,8 @@ def test_uv_rotation_turns_the_normal_map_relief():
 
 
 def test_hue_rotation_turns_red_to_green_and_keeps_grey():
-  """Oklab/OKLCH hue rotation shifts red toward green while preserving perceived brightness (no
-  Rodrigues 3.36x luminance jump or clipping), returns to red after a full turn, and keeps grey."""
+  """A hue turn shifts red to green at about its luminance; a full turn and a grey change
+  nothing."""
   img = np.zeros((4, 4, 4), np.float32)
   img[..., 0], img[..., 3] = 1.0, 1.0
   out = _render(
@@ -153,9 +148,8 @@ def test_hue_rotation_turns_red_to_green_and_keeps_grey():
 
 
 def test_jitter_draws_per_world_variations_and_contrast():
-  """`rw.randomize.jitter`: offsets / rotation / hue per (world, material) in their ranges, zero
-  ranges keep the table; `rw.randomize.contrast` folds a factor into the color roles' scale /
-  bias only, on a layered (15-role) table too (BUG-059: it rejected one)."""
+  """`jitter` draws per world and material within its ranges; `contrast` changes the color roles
+  only."""
   table = np.zeros((3, 2, 4), np.float32)
   rng = np.random.default_rng(0)
   np.testing.assert_array_equal(rw.randomize.jitter(table, rng), table)
@@ -175,8 +169,6 @@ def test_jitter_draws_per_world_variations_and_contrast():
 
 
 def test_variation_rejects_bad_ranges_and_materials():
-  """Review C O1: a negative material id wrapped to the last material, an amount > 1 drew negative
-  contrast factors (inverted colors) and NaN ranges were accepted; they now raise at the call."""
   rng = np.random.default_rng(0)
   table = np.zeros((2, 3, 4), np.float32)
   with pytest.raises(ValueError, match=r"materials: ids must be in \[0, 3\)"):

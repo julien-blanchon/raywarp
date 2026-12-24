@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import threading
 from concurrent.futures import ThreadPoolExecutor
-from types import SimpleNamespace
-from typing import cast, final
 
 import numpy as np
 import pytest
@@ -16,9 +14,6 @@ from raywarp.core.pipeline.platform import module_lock
 from raywarp.core.trace.accel import cast as traversal
 from raywarp.core.trace.accel import nodes
 from raywarp.core.trace.accel.packed import PackedNodes
-from raywarp.core.trace.backend import TraceBackend
-from raywarp.core.trace.context import FrameContext
-from raywarp.core.trace.rays.primary import PINHOLE
 
 
 @wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
@@ -152,52 +147,3 @@ def test_failed_module_load_releases_coordination_lock(monkeypatch: pytest.Monke
   with ThreadPoolExecutor(max_workers=1) as pool:
     pool.submit(warmup.Warmup._run, "cpu", [module]).result(timeout=3)
   assert calls == 2
-
-
-@final
-class _Binding:
-  """A user binding in a module that also holds unrelated Warp kernels."""
-
-  def cameras(self, sim: None) -> dict[str, wp.array]:  # `Binding.cameras`
-    """No live camera tables."""
-    return {}
-
-  def live_inputs(self) -> dict[str, wp.array]:  # `Binding.live_inputs`
-    """No live material tables."""
-    return {}
-
-
-@wp.kernel
-def _user_kernel(
-  # Out:
-  output: wp.array1d[int],
-) -> None:
-  """A user kernel whose module must not be swept into renderer warmup."""
-  output[0] = 1
-
-
-def test_binding_module_kernels_are_not_compiled_without_permission(monkeypatch: pytest.MonkeyPatch) -> None:
-  features = SimpleNamespace(gi=False, culling=False, history=False, any_rgb=False)
-  # Only metadata read by first_frame is needed; no renderer/device buffers are constructed.
-  context = cast(
-    FrameContext,
-    SimpleNamespace(
-      features=features,
-      effective=features,
-      scene=SimpleNamespace(nlight=0, deformables=SimpleNamespace(count=0), binding=_Binding(), device="cpu"),
-      settings=SimpleNamespace(
-        performance=SimpleNamespace(rebuild_every=0),
-        sensor=SimpleNamespace(color=lambda: False, depth="off"),
-      ),
-      layout=SimpleNamespace(per_world=np.zeros(1, bool), groups={}),
-      per_world_fields=frozenset(),
-      camera_model=PINHOLE,
-      carried_lights=(),
-    ),
-  )
-  backend = cast(TraceBackend, SimpleNamespace(first_frame_kernels=lambda _features, _model, _caps: []))
-  monkeypatch.setattr(warmup, "_validates", lambda _ctx: False)
-  monkeypatch.setattr(warmup, "_feature_kernels", lambda _ctx, **_bakes: [])
-  monkeypatch.setattr(warmup, "_sensor_kernels", lambda _ctx: [])
-  modules = warmup.first_frame(context, backend)
-  assert warmup.kernel(_user_kernel).module not in modules

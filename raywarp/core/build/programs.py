@@ -21,10 +21,21 @@ import warp as wp
 
 import raywarp
 from raywarp.core.trace.optix.device.program_module import HIT_PROGRAMS, ProgramSource
-from raywarp.core.trace.optix.device.thin_fast_programs import FAST_RAYGENS, FastPrograms
+from raywarp.core.trace.optix.device.thin_fast_programs import (
+  FAST_ALPHA_TAIL,
+  FAST_ALPHA_TAIL_REGISTERS,
+  FAST_RAYGENS,
+  FastPrograms,
+  fast_max_registers,
+  fast_raygen_name,
+)
 from raywarp.core.trace.optix.device.thin_fast_rich_programs import RICH_RAYGENS, RichPrograms
-from raywarp.core.trace.optix.device.thin_programs import THIN_RAYGENS, ThinPrograms
+from raywarp.core.trace.optix.device.thin_programs import THIN_MAX_REGISTERS, THIN_RAYGENS, ThinPrograms
+from raywarp.core.trace.optix.modules import Job
+from raywarp.core.trace.optix.pipeline import ModuleRecord
+from raywarp.core.trace.optix.pixel_versions import all_versions
 from raywarp.core.trace.optix.software_pixels import pixel_module
+from raywarp.core.trace.optix.thin_optix import hit_record, version_job
 
 
 def optix_programs() -> list[ProgramSource]:
@@ -36,13 +47,26 @@ def optix_programs() -> list[ProgramSource]:
   ]
 
 
-def warp_modules() -> list[wp.Module]:
+def optix_modules(arch: int) -> list[Job]:
+  """What OptiX compiles from those programs for a GPU of `arch`: (program, compile options)."""
+  rich = [version_job(version) for version in all_versions(arch)]
+  fast: list[Job] = [(FastPrograms(FAST_ALPHA_TAIL), ModuleRecord(FAST_ALPHA_TAIL_REGISTERS))]
+  for textured, coated in itertools.product((False, True), repeat=2):
+    record = ModuleRecord(fast_max_registers(coated=coated, arch=arch))
+    fast.append((FastPrograms(fast_raygen_name(textured=textured, coated=coated)), record))
+  thin: list[Job] = [(ThinPrograms(name), ModuleRecord(THIN_MAX_REGISTERS)) for name in THIN_RAYGENS]
+  hits = ((RichPrograms(HIT_PROGRAMS), rich), (FastPrograms(HIT_PROGRAMS), fast), (ThinPrograms(HIT_PROGRAMS), thin))
+  shared: list[Job] = [(source, hit_record(record)) for source, raygens in hits for _, record in raygens]
+  return list(dict.fromkeys([*rich, *fast, *thin, *shared]))
+
+
+def warp_modules(*, software_pixels: bool) -> list[wp.Module]:
   """The Warp modules of every kernel in raywarp's installed parts (a simulator's integration needs
-  that simulator)."""
+  that simulator). `software_pixels`: also the pixel programs without OptiX."""
   _import_all()
   kernels = [kernel for module in _python_modules() for kernel in vars(module).values() if isinstance(kernel, wp.Kernel)]
   kernels += [call() for factory in _kernel_factories() for call in _calls(factory)]
-  modules = [pixel_module(name, cutouts=cutouts) for name in RICH_RAYGENS for cutouts in (False, True)]
+  modules = [pixel_module(name, cutouts=cutouts) for name in RICH_RAYGENS for cutouts in (False, True) if software_pixels]
   modules += [kernel.module for kernel in kernels]
   return list(dict.fromkeys(modules))
 

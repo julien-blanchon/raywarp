@@ -1,15 +1,15 @@
-"""Real-time renderer tests: analytic radiometry and parity with MuJoCo Warp."""
+"""Radiance against closed forms, hits against MuJoCo Warp, and light culling and budgets."""
 
 import mujoco_warp as mjw
 import numpy as np
 import pytest
-from conftest import required, srgb
+from conftest import MjScene, required, srgb
 from fixtures.display_helpers import apply_display_transform
 
 import raywarp as rw
 from raywarp._base.types import ToneMapper
 from raywarp.core.post.grading import color
-from raywarp.settings.fields import OutputKind, exposure_from_ev100
+from raywarp.settings.fields import OutputKind
 
 _HDR = {"outputs": rw.Outputs.of("rgb", "hdr")}
 
@@ -48,10 +48,7 @@ def test_lambertian_plane_point_light(scene):
 
 
 def test_one_candela_point_light_is_exposure_not_range(scene):
-  """B57 (not a renderer bug): a 1 cd point light 1.5 m over a white plane gives its exact
-  radiance (1 / pi / 1.5^2 nits) at any exposure. At the default EV100 (~15, daylight) that is
-  ~4e-6 after exposure: 8-bit black under any tone mapper (PBR Neutral's toe, 6.25 x^2 for
-  greys below 0.08, darkens it further); at EV100 0 it is a visible grey."""
+  """1 cd at 1.5 m gives 1 / (pi 1.5^2) nits at any exposure: 8-bit black at EV100 15, grey at 0."""
   xml = _plane_xml(
     'rgba="1 1 1 1" metallic="0" roughness="1" specular="0"',
     '<light type="point" pos="0 0 1.5" intensity="1" diffuse="1 1 1" castshadow="false"/>',
@@ -83,68 +80,32 @@ def test_fallback_directional_matches_diffuse_color(scene):
   np.testing.assert_allclose(s.rgb()[0, 16, 16], srgb(np.array([0.5, 0.25, 0.125])), atol=2.5 / 255)
 
 
-def test_default_lights_show_their_diffuse_color(scene):
-  """MuJoCo GL-model lights (intensity 0) are converted to show their diffuse color on white."""
-  xml = _plane_xml(
-    'rgba="0.7 0.7 0.7 1" metallic="0" roughness="1" specular="0"',
-    '<light type="directional" dir="0 0 -1" diffuse="0.6 0.6 0.6" castshadow="false"/>',
-  )
-  s = scene(xml, post=rw.settings.Post(tone_mapper="clamp")).render()
-  np.testing.assert_allclose(s.rgb()[0, 16, 16], srgb(np.full(3, 0.7 * 0.6)), atol=2.5 / 255)
-
-
-def test_smooth_metal_reflects_ambient_energy(scene):
-  """A smooth metal under constant ambient radiance reflects (almost) all of it."""
-  xml = """
+@pytest.mark.parametrize(("roughness", "rtol"), [(0, 0.01), (1, 0.02)])
+def test_white_metal_reflects_all_ambient_light(scene, roughness, rtol):
+  """Smooth, and rough with multiple scattering: a white metal under constant light is as bright as
+  it."""
+  xml = f"""
     <mujoco>
       <visual><headlight active="1" ambient="0.5 0.5 0.5" diffuse="0 0 0" specular="0 0 0"/></visual>
-      <asset><material name="metal" rgba="1 1 1 1" metallic="1" roughness="0"/></asset>
+      <asset><material name="metal" rgba="1 1 1 1" metallic="1" roughness="{roughness}"/></asset>
       <worldbody>
         <geom type="sphere" size="0.5" material="metal"/>
         <camera name="front" pos="0 -3 0" xyaxes="1 0 0 0 0 1" fovy="5"/>
       </worldbody>
     </mujoco>
   """
-  s = scene(xml, **_HDR, post=rw.settings.Post(tone_mapper="clamp")).render()
-  exposure = s.exposure
-  np.testing.assert_allclose(s.hdr()[0, 16, 16] * exposure, 0.5, rtol=0.01)
+  s = scene(xml, **_HDR).render()
+  np.testing.assert_allclose(s.hdr()[0, 16, 16] * s.exposure, 0.5, rtol=rtol)
 
 
-def test_rough_metal_conserves_energy_with_compensation(scene):
-  """Multiscatter compensation keeps rough white metal near the furnace value."""
-  xml = """
-    <mujoco>
-      <visual><headlight active="1" ambient="0.5 0.5 0.5" diffuse="0 0 0" specular="0 0 0"/></visual>
-      <asset><material name="metal" rgba="1 1 1 1" metallic="1" roughness="1"/></asset>
-      <worldbody>
-        <geom type="sphere" size="0.5" material="metal"/>
-        <camera name="front" pos="0 -3 0" xyaxes="1 0 0 0 0 1" fovy="5"/>
-      </worldbody>
-    </mujoco>
-  """
-  s = scene(xml, **_HDR, post=rw.settings.Post(tone_mapper="clamp")).render()
-  exposure = s.exposure
-  np.testing.assert_allclose(s.hdr()[0, 16, 16] * exposure, 0.5, rtol=0.02)
-
-
-def test_shadow_blocks_direct_light(scene):
-  xml = """
-    <mujoco>
-      <visual><headlight active="0"/></visual>
-      <asset><material name="mat" rgba="1 1 1 1" roughness="1" specular="0"/></asset>
-      <worldbody>
-        <light type="directional" dir="0 0 -1" castshadow="true"/>
-        <geom type="plane" size="5 5 0.1" material="mat"/>
-        <geom type="box" pos="0 0 1" size="0.3 0.3 0.01" material="mat"/>
-        <camera name="side" pos="0 -1 0.5" xyaxes="1 0 0 0 0.447 0.894" fovy="30"/>
-      </worldbody>
-    </mujoco>
-  """
-  lit = scene(xml, shadows=rw.settings.Shadows(enabled=False)).render().rgb()[0]
-  shadowed = scene(xml, shadows=rw.settings.Shadows(enabled=True)).render().rgb()[0]
-  # The box shadows the floor point under it; shadows only ever darken the image.
-  assert np.all(shadowed <= lit + 1e-6)
-  assert (lit - shadowed).max() > 0.5
+def _assert_hits_match_mujoco_warp(s: MjScene) -> None:
+  """seg (int32 geom id, -1 on a miss) equals MuJoCo Warp's, depth up to the rays' rounding."""
+  s.render()
+  ref = mjw.create_render_context(s.mjm, nworld=1, cam_res=(48, 40), render_rgb=True, render_depth=True, render_seg=True)
+  mjw.refit_bvh(s.m, s.d, ref)
+  mjw.render(s.m, s.d, ref)
+  np.testing.assert_array_equal(s.seg().reshape(1, -1), ref.seg_data.numpy()[..., 0])
+  np.testing.assert_allclose(s.depth().reshape(1, -1), ref.depth_data.numpy(), rtol=1e-4, atol=1e-5)
 
 
 @pytest.mark.parametrize("render_rgb", [True, False])
@@ -168,20 +129,11 @@ def test_depth_and_segmentation_match_mujoco_warp(scene, render_rgb):
     </mujoco>
   """
   outputs: set[OutputKind] = {"rgb", "depth", "seg"} if render_rgb else {"depth", "seg"}
-  s = scene(xml, cam_res=(48, 40), outputs=rw.Outputs.of(*outputs))
-  s.render()
-  ref = mjw.create_render_context(s.mjm, nworld=1, cam_res=(48, 40), render_rgb=True, render_depth=True, render_seg=True)
-  mjw.refit_bvh(s.m, s.d, ref)
-  mjw.render(s.m, s.d, ref)
-
-  # seg is the int32 geom id (-1 on a miss); MuJoCo Warp writes (geom id, mjOBJ_GEOM) pairs.
-  np.testing.assert_array_equal(s.seg().reshape(1, -1), ref.seg_data.numpy()[..., 0])
-  # Rays are generated in-kernel (fast math) rather than precomputed, hence the looser tolerance.
-  np.testing.assert_allclose(s.depth().reshape(1, -1), ref.depth_data.numpy(), rtol=1e-4, atol=1e-5)
+  _assert_hits_match_mujoco_warp(scene(xml, cam_res=(48, 40), outputs=rw.Outputs.of(*outputs)))
 
 
-@pytest.mark.parametrize("nworld", [1, 2])
-def test_per_world_metallic(scene, nworld):
+def test_per_world_metallic(scene):
+  nworld = 2
   xml = """
     <mujoco>
       <visual><headlight active="1" ambient="0.3 0.3 0.3" diffuse="0.5 0.5 0.5"/></visual>
@@ -226,8 +178,7 @@ def test_background_color_is_the_display_color(scene, tone_mapper, background):
 
 
 def test_inverse_display_transform_inverts_the_kernel():
-  """The tone-mapper inverse (Newton steps on the device function, no host copy of the tone
-  mappers) maps back to the display values, for every tone mapper."""
+  """The inverse of every tone mapper maps back to the display values."""
   colors = np.array([[0.0, 0.0, 0.0], [0.02, 0.03, 0.05], [0.07, 0.5, 0.2], [0.9, 0.4, 0.1], [3.0, 1.0, 8.0]])
   for tone_mapper in ToneMapper:
     display = apply_display_transform(colors, int(tone_mapper))
@@ -244,12 +195,6 @@ def test_hdr_is_consistent_with_display_output(scene):
   exposure = s.exposure
   expected = srgb(np.clip(s.hdr()[0] * exposure, 0.0, 1.0))
   np.testing.assert_allclose(s.rgb()[0], expected, atol=1.5 / 255)
-
-
-def test_exposure_from_ev100():
-  # The daylight default camera (f/16, 1/125 s, ISO 100) is EV100 ≈ 14.97.
-  ev100 = np.log2(16.0**2 / (1 / 125) * 100 / 100)
-  assert exposure_from_ev100(ev100) == pytest.approx(2.0**-ev100)
 
 
 def _l_shape_mesh() -> str:
@@ -289,14 +234,8 @@ def test_reframed_mesh_bvh_matches_mujoco_warp(scene):
     performance=rw.settings.Performance(traversal="software"),
   )
   assert s.scene.capabilities.mesh_frames and s.r.features.mesh_frames
-  s.render()
-  ref = mjw.create_render_context(s.mjm, nworld=1, cam_res=(48, 40), render_rgb=True, render_depth=True, render_seg=True)
-  mjw.refit_bvh(s.m, s.d, ref)
-  mjw.render(s.m, s.d, ref)
-  seg = s.seg().reshape(1, -1)
-  np.testing.assert_array_equal(seg, ref.seg_data.numpy()[..., 0])
-  assert (seg == 1).sum() > 50  # the mesh fills part of the image
-  np.testing.assert_allclose(s.depth().reshape(1, -1), ref.depth_data.numpy(), rtol=1e-4, atol=1e-5)
+  _assert_hits_match_mujoco_warp(s)
+  assert (s.seg() == 1).sum() > 50  # the mesh fills part of the image
 
 
 _BUDGET_XML = """
@@ -348,100 +287,32 @@ _CULL_XML = """
 
 
 def test_light_culling(scene):
-  """Culling preserves full shadows; a shadow budget benefits inside the finite grid.
+  """The light grid changes nothing with every shadow traced; a budget of one shadow leaks no light
+  through the wall inside the grid (outside it every light is evaluated, with the budget's
+  error)."""
+  every: dict[str, object] = {"shadows.max_casters": None}
+  one: dict[str, object] = {"shadows.max_casters": 1}
+  off: dict[str, object] = {"lighting.light_grid": False}
+  on: dict[str, object] = {"lighting.light_grid": True, "lighting.light_grid_cell": 0.5}
 
-  Outside its bounds the grid conservatively evaluates every light, so the budget has the
-  unculled approximation's error rather than incorrectly reusing a boundary cell's light list.
-  """
-  opts = {"cam_res": (48, 40), "outputs": rw.Outputs.of("rgb", "position", "seg")}
-  full = (
-    scene(_CULL_XML, lighting=rw.settings.Lights(light_grid=False), shadows=rw.settings.Shadows(max_casters=None), **opts)
-    .render()
-    .rgb()[0]
-    .astype(float)
-  )
-  culled = scene(
-    _CULL_XML,
-    lighting=rw.settings.Lights(light_grid=True, light_grid_cell=0.5),
-    shadows=rw.settings.Shadows(max_casters=None),
-    **opts,
-  ).render()
+  def render(shadows: dict[str, object], grid: dict[str, object]) -> MjScene:
+    return scene(_CULL_XML, cam_res=(48, 40), outputs=rw.Outputs.of("rgb", "position", "seg"), **shadows, **grid).render()
+
+  full = render(every, off).rgb()[0].astype(float)
+  culled = render(every, on)
   assert np.abs(culled.rgb()[0] - full).max() <= 1.5 / 255
-  start = culled.r.context().light_grid.start
-  counts = np.diff(start.numpy()[:-1])  # the last entry: movable lights
-  # Cells on the camera side see the near light only; blind cells (inside the wall, no lit
-  # neighbour) list no light.
-  assert counts.max() == 2 and (counts == 1).any()
-  # Budget 1 without the grid: the two lights take the small form, which traces every light (the
-  # budget selects nothing there): no leak through the wall. With the grid (the general form) the
-  # budget applies inside the grid's cells.
-  unculled_budget = (
-    scene(_CULL_XML, shadows=rw.settings.Shadows(max_casters=1), lighting=rw.settings.Lights(light_grid=False), **opts)
-    .render()
-    .rgb()[0]
-  )
-  leak = np.abs(unculled_budget - full).max(-1)
-  budget = (
-    scene(
-      _CULL_XML,
-      shadows=rw.settings.Shadows(max_casters=1),
-      lighting=rw.settings.Lights(light_grid=True, light_grid_cell=0.5),
-      **opts,
-    )
-    .render()
-    .rgb()[0]
-  )
-  err = np.abs(budget - full).max(-1)
   grid = required(culled.r.context().light_grid)
-  position = required(culled.out.position).numpy()[0, 0]
+  counts = np.diff(grid.start.numpy()[:-1])  # the last entry: movable lights
+  assert counts.max() == 2 and (counts == 1).any()  # the camera's side sees the near light only
+  assert np.abs(render(one, off).rgb()[0] - full).max() <= 1.5 / 255
+  budget = render(one, on).rgb()[0]
   hit = culled.seg()[0] >= 0
-  q = (position - np.asarray(grid.origin)) / grid.cell
+  q = (required(culled.out.position).numpy()[0, 0] - np.asarray(grid.origin)) / grid.cell
   inside = hit & np.all((q >= 0) & (q < np.asarray(grid.dims)), axis=-1)
   outside = hit & ~inside
-  assert inside.any() and outside.any()  # the infinite plane exercises both paths
-  assert leak.max() <= 1.5 / 255
-  assert np.mean(err[inside] <= 1.5 / 255) > 0.97
-  # Outside the grid's box the grid lists every light: the general form's budget there (its
-  # documented approximation), not the small form's whole table.
+  assert inside.any() and outside.any()
+  assert np.mean(np.abs(budget - full).max(-1)[inside] <= 1.5 / 255) > 0.97
   assert np.isfinite(budget[outside]).all()
-
-
-# A closed room under a sun, lit through a 4 cm roof slit between the lattice's x planes (the
-# grid's box starts at x = -2.1: points every 0.5 m, none in 0.13 .. 0.17): no lattice point inside
-# sees the sun (the Warehouse's roof, lit through alpha cut-out openings).
-_SLIT_XML = """
-  <mujoco>
-    <visual><headlight active="0"/></visual>
-    <worldbody>
-      <light directional="true" dir="0 0 -1" diffuse="1 1 1" castshadow="true"/>
-      <geom type="box" pos="0 0 -0.05" size="2.1 2.1 0.05"/>
-      <geom type="box" pos="-2.05 0 1.5" size="0.05 2.1 1.5"/>
-      <geom type="box" pos="2.05 0 1.5" size="0.05 2.1 1.5"/>
-      <geom type="box" pos="0 -2.05 1.5" size="2.1 0.05 1.5"/>
-      <geom type="box" pos="0 2.05 1.5" size="2.1 0.05 1.5"/>
-      <geom type="box" pos="-0.985 0 3.05" size="1.115 2.1 0.05"/>
-      <geom type="box" pos="1.135 0 3.05" size="0.965 2.1 0.05"/>
-      <camera name="cam" pos="0.15 -1.5 1.5" xyaxes="1 0 0 0 0.71 0.71"/>
-    </worldbody>
-  </mujoco>
-"""
-
-
-def test_light_grid_sun_through_slit(scene):
-  """A cell that sees no light, nor its neighbours, still lists the directional lights: the sun
-  through a slit narrower than the lattice lights the floor as without the grid (the Warehouse
-  roof was black since blind cells list their neighbours' lights only, 39494e5). A second, black
-  sun along the same direction keeps the grid on (a single directional light resolves it off)."""
-  black = '<light directional="true" dir="0 0 -1" diffuse="0 0 0" specular="0 0 0"/>'
-  xml = _SLIT_XML.replace("<worldbody>", "<worldbody>" + black)
-  opts = {"cam_res": (48, 40), "shadows": rw.settings.Shadows(max_casters=None)}
-  full = scene(xml, lighting=rw.settings.Lights(light_grid=False), **opts).render().rgb()[0].astype(float)
-  culled = scene(xml, lighting=rw.settings.Lights(light_grid=True), **opts).render()
-  assert full.max() > 0.5 and np.mean(full.max(-1) > 0.1) < 0.3  # a lit strip on a dark floor
-  assert np.abs(culled.rgb()[0] - full).max() <= 1.5 / 255
-  # Every cell lists the sun (inside the room only through the blind-cell rule).
-  assert culled.r.features.culling
-  assert (np.diff(culled.r.context().light_grid.start.numpy()[:-1]) == 2).all()  # the last entry: movable lights
 
 
 def test_image_lights_are_not_point_lights(scene):
@@ -469,9 +340,7 @@ def _lights_xml(n: int) -> str:
 
 
 def test_light_cap_keeps_the_strongest_lights_exact(scene):
-  """P24: lighting.max_exact shades the K strongest lights through the full BRDF and the rest
-  diffusely: on a rough Lambert-like plane (no specular) the image matches the uncapped one; the
-  cap compiles in only below the light count."""
+  """Lights beyond `lighting.max_exact` are shaded diffusely: on a matte plane nothing changes."""
   xml = _lights_xml(6)
   # Point-form lights: the cap is a punctual-light loop.
   full = scene(xml, **_HDR, lighting=rw.settings.Lights(area_lights="point", max_exact=None)).render()

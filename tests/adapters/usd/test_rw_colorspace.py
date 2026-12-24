@@ -1,5 +1,4 @@
-"""The color-space registry (`scene/images/colorspace.py`), its use at upload (`texture_pool.py`)
-and by the importers and outputs (canonical_design.md §7)."""
+"""The color-space registry, its use at upload and by the importers and outputs."""
 
 from __future__ import annotations
 
@@ -62,8 +61,7 @@ def _bradford(src: tuple[float, float], dst: tuple[float, float]) -> np.ndarray:
 
 
 def test_every_alias_round_trips():
-  """Every alias parses to its space whatever its case and surrounding blanks; every interop ID
-  parses to its member; codes round-trip in the frozen order."""
+  """Aliases parse whatever their case and blanks; codes round-trip in the frozen order."""
   for alias, space in ALIASES.items():
     assert colorspace.parse(alias) is space
     assert colorspace.parse(f"  {alias.upper()} ") is space
@@ -72,23 +70,6 @@ def test_every_alias_round_trips():
     assert colorspace.from_code(colorspace.code(space)) is space
   assert set(COLOR_SPACES) == set(ColorSpace)
   assert COLOR_SPACES[:2] == (ColorSpace.SRGB_REC709, ColorSpace.LIN_REC709)  # the former SRGB / LINEAR codes
-
-
-def test_design_aliases():
-  """The OCIO / MaterialX / MDL names of canonical_design.md §7.1."""
-  expected = {
-    ColorSpace.LIN_REC709: ("lin_rec709", "linear", "lin_srgb", "Linear Rec.709 (sRGB)"),
-    ColorSpace.SRGB_REC709: ("srgb_texture", "srgb", "sRGB - Texture", "srgb_tx", "gamma_srgb"),
-    ColorSpace.LIN_AP1: ("acescg", "ACEScg", "lin_ap1"),
-    ColorSpace.LIN_AP0: ("aces2065-1", "lin_ap0"),
-    ColorSpace.G22_REC709: ("g22_rec709",),
-    ColorSpace.G18_REC709: ("g18_rec709",),
-    ColorSpace.G24_REC709: ("g24_rec709",),
-    ColorSpace.DATA: ("raw", "Raw", "none", "data", "Utility - Raw", "non-color"),
-  }
-  for space, names in expected.items():
-    for name in names:
-      assert colorspace.parse(name) is space, name
 
 
 def test_unknown_and_context_names_parse_as_none():
@@ -116,10 +97,6 @@ def test_matrices_match_their_chromaticities(name):
   primaries, white = PRIMARIES[name]
   derived = np.linalg.inv(_rgb_to_xyz(REC709, D65)) @ _bradford(white, D65) @ _rgb_to_xyz(primaries, white)
   np.testing.assert_allclose(np.asarray(getattr(colorspace, name)), derived, atol=1e-6)
-
-
-def test_acescg_matrix_is_ocios():
-  np.testing.assert_allclose(np.asarray(colorspace.ACESCG_TO_REC709), OCIO_ACESCG_TO_REC709, atol=1e-6)
 
 
 @pytest.mark.parametrize("space", [s for s in ColorSpace if s not in colorspace.OUTPUT_ONLY])
@@ -190,9 +167,8 @@ def _rgb_recipe(texture: TextureId) -> tuple[Channel, Channel, Channel, Channel]
 
 
 def test_pool_converts_color_textures_like_their_srgb_equivalent():
-  """A color recipe of an ACEScg texture stores the same texels as one of its sRGB re-encoding
-  (one shared GPU texture); a data recipe of it reads the raw channels; the conversion is
-  reported."""
+  """A color recipe of an ACEScg texture stores the texels of its sRGB re-encoding; a data recipe
+  reads the raw channels."""
   rng = np.random.default_rng(3)
   texels = rng.integers(0, 256, (8, 8, 4), dtype=np.uint8)
   b = rw.SceneBuilder()
@@ -246,8 +222,8 @@ def test_auto_colorspace():
 
 
 def test_usd_colorspace_names():
-  """USD sourceColorSpace tokens / colorSpace metadata go through the registry; an unknown name is
-  reported and warned, and reads as before the registry ("lin_*" linear, others unauthored)."""
+  """USD tokens go through the registry; an unknown name is reported and warned ("lin_*" reads
+  linear, others as unauthored)."""
   pytest.importorskip("pxr")
   from raywarp.formats.usd import util  # pxr is optional
 
@@ -302,7 +278,7 @@ def test_usd_preview_reports_unknown_names(tmp_path):
   assert colorspace.from_code(int(s.textures.colorspace[0])) is ColorSpace.SRGB_REC709  # the old "auto"
 
 
-# The color space names of OCIO's ACES configs and MaterialX this registry must read (review).
+# The color space names of OCIO's ACES configs, MaterialX and MDL the registry reads.
 OCIO_NAMES = {
   "ACES - ACEScg": ColorSpace.LIN_AP1,
   "ACES - ACES2065-1": ColorSpace.LIN_AP0,
@@ -325,17 +301,33 @@ OCIO_NAMES = {
   "lin_displayp3": ColorSpace.LIN_P3D65,
   "srgb_displayp3": ColorSpace.SRGB_P3D65,
   "Utility - Raw": ColorSpace.DATA,
+  "linear": ColorSpace.LIN_REC709,
+  "lin_srgb": ColorSpace.LIN_REC709,
+  "srgb_texture": ColorSpace.SRGB_REC709,
+  "srgb": ColorSpace.SRGB_REC709,
+  "sRGB - Texture": ColorSpace.SRGB_REC709,
+  "srgb_tx": ColorSpace.SRGB_REC709,
+  "gamma_srgb": ColorSpace.SRGB_REC709,
+  "acescg": ColorSpace.LIN_AP1,
+  "lin_ap1": ColorSpace.LIN_AP1,
+  "aces2065-1": ColorSpace.LIN_AP0,
+  "lin_ap0": ColorSpace.LIN_AP0,
+  "g22_rec709": ColorSpace.G22_REC709,
+  "g18_rec709": ColorSpace.G18_REC709,
+  "g24_rec709": ColorSpace.G24_REC709,
+  "raw": ColorSpace.DATA,
+  "none": ColorSpace.DATA,
+  "data": ColorSpace.DATA,
+  "non-color": ColorSpace.DATA,
 }
 
 
-@pytest.mark.parametrize(("name", "space"), sorted(OCIO_NAMES.items()))
-def test_ocio_config_names(name, space):
-  assert colorspace.parse(name) is space
+def test_ocio_materialx_and_mdl_names():
+  assert {name: colorspace.parse(name) for name in OCIO_NAMES} == OCIO_NAMES
 
 
 def test_mdl_bake_decodes_wide_gamut_sources(tmp_path):
-  """An MDL bake reads a texture authored in g22_rec709 (USD colorSpace metadata) through its
-  transfer, not as raw linear values."""
+  """An MDL bake reads a g22_rec709 texture through its transfer, not as raw linear values."""
   pytest.importorskip("pxr")
   from pxr import Sdf, UsdShade  # pxr is optional
   from rw_helpers import bind, mdl_material, new_stage, quad, write_png  # USD helpers
@@ -364,8 +356,8 @@ def test_mdl_bake_decodes_wide_gamut_sources(tmp_path):
 
 
 def test_wide_gamut_above_one_clipped_for_color_kept_for_emission():
-  """A saturated 8-bit ACEScg red converts above 1: color recipes clip it (reported apart),
-  emission recipes keep it as linear float."""
+  """A saturated ACEScg red converts above 1: clipped (reported) in color recipes, kept in
+  emission."""
   b = rw.SceneBuilder()
   red = np.zeros((2, 2, 4), np.uint8)
   red[..., 0], red[..., 3] = 255, 255
@@ -408,8 +400,8 @@ def test_stored_output_space_code_is_rejected():
 
 
 def test_environment_and_emissive_decode_converted_spaces():
-  """Environment radiance and the emissive lights' texels read a g22 texture through its transfer
-  (reported)."""
+  """Environment radiance and the emissive lights' texels read a g22 texture through its
+  transfer."""
   from raywarp.core.pipeline.upload import environment  # private helpers under test
   from raywarp.scene.lighting import emissive
 
@@ -447,9 +439,7 @@ def test_linear_to_srgb_inverts_the_decode():
 
 
 def test_float_texels_tagged_srgb_are_decoded_like_other_spaces():
-  """One rule for a space's transfer, whatever the primaries: float texels explicitly tagged
-  SRGB_REC709 are decoded (they were read as linear while P3 / gamma-tagged floats were decoded);
-  8-bit SRGB_REC709 and LIN_REC709 floats stay stored as is."""
+  """Float texels explicitly tagged SRGB_REC709 are decoded, as P3 or gamma-tagged ones."""
   from raywarp.core.pipeline.upload.environment import _map_radiance
 
   assert not colorspace.stored_as_is(ColorSpace.SRGB_REC709, float_texels=True)

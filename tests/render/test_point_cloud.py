@@ -1,7 +1,4 @@
-"""`Renderer.point_cloud`: the depth output of two cameras (pinhole and orthographic) unprojected
-to world space lies on the scene's analytic surfaces (a floor plane, a sphere) and equals the
-position output, for every depth convention and miss value; resampling, id filters, colors and
-in-place reuse."""
+"""`Renderer.point_cloud`: the depth of two cameras as world points on the surfaces of the scene."""
 
 from __future__ import annotations
 
@@ -92,8 +89,8 @@ def test_points_are_the_hit_points(scene: MakeScene, projection: str, convention
 
 
 def test_resampled_cloud_is_a_deterministic_subset(scene: MakeScene) -> None:
-  """N points per world, each a hit point, no repeats when a world keeps more than N, the same
-  for the same seed, another subset for another; a world keeping fewer repeats them."""
+  """N points per world without repeats, the same for the same seed; a world keeping fewer repeats
+  them."""
   s = _scene(scene, rw.settings.DepthOutput())
   a = s.r.point_cloud(64, seed=3)
   b = s.r.point_cloud(64, seed=3)
@@ -116,8 +113,7 @@ def test_resampled_cloud_is_a_deterministic_subset(scene: MakeScene) -> None:
 
 
 def test_id_filter_colors_and_reuse(scene: MakeScene) -> None:
-  """keep=[ball] keeps the ball's points only (on the sphere, id = ball, red); the colors are the
-  rgb output's bytes at each pixel; out= writes the same arrays in place."""
+  """`keep` filters by id, colors are the rgb bytes, `out=` writes in place."""
   s = _scene(scene, rw.settings.DepthOutput(), rgb=rw.settings.ColorOutput(channels=3))
   cloud = s.r.point_cloud(labels="seg", keep=[BALL], colors=True)
   assert cloud.ids is not None and cloud.colors is not None
@@ -139,9 +135,7 @@ def test_id_filter_colors_and_reuse(scene: MakeScene) -> None:
 
 
 def test_reuse_follows_clip_changes_and_takes_array_arguments(scene: MakeScene) -> None:
-  """`out=` reuse rebuilds the tables a change of the clip planes stales (the "far" miss depth:
-  every miss was kept as a point at the old zfar), and NumPy `cameras` / `keep` compare by value
-  (they raised "truth value of an array is ambiguous")."""
+  """`out=` follows a change of the clip planes; NumPy `cameras` and `keep` are taken."""
   s = _scene(scene, rw.settings.DepthOutput(miss="far"))
   cloud = s.r.point_cloud()
   s.r.set_clip(zfar=5.0)

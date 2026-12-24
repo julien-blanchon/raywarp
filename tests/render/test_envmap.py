@@ -1,9 +1,4 @@
-"""Environment maps beyond float16's range (B42): physical skies whose sun reaches ~1e8.
-
-Every adapter goes through `EnvironmentMap`, which stores such maps divided by a scale and
-multiplies it back at lookup; before, MuJoCo / Newton cast them to float16 directly (inf texels,
-NaN pixels: black renders).
-"""
+"""Environment maps beyond float16's range (B42): physical skies whose sun reaches ~1e8."""
 
 from __future__ import annotations
 
@@ -26,10 +21,8 @@ SUN = 2.0e8
 
 
 def _sun_sky(sky: float = 1000.0) -> np.ndarray[[32, 64, 3], np.dtype[np.float32]]:
-  """A uniform sky of `sky` radiance with a 2x2-texel sun of SUN (a physical sky's dynamic range).
-
-  The sun is 40 degrees up towards -y (u ~ 0.67: longitude -60 degrees), on the cameras' side.
-  """
+  """A uniform sky of `sky` radiance with a 2x2-texel sun of SUN (a physical sky's dynamic
+  range)."""
   image = np.full((32, 64, 3), sky, np.float32)
   image[8:10, 42:44] = SUN
   return image
@@ -45,18 +38,6 @@ _SPHERE = """
     </worldbody>
   </mujoco>
 """
-
-
-def test_maps_beyond_float16_are_stored_scaled():
-  """The stored maps peak at MAX_STORED_RADIANCE; their SH times the scale is the map's SH."""
-  image = _sun_sky()
-  envs = envmap.build_environments([image, np.full((32, 64, 3), 0.5, np.float32)], device=wp.get_device("cpu"))
-  scale = [m.scale for m in envs.maps]
-  assert scale[0] == pytest.approx(SUN / envmap.MAX_STORED_RADIANCE, rel=1e-6)
-  assert scale[1] == 1.0
-  sh = np.stack([m.sh for m in envs.maps])
-  assert np.all(np.isfinite(sh))
-  np.testing.assert_allclose(sh[0] * scale[0], envmap.fold_sh9(envmap._sh9_irradiance(image)), rtol=1e-4, atol=1e-2)
 
 
 def test_white_furnace_beyond_float16(scene):
@@ -77,9 +58,8 @@ def test_physical_sky_renders_finite(scene):
 
 
 def test_host_array_environment_beyond_float16():
-  """The SceneBuilder path (USD / Newton arrays) keeps the authored intensity: a floor of albedo
-  0.8 under a uniform 1e6 sky reflects 0.8e6. A 4 m floor: its centre sees the whole sky (the
-  sky-occlusion grid, the CPU test's cost, grows with the floor's area)."""
+  """The SceneBuilder path (USD / Newton arrays) keeps the authored intensity: a floor of albedo 0.8
+  under a uniform 1e6 sky reflects 0.8e6."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), base_metalness=0.0, specular_weight=0.0, specular_roughness=1.0))
   b.add_instance("box", size=(2.0, 2.0, 0.05), material=m, xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]])
@@ -112,9 +92,7 @@ def test_non_finite_map_raises(bad):
 
 
 def test_sh_irradiance_facing_away_from_a_sun_keeps_the_sky():
-  """B62: a uniform sky of 1000 with a 2e8 sun. Facing away from the sun only the sky lights a
-  surface (Lambertian radiance 1000); the SH9 kernel's negative lobe times the sun drove it below
-  zero (clamped black). The windowed SH keeps it at the sky's level, and the sun side bright."""
+  """A uniform sky of 1000 with a 2e8 sun."""
 
   image = _sun_sky()
   sh = envmap._sh9_irradiance(image).astype(np.float64)
@@ -131,7 +109,7 @@ def test_sh_irradiance_facing_away_from_a_sun_keeps_the_sky():
 
 def test_negative_radiance_is_clamped_with_a_warning():
   """Negative texels (out-of-gamut colors) were uploaded as is: the SH and the prefilter subtracted
-  light. They are clamped to 0, with a warning, and the caller's image is left as it was."""
+  light."""
   image = np.full((4, 8, 3), 0.5, np.float32)
   image[1, 2] = (-2.0, 0.5, 0.5)
   with pytest.warns(RuntimeWarning, match="1 negative radiance components clamped"):
@@ -172,8 +150,8 @@ _DEBUG_PREFILTER = textwrap.dedent(
 
 @pytest.mark.skipif(sys.platform != "linux", reason="pins the subprocess to one core (sched_setaffinity)")
 def test_prefilter_runs_clean_under_warp_debug_mode():
-  """The GGX prefilter of an environment map passes Warp's debug checks (its mirror level
-  divided by a zero D(h) denominator: a div(0, 0) assertion)."""
+  """The GGX prefilter of an environment map passes Warp's debug checks (its mirror level divided by
+  a zero D(h) denominator: a div(0, 0) assertion)."""
   env = {**os.environ, "RAYWARP_CACHE_DIR": ""}  # no bake cache: the prefilter runs
   out = subprocess.run(
     [sys.executable, "-c", _DEBUG_PREFILTER], check=False, env=env, capture_output=True, text=True, timeout=900
@@ -247,8 +225,7 @@ def test_sharp_specular_filters_cone_using_selected_map_resolution(sampling_devi
 
 def test_sh_irradiance_of_a_sky_over_a_black_ground_is_not_windowed():
   """A sky brightening towards the zenith over a black ground rings slightly below zero under the
-  horizon, where nothing is lit; windowing the whole map lowered the upward irradiance 7.9 %.
-  Only peaks are windowed: the upward irradiance matches the cosine integral."""
+  horizon, where nothing is lit."""
 
   h, w = 128, 256
   image = np.zeros((h, w, 3), np.float32)

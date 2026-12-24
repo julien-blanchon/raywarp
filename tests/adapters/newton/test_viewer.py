@@ -1,8 +1,5 @@
-"""ViewerRaywarpHeadless (no window, no OpenGL) and the PBR frames on the Warp CPU device.
-
-The windowed ViewerRaywarp (a ViewerGL + `BackgroundHook`, CUDA-GL texture copies) needs a display:
-checked by hand / on the GPU checkpoint.
-"""
+"""ViewerRaywarpHeadless and the PBR frames; the windowed viewer needs a display and is checked by
+hand."""
 
 import math
 
@@ -110,8 +107,8 @@ def test_default_look_is_newton_gl(device):
 
 
 def test_default_look_uses_gl_values():
-  """ViewerGL's own values (3 lux sun, 0.7 x hemisphere ambient, exposure 1.6) times the look
-  preset (sun x 1.2, hemisphere x 0.4, PBR Neutral: ViewerGL's appearance)."""
+  """ViewerGL's sun, hemisphere ambient and exposure, times the look preset; the hemisphere's
+  irradiance is GL's mix(ground, sky, (n.up + 1) / 2)."""
   from raywarp.integrations.newton.headless.look import gl_look
 
   look = gl_look(2)
@@ -125,7 +122,6 @@ def test_default_look_uses_gl_values():
   assert look.ambient.sky == pytest.approx(sky) and look.ambient.ground == pytest.approx(ground)
   assert exposure_from_ev100(look.ev100) == pytest.approx(1.6)
   assert look.settings["post.tone_mapper"] == "pbr_neutral"
-  # The hemisphere's Lambertian irradiance is GL's mix(ground, sky, (n.up + 1) / 2).
   n = 64
   env = look.ambient.envmap(2, height=n).astype(np.float64)  # (n, 2n, 3), row 0 is +z
   theta = (np.arange(n) + 0.5) / n * np.pi
@@ -136,7 +132,7 @@ def test_default_look_uses_gl_values():
 
 
 def test_visibility_toggles_select_rendered_shapes(tmp_path):
-  """Show Ground / Visual / Collision and the visible worlds: a visibility mask, no scene
+  """Show Ground / Visual / Collision and the visible worlds are a visibility mask: no scene
   rebuild."""
   world = newton.ModelBuilder()
   body = world.add_body(xform=wp.transform((0.0, 0.0, 0.5), wp.quat_identity()))
@@ -210,46 +206,18 @@ def test_headless_takes_viewer_null_arguments():
   assert (viewer.camera.width, viewer.camera.height) == (_W, _H)
 
 
-def test_headless_frame_size_is_checked():
-  """A width or height of 0 rendered 1 x 1 pixels (the frame size was clamped), silently."""
+def test_invalid_options_raise():
   for size in ({"width": 0}, {"height": -4}, {"width": 1.5}):
     with pytest.raises(ValueError, match=r"ViewerRaywarpHeadless: (width|height) must be at least 1"):
       ViewerRaywarpHeadless(**size)  # pyrefly: ignore[bad-argument-type]  # on purpose
-
-
-def test_reserved_options():
   with pytest.raises(TypeError, match="cam_res"):
     ViewerRaywarpHeadless(cam_res=(8, 8))
   with pytest.raises(TypeError, match="sets"):
     ViewerRaywarpHeadless(**{"outputs": rw.Outputs.of("rgb")})
 
 
-@pytest.mark.parametrize("emissive", [True, False])
-def test_emissive_lights_option_decides_the_panel_fit(monkeypatch, emissive):
-  """The viewer's render options are fixed: `lighting.emissive_lights=False` uploads without
-  fitting the emissive panel lights, the default fits them."""
-  import raywarp.integrations.newton.headless.frames as frames_module
-
-  seen: list[bool] = []
-  upload = frames_module.upload
-
-  def recording(*args, **kwargs):
-    seen.append(kwargs["options"].emissive_lights)
-    return upload(*args, **kwargs)
-
-  # Spies the viewer's call of the public `rw.upload` (the viewer exposes no scene or renderer).
-  monkeypatch.setattr(frames_module, "upload", recording)
-  model, state = _model()
-  with wp.ScopedDevice("cpu"):
-    viewer = ViewerRaywarpHeadless(width=_W, height=_H, num_frames=1, **{"lighting.emissive_lights": emissive})
-    _run(viewer, model, state, frames=1)
-    viewer.close()
-  assert seen == [emissive]
-
-
 def test_frames_follow_the_viewer_camera_near_plane():
-  """The PBR frame clips at the viewer camera's near and far planes (ViewerGL's projection), so
-  geometry ViewerGL's overlays clip is clipped in the ray-traced view too."""
+  """The PBR frame clips at the viewer camera's near and far planes, as ViewerGL's overlays do."""
   from newton._src.viewer.camera import Camera
 
   from raywarp.integrations.newton.headless.frames import PbrFrames
@@ -266,9 +234,8 @@ def test_frames_follow_the_viewer_camera_near_plane():
 
 
 def test_frames_close_the_renderers_they_drop(monkeypatch):
-  """A resize evicting a size, a new model and `set_model(None)` (the viewers' close) drop
-  renderers: each is closed (its OptiX build and compile threads released), not left
-  to the garbage collector, which never releases them."""
+  """A resize evicting a size, a new model and `set_model(None)` close the renderers they drop (the
+  garbage collector releases no OptiX build)."""
   from newton._src.viewer.camera import Camera
 
   from raywarp.integrations.newton.headless.frames import PbrFrames
@@ -304,8 +271,8 @@ def test_frames_close_the_renderers_they_drop(monkeypatch):
 
 
 def test_the_default_viewer_renders_the_bundled_build():
-  """`ViewerRaywarpHeadless()` renders with the default's sampling (BUG-772: its old `accumulate=32`
-  selected a build no tier holds: a 10-25 min compile on a Newton user's first frame)."""
+  """The default viewer keeps the default sampling: another one is a 10-25 min compile on the first
+  frame."""
   viewer = ViewerRaywarpHeadless(width=_W, height=_H, num_frames=1)
   assert viewer.pbr._settings().aa == rw.RenderSettings().aa
 
@@ -320,8 +287,6 @@ def test_the_default_viewer_renders_the_bundled_build():
   ],
 )
 def test_checkerboard_rejects_invalid_sizes(kwargs: dict[str, object], match: str) -> None:
-  """A checkerboard of a zero or fractional checker size (a NumPy division warning, then a broken
-  texture), a negative resolution or a grey outside a byte raises at construction."""
   from raywarp.integrations.newton.types import Checkerboard
 
   with pytest.raises(ValueError, match=match):

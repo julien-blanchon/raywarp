@@ -1,5 +1,4 @@
-"""Host scene -> GpuScene upload (`core/pipeline/upload/`, `core/pipeline/textures/uploader.py`) on
-small SceneBuilder scenes (CPU)."""
+"""An upload keeps what a scene looks like: materials, textures, scaled meshes, panes, colors."""
 
 from __future__ import annotations
 
@@ -31,12 +30,8 @@ def _upload(host: rw.Scene) -> rw.GpuScene:
 
 
 def test_opacity_minimum_survives_a_shared_texture_recipe():
-  """An occlusion map and a blended opacity map reading the same channel share one core texture:
-  the opacity minimum is still taken (it decides the translucency and the shadow transmittance).
-
-  Before the fix the recipe key ignored the minimum request: the occlusion slot registered the
-  texture first, the opacity slot reused it without a minimum (read as 0, fully see-through).
-  """
+  """An opacity map that shares its texture with an occlusion map still gets its minimum: it was
+  read as 0, fully see-through."""
   b = rw.SceneBuilder()
   tex = b.add_texture(np.full((4, 4, 4), 255, np.uint8), colorspace="linear")
   base = rw.Material(base_color=(0.5, 0.5, 0.5))
@@ -85,11 +80,7 @@ def _texel(scene: rw.GpuScene, tex_id: int, lod: float) -> np.ndarray:
 
 
 def test_base_color_mips_are_coverage_weighted():
-  """B13: a cut-out's base color mips average the visible texels only (no dark halo).
-
-  The 2 x 2 image is opaque red on the left, transparent black on the right; its 1 x 1 mip is red
-  (it was (0.5, 0, 0): the cut-away black bled in).
-  """
+  """The levels of a cut-out average the visible texels only: no dark halo."""
   img = np.zeros((2, 2, 4), np.uint8)
   img[:, 0] = (255, 0, 0, 255)
   b = rw.SceneBuilder()
@@ -197,10 +188,7 @@ def _render_hdr(host: rw.Scene, res: int = 48) -> tuple[np.ndarray, rw.Renderer]
 
 
 def test_mesh_stretch_renders_like_a_baked_copy():
-  """P13 / BUG-743: a scaled mesh instance renders like a copy of its mesh baked by hand. Its
-  uniform scale s = |det S|^(1/3) stays in its pose (s R, no copy: the kernels map rays and scale
-  what they read from the mesh), the rest S / s of a non-uniform, sheared or mirrored stretch is
-  baked (points, normals S^-T n, the winding reversed for a mirror so faces keep their side)."""
+  """A scaled, sheared or mirrored mesh instance renders like its mesh baked by hand."""
   for stretch, copies in (
     (np.diag(np.array([1.7, 1.7, 1.7])), 0),
     (np.diag(np.array([0.35, 0.35, 0.35])), 0),
@@ -224,9 +212,7 @@ def test_mesh_stretch_renders_like_a_baked_copy():
 
 
 def test_scaled_copies_share_one_mesh():
-  """BUG-743 repro (small): instances of one mesh at random uniform scales share it (no copy; the
-  scale in each pose, s R; radii scaled); non-uniform stretches bake one copy per distinct shape
-  S / s (two instances of one shape at different sizes share theirs), the points S p / s."""
+  """Instances at any uniform scale share one mesh; other stretches bake one copy per shape."""
   pts, tris, nrm, uv = _uv_sphere(4)
   b = rw.SceneBuilder()
   mesh = b.add_mesh(pts, tris, normals=nrm, uvs=uv)
@@ -258,10 +244,7 @@ def test_scaled_copies_share_one_mesh():
 
 
 def test_mesh_copies_past_int32_addresses_raise_before_allocating(monkeypatch: pytest.MonkeyPatch):
-  """Mesh copies that would take a host pool past its int32 addresses raise at once, naming the
-  pool and its rows, before the pools are grown (a scattered scene of non-uniform instances
-  failed after minutes and tens of GB with a bare OverflowError); within the limit the pools are
-  filled in place to their exact size."""
+  """Too many copies raise at once, naming the pool, instead of after minutes and tens of GB."""
   from raywarp.core.pipeline.upload import meshes
   from raywarp.scene.model.report import LoadReport
 
@@ -295,8 +278,7 @@ class _RigidPoses(Binding[None]):
 
 
 def test_rigid_pose_bindings_bake_every_stretch():
-  """A binding whose rotations are rigid (`Binding.scaled_poses` False, Newton's) gets uniform
-  scales baked into mesh copies (one per size), its poses rotations."""
+  """A binding of rigid poses (Newton's) gets one copy per size."""
   pts, tris, nrm, uv = _uv_sphere(4)
   b = rw.SceneBuilder()
   mesh = b.add_mesh(pts, tris, normals=nrm, uvs=uv)
@@ -330,12 +312,8 @@ def _tinted(b: rw.SceneBuilder, color: TextureId, data: TextureId, normal: Textu
 
 
 def test_tinted_materials_share_one_core_texture():
-  """B64: materials reading one image through different tints / scales / biases / strengths share
-  its core textures; the factors are their texel maps (`material.tex_affine`).
-
-  Before the fix every factor was baked into its own full-resolution copy (Isaac Warehouse: 198
-  host textures -> 1790 core textures, ~71 GB).
-  """
+  """Materials that read one image through other tints or scales share it: each had a copy (71 GB
+  for the Isaac Warehouse)."""
   rng = np.random.default_rng(1)
   b = rw.SceneBuilder()
   color = b.add_texture(rng.integers(0, 256, (8, 8, 4), dtype=np.uint8))
@@ -371,9 +349,7 @@ def _textured_quad(image: np.ndarray, colorspace: str, scale: Color, bias: Color
 
 
 def test_texel_map_renders_like_the_baked_texture():
-  """B64: a tint applied where the texture is sampled renders like the same tint as the material's
-  base color factor and like a texture with the tint baked in (the former recipe), up to
-  float16."""
+  """A tint at the sample is a tinted base color, and a tinted image."""
   from raywarp.core.post.grading.color import srgb_to_linear
 
   rng = np.random.default_rng(2)
@@ -442,10 +418,7 @@ def _albedo_of_quad(color: tuple[float, ...], base: tuple[float, ...], written: 
 
 
 def test_a_grey_instance_color_tints_its_material():
-  """An instance color of exactly (0.5, 0.5, 0.5, 1) is a 50 % grey tint like any other color,
-  in the scene and written per world (`ColorRule.TINT`): before the fix that value was MuJoCo's
-  "use the material color" sentinel in every adapter (white instead of grey, red instead of
-  dark red)."""
+  """(0.5, 0.5, 0.5) is a color like any other; adapters took it for "use the material's"."""
   grey = (0.5, 0.5, 0.5, 1.0)
   albedo = _albedo_of_quad(grey, (1.0, 1.0, 1.0, 1.0))
   np.testing.assert_allclose(albedo, 0.5, rtol=1e-6)
@@ -454,9 +427,7 @@ def test_a_grey_instance_color_tints_its_material():
 
 
 def test_texture_pool_entries_rebuild_textures_without_texels(tmp_path, monkeypatch):
-  """A second upload of the same images reads its textures from their pool entries and cached
-  levels (no texel read, conversion or hash): the same digests, layouts, sizes, red ranges and
-  reports; another image content (equal shape) misses."""
+  """A second upload reads the stored levels and no texel; another image of the shape misses."""
   from raywarp.core.pipeline.platform import bake_cache
   from raywarp.core.pipeline.textures import pool as texture_pool
   from raywarp.scene.model.report import LoadReport
@@ -577,9 +548,7 @@ def test_texture_ref_channel_and_member_checks_raise_value_error():
 
 
 def test_closed_panes_are_flagged_at_upload():
-  """`CLOSED_PANE` marks a two-sided closed see-through shape (a blended box, a closed blended
-  mesh), not an open one (a foliage quad), an opaque, a single-sided or a glass one: only closed
-  panes are made single-sided (their exit faces culled) with both faces' coverage at the entry."""
+  """Only closed, two-sided, see-through shapes are: not a leaf, nor an opaque or glass one."""
   b = rw.SceneBuilder()
 
   def blended(transmission_weight: float = 0.0) -> MaterialId:
@@ -622,9 +591,7 @@ def test_closed_panes_are_flagged_at_upload():
 
 
 def test_nonfinite_environment_texels_are_zeroed_and_reported_once(monkeypatch: pytest.MonkeyPatch) -> None:
-  """An environment map file decoded with NaN / infinite texels (a damaged or overflowed float EXR:
-  array images are refused at ingest, files are not) uploads: those components carry no radiance
-  (zero), the map is reported once, the stored radiance is finite (it used to fail the upload)."""
+  """A damaged environment file uploads: NaN and infinite texels carry no light."""
   from raywarp.core.pipeline.upload import environment as env_upload
 
   decode = env_upload._map_radiance  # the file decode, given damaged texels
@@ -647,9 +614,7 @@ def test_nonfinite_environment_texels_are_zeroed_and_reported_once(monkeypatch: 
 
 
 def test_vertex_alpha_capability_reads_only_rendered_vertex_colored_meshes():
-  """`Capabilities.has_alpha` from vertex colors counts only the rendered instances whose material
-  reads them: a translucent vertex color on a hidden mesh, or on a mesh whose material ignores
-  vertex colors, compiles no alpha path (it did: any mesh's alpha below 1 turned it on)."""
+  """A see-through vertex color that no drawn material reads compiles no alpha code."""
   quad = ([[-1, -1, 0], [1, -1, 0], [1, 1, 0], [-1, 1, 0]], [[0, 1, 2], [0, 2, 3]])
   b = rw.SceneBuilder()
   vc = b.add_material(rw.Material(ext=rw.scene.RaywarpExt(flags=rw.scene.MaterialFlags.VERTEX_COLOR)))
@@ -668,9 +633,7 @@ def test_vertex_alpha_capability_reads_only_rendered_vertex_colored_meshes():
 
 @pytest.mark.parametrize("mirror", [(-1.0, 1.0, 1.0), (1.0, -1.0, 1.0), (1.0, 1.0, -1.0)])
 def test_a_mirrored_camera_keeps_its_view_direction(mirror):
-  """A camera frame with a reflection (a negative scale up its hierarchy) looks along its own -Z
-  with its own +Y up; the nearest rotation of the frame (`polar`) flipped the view for a mirrored
-  X or Y axis (the camera looked backwards)."""
+  """A camera under a negative scale looks along its own -Z; it looked backwards."""
   from raywarp.core.pipeline.upload import environment
 
   b = rw.SceneBuilder()

@@ -1,9 +1,5 @@
-"""A disk light's shadow rays go to points uniform in its area (`area.sample_curved`): their
-visible share is weighted by the points' solid-angle density (`area.curved_weight`), so the
-shadowed light is the LTC term times the visible share of its irradiance. Checked against the
-float64 integral of the visible part of the disk (`fixtures.area_integrals`) on the CPU: no
-blocker, a full one, near-field half blockers with straight and oblique edges, a tinted blocker
-and the far field (where the old cosine-only weight was already right)."""
+"""The shadowed light of a disk is the integral of its visible part, near and far, with straight
+and oblique blockers."""
 
 from __future__ import annotations
 
@@ -100,9 +96,7 @@ _OPAQUE = (0.0, 0.0, 0.0)
   ],
 )
 def test_disk_rays_weigh_the_visible_irradiance(name, center, radius, point, normal, edge, tint):
-  """The weighted share matches the visible share of the irradiance (V = 1 unblocked, the tint
-  fully blocked); near the disk the cosine-only share (each area-uniform point weighted alike in
-  solid angle) was off by several percent."""
+  """Near the disk, points weighted by the cosine alone are off by several percent."""
   weighted, cosine = _shares(center, radius, point, normal, edge, tint)
   ref = _reference(center, radius, point, normal, edge, tint)
   np.testing.assert_allclose(weighted, ref, atol=4e-3, err_msg=name)

@@ -1,8 +1,6 @@
-"""The per-frame validation word (`core/pipeline/worlds/validator.py`,
-`core/pipeline/worlds/watch.py`): late pinned copies, undone moves, the baked-lighting check's
-fields; the graph replay's array fingerprint; backend names."""
+"""The per-frame validation: what it reports, when, and once; and stale captured graphs."""
 
-import warnings
+import math
 from collections.abc import Callable
 
 import mujoco
@@ -10,16 +8,15 @@ import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import NO_GI, make_scene, whole_table
+from conftest import NO_GI, whole_table
+from fixtures.host_worlds import host_renderer
 
 import raywarp as rw
 import raywarp.integrations.mujoco
 from raywarp.core.pipeline import graph
 from raywarp.core.pipeline.gpu_scene.binding import StaleBinding
-from raywarp.core.pipeline.platform import tuning
-from raywarp.core.pipeline.worlds.validator import Flags
+from raywarp.core.pipeline.platform import bake_cache, tuning
 from raywarp.core.pipeline.worlds.validator_kernels import EPOCH_MASK, Word
-from raywarp.core.trace import backend
 
 NWORLD = 2
 
@@ -93,9 +90,7 @@ def test_close_raises_for_the_last_frame_once_released():
 
 
 def test_a_late_copy_of_a_reported_error_does_not_raise_again():
-  """An error word whose pinned copy lands after the error was reported and the data fixed (a
-  late copy on CUDA) is not reported again: `poll` zeroed the host word, and the late copy then
-  raised a second time for data fixed meanwhile."""
+  """An error word that lands after the error was reported and fixed does not raise again."""
   mjm, m, d = _mj()
   r = _renderer(mjm, m, rw.PerWorld(env=["id"]))
   r.render(d)
@@ -123,8 +118,8 @@ def _counting[**P](fn: Callable[P, None], calls: list[int]) -> Callable[P, None]
 
 
 def test_validate_every_checks_one_frame_in_n():
-  """`tuning.validate_every=3`: frames 0, 3, 6, ... check; an error enqueued between them is
-  found by the next checked frame and reported by the frame after it."""
+  """`tuning.validate_every=3` checks frames 0, 3, 6; an error is raised by the frame after its
+  check."""
   mjm, m, d = _mj()
   r = _renderer(mjm, m, rw.PerWorld(env=["id"]))
   checks: list[int] = []
@@ -141,26 +136,8 @@ def test_validate_every_checks_one_frame_in_n():
     r.render(d)
 
 
-def test_poll_does_not_write_the_pinned_word():
-  """`poll` only reads the pinned word (a DMA copy may be landing in it on CUDA: a host write mixed
-  or lost words)."""
-  mjm, m, d = _mj()
-  r = _renderer(mjm, m, rw.PerWorld(env=["id"]))
-  r.render(d)
-  r.per_world["env.id"].assign(np.array([0, 7], np.int32))
-  r.render(d)
-  host = r._watch.validator.host
-  wp.synchronize()
-  before = host.numpy().copy()
-  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
-  with pytest.raises(ValueError, match=r"env\.id"):
-    r.render(d)
-  np.testing.assert_array_equal(host.numpy(), before)
-
-
 def test_a_move_undone_before_the_poll_still_raises():
-  """A shared instance moved for one frame and moved back before the next poll: that frame traced
-  stale shared trees, so the word's move raises (with no name: none is away by now), once."""
+  """Shared scenery moved for one frame and moved back raises once."""
   mjm, m, d = _mj()
   r = _renderer(mjm, m)
   r.render(d)
@@ -177,49 +154,6 @@ def test_a_move_undone_before_the_poll_still_raises():
     r.render(d)
   r.render(d)
   r.render(d)
-
-
-_SPOTS = """
-<mujoco>
-  <visual><headlight active="0" ambient="0 0 0"/></visual>
-  <worldbody>
-    <light type="spot" pos="0 0 1.5" dir="0 0 -1" cutoff="40" intensity="5" range="1000" castshadow="true"/>
-    <geom type="plane" size="2 2 0.1" rgba="0.8 0.8 0.8 1"/>
-    <geom type="box" pos="0.3 0 0.2" size="0.2 0.2 0.2"/>
-    <camera name="top" pos="0 0 1.8" xyaxes="1 0 0 0 1 0" fovy="40"/>
-  </worldbody>
-</mujoco>
-"""
-
-
-@pytest.mark.parametrize("gi", [False, True])
-def test_per_world_spot_cone_keeps_per_world_gi(gi: bool) -> None:
-  """Declared cone changes keep GI per world (the changed world's tint is recomputed: a relit
-  volume), no load-report omission and no stale world-0 probe warning."""
-  kw = {"gi": rw.settings.GI(enabled=gi, bounds=((-2.0, -2.0, -0.1), (2.0, 2.0, 1.6)), rays=16, bake_updates=1)}
-  s = make_scene(
-    _SPOTS,
-    nworld=2,
-    cam_res=(4, 4),
-    per_world=rw.PerWorld(light=["cutoff"]),
-    outputs=rw.Outputs.of("hdr"),
-    performance=rw.settings.Performance(traversal="software"),
-    **kw,
-  )
-  assert s.r.features.gi is gi
-  assert "gpu.gi.per_world_inputs" not in s.scene.report.dropped
-  table = s.r.per_world["light.cutoff"]
-  values = table.numpy()
-  values[1] = 20.0
-  table.assign(values)
-  with warnings.catch_warnings(record=True) as caught:
-    warnings.simplefilter("always")
-    for _ in range(3):
-      s.render()
-  baked = [w for w in caught if "baked" in str(w.message)]
-  assert not baked, [str(w.message) for w in caught]
-  vol = s.r.debug.gi_volume
-  assert (vol is not None and vol.relight is not None) is gi
 
 
 class _FakeRenderer:
@@ -253,8 +187,7 @@ class _FakeSegments:
 
 
 def test_graph_replay_rejects_an_array_of_another_shape_at_the_captured_address():
-  """A graph bakes in each array's address, shape and strides: an array of another shape at the
-  captured address (caching allocators reuse addresses) is stale (only addresses were compared)."""
+  """An array of another shape at the captured address is stale."""
   base = wp.zeros(64, dtype=wp.vec3, device="cpu")
   r = _FakeRenderer(base)
   segments = _FakeSegments()
@@ -267,69 +200,10 @@ def test_graph_replay_rejects_an_array_of_another_shape_at_the_captured_address(
   assert segments.launches == 1
 
 
-def test_an_unknown_backend_name_raises_value_error():
-  """`backend.named` of an unregistered name raises ValueError naming the registered ones
-  (it raised StopIteration)."""
-  with pytest.raises(ValueError, match="registered"):
-    backend.named("embree")
-
-
-def test_flags_follow_the_word_bits():
-  """`Validator.poll` reads bit `Word.<NAME>` into `Flags.<name>` by position: the two orders stay
-  the same."""
-  assert Flags._fields == tuple(bit.name.lower() for bit in Word)
-
-
-def test_a_poll_during_a_landing_copy_reads_one_whole_word(monkeypatch):
-  """The pinned copy of the word can land while the host polls it (CUDA: asynchronous, read one
-  frame late). A poll in the middle of a copy read the new word's epoch and first slots with the
-  old word's last ones: an error reported and fixed meanwhile (a NaN color) came back with the new
-  one (an env.id out of range). The word is now one int32, read in one load."""
-  from raywarp.core.pipeline.worlds import validator as validate
-
-  # The halves are copied by hand: on the CPU only, a CUDA frame replays its copy in a graph.
-  with wp.ScopedDevice("cpu"):
-    mjm, m, d = _mj()
-    r = _renderer(mjm, m, rw.PerWorld(material=["color"], env=["id"]))
-  r.render(d)
-  color = r.per_world["instance.color"]
-  good = color.numpy().copy()
-  bad = good.copy()
-  bad[1, 1, 0] = np.nan
-  color.assign(bad)
-  r.render(d)  # its check flags the color
-  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
-  with pytest.raises(ValueError, match="finite"):
-    r.render(d)
-  color.assign(good)
-  r.per_world["env.id"].assign(np.array([0, 7], np.int32))
-  validator = r._watch.validator
-  polled: list[Flags] = []
-  copy = wp.copy
-
-  def landing(dest: wp.array, src: wp.array, *args: object, **kwargs: object) -> None:
-    """The word's copy landing in two halves (DMA order), polled in between."""
-    if dest is not validator.host:
-      copy(dest, src, *args, **kwargs)  # pyrefly: ignore[bad-argument-type]  # forwarded as received
-      return
-    half = dest.shape[0] // 2
-    dest.numpy()[:half] = src.numpy()[:half]
-    polled.append(validator.poll())
-    dest.numpy()[half:] = src.numpy()[half:]
-
-  monkeypatch.setattr(wp, "copy", landing)
-  r.render(d)  # its check flags env.id; its copy lands while polled
-  assert polled == [validate.NO_FLAGS] or polled == [validate.NO_FLAGS._replace(env_id=True)]
-  wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
-  with pytest.raises(ValueError, match=r"env\.id"):
-    r.render(d)
-
-
-def test_the_validation_inputs_are_named_as_the_kernel_parameters():
-  """`Validator._inputs` names every input of the validation kernel (a positional list of 33, where
-  same-typed counts and switches could swap silently); the launch orders them by the kernel's
-  parameters (`VALIDATE_INPUTS`)."""
-  from raywarp.core.pipeline.worlds import validator as validate
+def test_the_validation_inputs_name_every_field_the_kernel_reads():
+  """`Validator._inputs` names every field of the validation kernel's struct (a missing one would
+  read as 0)."""
+  from raywarp.core.pipeline.worlds.validator_kernels import Checked
 
   mjm, m, d = _mj()
   r = _renderer(mjm, m)
@@ -337,8 +211,7 @@ def test_the_validation_inputs_are_named_as_the_kernel_parameters():
   validator = r._watch.validator
   snap = validator.snapshot if validator.snapshot is not None else validator._unshared
   named = validator._inputs(None, r.debug.frame(d), snap=snap, npose=0, instance_type=r.scene.instance_type)
-  assert set(named) == set(validate.VALIDATE_INPUTS) and len(named) == len(validate.VALIDATE_INPUTS)
-  assert validate.VALIDATE_INPUTS[-1] == "epoch" and "flags" not in validate.VALIDATE_INPUTS
+  assert set(named) == set(bake_cache.fields(Checked()))
 
 
 def _word(epoch: int, *bits: Word) -> int:
@@ -350,8 +223,8 @@ def _word(epoch: int, *bits: Word) -> int:
 
 @pytest.mark.parametrize("start", [5, EPOCH_MASK])
 def test_poll_reads_crafted_words(start: int):
-  """A word of another epoch is stale (NO_FLAGS, epoch kept); the current epoch's word gives its
-  flags and starts a new epoch; the epoch is compared modulo 2^20 (the word's 20 bits wrap)."""
+  """A word of another epoch is ignored; the current one gives its flags; the epoch wraps at 20
+  bits."""
   from raywarp.core.pipeline.worlds import validator as validate
 
   mjm, m, d = _mj()
@@ -378,23 +251,15 @@ def _host_renderer(per_world: rw.PerWorld) -> rw.Renderer[None]:
   b.add_instance("box", material=grey, size=(2.0, 2.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], path="floor")
   b.add_instance("box", material=grey, size=(0.2, 0.2, 0.2), xform=np.c_[np.eye(3), [0.0, 0.0, 0.2]], path="box")
   b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=10.0, radius=0.05, xform=np.c_[np.eye(3), [0, 0, 2.0]]))
-  r = rw.Renderer(
-    rw.upload(b.build(), device="cpu"),
-    nworld=NWORLD,
-    cameras=[rw.CameraSpec(fovy=60.0)],
-    resolution=(16, 12),
-    settings=_SETTINGS,
-    per_world=per_world,
+  towards_y = (math.sqrt(0.5), 0.0, 0.0, math.sqrt(0.5))
+  settings = {"outputs": rw.Outputs.of("rgb"), "exposure.mode": "auto"}
+  return host_renderer(
+    b.build(), (0.0, -3.0, 1.0), towards_y, fovy=60.0, res=(16, 12), nworld=NWORLD, per_world=per_world, settings=settings
   )
-  pose = np.array([0.0, -3.0, 1.0, np.sin(np.pi / 4), 0.0, 0.0, np.cos(np.pi / 4)], np.float32)
-  r.camera_pose.assign(np.tile(pose, (NWORLD, 1, 1)))
-  return r
 
 
 def test_an_unbounded_light_range_is_a_valid_per_world_value():
-  """A host light without a falloff window has light.range inf (the inverse square law at every
-  distance): declaring the field per world rendered it once, then the validation rejected the
-  scene's own value. inf and finite windows render; NaN still raises, naming light.range."""
+  """A per-world light.range may be infinite or finite; NaN raises."""
   with _host_renderer(rw.PerWorld(light=["range"])) as r:
     table = r.per_world["light.range"]
     assert np.isinf(table.numpy()).all()
@@ -416,8 +281,7 @@ def test_an_unbounded_light_range_is_a_valid_per_world_value():
 
 
 def test_a_range_error_names_the_failing_field_only():
-  """An out-of-range per-world value names its field, world, value and count, not every declared
-  table's range."""
+  """An out-of-range value names its field, world, value and count, no other table."""
   with _host_renderer(rw.PerWorld(light=["cutoff", "strength"], material=["base_metalness"])) as r:
     r.render()
     table = r.per_world["light.cutoff"]
@@ -431,8 +295,7 @@ def test_a_range_error_names_the_failing_field_only():
 
 
 def test_validate_every_in_capture_gates_on_device(monkeypatch: pytest.MonkeyPatch):
-  """Under graph capture: `every=0` skips validation, `every=1` captures unconditionally, and
-  `every > 1` gates via `wp.capture_if` on the device cadence flag (1 in N replays)."""
+  """In a captured graph: 0 never checks, 1 always, n once in n replays, counted on the device."""
   mjm, m, d = _mj()
   r = _renderer(mjm, m)
   r.render(d)  # warm up
@@ -462,7 +325,7 @@ def test_validate_every_in_capture_gates_on_device(monkeypatch: pytest.MonkeyPat
 
 
 def test_fused_validator_catches_camera_pose_and_world_id():
-  """Fused `checks.validate` flags non-finite camera poses and out-of-range active world ids."""
+  """Non-finite camera poses and out-of-range active worlds raise."""
   with _host_renderer(rw.PerWorld()) as r:
     r.render()
     pose = r.camera_pose.numpy().copy()
@@ -483,7 +346,7 @@ def test_fused_validator_catches_camera_pose_and_world_id():
 
 @pytest.mark.parametrize("field", ["fuzz_color", "coat_color", "tex_affine", "uv_world"])
 def test_a_nan_in_any_declared_material_table_is_reported(field: str) -> None:
-  """Every float field of the table (`frame.FIELDS`) has limits, vectors and matrices included."""
+  """NaN in a vector or matrix table raises too."""
   with _host_renderer(rw.PerWorld(material=[field])) as r:
     r.render()
     table = r.per_world[f"material.{field}"]

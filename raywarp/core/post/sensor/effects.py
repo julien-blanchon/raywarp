@@ -48,9 +48,10 @@ from raywarp.core.kernels.abi.structs import (
 from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import write_display
+from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.platform.device import launch_bands
 from raywarp.core.post.display import deferred
-from raywarp.core.post.display.helpers import read_hdr
+from raywarp.core.post.display.helpers import CameraLaunch, camera_launches, read_hdr, unit_camera
 from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.sensor import isp
@@ -165,38 +166,13 @@ def shot_read_noise(
   n: float,
   state: wp.uint32,
 ) -> tuple[float, wp.uint32]:
-  """Display-linear v with Poisson shot noise of v x full_well electrons and Gaussian read noise
-  (`well`: (full_well, read_noise)), from the standard normal draw n; clamped to [0, 1] (the well
-  and the ADC saturate). Below `_POISSON_EXACT` electrons the shot noise is drawn from the
-  Poisson law; above, shot and read noise are one normal draw of their summed variance (the
-  Poisson's normal limit plus an independent normal is normal)."""
+  """Linear v (1: a full well) with Poisson shot noise of v x full_well electrons and Gaussian read
+  noise (`well`: (full_well, read_noise)), from the standard normal draw n; at least 0, not clipped
+  above 1. Below `_POISSON_EXACT` electrons the shot noise is drawn from the Poisson law; above,
+  shot and read noise are one normal draw of their summed variance (the Poisson's normal limit plus
+  an independent normal is normal)."""
   s = state
   full = wp.max(well[0], 1.0)  # a per-world row is not validated: at least one electron
-  hi = wp.static(1.0e15)
-  vc = wp.clamp(wp.where(wp.isfinite(v), v, wp.where(v > 0.0, hi, 0.0)), 0.0, hi)
-  mean = wp.min(vc * full, wp.static(1.0e30))
-  read = wp.max(well[1], 0.0)
-  electrons = float(0.0)
-  if mean < wp.static(_POISSON_EXACT):
-    electrons = float(wp.poisson(s, mean)) + n * read
-  else:
-    electrons = mean + wp.sqrt(mean + read * read) * n
-  return wp.clamp(electrons / full, 0.0, 1.0), s
-
-
-@wp.func
-def shot_read_noise_hdr(
-  # In:
-  v: float,
-  well: wp.vec2,
-  n: float,
-  state: wp.uint32,
-) -> tuple[float, wp.uint32]:
-  """Scene-referred linear HDR v with Poisson shot noise of v x full_well electrons and Gaussian
-  read noise (`well`: (full_well, read_noise)), floored at 0 without clipping highlights above 1
-  before tone mapping."""
-  s = state
-  full = wp.max(well[0], 1.0)
   hi = wp.static(1.0e15)
   vc = wp.clamp(wp.where(wp.isfinite(v), v, wp.where(v > 0.0, hi, 0.0)), 0.0, hi)
   mean = wp.min(vc * full, wp.static(1.0e30))
@@ -221,9 +197,10 @@ def frame_seed(
 
 
 @wp.func
-def clean_texel(
+@device_generic
+def clean_texel[P: (wp.vec4, wp.vec4h)](
   # In:
-  clean: wp.array2d[wp.vec4h],
+  clean: wp.array2d[P],
   worldid: int,
   adr: int,
   width: int,
@@ -236,9 +213,10 @@ def clean_texel(
 
 
 @wp.func
-def bilinear(
+@device_generic
+def bilinear[P: (wp.vec4, wp.vec4h)](
   # In:
-  clean: wp.array2d[wp.vec4h],
+  clean: wp.array2d[P],
   worldid: int,
   adr: int,
   width: int,
@@ -251,40 +229,6 @@ def bilinear(
   c10 = clean_texel(clean, worldid, adr, width, height, x0 + 1, y0)
   c01 = clean_texel(clean, worldid, adr, width, height, x0, y0 + 1)
   c11 = clean_texel(clean, worldid, adr, width, height, x0 + 1, y0 + 1)
-  return (c00 * (1.0 - fx) + c10 * fx) * (1.0 - fy) + (c01 * (1.0 - fx) + c11 * fx) * fy
-
-
-@wp.func
-def clean_hdr_texel(
-  # In:
-  clean: wp.array2d[wp.vec4],
-  worldid: int,
-  adr: int,
-  width: int,
-  height: int,
-  x: int,
-  y: int,
-) -> wp.vec4:
-  """The clean HDR image's pixel (x, y) of the camera at `adr`, clamped to its image."""
-  return clean[worldid, adr + wp.clamp(y, 0, height - 1) * width + wp.clamp(x, 0, width - 1)]
-
-
-@wp.func
-def bilinear_hdr(
-  # In:
-  clean: wp.array2d[wp.vec4],
-  worldid: int,
-  adr: int,
-  width: int,
-  height: int,
-  p: wp.vec2,
-) -> wp.vec4:
-  """The clean HDR image of the camera at `adr` at position p [pixels], bilinear, clamped to it."""
-  x0, y0, fx, fy = bilinear_corner(p)
-  c00 = clean_hdr_texel(clean, worldid, adr, width, height, x0, y0)
-  c10 = clean_hdr_texel(clean, worldid, adr, width, height, x0 + 1, y0)
-  c01 = clean_hdr_texel(clean, worldid, adr, width, height, x0, y0 + 1)
-  c11 = clean_hdr_texel(clean, worldid, adr, width, height, x0 + 1, y0 + 1)
   return (c00 * (1.0 - fx) + c10 * fx) * (1.0 - fy) + (c01 * (1.0 - fx) + c11 * fx) * fy
 
 
@@ -322,12 +266,13 @@ def motion_at(
 
 
 @wp.func
-def exposure_sample(
+@device_generic
+def exposure_sample[P: (wp.vec4, wp.vec4h)](
   # In:
   params: SensorParams,
   out: OutputArrays,
   lens: Lens,
-  clean: wp.array2d[wp.vec4h],
+  clean: wp.array2d[P],
   motion: wp.array2d[wp.vec2],
   motion16: wp.array2d[wp.vec2h],
   motion_half: int,
@@ -340,7 +285,8 @@ def exposure_sample(
   width: int,
   height: int,
 ) -> wp.vec4:
-  """The pixel's display-linear color over its exposure (rolling shutter + motion blur).
+  """The pixel's color over its exposure (rolling shutter + motion blur): `clean` is the
+  display-linear image, or the scene-linear one of the HDR pass.
 
   When a depth output is present (`OUT_DEPTH`), foreground/background classification uses a soft
   depth comparison (`soft_depth_compare`) so fast backgrounds never smear over static foregrounds;
@@ -376,10 +322,19 @@ def exposure_sample(
     own_c = bilinear(clean, worldid, adr, width, height, own)
     cover = wp.length(mq2 - mq) * s <= wp.static(_COVER)
     if has_depth:
-      z_own = motion_depth_at(out, params, lens, worldid, adr, width, height, own)
       if wp.length(mo - m) * s > wp.static(_COVER):
-        own_ok = soft_depth_compare(z_p, z_own)
-        own_c = wp.lerp(center_c, own_c, own_ok)
+        # A turning camera moves the image faster away from its middle: what is at `own` now may
+        # still have been at this pixel, seen from its own motion.
+        own2 = p - mo * s
+        mo2 = motion_at(motion, motion16, motion_half, worldid, adr, width, height, own2)
+        if wp.length(mo2 - mo) * s <= wp.static(_COVER):
+          own = own2
+          mo = mo2
+          own_c = bilinear(clean, worldid, adr, width, height, own)
+        else:
+          z_far = motion_depth_at(out, params, lens, worldid, adr, width, height, own)
+          own_c = wp.lerp(center_c, own_c, soft_depth_compare(z_p, z_far))
+      z_own = motion_depth_at(out, params, lens, worldid, adr, width, height, own)
       take_q = float(0.0)
       if cover:
         z_q = motion_depth_at(out, params, lens, worldid, adr, width, height, q)
@@ -401,81 +356,6 @@ def exposure_sample(
   return c / float(taps)
 
 
-@wp.func
-def exposure_sample_hdr(
-  # In:
-  params: SensorParams,
-  out: OutputArrays,
-  lens: Lens,
-  clean: wp.array2d[wp.vec4],
-  motion: wp.array2d[wp.vec2],
-  motion16: wp.array2d[wp.vec2h],
-  motion_half: int,
-  near: wp.array2d[wp.vec2],
-  worldid: int,
-  adr: int,
-  tile_adr: int,
-  x: int,
-  y: int,
-  width: int,
-  height: int,
-) -> wp.vec4:
-  """`exposure_sample` operating on scene-referred linear HDR float32 `clean`."""
-  p = wp.vec2(float(x) + 0.5, float(y) + 0.5)
-  i = adr + y * width + x
-  center_c = clean[worldid, i]
-  if params.rolling_shutter <= 0.0 and params.motion_blur <= 0.0:
-    return center_c
-  m = _read_motion(motion, motion16, motion_half, worldid, i)
-  tiles_x = (width + wp.static(MOTION_TILE - 1)) // wp.static(MOTION_TILE)
-  v = near[worldid, tile_adr + (y // wp.static(MOTION_TILE)) * tiles_x + x // wp.static(MOTION_TILE)]
-  if wp.length_sq(m) < 0.25 and wp.length_sq(v) < 0.25:
-    return center_c
-  start = params.rolling_shutter * (1.0 - p[1] / float(height))
-  taps = 1
-  if params.motion_blur > 0.0:
-    reach = wp.max(wp.length(m), wp.length(v))
-    taps = wp.clamp(int(wp.ceil(reach * params.motion_blur)), 1, wp.static(_MAX_TAPS))
-  has_depth = out_on(out.bits, wp.static(OUT_DEPTH))
-  z_p = float(0.0)
-  if has_depth:
-    z_p = motion_depth_at(out, params, lens, worldid, adr, width, height, p)
-  c = wp.vec4(0.0)
-  for k in range(taps):
-    s = start + params.motion_blur * (float(k) + 0.5) / float(taps)
-    own = p - m * s
-    mq = motion_at(motion, motion16, motion_half, worldid, adr, width, height, p - v * s)
-    q = p - mq * s
-    mq2 = motion_at(motion, motion16, motion_half, worldid, adr, width, height, q)
-    mo = motion_at(motion, motion16, motion_half, worldid, adr, width, height, own)
-    own_c = bilinear_hdr(clean, worldid, adr, width, height, own)
-    cover = wp.length(mq2 - mq) * s <= wp.static(_COVER)
-    if has_depth:
-      z_own = motion_depth_at(out, params, lens, worldid, adr, width, height, own)
-      if wp.length(mo - m) * s > wp.static(_COVER):
-        own_ok = soft_depth_compare(z_p, z_own)
-        own_c = wp.lerp(center_c, own_c, own_ok)
-      take_q = float(0.0)
-      if cover:
-        z_q = motion_depth_at(out, params, lens, worldid, adr, width, height, q)
-        fg_q = soft_depth_compare(z_q, z_own)
-        fg_own = soft_depth_compare(z_own, z_q)
-        q_faster = wp.where(wp.length_sq(mq2) > wp.length_sq(mo), fg_q, 0.0)
-        q_nearer = wp.where(wp.length_sq(mq2) > 0.0, 1.0 - fg_own, 0.0)
-        take_q = wp.max(q_faster, q_nearer)
-      if take_q > 0.0:
-        q_c = bilinear_hdr(clean, worldid, adr, width, height, q)
-        c += wp.lerp(own_c, q_c, take_q)
-      else:
-        c += own_c
-    else:
-      if cover and wp.length_sq(mq2) > wp.length_sq(mo):
-        c += bilinear_hdr(clean, worldid, adr, width, height, q)
-      else:
-        c += own_c
-  return c / float(taps)
-
-
 @wp.kernel
 def tile_max(
   # In:
@@ -492,15 +372,8 @@ def tile_max(
   """The fastest motion vector of tile t of camera `cam` of world w (`MOTION_TILE` square;
   pass `cam = -ncam`, `tile_adr = tiles_per_cam` to batch `ncam` uniform-resolution cameras)."""
   uc, t = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c = uc - unit * ncam
-    t_adr = c * tile_adr
-  else:
-    unit = uc
-    c = cam
-    t_adr = tile_adr
+  unit, c = unit_camera(uc, cam)
+  t_adr = wp.where(cam < 0, c * tile_adr, tile_adr)
   w = camera.launch_world(cams, unit)
   if w < 0 or skipped(out, w) or (cams.lens[c].wants & wp.static(WANT_RGB)) == 0:
     return
@@ -533,15 +406,8 @@ def neighbour_max(
   """The fastest tile motion among tile t of camera `cam` of world w and its 8 neighbours
   (`cam = -ncam`, `tile_adr = tiles_per_cam` batches `ncam` uniform-resolution cameras)."""
   uc, t = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c = uc - unit * ncam
-    t_adr = c * tile_adr
-  else:
-    unit = uc
-    c = cam
-    t_adr = tile_adr
+  unit, c = unit_camera(uc, cam)
+  t_adr = wp.where(cam < 0, c * tile_adr, tile_adr)
   w = camera.launch_world(cams, unit)
   if w < 0 or skipped(out, w) or (cams.lens[c].wants & wp.static(WANT_RGB)) == 0:
     return
@@ -588,13 +454,7 @@ def _make_refresh() -> wp.Kernel:
   ):
     """Pixel `first + idx` of camera `cam` of world w (`cam < 0` batches `-cam` uniform cams)."""
     uc, idx = wp.tid()
-    if cam < 0:
-      ncam = -cam
-      unit = uc // ncam
-      c_id = uc - unit * ncam
-    else:
-      unit = uc
-      c_id = cam
+    unit, c_id = unit_camera(uc, cam)
     w = camera.launch_world(cams, unit)
     i = first + idx
     lens = cams.lens[c_id]
@@ -674,13 +534,7 @@ def _make_refresh_hdr() -> wp.Kernel:
   ):
     """Pixel `first + idx` of camera `cam` of world w (`cam < 0` batches `-cam` uniform cams)."""
     uc, idx = wp.tid()
-    if cam < 0:
-      ncam = -cam
-      unit = uc // ncam
-      c_id = uc - unit * ncam
-    else:
-      unit = uc
-      c_id = cam
+    unit, c_id = unit_camera(uc, cam)
     w = camera.launch_world(cams, unit)
     i = first + idx
     lens = cams.lens[c_id]
@@ -690,6 +544,57 @@ def _make_refresh_hdr() -> wp.Kernel:
     clean_hdr[w, adr] = _hdr_pixel(out, cams, exposed, exposure, scale, w, c_id, adr, has_deferred)
 
   return refresh_hdr
+
+
+@wp.func
+def _expose_well(
+  # In:
+  c: wp.vec4,
+  params: SensorParams,
+  well: wp.array1d[wp.vec2],
+  falloff: wp.array1d[wp.vec3],
+  seed: wp.array1d[wp.int32],
+  frame: wp.array1d[int],
+  world: int,
+  adr: int,
+  x: int,
+  y: int,
+  width: int,
+  height: int,
+) -> wp.vec3:
+  """Color `c` of pixel (x, y) as the photosites hold it: vignetted, with the fixed pattern and the
+  shot and read noise."""
+  rgb = wp.vec3(c[0], c[1], c[2]) * vignette(falloff[world % falloff.shape[0]], float(x) + 0.5, float(y) + 0.5, width, height)
+  rgb = isp.apply_fpn(rgb, world, adr, params.prnu_sigma, params.dsnu_sigma)
+  if not params.noise:
+    return rgb
+  pseed = seeds.pixel_seed(frame_seed(seed, frame, world), world, adr)
+  s_norm = wp.rand_init(pseed, wp.static(_COLOR_STREAM + 3))
+  fw = well[world % well.shape[0]]
+  n01, s_norm = normal_pair(s_norm)
+  n23, _ = normal_pair(s_norm)
+  r, _ = shot_read_noise(rgb[0], fw, n01[0], wp.rand_init(pseed, wp.static(_COLOR_STREAM)))
+  g, _ = shot_read_noise(rgb[1], fw, n01[1], wp.rand_init(pseed, wp.static(_COLOR_STREAM + 1)))
+  b, _ = shot_read_noise(rgb[2], fw, n23[0], wp.rand_init(pseed, wp.static(_COLOR_STREAM + 2)))
+  return wp.vec3(r, g, b)
+
+
+@wp.func
+def _read_out(
+  # In:
+  c: wp.vec3,
+  levels: float,
+  curve: wp.vec4,
+) -> wp.vec3:
+  """Display-linear `c` through the ADC (`SensorParams.levels`) and the response curve."""
+  rgb = wp.vec3(c)
+  if levels > 0.0:
+    for k in range(3):
+      rgb[k] = wp.round(wp.clamp(rgb[k], 0.0, 1.0) * levels) / levels
+  if not (curve == wp.static(wp.vec4(*IDENTITY_RESPONSE))):
+    for k in range(3):
+      rgb[k] = srgb_decode(response(srgb_encode(wp.clamp(rgb[k], 0.0, 1.0)), curve))
+  return rgb
 
 
 @functools.cache
@@ -737,15 +642,8 @@ def _make_color_hdr() -> wp.Kernel:
     """Pixel `first + idx` of camera `cam`, world w (`tile_adr`: first motion tile; `cam < 0`
     batches `-cam` uniform-resolution cameras with `tile_adr = tiles_per_cam`)."""
     uc, idx = wp.tid()
-    if cam < 0:
-      ncam = -cam
-      unit = uc // ncam
-      c_id = uc - unit * ncam
-      t_adr = c_id * tile_adr
-    else:
-      unit = uc
-      c_id = cam
-      t_adr = tile_adr
+    unit, c_id = unit_camera(uc, cam)
+    t_adr = wp.where(cam < 0, c_id * tile_adr, tile_adr)
     w = camera.launch_world(cams, unit)
     i = first + idx
     lens = cams.lens[c_id]
@@ -758,22 +656,10 @@ def _make_color_hdr() -> wp.Kernel:
     if direct != 0:
       c = _hdr_pixel(out, cams, exposed, exposure, scale, w, c_id, lens.adr + i, has_deferred)
     else:
-      c = exposure_sample_hdr(
+      c = exposure_sample(
         params, out, lens, clean_hdr, motion, motion16, motion_half, near, w, lens.adr, t_adr, x, y, width, height
       )
-    rgb = wp.vec3(c[0], c[1], c[2]) * vignette(falloff[w % falloff.shape[0]], float(x) + 0.5, float(y) + 0.5, width, height)
-    rgb = isp.apply_fpn(rgb, w, lens.adr + i, params.prnu_sigma, params.dsnu_sigma)
-    if params.noise:
-      pseed = seeds.pixel_seed(frame_seed(seed, frame, w), w, lens.adr + i)
-      s_norm = wp.rand_init(pseed, wp.static(_COLOR_STREAM + 3))
-      fw = well[w % well.shape[0]]
-      n01, s_norm = normal_pair(s_norm)
-      n23, _ = normal_pair(s_norm)
-      r, _ = shot_read_noise_hdr(rgb[0], fw, n01[0], wp.rand_init(pseed, wp.static(_COLOR_STREAM)))
-      g, _ = shot_read_noise_hdr(rgb[1], fw, n01[1], wp.rand_init(pseed, wp.static(_COLOR_STREAM + 1)))
-      b, _ = shot_read_noise_hdr(rgb[2], fw, n23[0], wp.rand_init(pseed, wp.static(_COLOR_STREAM + 2)))
-      rgb = wp.vec3(r, g, b)
-    hdr_in = rgb
+    hdr_in = _expose_well(c, params, well, falloff, seed, frame, w, lens.adr + i, x, y, width, height)
     if has_deferred != 0:
       if graded != 0:
         rgb = display_graded(env, w, hdr_in)
@@ -782,13 +668,7 @@ def _make_color_hdr() -> wp.Kernel:
     else:
       rgb = color.display_transform(hdr_in, params.tone_mapper)
     rgb = lut_lib.apply_fused_display_lut(lut_table, lut_indices, lut_params, w, hdr_in, rgb)
-    if params.levels > 0.0:
-      for k in range(3):
-        rgb[k] = wp.round(wp.clamp(rgb[k], 0.0, 1.0) * params.levels) / params.levels
-    rc = curve[w % curve.shape[0]]
-    if not (rc == wp.static(wp.vec4(*IDENTITY_RESPONSE))):
-      for k in range(3):
-        rgb[k] = srgb_decode(response(srgb_encode(wp.clamp(rgb[k], 0.0, 1.0)), rc))
+    rgb = _read_out(rgb, params.levels, curve[w % curve.shape[0]])
     write_display(out, w, lens.adr + i, lens.adr, width * height, rgb, c[3])
 
   return color_pass_hdr
@@ -828,15 +708,8 @@ def _make_color() -> wp.Kernel:
     """Pixel `first + idx` of camera `cam`, world w (`tile_adr`: first motion tile; `cam < 0`
     batches `-cam` uniform-resolution cameras with `tile_adr = tiles_per_cam`)."""
     uc, idx = wp.tid()
-    if cam < 0:
-      ncam = -cam
-      unit = uc // ncam
-      c_id = uc - unit * ncam
-      t_adr = c_id * tile_adr
-    else:
-      unit = uc
-      c_id = cam
-      t_adr = tile_adr
+    unit, c_id = unit_camera(uc, cam)
+    t_adr = wp.where(cam < 0, c_id * tile_adr, tile_adr)
     w = camera.launch_world(cams, unit)
     i = first + idx
     lens = cams.lens[c_id]
@@ -852,25 +725,10 @@ def _make_color() -> wp.Kernel:
       c = exposure_sample(
         params, out, lens, clean, motion, motion16, motion_half, near, w, lens.adr, t_adr, x, y, width, height
       )
-    rgb = wp.vec3(c[0], c[1], c[2]) * vignette(falloff[w % falloff.shape[0]], float(x) + 0.5, float(y) + 0.5, width, height)
-    rgb = isp.apply_fpn(rgb, w, lens.adr + i, params.prnu_sigma, params.dsnu_sigma)
+    rgb = _expose_well(c, params, well, falloff, seed, frame, w, lens.adr + i, x, y, width, height)
     if params.noise:
-      pseed = seeds.pixel_seed(frame_seed(seed, frame, w), w, lens.adr + i)
-      s_norm = wp.rand_init(pseed, wp.static(_COLOR_STREAM + 3))
-      fw = well[w % well.shape[0]]
-      n01, s_norm = normal_pair(s_norm)
-      n23, _ = normal_pair(s_norm)
-      r, _ = shot_read_noise(rgb[0], fw, n01[0], wp.rand_init(pseed, wp.static(_COLOR_STREAM)))
-      g, _ = shot_read_noise(rgb[1], fw, n01[1], wp.rand_init(pseed, wp.static(_COLOR_STREAM + 1)))
-      b, _ = shot_read_noise(rgb[2], fw, n23[0], wp.rand_init(pseed, wp.static(_COLOR_STREAM + 2)))
-      rgb = wp.vec3(r, g, b)
-    if params.levels > 0.0:
-      for k in range(3):
-        rgb[k] = wp.round(wp.clamp(rgb[k], 0.0, 1.0) * params.levels) / params.levels
-    rc = curve[w % curve.shape[0]]
-    if not (rc == wp.static(wp.vec4(*IDENTITY_RESPONSE))):
-      for k in range(3):
-        rgb[k] = srgb_decode(response(srgb_encode(wp.clamp(rgb[k], 0.0, 1.0)), rc))
+      rgb = wp.min(rgb, wp.vec3(1.0))  # the well saturates
+    rgb = _read_out(rgb, params.levels, curve[w % curve.shape[0]])
     write_display(out, w, lens.adr + i, lens.adr, width * height, rgb, c[3])
 
   return color_pass
@@ -990,13 +848,7 @@ def make_stereo() -> wp.Kernel:
   ):
     """Row y of camera `cam` of world w, right to left (`cam < 0` batches `-cam` uniform cams)."""
     uc, y = wp.tid()
-    if cam < 0:
-      ncam = -cam
-      unit = uc // ncam
-      c_id = uc - unit * ncam
-    else:
-      unit = uc
-      c_id = cam
+    unit, c_id = unit_camera(uc, cam)
     w = camera.launch_world(cams, unit)
     lens = cams.lens[c_id]
     if w < 0 or skipped(out, w) or (lens.wants & wp.static(WANT_DEPTH)) == 0:
@@ -1056,13 +908,7 @@ def range_pass(
   """Pixel `first + idx` of camera `cam` of world w through the range model, on the depth output's
   own value (any camera; `cam < 0` batches `-cam` uniform-resolution cameras)."""
   uc, idx = wp.tid()
-  if cam < 0:
-    ncam = -cam
-    unit = uc // ncam
-    c_id = uc - unit * ncam
-  else:
-    unit = uc
-    c_id = cam
+  unit, c_id = unit_camera(uc, cam)
   w = camera.launch_world(cams, unit)
   i = first + idx
   lens = cams.lens[c_id]
@@ -1174,16 +1020,11 @@ class Sensor:
     self.tile_adr = [sum(tile_count(*size) for size in self.sizes[:cam]) for cam in range(len(self.sizes))]
     self.ntile = sum(tile_count(*size) for size in self.sizes)
     self.frame: wp.array[int, [int]] = wp.zeros(nworld, dtype=int, device=device)
-    self._no_clean: wp.array[wp.vec4h, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4h, device=device)
-    self._no_clean_hdr: wp.array[wp.vec4, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4, device=device)
-    self._no_clean_depth: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=device)
-    self._no_cfa: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=device)
-    self._no_jpeg_buf: wp.array[wp.vec3, [int, int]] = wp.zeros((1, 1), dtype=wp.vec3, device=device)
-    self.clean: wp.array[wp.vec4h, [int, int]] = self._no_clean
-    self.clean_hdr: wp.array[wp.vec4, [int, int]] = self._no_clean_hdr
-    self.clean_depth: wp.array[float, [int, int]] = self._no_clean_depth
-    self._cfa: wp.array[float, [int, int]] = self._no_cfa
-    self._jpeg_buf: wp.array[wp.vec3, [int, int]] = self._no_jpeg_buf
+    self.clean: wp.array[wp.vec4h, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4h, device=device)
+    self.clean_hdr: wp.array[wp.vec4, [int, int]] = wp.zeros((1, 1), dtype=wp.vec4, device=device)
+    self.clean_depth: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=device)
+    self._cfa: wp.array[float, [int, int]] = wp.zeros((1, 1), dtype=float, device=device)
+    self._jpeg_buf: wp.array[wp.vec3, [int, int]] = wp.zeros((1, 1), dtype=wp.vec3, device=device)
     self._q_luma: wp.array[float, [int]] | None = None
     self._q_chroma: wp.array[float, [int]] | None = None
     self._jpeg_quality: int = 0
@@ -1249,37 +1090,25 @@ class Sensor:
     elif self.tiles is self._no_motion:  # the first configuration that needs them
       self.tiles = wp.zeros((self.nworld, self.ntile), dtype=wp.vec2, device=self.device)
       self.near = wp.zeros((self.nworld, self.ntile), dtype=wp.vec2, device=self.device)
-    shape = (self.nworld, self.total)
-    self._configure_buffers(shape)
+    self._configure_buffers()
 
-  def _configure_buffers(self, shape: tuple[int, int]) -> None:
+  def _sized[T](self, buffer: wp.array[T, [int, int]], on: bool) -> wp.array[T, [int, int]]:
+    """`buffer`, or a new one of its type, with a value per pixel if `on`, else of one value."""
+    shape = (self.nworld, self.total) if on else (1, 1)
+    return buffer if buffer.shape == shape else wp.zeros(shape, dtype=buffer.dtype, device=self.device)
+
+  def _configure_buffers(self) -> None:
     """Allocates active sensor scratch buffers and releases disabled ones back to `(1, 1)`."""
-    if self.depth_on:
-      if self.clean_depth is self._no_clean_depth or self.clean_depth.shape != shape:
-        self.clean_depth = wp.zeros(shape, dtype=float, device=self.device)
-    else:
-      self.clean_depth = self._no_clean_depth
-    if self.pixel_color_on and self.has_hdr and self.reads_motion:
-      self._clean_hdr()
-    else:
-      self.clean_hdr = self._no_clean_hdr
-    if self.pixel_color_on and self.reads_motion and not self.has_hdr:
-      self._clean()
-    else:
-      self.clean = self._no_clean
-    if self.params.bayer > 0:
-      if self._cfa is self._no_cfa or self._cfa.shape != shape:
-        self._cfa = wp.zeros(shape, dtype=float, device=self.device)
-    else:
-      self._cfa = self._no_cfa
-    if self.params.jpeg_quality > 0:
-      if self._jpeg_buf is self._no_jpeg_buf or self._jpeg_buf.shape != shape:
-        self._jpeg_buf = wp.zeros(shape, dtype=wp.vec3, device=self.device)
-      if self._jpeg_quality != self.params.jpeg_quality:
-        self._q_luma, self._q_chroma = isp.jpeg_quant_tables(self.params.jpeg_quality, self.device)
-        self._jpeg_quality = self.params.jpeg_quality
-    else:
-      self._jpeg_buf = self._no_jpeg_buf
+    resampled = self.pixel_color_on and self.reads_motion
+    self.clean_depth = self._sized(self.clean_depth, self.depth_on)
+    self.clean_hdr = self._sized(self.clean_hdr, resampled and self.has_hdr)
+    self.clean = self._sized(self.clean, resampled and not self.has_hdr)
+    self._cfa = self._sized(self._cfa, self.params.bayer > 0)
+    quality = self.params.jpeg_quality
+    self._jpeg_buf = self._sized(self._jpeg_buf, quality > 0)
+    if quality > 0 and quality != self._jpeg_quality:
+      self._q_luma, self._q_chroma = isp.jpeg_quant_tables(quality, self.device)
+      self._jpeg_quality = quality
 
   def _launch_pix(self, kernel: wp.Kernel, nunit: int, n: int, inputs: list[object], outputs: list[object]) -> None:
     """Launches a `(nunit, npix)` pixel kernel banded across CPU cores (`launch_bands`)."""
@@ -1315,59 +1144,46 @@ class Sensor:
     """Runs the per-camera (or uniform multi-camera) linear HDR or display sensor color pass."""
     p = self.params
     direct = not self.reads_motion
-    ncam = len(self.sizes)
-    uniform = ncam >= 2 and all(sz == self.sizes[0] for sz in self.sizes)
-    cam_jobs = (
-      [(-ncam, self.sizes[0][0], self.sizes[0][1], tile_count(*self.sizes[0]), nunit * ncam)]
-      if uniform
-      else [(cam, w, h, self.tile_adr[cam], nunit) for cam, (w, h) in enumerate(self.sizes)]
-    )
-    for cam_arg, width, height, t_adr, n_rows in cam_jobs:
-      npix = width * height
+    for launch in camera_launches(self.sizes):
+      cam_arg, first, rows = launch
+      width, height = self.sizes[first]
+      npix, n_rows = width * height, nunit * rows
+      t_adr = tile_count(width, height) if cam_arg < 0 else self.tile_adr[first]
       if self.reads_motion:
-        self._tiles(out, cams, motion_f32, motion_f16, motion_half, cam_arg, nunit)
+        self._tiles(out, cams, motion_f32, motion_f16, motion_half, launch, n_rows, t_adr)
       if use_hdr:
-        has_deferred = active_handoff is not None
-        if active_handoff is not None:
-          exposed, exp_arr, scale, env, graded = (
-            active_handoff.exposed,
-            active_handoff.exposure,
-            active_handoff.scale,
-            active_handoff.env,
-            active_handoff.graded,
+        h = active_handoff
+        if h is None:
+          h = deferred.DeferredHandoff(
+            exposed=self._no_exposed,
+            exposure=self._manual_exposure if exposure is None else exposure,
+            scale=self._no_scale,
+            env=self._no_env,
+            graded=False,
           )
-          active_lut = active_handoff.lut
-        else:
-          exposed, exp_arr, scale, env, graded = (
-            self._no_exposed,
-            exposure if exposure is not None else self._manual_exposure,
-            self._no_scale,
-            self._no_env,
-            False,
-          )
-          active_lut = None
-        if active_lut is not None and active_lut.enabled and active_lut.table is not None:
-          lut_table, lut_indices, lut_params = active_lut.table, active_lut.world_indices, active_lut.params
+        has_deferred, lut = int(active_handoff is not None), h.lut
+        if lut is not None and lut.enabled and lut.table is not None:
+          lut_table, lut_indices, lut_params = lut.table, lut.world_indices, lut.params
           self.lut_fused = True
         else:
           lut_table, lut_indices, lut_params = self._no_lut_table, self._no_lut_indices, self._no_lut_params
         if not direct:
-          self._clean_hdr()
+          self.clean_hdr = self._sized(self.clean_hdr, on=True)
           self._launch_pix(
             _make_refresh_hdr(),
             n_rows,
             npix,
-            [out, cams, exposed, exp_arr, scale, cam_arg, int(has_deferred)],
+            [out, cams, h.exposed, h.exposure, h.scale, cam_arg, has_deferred],
             [self.clean_hdr],
           )
         hdr_inputs: list[object] = [
           cams,
           p,
           self.clean_hdr,
-          exposed,
-          exp_arr,
-          scale,
-          env,
+          h.exposed,
+          h.exposure,
+          h.scale,
+          h.env,
           lut_table,
           lut_indices,
           lut_params,
@@ -1381,13 +1197,13 @@ class Sensor:
           cam_arg,
           t_adr,
           int(direct),
-          int(has_deferred),
-          int(graded),
+          has_deferred,
+          int(h.graded),
         ]
         self._launch_pix(_make_color_hdr(), n_rows, npix, hdr_inputs, [out])
       else:
         if not direct:
-          self._clean()
+          self.clean = self._sized(self.clean, on=True)
           self._launch_pix(
             _make_refresh(), n_rows, npix, [out, cams, p, cam_arg, self.srgb8, 0], [self.clean, self.clean_depth]
           )
@@ -1443,7 +1259,6 @@ class Sensor:
     use_hdr = bool(out.bits & OUT_HDR)
     active_handoff = handoff if use_hdr and self.deferred_on else None
     self.lut_fused = False
-    ncam = len(self.sizes)
 
     if self.pixel_color_on:
       per_world = [world[name] for name in PER_WORLD_FIELDS]
@@ -1461,50 +1276,23 @@ class Sensor:
         use_hdr=use_hdr,
       )
 
-    if self.isp_on or self.depth_on:
-      uniform = ncam >= 2 and all(sz == self.sizes[0] for sz in self.sizes)
-      if uniform:
-        w0, h0 = self.sizes[0]
-        npix0 = w0 * h0
-        n_rows = nunit * ncam
-        if self.isp_on:
-          self._run_isp(out, cams, -ncam, w0, h0, nunit)
-        if self.depth_on:
-          self._launch_pix(_make_refresh(), n_rows, npix0, [out, cams, p, -ncam, self.srgb8, 1], [self.clean, self.clean_depth])
-          depth_inputs: list[object] = [cams, p, self.clean_depth, seed, self.frame, -ncam]
-          if p.stereo:
-            wp.launch(make_stereo(), dim=(n_rows, h0), inputs=depth_inputs, outputs=[out], device=dev)
-          else:
-            self._launch_pix(range_pass, n_rows, npix0, depth_inputs, [out])
-      else:
-        for cam, (width, height) in enumerate(self.sizes):
-          npix = width * height
-          if self.isp_on:
-            self._run_isp(out, cams, cam, width, height, nunit)
-          if self.depth_on:
-            self._launch_pix(_make_refresh(), nunit, npix, [out, cams, p, cam, self.srgb8, 1], [self.clean, self.clean_depth])
-            depth_inputs = [cams, p, self.clean_depth, seed, self.frame, cam]
-            if p.stereo:
-              wp.launch(make_stereo(), dim=(nunit, height), inputs=depth_inputs, outputs=[out], device=dev)
-            else:
-              self._launch_pix(range_pass, nunit, npix, depth_inputs, [out])
+    for cam, first, rows in camera_launches(self.sizes):
+      width, height = self.sizes[first]
+      if self.isp_on:
+        self._run_isp(out, cams, cam, width, height, nunit * rows)
+      if self.depth_on:
+        n_rows, npix = nunit * rows, width * height
+        self._launch_pix(_make_refresh(), n_rows, npix, [out, cams, p, cam, self.srgb8, 1], [self.clean, self.clean_depth])
+        depth_inputs: list[object] = [cams, p, self.clean_depth, seed, self.frame, cam]
+        if p.stereo:
+          wp.launch(make_stereo(), dim=(n_rows, height), inputs=depth_inputs, outputs=[out], device=dev)
+        else:
+          self._launch_pix(range_pass, n_rows, npix, depth_inputs, [out])
     wp.launch(_advance, dim=self.nworld, inputs=[skip], outputs=[self.frame], device=dev)
 
-  def _clean(self) -> None:
-    """Allocates the clean color on its first use (the color effects' copy)."""
-    if self.clean is self._no_clean or self.clean.shape != (self.nworld, self.total):
-      self.clean = wp.zeros((self.nworld, self.total), dtype=wp.vec4h, device=self.device)
-
-  def _clean_hdr(self) -> None:
-    """Allocates the clean linear HDR color on its first use."""
-    if self.clean_hdr is self._no_clean_hdr or self.clean_hdr.shape != (self.nworld, self.total):
-      self.clean_hdr = wp.zeros((self.nworld, self.total), dtype=wp.vec4, device=self.device)
-
-  def _run_isp(self, out: OutputArrays, cams: Cameras, cam: int, width: int, height: int, nunit: int) -> None:
-    """Optional Bayer CFA mosaic/demosaic and batched 8x8 DCT JPEG compression (`cam < 0` batches
-    `-cam` uniform-resolution cameras into 1 launch per stage)."""
+  def _run_isp(self, out: OutputArrays, cams: Cameras, cam: int, width: int, height: int, n_rows: int) -> None:
+    """The Bayer mosaic with its demosaicing, and the 8x8 DCT JPEG compression, where on."""
     p, dev = self.params, self.device
-    n_rows = nunit * (-cam) if cam < 0 else nunit
     if p.bayer > 0:
       dim = (n_rows, width * height)
       wp.launch(isp.bayer_mosaic_flat, dim=dim, inputs=[out, cams, cam, p.bayer, self.srgb8], outputs=[self._cfa], device=dev)
@@ -1526,18 +1314,12 @@ class Sensor:
     motion_f32: AnyDeviceArray,
     motion_f16: AnyDeviceArray,
     motion_half: int,
-    cam: int,
-    nunit: int,
+    launch: CameraLaunch,
+    n_rows: int,
+    adr: int,
   ) -> None:
-    """Camera `cam`'s tile motions and maxima (`cam < 0` batches `-cam` uniform cameras)."""
-    if cam < 0:
-      ncam = -cam
-      nt = tile_count(*self.sizes[0])
-      dim = (nunit * ncam, nt)
-      adr = nt
-    else:
-      dim = (nunit, tile_count(*self.sizes[cam]))
-      adr = self.tile_adr[cam]
+    """The tile motions of `launch`'s cameras and their maxima (`adr`: `tile_max`'s `tile_adr`)."""
+    cam, dim = launch.cam, (n_rows, tile_count(*self.sizes[launch.first]))
     dev = self.device
     wp.launch(
       tile_max, dim=dim, inputs=[cams, out, motion_f32, motion_f16, motion_half, cam, adr], outputs=[self.tiles], device=dev

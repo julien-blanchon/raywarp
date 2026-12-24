@@ -11,7 +11,7 @@ newton = pytest.importorskip("newton")
 import raywarp as rw
 import raywarp.integrations.newton as rw_newton
 from raywarp.core.pipeline.gpu_scene.deformables import CLOSED_SURFACE, THICK_SURFACE
-from raywarp.integrations.newton.deformables import particle_meshes
+from raywarp.integrations.newton.deformables import ParticleRows, _check_repeats, particle_meshes
 from raywarp.integrations.newton.types import NewtonState
 from raywarp.scene.model.report import LoadReport
 
@@ -41,8 +41,7 @@ def test_height_field_renders_its_surface():
 
 
 def test_worlds_of_different_height_fields_each_show_their_own():
-  """Each world's own terrain (a ramp over another height range per world): the fields are pooled
-  (one instance each, hidden in the other worlds), equal fields share one."""
+  """Different terrains are pooled (hidden in the other worlds), equal ones share an instance."""
   ramp = np.tile(np.linspace(0.0, 1.0, 5), (5, 1))
   scene = newton.ModelBuilder()
   for low in (0.0, 0.4, 0.0):
@@ -56,7 +55,7 @@ def test_worlds_of_different_height_fields_each_show_their_own():
   np.testing.assert_allclose(depth[:, 4, 4], [HEIGHT - 0.5, HEIGHT - 0.9, HEIGHT - 0.5], atol=1e-3)
 
 
-def _cloth(builder: newton.ModelBuilder, z: float) -> None:
+def _cloth(builder: newton.ModelBuilder, z: float, *, reverse_winding: bool = False) -> None:
   """A 1 m horizontal cloth at height z, particle radius 0.01 m."""
   builder.add_cloth_grid(
     pos=wp.vec3(-0.5, -0.5, z),
@@ -68,6 +67,7 @@ def _cloth(builder: newton.ModelBuilder, z: float) -> None:
     cell_y=0.25,
     mass=0.1,
     particle_radius=0.01,
+    reverse_winding=reverse_winding,
   )
 
 
@@ -115,21 +115,10 @@ def test_worlds_with_other_cloth_triangles_raise():
   builder = newton.ModelBuilder()
   for flip in (False, True):
     builder.begin_world()
-    builder.add_cloth_grid(
-      pos=wp.vec3(0.0, 0.0, 1.0),
-      rot=wp.quat_identity(),
-      vel=wp.vec3(0.0, 0.0, 0.0),
-      dim_x=2,
-      dim_y=2,
-      cell_x=0.5,
-      cell_y=0.5,
-      mass=0.1,
-      reverse_winding=flip,
-    )
+    _cloth(builder, 1.0, reverse_winding=flip)
     builder.end_world()
-  model = builder.finalize(device="cpu")
   with pytest.raises(ValueError, match="differ from world 0"):
-    particle_meshes(model, LoadReport(), merge_worlds=False)
+    particle_meshes(builder.finalize(device="cpu"), LoadReport(), merge_worlds=False)
 
 
 def test_a_soft_body_skin_is_a_closed_surface_and_loose_particles_are_reported():
@@ -159,10 +148,8 @@ def test_a_soft_body_skin_is_a_closed_surface_and_loose_particles_are_reported()
 
 
 def test_check_repeats_rejects_same_column_multisets_and_cross_world_triangles():
-  """`_check_repeats` sorts triangle rows as tuples (not independent columns) and verifies all 3
-  vertices of every triangle stay inside one world's particle block."""
-  from raywarp.integrations.newton.deformables import ParticleRows, _check_repeats
-
+  """Worlds repeat world 0's triangles in any order; other triangles or a vertex outside the world's
+  particle block raise."""
   rows = ParticleRows(start=0, count=6, stride=6, nsource=2)
   # Same triangles in a different row order pass.
   same_reordered = np.array([[0, 1, 2], [3, 4, 5], [9, 10, 11], [6, 7, 8]], np.int64)

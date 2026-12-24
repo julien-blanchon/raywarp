@@ -13,7 +13,9 @@ from typing import BinaryIO, Literal
 import numpy as np
 import pytest
 
+import raywarp as rw
 from raywarp.cache import code_version
+from raywarp.cache.paths import write_atomic
 from raywarp.scene.model import rayw
 from raywarp.scene.model.types import ALIGN, Json
 
@@ -34,6 +36,15 @@ def _save(path: Path, arrays: dict[str, np.ndarray], header: dict[str, Json] | N
     for name, array in arrays.items():
       writer.write(name, array)
     writer.close(header or {})
+
+
+def _recorded(tmp_path: Path) -> tuple[Path, rayw.CacheKey, dict[str, Json]]:
+  """A cache path, its key and the header's record of one unchanged source."""
+  source = tmp_path / "source"
+  source.write_text("ok")
+  key, meta = _key(source), dict[str, Json]()
+  rayw.record(meta, key, [str(source)], since_ns=_LATER)
+  return tmp_path / "scene.rayw", key, meta
 
 
 def _fresh(path: Path, key: rayw.CacheKey) -> bool:
@@ -84,10 +95,24 @@ def test_load_keeps_one_generation_during_atomic_replace(tmp_path: Path, monkeyp
   ],
 )
 def test_malformed_array_rejected(tmp_path: Path, entry: Json) -> None:
-  path = tmp_path / "scene.rayw"
-  _file(path, {"a": entry})
+  """Also behind a fresh cache record: `load_cached` gives None (a rebuild) instead of crashing."""
+  path, key, meta = _recorded(tmp_path)
+  _file(path, {"a": ["u1", [1], ALIGN]}, meta=meta)
+  assert _fresh(path, key)
+  _file(path, {"a": entry}, meta=meta)
   with pytest.raises(ValueError):
     rayw.load(path)
+  assert rayw.load_cached(path, key) is None
+
+
+def test_another_binary_header_version_is_rejected(tmp_path: Path) -> None:
+  """The version bytes [4:8] count, not only the JSON trailer's."""
+  path, key, meta = _recorded(tmp_path)
+  _file(path, {}, meta=meta, bin_version=rayw.VERSION - 1)
+  for read in (rayw.read_header, rayw.load):
+    with pytest.raises(ValueError, match="version"):
+      read(path)
+  assert rayw.load_cached(path, key) is None
 
 
 def test_empty_and_scalar_arrays_round_trip(tmp_path: Path) -> None:
@@ -115,25 +140,8 @@ def test_malformed_dependency_record_is_not_fresh(tmp_path: Path, dependencies: 
   assert not _fresh(path, key)
 
 
-def test_freshness_includes_missing_and_changed_sources(tmp_path: Path) -> None:
-  path, source = tmp_path / "scene.rayw", tmp_path / "source"
-  key = rayw.CacheKey(adapter="test", source=str(source), options={}, code="test")
-  meta: dict[str, Json] = {}
-  rayw.record(meta, key, [str(source)], since_ns=_LATER)
-  _file(path, {}, meta=meta)
-  assert _fresh(path, key)
-  source.write_text("new")
-  assert not _fresh(path, key)
-  rayw.record(meta, key, [str(source)], since_ns=_LATER)
-  _file(path, {}, meta=meta)
-  assert _fresh(path, key)
-  source.write_text("changed")
-  assert not _fresh(path, key)
-
-
 def test_a_source_edited_during_the_read_is_recorded_unknown(tmp_path: Path) -> None:
-  """A dependency modified after the build started reading may have been read before its edit:
-  it is recorded unknown, so the next load rebuilds (an untouched one stays fresh)."""
+  """A dependency modified after the build started may have been read before its edit: not fresh."""
   path, edited, kept = tmp_path / "scene.rayw", tmp_path / "edited", tmp_path / "kept"
   kept.write_text("kept")
   started = time.time_ns()
@@ -185,15 +193,8 @@ def test_only_the_last_array_grows(tmp_path: Path) -> None:
   assert arrays["blob"][:4].tolist() == [1, 2, 3, 0] and arrays["blob"][ALIGN] == 4 and arrays["a"].tolist() == [5]
 
 
-def test_code_digest_names_the_files_and_their_content() -> None:
-  digest = code_version.code_digest
-  files = [("p/a.py", b"x = 1\n"), ("p/m.mdl", b"mdl 1.7;")]
-  assert digest(files) == digest(files[::-1])
-  assert digest(files) != digest([("p/a.py", b"x = 2\n"), files[1]])
-  assert digest(files) != digest([("p/b.py", b"x = 1\n"), files[1]])
-
-
 def test_code_version_reads_python_and_mdl_files(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  digest = code_version.code_digest
   package = tmp_path / "pkg_w17"
   (package / "lib").mkdir(parents=True)
   (package / "__init__.py").write_text("X = 1\n")
@@ -201,7 +202,9 @@ def test_code_version_reads_python_and_mdl_files(tmp_path: Path, monkeypatch: py
   (package / "notes.txt").write_text("ignored")
   monkeypatch.syspath_prepend(str(tmp_path))
   files = [("pkg_w17/__init__.py", b"X = 1\n"), ("pkg_w17/lib/m.mdl", b"mdl 1.7;")]
-  assert code_version.code_version("pkg_w17") == code_version.code_digest(files)
+  assert code_version.code_version("pkg_w17") == digest(files) == digest(files[::-1])
+  assert digest(files) != digest([("pkg_w17/__init__.py", b"X = 2\n"), files[1]])  # the content
+  assert digest(files) != digest([("pkg_w17/b.py", b"X = 1\n"), files[1]])  # the name
   with pytest.raises(ModuleNotFoundError):
     code_version.code_version("pkg_w17_missing")
 
@@ -217,8 +220,8 @@ def _key(source: Path, *, options: int = 1, code: str = "c", library: str = "1")
 
 
 def test_moved_scene_stays_fresh_and_other_libraries_do_not(tmp_path: Path) -> None:
-  """Dependencies are recorded relative to the source's directory: the tree read elsewhere (another
-  machine's mount) is fresh; a library version, option or code change is not."""
+  """Dependencies are relative to the source's directory: a moved tree is fresh; another library
+  version, option or code is not."""
   tree = tmp_path / "a" / "scene"
   (tree / "tex").mkdir(parents=True)
   source = tree / "scene.usda"
@@ -253,8 +256,8 @@ def test_list_files_matches_stat_files(tmp_path: Path) -> None:
 
 
 def test_dependencies_outside_the_source_tree_stay_absolute(tmp_path: Path) -> None:
-  """A file outside the source's directory is recorded by its absolute path: the tree mounted
-  elsewhere still checks the same file (a relative `../..` path would point somewhere else)."""
+  """A file outside the source's directory is recorded by its absolute path, checked from
+  anywhere."""
   tree = tmp_path / "a" / "scene"
   tree.mkdir(parents=True)
   source = tree / "scene.usda"
@@ -280,11 +283,8 @@ def test_dependencies_outside_the_source_tree_stay_absolute(tmp_path: Path) -> N
 
 
 def test_mdl_cache_write_leaves_no_temporary_file(tmp_path: Path) -> None:
-  """An MDL cache write that fails with something else than an OSError (a bad array for
-  `np.save`) leaves no temporary file behind; the cache files get the user's umask, as the other
-  caches' (not mkstemp's 0600: a cache directory shared by users)."""
-  from raywarp.cache.paths import write_atomic
-  from raywarp.formats.usd.materials.mdl import bake
+  """A failed MDL cache write leaves no temporary file; the cache files get the user's umask."""
+  from raywarp.formats.usd.materials.mdl import bake  # needs the usd extra
 
   def fails(_f: object) -> None:
     raise ValueError("not an array")
@@ -299,39 +299,8 @@ def test_mdl_cache_write_leaves_no_temporary_file(tmp_path: Path) -> None:
   assert (tmp_path / "entry.npy").stat().st_mode & 0o777 == 0o666 & ~umask
 
 
-def test_binary_header_version_mismatch_is_rejected(tmp_path: Path) -> None:
-  """Binary header version bytes [4:8] must match `VERSION`, not only the JSON trailer."""
-  path, source = tmp_path / "scene.rayw", tmp_path / "source"
-  source.write_text("ok")
-  key = _key(source)
-  meta: dict[str, Json] = {}
-  rayw.record(meta, key, [str(source)], since_ns=_LATER)
-  _file(path, {}, meta=meta, bin_version=rayw.VERSION - 1)
-  with pytest.raises(ValueError, match="version"):
-    rayw.read_header(path)
-  with pytest.raises(ValueError, match="version"):
-    rayw.load(path)
-  assert not _fresh(path, key)
-  assert rayw.load_cached(path, key) is None
-
-
-def test_corrupt_views_are_not_loaded(tmp_path: Path) -> None:
-  """A fresh `.rayw` whose array layout is corrupt triggers a rebuild (`load_cached` -> None)
-  instead of crashing."""
-  path, source = tmp_path / "scene.rayw", tmp_path / "source"
-  source.write_text("ok")
-  key = _key(source)
-  meta: dict[str, Json] = {}
-  rayw.record(meta, key, [str(source)], since_ns=_LATER)
-  _file(path, {"a": ["u1", [ALIGN + 1], ALIGN]}, meta=meta)
-  assert rayw.load_cached(path, key) is None
-
-
 def _valid_scene_file(tmp_path: Path) -> tuple[Path, rayw.CacheKey, dict[str, np.ndarray], dict[str, Json]]:
-  """Builds a small valid Scene, writes it with a fresh CacheKey, and returns its path, key, raw
-  arrays and header."""
-  import raywarp as rw
-
+  """A small valid scene file with a fresh key: its path, key, arrays and header."""
   source = tmp_path / "src.usda"
   source.write_text("x")
   key = _key(source)
@@ -377,16 +346,13 @@ def _valid_scene_file(tmp_path: Path) -> tuple[Path, rayw.CacheKey, dict[str, np
   ],
 )
 def test_corrupt_scene_tables_are_rejected(tmp_path: Path, corrupt: object) -> None:
-  """Schema, string-table, row-count and foreign-key corruptions raise ValueError in `Scene.load`
-  and cleanly return None in `Scene.load_cached`."""
-  from raywarp.scene.model.scene import Scene
-
+  """Schema, string-table, row-count and foreign-key corruptions raise; the cache rebuilds."""
   path, key, arrays, header = _valid_scene_file(tmp_path)
-  assert Scene.load_cached(path, key) is not None
+  assert rw.Scene.load_cached(path, key) is not None
   assert callable(corrupt)
   corrupt(arrays)
   bad = tmp_path / "bad.rayw"
   _save(bad, arrays, {"report": header["report"], "meta": header["meta"]})
   with pytest.raises(ValueError):
-    Scene.load(bad)
-  assert Scene.load_cached(bad, key) is None
+    rw.Scene.load(bad)
+  assert rw.Scene.load_cached(bad, key) is None

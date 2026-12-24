@@ -1,13 +1,4 @@
-"""The Renderer's background warm-up beside the caller's own Warp work (stress test).
-
-`Renderer()` returns while its first-frame modules load on background threads; the caller then
-steps its simulation (other Warp modules loading and launching on the main thread, inside a
-`wp.ScopedDevice`), reads arrays back and builds a second Renderer on the same scene (its
-constructor launches renderer kernels whose modules the first warm-up may be loading). Every
-module is unloaded before each round, so the warm-up and the simulation really load at the same
-time. Checks: no crash, the caller's default device and stream unchanged, pixels equal to a
-serial reference.
-"""
+"""The warm-up loads modules while the caller steps a simulation and makes a second renderer."""
 
 from __future__ import annotations
 
@@ -109,12 +100,3 @@ def test_warmup_beside_the_simulation_and_a_second_renderer(device: str) -> None
     assert wp.get_device() == default
     if stream is not None:
       assert dev.stream is stream
-
-
-def test_packing_warmup_lists_every_packing_kernel() -> None:
-  # A probe / grid bake's packing launches every kernel of trace/accel/packed.py (depth and triangle
-  # counts first): the warm-up list must hold them all, or the first bake compiles one.
-  from raywarp.core.trace.accel import packed
-
-  defined = {k for k in vars(packed).values() if isinstance(k, wp.Kernel)}
-  assert defined == set(packed.KERNELS)

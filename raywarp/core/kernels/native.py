@@ -67,6 +67,7 @@ class TraceResult(ctypes.Structure):
     ("b", ctypes.c_float),
     ("c", ctypes.c_float),
     ("normal", ctypes.c_uint32),
+    ("own", ctypes.c_int32),
   ]
 
 
@@ -89,6 +90,7 @@ _warp_build.add_native_type(
     "primitive": wp.int32,
     **dict.fromkeys(("a", "b", "c"), float),
     "normal": wp.uint32,
+    "own": wp.int32,
   },
 )
 
@@ -150,19 +152,21 @@ packed_child = _bvh("packed_child", {"halves": wp.uint64, "slot": int}, BvhNode)
 # program, then the program state the miss / hit / intersection programs read and write.
 _RAY: Final = {"handle": wp.uint64, "o": wp.vec3, "d": wp.vec3, "tmin": float, "tmax": float}
 optix_launch_index = _optix("launch_index", {}, int)
-optix_trace_closest = _optix("trace_closest", {**_RAY, "ray_flags": wp.uint32, "mask": wp.uint32, "world": int}, TraceResult)
+optix_hit_so_far = _optix("hit_so_far", {"t": float, "instance": int, "n": wp.vec3}, TraceResult)
+optix_trace_closest = _optix(
+  "trace_closest",
+  {**_RAY, "ray_flags": wp.uint32, "mask": wp.uint32, "world": int, "first": float, "scale": float, "best": TraceResult},
+  TraceResult,
+)
 optix_trace_any = _optix("trace_any", {**_RAY, "mask": wp.uint32}, wp.bool)
 optix_trace_any_world = _optix("trace_any_world", {**_RAY, "mask": wp.uint32, "world": int}, wp.bool)
 optix_trace_any_t = _optix("trace_any_t", {**_RAY, "mask": wp.uint32, "world": int}, float)
 optix_trace_any_world_t = _optix("trace_any_world_t", {**_RAY, "mask": wp.uint32, "world": int}, float)
-optix_trace_shadow = _optix(
-  "trace_shadow", {**_RAY, "ray_flags": wp.uint32, "mask": wp.uint32, "world": int, "t": wp.vec3}, wp.vec3
-)
+optix_trace_shadow = _optix("trace_shadow", {**_RAY, "mask": wp.uint32, "world": int, "t": wp.vec3}, wp.vec3)
 optix_shadow_attenuate = _optix("shadow_attenuate", {"instance": int, "t": wp.vec3}, None)
 optix_payload_type_camera = _optix("payload_type_camera", {}, None)
 optix_payload_type_shadow = _optix("payload_type_shadow", {}, None)
 optix_payload_type_both = _optix("payload_type_both", {}, None)
-optix_miss = _optix("miss", {}, None)
 optix_payload_world = _optix("payload_world", {}, int)
 optix_instance_id = _optix("instance_id", {}, int)
 optix_triangle_barycentrics = _optix("triangle_barycentrics", {}, wp.vec2)
@@ -170,7 +174,6 @@ optix_object_ray_origin = _optix("object_ray_origin", {}, wp.vec3)
 optix_object_ray_direction = _optix("object_ray_direction", {}, wp.vec3)
 optix_ignore_intersection = _optix("ignore_intersection", {}, None)
 optix_closesthit_triangle = _optix("closesthit_triangle", {"normal": wp.uint32, "instance": int}, None)
-optix_closesthit_t = _optix("closesthit_t", {}, None)
 optix_object_to_world_normal = _optix("object_to_world_normal", {"n": wp.vec3}, wp.vec3)
 optix_triangle_face_normal = _optix("triangle_face_normal", {}, wp.vec3)
 optix_closesthit_custom = _optix("closesthit_custom", {}, None)

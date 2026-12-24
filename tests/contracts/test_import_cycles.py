@@ -5,7 +5,7 @@
   asks for it), and an innocent new import breaks it at import time.
 * With the deferred imports (inside functions) added, the cycles are exactly `ALLOWED`: a deferred
   import that only works around a cycle hides real coupling. A new cycle fails; a fixed one must
-  leave the list. None of them lies inside `core` (W20-CYCLES removed the last one there).
+  leave the list.
 * The top-level packages form layers (`LAYERS`): no import reaches a higher layer, but the
   deferred ones of `UPWARD`.
 """
@@ -140,12 +140,8 @@ def test_no_module_level_import_cycle() -> None:
   assert not cycles, [sorted(c) for c in cycles]
 
 
-def test_no_allowed_cycle_inside_core() -> None:
-  inside = [name for name, c in ALLOWED.items() if all(m.startswith("core.") for m in c)]
-  assert not inside, f"cycles inside core may not be allowed: {inside}"
-
-
 def test_deferred_import_cycles_are_the_allowed_ones() -> None:
+  assert not [c for c in ALLOWED.values() if all(m.startswith("core.") for m in c)], "none inside core"
   cycles = set(_cycles(_graph(deferred=True)))
   allowed = set(ALLOWED.values())
   assert not cycles - allowed, f"new import cycles: {[sorted(c) for c in cycles - allowed]}"

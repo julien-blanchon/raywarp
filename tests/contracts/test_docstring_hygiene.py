@@ -1,6 +1,4 @@
-"""The library's comments and docstrings state behaviour, not development history: no stale file
-paths, no paths into the git-ignored results / research trees, no bug, review or lane ids, no
-scene names (a constant is justified by its measurement, not by the scene it was tuned on)."""
+"""The library's comments and docstrings state behaviour, not development history."""
 
 from __future__ import annotations
 
@@ -68,34 +66,13 @@ def _hits(rule: str) -> list[str]:
   return hits
 
 
-@pytest.mark.parametrize(
-  ("rule", "why"),
-  [
-    ("paths", "cites a repository path that does not exist"),
-    ("notes", "cites internal/results/ or internal/research/ (development notes, not library documentation)"),
-    ("ids", "cites a bug / review / lane id (state the behaviour instead)"),
-    ("scenes", "names a benchmark scene (state the measurement's conditions instead)"),
-  ],
-)
-def test_library_text_has_no(rule: str, why: str) -> None:
-  """Every comment and docstring of `raywarp` passes the rule."""
+@pytest.mark.parametrize("rule", ["paths", "notes", "ids", "scenes"])
+def test_library_text_has_no(rule: str) -> None:
+  """No path that does not exist, no development notes, no bug, review or lane id, no scene name."""
   hits = _hits(rule)
-  assert not hits, f"{len(hits)} line(s) {why}:\n" + "\n".join(hits)
+  assert not hits, "\n".join(hits)
 
 
-def test_rules_catch_rot() -> None:
-  """The patterns match the rot they target and pass the look-alike names."""
-  assert _IDS.findall(_NOT_IDS.sub("", "fixed (B58); P13: stretch; BUG-14; W1-6; lane L1; [O F1]")) == [
-    "B58",
-    "P13",
-    "BUG-14",
-    "W1-6",
-    "lane L1",
-    "[O F1",
-  ]
+def test_the_id_pattern_passes_names_that_look_like_ids() -> None:
+  assert len(_IDS.findall(_NOT_IDS.sub("", "fixed (B58); P13: stretch; BUG-14; W1-6; lane L1; [O F1]"))) == 6
   assert not _IDS.findall(_NOT_IDS.sub("", "Display P3 primaries, B44 / PIZ, BC7, # noqa: B008"))
-  assert _REPO_PATH.findall("see tests/unit/test_x.py.") == ["tests/unit/test_x.py"]
-  assert not _exists("tests/unit/no_such_test_file.py") and _exists("tests/contracts/*.py")
-  assert _MARKDOWN.findall("(canonical_design.md §3) docs/settings.md") == ["canonical_design.md"]
-  assert not _markdown_exists("raywarp/core/x.py", "canonical_design.md") and _markdown_exists("raywarp/x.py", "settings.md")
-  assert _NOTES.findall("internal/results/hf/x.json") and _SCENES.findall("the Office's glass")

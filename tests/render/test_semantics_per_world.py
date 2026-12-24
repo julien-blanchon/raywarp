@@ -54,10 +54,8 @@ def _expected(instance: np.ndarray, classes: dict[int, int]) -> np.ndarray:
 
 @pytest.mark.parametrize("kinds", [("seg", "semantic"), ("semantic",)])
 def test_worlds_get_their_own_classes_with_one_label_list(scene: MakeScene, kinds: tuple[OutputKind, ...]) -> None:
-  """World 0 labels the ball "object", world 1 the crate "object" and the floor "ground": the
-  same id means the same label in both worlds; the first per-world call replaces the table once
-  (graphs stale), later ones write it in place; an all-world call restarts the numbering (with
-  the semantic ids in their own buffer, and written alone into the seg buffer)."""
+  """An id means one label in every world; later calls write the table in place; a call for all
+  worlds restarts the numbering."""
   instance = _host(_scene(scene, "seg").render().out.seg)[:, 0]
   s = _scene(scene, *kinds)
   version = s.r.debug.graph_version()

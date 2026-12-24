@@ -1,6 +1,4 @@
-"""What a second start reads from the bake cache instead of computing it: the meshes' packed
-normals and UVs (`upload/meshes._cached_pack`), their tangents
-(`upload/meshes.cached_tangents`) and the cut-outs' micromap levels (`omm/bake.face_levels`)."""
+"""What a second start reads from the disk instead of computing it."""
 
 from __future__ import annotations
 

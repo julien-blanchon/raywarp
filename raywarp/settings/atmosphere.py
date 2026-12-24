@@ -25,13 +25,13 @@ class Atmosphere:
   it, off at run time.
 
   Attributes:
-    color: display (sRGB) color of a fully fogged pixel (R).
+    color: display (sRGB) colour of a pixel fully in fog (R).
     start: distance where the linear fog starts [m] (R).
     end: distance where the linear fog is opaque [m] (R).
-    haze: extinction coefficient of the exponential haze [1/m] (R).
-    height_falloff: vertical exponential decay rate [1/m] of the haze density above `base_height`
-      (0: uniform distance haze, bit-identical to pure Beer-Lambert haze) (R).
-    base_height: world Z altitude [m] where the exponential height haze equals `haze` (R).
+    haze: how fast the haze thickens with distance [1/m]: its extinction coefficient (R).
+    height_falloff: how fast the haze thins above `base_height` [1/m]: an exponential decay (0:
+      the same haze at every height) (R).
+    base_height: height [m] at which the haze is as strong as `haze` says: world Z (R).
   """
 
   color: tuple[float, float, float] = memory_field((0.5, 0.5, 0.5))

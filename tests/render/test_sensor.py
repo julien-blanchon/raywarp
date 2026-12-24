@@ -1,13 +1,11 @@
-"""The sensor pass (`settings.Sensor`, `core/post/sensor/effects.py`): shot / read noise statistics,
-vignette, ADC quantisation, response curve, stereo depth noise and occlusion, range depth noise,
-edge dropout, rolling shutter and motion blur,
-against their closed forms; off means no pass; runtime toggles never recompile."""
+"""The sensor (`settings.Sensor`) against closed forms: noise, vignette, ADC, response, depth
+errors, shutter, blur."""
 
 import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import DOWN, MakeScene
+from conftest import DOWN, MakeScene, render_host
 from fixtures.conformance import module_loads
 
 import raywarp as rw
@@ -89,8 +87,8 @@ def test_shot_and_read_noise_statistics(scene: MakeScene):
 
 
 def test_noise_is_per_world_seeded_temporal_and_restarts(scene: MakeScene):
-  """World 0's noise is the same in a batch of 1 and of 3; it changes per frame and per seed;
-  reset_worlds restarts its sequence."""
+  """A world's noise does not depend on the batch; it changes per frame, seed and world, and a reset
+  restarts it."""
   kw = {"cam_res": (16, 12), "outputs": rw.Outputs.of(rgb=_PLANAR), "sensor": _sensor(noise=True, full_well=100.0)}
   one = scene(XML, **kw, **_UNLIT)
   three = scene(XML, nworld=3, **kw, **_UNLIT)
@@ -145,8 +143,8 @@ def _depth_scene(scene: MakeScene, depth: str = "stereo", **sensor: object):
 
 
 def test_stereo_depth_noise_quantisation_and_occlusion_band(scene: MakeScene):
-  """Disparity noise gives depth rms z^2 sigma / (f b); the quantum bounds the error; the band
-  left of the plate (seen by the left imager only) is fb / z_plate - fb / z_floor pixels wide."""
+  """Depth rms z^2 sigma / (f b), error within the quantum, and a hole of fb / z_plate - fb /
+  z_floor pixels left of the plate."""
   f = 24 / np.tan(np.radians(30))  # focal length [px]: 48 rows, 60 degrees
   b = 0.05
   exact = _depth_scene(scene, disparity_noise=0.0, disparity_step=0.0).render().depth()[0]
@@ -195,8 +193,7 @@ def test_range_depth_noise_grows_with_the_distance(scene: MakeScene):
 
 
 def test_edge_dropout_drops_the_pixels_at_depth_edges(scene: MakeScene):
-  """With probability 1 exactly the pixels next to a jump of more than 5 % (the plate's border)
-  read the miss value; the others keep their depth."""
+  """With probability 1 exactly the pixels next to a jump of more than 5 % read the miss value."""
   exact = _depth_scene(scene, "range", range_noise=(0.0, 0.0, 0.0)).render().depth()[0]
   dropped = _depth_scene(scene, "range", range_noise=(0.0, 0.0, 0.0), edge_dropout=1.0, edge_threshold=0.05)
   got = dropped.render().depth()[0]
@@ -256,18 +253,6 @@ def test_rolling_shutter_slants_a_moving_edge(scene: MakeScene):
   assert abs((top - bottom) - rs * mx * (1 - 1 / 48)) < 0.3
 
 
-def test_motion_blur_spreads_a_moving_edge_over_its_streak(scene: MakeScene):
-  blur = 1.0
-  sharp = _color(_moving(scene, _sensor(rolling_shutter=0.0, motion_blur=0.0, noise=False, vignette=(0.0, 0.0, 0.0))))[1]
-  s = _moving(scene, _sensor(motion_blur=blur))
-  mx = float(_array(s.out.motion)[0, 0, 24, 8, 0])
-  row = _color(s)[1, 24]
-  lo, hi = row.min(), row.max()
-  ramp = int(np.sum((row > lo + 0.05 * (hi - lo)) & (row < hi - 0.05 * (hi - lo))))
-  assert abs(ramp - 0.9 * blur * abs(mx)) <= 2.0
-  assert abs(float(row.mean()) - float(sharp[24].mean())) < 0.02  # energy kept (bar the border)
-
-
 # A static camera 1 m above a dark floor and a bright bar 0.5 m below it, on a slide joint along x.
 MOVING_BAR = """
 <mujoco>
@@ -290,9 +275,7 @@ def _ramps(row: np.ndarray) -> int:
 
 
 def test_motion_blur_streaks_a_moving_object_over_the_static_background(scene: MakeScene):
-  """A bar moving under a static camera: over the exposure it sweeps the background behind it as
-  well as its own leading side, so both its edges ramp over the motion (the tile maximum's
-  dominant motion; the background's own zero motion alone would keep the trailing edge sharp)."""
+  """Both edges of a moving bar ramp over its motion, and the image keeps its energy."""
   blur = 1.0
   sensor = _sensor(motion_blur=blur)
   s = scene(MOVING_BAR, cam_res=(64, 48), outputs=rw.Outputs.of("motion", rgb=_PLANAR), sensor=sensor, **_UNLIT)
@@ -310,8 +293,7 @@ def test_motion_blur_streaks_a_moving_object_over_the_static_background(scene: M
 
 
 def test_motion_blur_of_a_second_camera_matches_it_alone(scene: MakeScene):
-  """Two cameras: the second one's blurred image (its own motion tiles, after the first's) is the
-  image the same camera renders alone."""
+  """The second camera's blurred image is the one it renders alone."""
   xml = MOVING_BAR.replace(
     '<camera name="top" pos="0 0 1" fovy="60"/>',
     """<camera name="side" pos="0.3 0 1" fovy="70"/>
@@ -334,35 +316,6 @@ def test_motion_blur_of_a_second_camera_matches_it_alone(scene: MakeScene):
     images.append(_array(s.out.rgb)[0, -1])  # (H, W, 4) bytes of the last camera
   assert _ramps(images[1][24, :, 0].astype(np.float64)) > 6
   np.testing.assert_array_equal(images[0], images[1])
-
-
-_RGB_DEPTH = rw.Outputs.of(rgb=_PLANAR, depth=rw.settings.DepthOutput())
-
-
-def _plate(slope: float, phase: float) -> str:
-  """A bright plate 0.5 m above a dark floor under a downward camera: in its image of `_ortho`'s
-  rays (n pixels across 1 m), bright where row + 0.5 > slope x (column + 0.5 - n / 2) + n / 2 +
-  phase x n."""
-  normal = -np.array([slope, 1.0]) / np.hypot(slope, 1.0)
-  x, y = np.array([0.0, -phase]) + 2.0 * normal
-  angle = np.degrees(np.arctan2(normal[1], normal[0]))
-  return f"""
-<mujoco>
-  <worldbody>
-    <geom type="box" pos="0 0 -0.01" size="5 5 0.01" rgba="0.1 0.1 0.1 1"/>
-    <geom type="box" pos="{x} {y} 0.5" euler="0 0 {angle}" size="2 4 0.001" rgba="0.9 0.9 0.9 1"/>
-    <camera name="top" pos="0 0 1" xyaxes="1 0 0 0 1 0"/>
-  </worldbody>
-</mujoco>
-"""
-
-
-def _ortho(n: int) -> np.ndarray:
-  """Parallel rays down through the pixel centres of an n x n image 1 m wide."""
-  c = (np.arange(n) + 0.5) / n - 0.5
-  origin = np.stack(np.broadcast_arrays(c[None, :], -c[:, None], np.zeros((1, 1))), axis=-1)
-  direction = np.broadcast_to([0.0, 0.0, -1.0], origin.shape)
-  return np.stack([origin, direction], axis=2).astype(np.float32)
 
 
 @pytest.mark.parametrize(
@@ -392,15 +345,14 @@ def test_invalid_sensor_settings_raise(change, message):
 
 
 def test_an_effect_before_its_output_in_a_replace_chain():
-  """`replace` validates each group, not across groups: an effect may come before the output it
-  needs in a chain of replaces (`check` then passes)."""
+  """An effect may be set before the output it needs; `check` passes at the end."""
   s = rw.RenderSettings().replace({"sensor.motion_blur": 0.5, "sensor.depth": "stereo"})
   s.replace(outputs=rw.Outputs.of("rgb", "depth", "motion")).check()
 
 
 def test_the_renderer_checks_across_groups(scene: MakeScene):
-  """The `Renderer` refuses settings whose groups do not fit together, on construction and on
-  `update_settings` (which then keeps its previous settings)."""
+  """An effect without its output is refused at construction and by `update_settings`, which keeps
+  the old settings."""
   s = scene(XML, cam_res=(16, 12), outputs=rw.Outputs.of(rgb=_PLANAR), **_UNLIT)
   before = s.r.settings
   with pytest.raises(ValueError, match=r"outputs\.depth"):
@@ -410,24 +362,19 @@ def test_the_renderer_checks_across_groups(scene: MakeScene):
     rw.Renderer(s.r.scene, nworld=1, resolution=(16, 12), settings=before.replace({"sensor.motion_blur": 0.5}))
 
 
-def test_depth_model_needs_perspective_cameras(scene: MakeScene):
-  with pytest.raises(ValueError, match="perspective"):
-    scene(
-      XML,
-      cameras=[rw.CameraSpec(projection="orthographic", fovy=1.0)],
-      outputs=rw.Outputs.of("depth"),
-      sensor=_sensor(depth="stereo"),
-    )
-
-
-def test_depth_model_rejects_distorted_cameras(scene: MakeScene):
-  with pytest.raises(ValueError, match="undistorted"):
-    scene(
-      XML,
-      cameras=[rw.CameraSpec.from_opencv([[20, 0, 16], [0, 20, 12], [0, 0, 1]], (32, 24), distortion=(0.1, 0, 0, 0))],
-      outputs=rw.Outputs.of("depth"),
-      sensor=_sensor(depth="stereo"),
-    )
+@pytest.mark.parametrize(
+  ("camera", "message"),
+  [
+    (rw.CameraSpec(projection="orthographic", fovy=1.0), "perspective"),
+    (
+      rw.CameraSpec.from_opencv([[20, 0, 16], [0, 20, 12], [0, 0, 1]], (32, 24), distortion=(0.1, 0, 0, 0)),
+      "undistorted",
+    ),
+  ],
+)
+def test_stereo_depth_needs_an_undistorted_perspective_camera(scene: MakeScene, camera: rw.CameraSpec, message: str):
+  with pytest.raises(ValueError, match=message):
+    scene(XML, cameras=[camera], outputs=rw.Outputs.of("depth"), sensor=_sensor(depth="stereo"))
 
 
 # A static bright foreground box at z = 0.5 in front of a fast-moving striped background at z = 0.
@@ -447,9 +394,7 @@ _MOVING_BG = """
 
 
 def test_motion_blur_depth_test_stops_fast_background_smearing_over_static_foreground(scene: MakeScene):
-  """With depth available, motion blur compares sample depth against centre depth rather than
-  treating faster pixels as nearer: a fast background behind a static foreground box does not
-  smear over the foreground."""
+  """A fast background does not smear over a still box in front of it."""
   s = scene(
     _MOVING_BG,
     cam_res=(64, 48),
@@ -471,43 +416,64 @@ def test_motion_blur_depth_test_stops_fast_background_smearing_over_static_foreg
 
 
 def test_sensor_color_effects_run_in_linear_hdr_before_tonemap():
-  """When HDR is present, sensor vignette scales scene-referred linear HDR radiance before tone
-  mapping: a bright HDR highlight (> 1) retains much more than the display-linear vignette factor
-  after ACES tone mapping (whereas post-tonemap display-linear vignette would scale it linearly)."""
+  """The vignette scales scene radiance before the tone mapper: at the corner a bright highlight
+  keeps much more than the vignette's 0.2."""
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), emission_luminance=12.0, emission_color=(1.0, 1.0, 1.0)))
   b.add_instance("box", size=(5.0, 5.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=mat)
-  scene = rw.upload(b.build(), "cpu")
-  base_cfg = rw.RenderSettings(
-    outputs=rw.Outputs.of("hdr", rgb=_PLANAR),
-    gi=rw.settings.GI(enabled=False),
-    environment=rw.settings.Environment(enabled=False),
-    lighting=rw.settings.Lights(camera_light=False, emissive_lights=False),
-    exposure=rw.settings.Exposure(mode="manual", ev100=0.0),
-    post=rw.settings.Post(tone_mapper="aces"),
-    performance=rw.settings.Performance(traversal="software"),
+  settings = {
+    "outputs": rw.Outputs.of("hdr", rgb=_PLANAR),
+    "lighting.camera_light": False,
+    "lighting.emissive_lights": False,
+    "exposure.mode": "manual",
+    "exposure.ev100": 0.0,
+    "post.tone_mapper": "aces",
+  }
+  r = render_host(b.build(), (0.0, 0.0, 1.0), fovy=60.0, res=32, settings=settings)
+  clean = _linear(_array(r.outputs.rgb)[0])
+  r.update_settings(sensor=_sensor(vignette=(-0.8, 0.0, 0.0)))
+  r.render()
+  ratio = _linear(_array(r.outputs.rgb)[0]).mean(axis=0) / clean.mean(axis=0)
+  assert ratio[16, 16] > 0.98
+  assert 0.65 < ratio[0, 0] < 0.99, ratio[0, 0]
+
+
+def test_a_turning_camera_leaves_the_edges_of_a_window_straight():
+  """Rolling shutter with motion blur, camera turning 3 degrees a frame: from row to row the edge of
+  a bright window in a dark wall shifts by at most a pixel (it had teeth of 8 pixels)."""
+  b = rw.SceneBuilder()
+  wall = b.add_material(rw.Material(base_color=(0.3, 0.2, 0.15), specular_roughness=0.9))
+  parts = [((2, 0.1, 3), (-2.8, 3, 0)), ((4, 0.1, 3), (4.8, 3, 0)), ((0.8, 0.1, 2), (0, 3, 2.6)), ((0.8, 0.1, 2), (0, 3, -2.6))]
+  for size, at in parts:
+    b.add_instance("box", size=size, xform=np.c_[np.eye(3), at], material=wall)
+  b.add_environment(rw.scene.EnvironmentLight(intensity=0.5))
+  settings = rw.RenderSettings().replace(
+    **{
+      "gi.enabled": False,
+      "exposure.mode": "manual",
+      "exposure.ev100": 0.0,
+      "aa.mode": "none",
+      "sensor.rolling_shutter": 0.8,
+      "sensor.motion_blur": 0.5,
+      "outputs": rw.Outputs.of("rgb", "depth", "motion"),
+    }
   )
-  r = rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(32, 32), settings=base_cfg)
-  try:
-    r.camera_pose.assign(np.array([[[0.0, 0.0, 1.0, *DOWN]]], np.float32))
-    r.render()
-    clean = _linear(_array(r.outputs.rgb)[0])
-    r.update_settings(sensor=_sensor(vignette=(-0.8, 0.0, 0.0)))
-    r.render()
-    vig = _linear(_array(r.outputs.rgb)[0])
-  finally:
-    r.close()
-  # At the corner (r^2 = 1), vignette factor is 1 - 0.8 = 0.2 in scene-referred HDR.
-  # Post-tonemap vignette would give ~0.2 * clean; pre-tonemap ACES compresses highlights strongly.
-  corner_ratio = float(vig[:, 0, 0].mean() / clean[:, 0, 0].mean())
-  center_ratio = float(vig[:, 16, 16].mean() / clean[:, 16, 16].mean())
-  assert center_ratio > 0.98
-  assert 0.65 < corner_ratio < 0.99, corner_ratio
+  scene = rw.upload(b.build(), device="cpu")
+  with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(256, 144), settings=settings) as r:
+    for i in range(6):
+      half = np.radians(-8.0 - 3.0 * i) / 2.0  # turned about z, looking along +y
+      c, z = np.cos(half) * 2**-0.5, np.sin(half) * 2**-0.5
+      r.camera_pose.assign(np.array([[[0, 0, 0, c, z, z, c]]], np.float32))
+      r.render()
+    bright = _array(r.outputs.rgb)[0, 0, 45:95, :, 1] > 120
+  left = bright.argmax(axis=1)
+  width = bright.sum(axis=1)
+  assert width.min() > 40
+  assert np.abs(np.diff(left)).max() <= 1 and np.abs(np.diff(width)).max() <= 1
 
 
 def test_chromatic_aberration_centers_on_camera_principal_point():
-  """`lens.principal_point` and `lens.channel_positions` shift radially around the camera's actual
-  `(cx, cy)` principal point rather than hardcoded `(W/2, H/2)`."""
+  """The color channels shift radially around the camera's principal point, not the image centre."""
   from raywarp.core.post.display import lens as lens_lib
 
   @wp.kernel

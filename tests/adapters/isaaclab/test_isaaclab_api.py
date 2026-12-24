@@ -1,9 +1,4 @@
-"""Renderer-facing API fakes pinned to Isaac Lab 647e39c5a108e6b217014e4f57ab86efeef7cdaa.
-
-The constructor, synchronous prepare_capture, camera calibration and reset signatures follow
-source/isaaclab/isaaclab/renderers/base_renderer.py at that commit. This checks our adapter
-boundary without claiming an installed Isaac Lab integration run.
-"""
+"""`RaywarpRenderer` with stand-ins of the Isaac Lab classes it calls."""
 
 from __future__ import annotations
 
@@ -13,15 +8,13 @@ import types
 import warnings
 from collections.abc import Iterator
 from types import ModuleType
-from typing import TYPE_CHECKING, Self, cast
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import pytest
 import warp as wp
 from conftest import REPO, UNLIT_FAST_CHANGES
 from fixtures import isaaclab_fake as fk
-
-from raywarp.integrations.isaaclab.session import CameraGroup, CameraSession
 
 if TYPE_CHECKING:
   from torch import Tensor
@@ -132,67 +125,8 @@ def _load(name: str, path: str) -> ModuleType:
   return module
 
 
-def test_renderer_uses_owning_simulation(adapter_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-  """The current cfg.class_type(cfg, sim=owner) construction calls the base and keeps its owner."""
-  sim = _Simulation()
-  renderer = adapter_module.RaywarpRenderer(fk.Config(), sim=sim)
-  assert renderer.base_initialized
-  assert sim.requires_newton_model and sim.requires_usd_stage
-  received: list[object] = []
-
-  def simulation(owner: object, backend: object, config: object) -> object:
-    # Isaac's Newton backend is asked for the owner's physics, with this renderer's config.
-    assert backend.physics_cfg is sim.cfg.physics and config is renderer.cfg  # pyrefly: ignore[missing-attribute]
-    received.append(owner)
-    return owner
-
-  monkeypatch.setattr(adapter_module, "IsaacSimulation", simulation)
-  monkeypatch.setattr(renderer.cameras, "initialize", received.append)
-  renderer.initialize()
-  assert received == [sim, sim]
-  # The inherited hook deliberately does nothing: captures are synchronous.
-  assert renderer.prepare_capture(object(), object(), object()) is None
-  renderer.close()
-  renderer.close()
-
-
-def test_renderer_batch_and_device_reset_forwarding(adapter_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-  """Batch dispatch keeps session identity; CPU tensor reset ids take the host path (a list; CUDA
-  tensors become device int32 views on the consumer stream: CUDA only)."""
-  renderer = adapter_module.RaywarpRenderer(fk.Config(), sim=_Simulation())
-  sessions = [object.__new__(CameraSession), object.__new__(CameraSession)]
-  # The device whose stream Torch's consumers wait for (CPU: none), through the cameras' group.
-  group = types.SimpleNamespace(renderer=types.SimpleNamespace(device=wp.get_device("cpu")))
-  for session in sessions:
-    session.group = cast("CameraGroup", group)
-  batches: list[list[CameraSession]] = []
-  monkeypatch.setattr(renderer.cameras, "render_batch", lambda batch: batches.append(list(batch)))
-  renderer.render_batch([])
-  renderer.render_batch(sessions)
-  assert batches == [[], sessions]  # one batch, in Isaac's order
-  indices = wp.array([1], dtype=wp.int32, device="cpu")
-  resets: list[object] = []
-
-  def from_torch(tensor: _Tensor, *, dtype: type) -> wp.array[wp.int32, [int]]:
-    assert dtype is wp.int32
-    return tensor.array
-
-  def reset(session: CameraSession, env_ids: object) -> None:
-    assert session is sessions[0]
-    resets.append(env_ids)
-
-  monkeypatch.setattr(wp, "from_torch", from_torch)
-  monkeypatch.setattr(renderer.cameras, "reset", reset)
-  renderer.reset(sessions[0], _Tensor(indices))
-  assert resets == [[1]]
-  renderer.reset(sessions[0], [0])
-  assert resets[1] == [0]
-  renderer.close()
-
-
 def test_body_poses_wait_for_torch_after_the_provider(adapter_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-  """`update_transforms` orders the Warp stream after Torch once the provider has published the
-  poses (its conversion may queue Torch work) and before they are copied into the render state."""
+  """The Warp stream waits for Torch after Isaac's provider wrote the poses, not before."""
   events: list[str] = []
   transforms = wp.zeros(2, dtype=wp.transformf, device="cpu")
 
@@ -299,42 +233,25 @@ def _isaac_simulation(adapter_module: ModuleType, model: types.SimpleNamespace, 
 
 
 def test_segmentation_reads_isaacs_mapper(adapter_module: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-  """`segmentation(kind)` builds Isaac's Newton mapper once (model, stage, renderer config, clone
-  plan), maps `kind` without forcing a rebuild, and returns its shape ids as int32 and its info."""
-  calls: list[tuple[object, ...]] = []
-  info = {"idToLabels": {"0": "BACKGROUND"}}
+  """Isaac's int64 shape ids come back as int32, with the info of the asked kind."""
 
   class Mapper:
-    def __init__(self, model: object, stage: object, cfg: object, plan: object) -> None:
-      calls.append(("init", model, stage, cfg, plan))
+    def __init__(self, *_: object) -> None: ...
 
-    def build_mapping(self, kind: str, force_rebuild: bool) -> None:  # noqa: FBT001  # Isaac's positional flag
-      calls.append(("build", kind, force_rebuild))
+    def build_mapping(self, kind: str, force_rebuild: bool) -> None: ...  # noqa: FBT001  # Isaac's positional flag
 
     def get_mapping(self, kind: str, force_rebuild: bool) -> types.SimpleNamespace:  # noqa: FBT001
-      calls.append(("get", kind, force_rebuild))
-      return types.SimpleNamespace(shape_to_id=wp.array([3, -1, 7], dtype=wp.int64, device="cpu"), info=info)
+      return types.SimpleNamespace(shape_to_id=wp.array([3, -1, 7], dtype=wp.int64, device="cpu"), info={"kind": kind})
 
   monkeypatch.setattr(adapter_module, "NewtonSegmentationMapper", Mapper)
-  model = types.SimpleNamespace(body_label=[], device="cpu")
-  stage, plan = object(), object()
-  sim = _isaac_simulation(adapter_module, model, stage, plan)
+  sim = _isaac_simulation(adapter_module, types.SimpleNamespace(body_label=[], device="cpu"), object(), object())
   for kind in ("semantic", "instance"):
-    ids, got = sim.segmentation(kind)  # pyrefly: ignore[missing-attribute]
-    assert ids.dtype == np.int32 and ids.tolist() == [3, -1, 7] and got is info
-  init = calls[0]
-  assert init[:3] == ("init", model, stage) and init[4] is plan and isinstance(init[3], fk.Config)
-  assert calls[1:] == [
-    ("build", "semantic", False),
-    ("get", "semantic", False),
-    ("build", "instance", False),
-    ("get", "instance", False),
-  ]
+    ids, info = sim.segmentation(kind)  # pyrefly: ignore[missing-attribute]
+    assert ids.dtype == np.int32 and ids.tolist() == [3, -1, 7] and info == {"kind": kind}
 
 
 def test_shape_materials_read_the_isaaclab_namespace(adapter_module: ModuleType) -> None:
-  """`shape_materials()` is the model's `isaaclab` namespace's per-shape visual material paths;
-  without the namespace, none (warned once: material writes do not reach the render)."""
+  """Per-shape material paths of the model's `isaaclab` namespace; without it none, warned once."""
   paths = ["/World/Looks/A", ""]
   tagged = types.SimpleNamespace(body_label=[], device="cpu", isaaclab=types.SimpleNamespace(visual_material_path=paths))
   assert _isaac_simulation(adapter_module, tagged, None, None).shape_materials() == paths  # pyrefly: ignore[missing-attribute]

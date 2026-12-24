@@ -63,9 +63,8 @@ def _panel_render(host: rw.Scene, device: str) -> tuple[np.ndarray, np.ndarray, 
 
 
 def test_cpu_emissive_panels_light_the_floor():
-  """Emissive panels as rect lights on the CPU: every floor / box pixel in view is lit (the Isaac
-  Hospital once looked dark on the CPU: its MDL emission was missing, not the CPU path) and the
-  image matches the GPU's."""
+  """Emissive panels as rect lights on the CPU: every floor / box pixel in view is lit and the image
+  matches the GPU's."""
   host = _panel_room()
   hdr, rgb, nlight = _panel_render(host, "cpu")
   assert nlight >= 2  # both panels became lights

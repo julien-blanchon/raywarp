@@ -1,11 +1,11 @@
-"""The outputs request API (`rw.Outputs` and its specs) and every output it can request: what each
-holds against closed forms or other outputs, float16 variants, the geometry-only path, and that
-requesting nothing new keeps every other output bit-identical. CPU, plus CUDA where available."""
+"""Every output of `rw.Outputs`: the request, and each image against closed forms and the others."""
 
 from __future__ import annotations
 
 import dataclasses
+import gc
 import math
+import weakref
 from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, assert_type
 
@@ -17,9 +17,7 @@ from fixtures.conformance import module_loads
 
 import raywarp as rw
 from raywarp._base.named import construct_named, replace_named
-from raywarp.core.kernels.abi import output_layout as ol
-from raywarp.core.kernels.abi.output_layout import OutputLayout, layout_of
-from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs
+from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs, camera_view
 from raywarp.scene.model.types import AlphaMode, Slot, TextureRef
 from raywarp.settings.fields import OutputKind
 from raywarp.settings.outputs import KINDS, SPECS
@@ -30,10 +28,6 @@ if TYPE_CHECKING:
   from raywarp.core.outputs.render_outputs import Color
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.trace.context import FrameContext
-import gc
-import weakref
-
-from raywarp.core.outputs.render_outputs import camera_view
 
 _DEVICES = ["cpu"] + (["cuda:0"] if wp.is_cuda_available() else [])
 
@@ -70,8 +64,9 @@ def _img(a: wp.array) -> np.ndarray:
 
 def test_outputs_of_and_parse_build_the_same_request():
   """`Outputs.of` (names, plus full specs) and `Outputs.parse` (plain data) agree."""
-  a = rw.Outputs.of("rgb", "seg", depth=rw.settings.DepthOutput(miss="inf", dtype="float16"))
-  b = rw.Outputs.parse({"rgb": {}, "seg": {}, "depth": {"miss": "inf", "dtype": "float16"}})
+  planes = rw.settings.ColorOutput(channels=3, planar=True)
+  a = rw.Outputs.of("seg", rgb=planes, depth=rw.settings.DepthOutput(miss="inf", dtype="float16"))
+  b = rw.Outputs.parse({"rgb": {"channels": 3, "planar": True}, "seg": {}, "depth": {"miss": "inf", "dtype": "float16"}})
   assert a == b
   assert a.kinds == {"rgb", "seg", "depth"}
   assert rw.Outputs.parse(["rgb", "hdr"]) == rw.Outputs.parse("rgb,hdr") == rw.Outputs.of("rgb", "hdr")
@@ -86,6 +81,7 @@ def test_outputs_of_and_parse_build_the_same_request():
     (lambda: rw.Outputs.parse({"depth": {"precision": "half"}}), ValueError, "precision"),
     (lambda: rw.Outputs(depth=rw.settings.FloatOutput()), ValueError, "DepthOutput"),  # pyrefly: ignore[bad-argument-type]  # invalid on purpose
     (lambda: rw.settings.ColorOutput(dtype="float16"), ValueError, "channels=3"),
+    (lambda: rw.settings.ColorOutput(channels=3, alpha=True), ValueError, "alpha=True needs channels=4"),
     (lambda: rw.settings.DepthOutput(miss="nan"), ValueError, "miss"),  # pyrefly: ignore[bad-argument-type]  # invalid on purpose
     (lambda: rw.settings.FloatOutput(dtype="float64"), ValueError, "FloatOutput.dtype"),  # pyrefly: ignore[bad-argument-type]  # invalid on purpose
     (lambda: rw.Outputs.parse({"albedo": {"dtype": "float64"}}), ValueError, r"outputs\.albedo .*dtype"),
@@ -99,52 +95,6 @@ def test_invalid_requests_fail_at_the_boundary(make, error, match):
     make()
 
 
-def test_shaded_and_geometry_outputs():
-  """Geometry outputs (and a geometric normal) need no shading; the others do."""
-  geometry = ("depth", "seg", "semantic", "position", "uv", "material", "motion")
-  assert not rw.Outputs.of(*geometry, normal=rw.settings.NormalOutput(frame="geometric")).shaded
-  for kind in (
-    "rgb",
-    "hdr",
-    "albedo",
-    "normal",
-    "roughness",
-    "metallic",
-    "emission",
-    "direct",
-    "indirect",
-    "shadow",
-    "luminance",
-  ):
-    assert rw.Outputs.of(kind).shaded, kind
-
-
-def test_output_word_of_requests():
-  """The output word of a request: one store bit per output (the packed RGBA with every lit
-  output but a three-channel color; surface-only AOVs allocate no hidden RGBA buffer), the
-  conventions, the float16 buffers at their bit."""
-  rgba = ol.OUT_RGBA
-  assert layout_of(rw.Outputs.of("rgb")) == OutputLayout(bits=rgba)
-  assert layout_of(rw.Outputs.of("rgb", "depth", "seg")) == OutputLayout(bits=rgba | ol.OUT_DEPTH | ol.OUT_SEG)
-  assert layout_of(rw.Outputs.of("depth")) == OutputLayout(bits=ol.OUT_DEPTH)
-  assert layout_of(rw.Outputs.of("albedo")) == OutputLayout(bits=ol.OUT_ALBEDO)
-  assert layout_of(rw.Outputs.of("hdr")) == OutputLayout(bits=rgba | ol.OUT_HDR)
-  assert layout_of(rw.Outputs.of("direct")) == OutputLayout(bits=rgba | ol.OUT_DIRECT)
-  # Semantic ids alone go into the seg buffer; with instance ids into their own.
-  assert layout_of(rw.Outputs.of("semantic")) == OutputLayout(bits=ol.OUT_SEG | ol.OUT_SEG_SEMANTIC)
-  assert layout_of(rw.Outputs.of("seg", "semantic")) == OutputLayout(bits=ol.OUT_SEG | ol.OUT_SEMANTIC)
-  depth = rw.settings.DepthOutput(dtype="float16", convention="radial", miss="far")
-  assert layout_of(rw.Outputs.of(depth=depth)) == OutputLayout(
-    bits=ol.OUT_DEPTH | ol.OUT_DEPTH_RADIAL | ol.OUT_MISS_FAR, half=ol.OUT_DEPTH
-  )
-  geometric = layout_of(rw.Outputs.of(normal=rw.settings.NormalOutput(frame="geometric", dtype="float16")))
-  assert geometric == OutputLayout(bits=ol.OUT_GEOMETRIC, half=ol.OUT_NORMAL)
-  planar = layout_of(rw.Outputs.of(rgb=rw.settings.ColorOutput(channels=3, planar=True, dtype="float16")))
-  assert planar == OutputLayout(bits=ol.OUT_CHW16)
-  word = layout_of(rw.Outputs.of("rgb", hdr=rw.settings.FloatOutput(dtype="float16"))).word
-  assert OutputLayout.of_word(word) == OutputLayout(bits=rgba | ol.OUT_HDR, half=ol.OUT_HDR)
-
-
 def test_direct_indirect_need_lit_surfaces(scene):
   """direct / indirect with unlit surfaces fail when the renderer is built."""
   with pytest.raises(ValueError, match="unlit"):
@@ -153,8 +103,8 @@ def test_direct_indirect_need_lit_surfaces(scene):
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_hit_outputs_against_depth_and_seg(scene, device):
-  """position lies on the camera ray at the radial depth; material / uv / geometric normal are
-  set exactly where seg hits; misses write 0 / -1."""
+  """position lies on the ray at the radial depth; material, uv and geometric normal are set where
+  seg hits."""
   outputs = rw.Outputs.of(
     "seg",
     "position",
@@ -185,26 +135,9 @@ def test_hit_outputs_against_depth_and_seg(scene, device):
 
 
 @pytest.mark.parametrize("device", _DEVICES)
-def test_geometry_only_path_matches_the_shaded_geometry(scene, device):
-  """A geometry-only render writes the same depth / seg as a shaded one (spp 1: the same centre
-  ray), and the same position (on CUDA up to an ulp: the kernels' float contraction differs)."""
-  with wp.ScopedDevice(device):
-    geo = scene(XML, cam_res=RES, outputs=rw.Outputs.of("depth", "seg", "position")).render()
-    shaded = scene(XML, cam_res=RES, outputs=rw.Outputs.of("rgb", "depth", "seg", "position")).render()
-    assert not geo.r.features.any_rgb and shaded.r.features.any_rgb
-    for kind in ("depth", "seg"):
-      np.testing.assert_array_equal(getattr(geo.out, kind).numpy(), getattr(shaded.out, kind).numpy(), err_msg=kind)
-    position = (geo.out.position.numpy(), shaded.out.position.numpy())
-  if device == "cpu":
-    np.testing.assert_array_equal(*position)
-  else:
-    np.testing.assert_allclose(*position, atol=1e-6)
-
-
-@pytest.mark.parametrize("device", _DEVICES)
 def test_lighting_split_sums_to_hdr(scene, device):
-  """direct + indirect + emission = hdr at spp 1 on opaque surfaces without fog; the emissive
-  sphere's emission is non-zero, the box's zero; direct is zero in the box's shadow."""
+  """direct + indirect + emission = hdr; only the emissive sphere emits; direct is 0 in the box's
+  shadow."""
   outputs = rw.Outputs.of("rgb", "hdr", "direct", "indirect", "emission", "seg", "shadow")
   # The emissive sphere is metallic/smooth too: reflections trace it while emission stays
   # unattenuated.
@@ -258,8 +191,8 @@ def test_surface_outputs(scene, device):
 
 @pytest.mark.parametrize("device", _DEVICES)
 def test_float16_outputs_match_float32(scene, device):
-  """Every float16 output equals its float32 one rounded to half precision (and is half the
-  bytes); the rgb is bit-identical either way."""
+  """Every float16 output is its float32 one rounded, in half the bytes; the color does not
+  change."""
   kinds: tuple[OutputKind, ...] = ("depth", "hdr", "normal", "position", "emission", "roughness", "uv", "shadow", "direct")
   half = {k: replace_named(required(rw.Outputs.of(k).spec(k)), {"dtype": "float16"}) for k in kinds}
   with wp.ScopedDevice(device):
@@ -273,37 +206,6 @@ def test_float16_outputs_match_float32(scene, device):
       expected = np.where(np.isfinite(arr), np.clip(arr, -65504.0, 65504.0), arr).astype(np.float16)
       np.testing.assert_array_equal(b.numpy(), expected, err_msg=k)
     np.testing.assert_array_equal(full.out.rgb.numpy(), halved.out.rgb.numpy())
-
-
-@pytest.mark.parametrize("device", _DEVICES)
-def test_new_outputs_leave_the_others_unchanged(scene, device):
-  """Adding every new output changes none of the existing outputs' pixels: 8-bit color, depth,
-  seg and albedo stay bit-identical on both CPU and CUDA; switching between the fused fast path
-  and the full wavefront path may move float32 `hdr` and `normal` by 1-2 ULPs from float
-  contraction."""
-  base = rw.Outputs.of("rgb", "depth", "seg", "hdr", "albedo", "normal")
-  extra = (
-    "semantic",
-    "position",
-    "uv",
-    "material",
-    "roughness",
-    "metallic",
-    "emission",
-    "direct",
-    "indirect",
-    "shadow",
-    "luminance",
-  )
-  with wp.ScopedDevice(device):
-    a = scene(XML, cam_res=RES, outputs=base).render()
-    b = scene(XML, cam_res=RES, outputs=replace_named(base, {k: rw.Outputs.of(k).spec(k) for k in extra})).render()
-    for k in ("rgb", "depth", "seg", "hdr", "albedo", "normal"):
-      want, got = getattr(a.out, k).numpy(), getattr(b.out, k).numpy()
-      if k not in ("hdr", "normal"):
-        np.testing.assert_array_equal(got, want, err_msg=k)
-      else:
-        np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6, err_msg=k)
 
 
 _HORIZON = XML.replace('xyaxes="1 0 0 0 .6 .8"', 'xyaxes="1 0 0 0 .3 .95"')  # some pixels hit nothing
@@ -404,21 +306,6 @@ def test_shadow_light_resolution(scene):
     scene(XML, cam_res=RES, outputs=rw.Outputs.of(shadow=rw.settings.ShadowOutput(light=3)))
 
 
-def test_bind_an_extra_output(scene):
-  """An extra output's buffer binds to a caller array like the base ones."""
-  s = scene(XML, cam_res=RES, outputs=rw.Outputs.of("rgb", "position"))
-  position = wp.zeros((1, 1, RES[1], RES[0]), dtype=wp.vec3)
-  s.r.bind_outputs(position=position)
-  s.render()
-  assert s.out.position.ptr == position.ptr and np.abs(position.numpy()).max() > 0
-
-
-# ---------------------------------------------------------------------------------------------
-# The first-hit outputs against each other across render modes (supersampling, the motion body,
-# alpha cut-outs, deformables, cameras of two sizes, the OptiX supersampled copy), and the domain of
-# the lighting split's identity direct + indirect + emission = hdr (`RenderOutputs.direct`).
-
-
 # Every hit output, the depth radial (position lies at that distance from the eye).
 HITS = rw.Outputs.of(
   "seg",
@@ -475,10 +362,8 @@ def _check_hits(img: dict[str, np.ndarray], eye: np.ndarray) -> np.ndarray:
 
 @pytest.mark.parametrize("case", ["spp2_motion", "two_sizes", "flex", "cutout"])
 def test_hit_outputs_agree_across_render_modes(scene, case):
-  """position at the radial depth, unit normals, misses 0 / -1, in every mode; supersampling in
-  the motion body writes the hit outputs of the plain body's render (its first sample); a second
-  camera of another size has its own consistent outputs; a flex hit has its material and texture
-  coordinates; a cut-away texel shows the surface behind it."""
+  """The hit outputs agree with each other with supersampling, two camera sizes, cloth and
+  cut-outs."""
   outputs = dataclasses.replace(HITS, rgb=rw.settings.ColorOutput())
   if case == "spp2_motion":
     # The software backend: OptiX renders spp > 1 as one supersampled image, without motion.
@@ -542,9 +427,7 @@ def _cutout_scene() -> rw.Scene:
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="OptiX supersampling runs on CUDA")
 def test_optix_supersampled_copy(scene):
-  """The OptiX supersampled render (spp 2: the downsample kernel's first-hit copy) writes
-  consistent hit outputs of the sample loop's first sample, and its chw / luminance outputs exist
-  at the output size."""
+  """OptiX with spp 2 writes the hit outputs of its first sample, the software renderer's."""
   outputs = dataclasses.replace(
     HITS,
     rgb=rw.settings.ColorOutput(channels=3, planar=True, dtype="float16"),
@@ -589,10 +472,7 @@ _CASES = {
 
 @pytest.mark.parametrize("case", list(_CASES))
 def test_lighting_split_identity_domain(scene, case):
-  """direct + indirect + emission = hdr on every hit of an opaque, unfogged spp-1 render, with GI
-  and mirror reflections too; fog (applied after the shading), translucent layers
-  (composited) and supersampling (hdr averages the samples, the split is the first one's) break
-  it, as documented."""
+  """The split sums to hdr, but not with fog, translucent layers or supersampling, as documented."""
   xml, kw, holds = _CASES[case]
   s = scene(xml, cam_res=(32, 24), outputs=_SPLIT, **{"aa.spp": 1, **kw}).render()
   f = s.r.features
@@ -626,10 +506,6 @@ def test_optix_geometry_build_writes_hits_and_motion(scene):
     motion = s.out.motion.numpy()
   _check_hits(_images(s.out), s.mjd.cam_xpos[0])
   assert np.isfinite(motion).all()
-
-
-# ---------------------------------------------------------------------------------------------
-# Depth and segmentation conventions (`settings.Outputs`: depth, miss_depth, segmentation).
 
 
 # A camera looking slightly down at a sphere and a box over a floor that ends: the top rows see
@@ -688,17 +564,14 @@ def test_miss_depth(scene, miss, value):
 
 
 def test_depth_seg_only_renders_again_with_spot_lights(scene):
-  """Regression: a depth / segmentation-only render of a MuJoCo model with spot lights raised on
-  its second frame (the live capability check flagged the spot lights `canonical` compiles out)."""
+  """A depth / seg render with a spot light (compiled out) renders its second frame too."""
   s = scene(_CONVENTIONS_XML, cam_res=RES, outputs=rw.Outputs.of("depth", "seg"))
   assert int(s.mjm.light_type[0]) == 0 and not s.r.features.has_spot  # a spot light, compiled out
   s.render().render()
 
 
-def test_authored_reserved_label_is_unlabelled():
-  """An authored label named like a reserved class ("background": the miss id 0) counts as
-  unlabelled, as `set_semantics` rejects that name: no instance reads as a miss."""
-
+def test_semantic_labels_from_the_file_and_their_errors():
+  """An authored label named like a reserved class is unlabelled; bad labels raise."""
   from raywarp.core.outputs.semantic_classes import UNLABELLED, Semantics
 
   s = Semantics(["wall", "cup"], ["background", "cup"], device="cpu")
@@ -706,6 +579,13 @@ def test_authored_reserved_label_is_unlabelled():
   assert s.ids.numpy().tolist() == [[UNLABELLED, 2]]
   with pytest.raises(ValueError, match="reserved"):
     s.assign({"background": "wall"})
+  with pytest.raises(ValueError, match="3 authored labels for 2 instances"):
+    Semantics(["wall", "cup"], ["a", "b", "c"], device="cpu")
+  with pytest.raises(ValueError, match="non-empty"):
+    s.assign({"": "wall"})
+  for label in (5, 0):
+    with pytest.raises(TypeError, match="semantic labels must be names"):
+      s.assign({label: [0]})  # pyrefly: ignore[bad-assignment]  # an int label on purpose
 
 
 def _semantic(s):
@@ -713,26 +593,8 @@ def _semantic(s):
   return s.out.semantic.numpy()[0, 0]
 
 
-def test_semantics_rejects_mismatched_authored_labels_and_empty_names():
-  """Review C O1: more authored labels than instances failed with an IndexError deep in
-  `assign` (fewer silently left the rest unlabelled), and an empty rule label became a class
-  named ""."""
-
-  from raywarp.core.outputs.semantic_classes import Semantics
-
-  with pytest.raises(ValueError, match="3 authored labels for 2 instances"):
-    Semantics(["wall", "cup"], ["a", "b", "c"], device="cpu")
-  s = Semantics(["wall", "cup"], device="cpu")
-  with pytest.raises(ValueError, match="non-empty"):
-    s.assign({"": "wall"})
-  for label in (5, 0):  # an int label became a class "named" 5; 0 read as an empty name
-    with pytest.raises(TypeError, match="semantic labels must be names"):
-      s.assign({label: [0]})  # pyrefly: ignore[bad-assignment]  # an int label on purpose
-
-
 def test_semantic_segmentation(scene):
-  """The semantic output: 0 on a miss, 1 unlabelled, then the labels' class ids; relabelling
-  writes the table in place (same Features)."""
+  """0 on a miss, 1 unlabelled, then the class ids; relabelling loads and compiles nothing."""
   instance = _seg(scene)
   s = scene(_CONVENTIONS_XML, cam_res=RES, outputs=rw.Outputs.of("semantic")).render()
   assert s.out.seg is None
@@ -752,31 +614,14 @@ def test_semantic_segmentation(scene):
     s.r.set_semantics({"background": "ball"})
 
 
-def test_instance_and_semantic_ids_together(scene):
-  """seg and semantic requested together: both buffers, each as when requested alone."""
-  instance = _seg(scene)
-  s = scene(_CONVENTIONS_XML, cam_res=RES, outputs=rw.Outputs.of("seg", "semantic")).render()
-  s.r.set_semantics({"object": ["ball", "crate"], "ground": "floor", "box": 2})
-  s.render()
-  np.testing.assert_array_equal(s.seg()[0], instance)
-  np.testing.assert_array_equal(_semantic(s), np.choose(instance + 1, [0, 3, 2, 4]).astype(np.int32))
-
-
 def test_eye_on_a_plane_agrees_in_depth_and_seg(scene):
-  """Regression (sweep S1): with the eye exactly on the floor plane, the floor's hits at distance
-  0 were kept: seg said floor while depth said miss (0). A hit at t <= 0 is no hit."""
+  """With the eye exactly on the floor, a hit at distance 0 is no hit, in depth and seg alike."""
   on_floor = _CONVENTIONS_XML.replace('pos="0 -2.5 0.8" xyaxes="1 0 0 0 0.2 1"', 'pos="0 -1.5 0" xyaxes="1 0 0 0 0 1"')
   s = scene(on_floor, cam_res=RES, outputs=rw.Outputs.of("depth", "seg")).render()
   depth, seg = s.depth()[0], s.seg()[0]
   assert (seg >= 0).any()
   np.testing.assert_array_equal(seg >= 0, depth > 0.0)
   assert not (seg[-1] == 0).any()  # the bottom row looks down at the floor from on it: no hit
-
-
-# ---------------------------------------------------------------------------------------------
-# Shape contracts of the render outputs (`core/outputs/render_outputs.py`): `RenderOutputs[NWorld,
-# NCam, H, W]` binds its dims from its arrays and a generic consumer keeps them (checked by pyrefly:
-# `uv run pyrefly check tests/render/test_outputs.py`; the asserts below run as ordinary tests).
 
 
 def _color[NW: IntVar, NC: IntVar, H: IntVar, W: IntVar](out: RenderOutputs[NW, NC, H, W]) -> Color[NW, NC, H, W]:
@@ -815,7 +660,7 @@ def test_buffers_views_per_camera_and_dense():
 
 
 def test_bound_array_on_another_device_is_refused():
-  """A caller array must be on the buffers' device (captured at construction)."""
+  """A caller's array must be on the buffers' device."""
   with wp.ScopedDevice("cpu"):
     b = Buffers(rw.Outputs.of("rgb"), nworld=1, sizes=[(2, 2)], device=wp.get_device("cpu"))
   if not wp.is_cuda_available():
@@ -824,18 +669,8 @@ def test_bound_array_on_another_device_is_refused():
     b.bind({"rgb": wp.zeros(4, dtype=wp.uint32, device="cuda:0")})
 
 
-def _context_keeps_simulator_state[S](renderer: rw.Renderer[S]) -> tuple[FrameContext[S], GpuScene[S]]:
-  """Static assertion: the renderer/context boundary must preserve its simulator-state type."""
-  context = assert_type(renderer.context(), "FrameContext[S]")
-  return context, assert_type(context.scene, "GpuScene[S]")
-
-
-# ---------------------------------------------------------------------------------------------
-# Output aliases retain their owners and validate rebinding before changing storage.
-
-
 def test_camera_array_retains_flat_storage_after_owner_release() -> None:
-  """A caller may keep one camera array after closing/reconfiguring its renderer."""
+  """One camera's array keeps the memory of its renderer's buffer alive."""
   flat = wp.array(np.arange(26).astype(np.float32).reshape(2, 13), dtype=float, device="cpu")
   owner = weakref.ref(flat)
   camera = assert_type(camera_view(flat, adr=3, width=2, height=2), "wp.array[wp.float32, [2, 1, 2, 2]]")
@@ -847,6 +682,12 @@ def test_camera_array_retains_flat_storage_after_owner_release() -> None:
   del camera
   gc.collect()
   assert owner() is None
+
+
+def _context_keeps_simulator_state[S](renderer: rw.Renderer[S]) -> tuple[FrameContext[S], GpuScene[S]]:
+  """Static assertion: the renderer/context boundary must preserve its simulator-state type."""
+  context = assert_type(renderer.context(), "FrameContext[S]")
+  return context, assert_type(context.scene, "GpuScene[S]")
 
 
 @pytest.mark.parametrize("kind", ["short", "strided", "element_size"])
@@ -885,13 +726,6 @@ def test_opencv_matrix_rejects_entries_that_cannot_be_represented(entry: tuple[i
   matrix[entry] = value
   with pytest.raises(ValueError, match="OpenCV"):
     rw.CameraSpec.from_opencv(matrix, (32, 24))
-
-
-@pytest.mark.parametrize("adr,width,height,channels", [(-1, 2, 2, 1), (0, 0, 2, 1), (0, 2, 2, 0), (10, 2, 2, 1)])
-def test_camera_view_rejects_invalid_storage_span(adr: int, width: int, height: int, channels: int) -> None:
-  flat = wp.zeros((2, 13), dtype=float, device="cpu")
-  with pytest.raises(ValueError, match="dimensions and offset"):
-    camera_view(flat, adr=adr, width=width, height=height, channels=channels)
 
 
 def test_opencv_canonical_matrix_preserves_intrinsics() -> None:

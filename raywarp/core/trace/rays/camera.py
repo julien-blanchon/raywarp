@@ -2,8 +2,8 @@
 it, plus the inverse projection of a point back to the image.
 
 `setup_pixel` maps a thread to (camera, pixel) (one camera search: `locate_ray`); `camera_ray`
-is the primary ray through a sub-pixel cell: pinhole / orthographic / intrinsics (MuJoCo Warp's
-`compute_ray`, `projection.py`), optionally through OpenCV's lens distortion (`undistort`), or a
+is the primary ray through a sub-pixel cell: pinhole / orthographic / intrinsics
+(`camera_frame_ray`), optionally through OpenCV's lens distortion (`undistort_valid`), or a
 Kannala-Brandt fisheye (`fisheye_frame_ray`); `project` is its inverse. Each camera's constants
 (projection, sensor, clip planes, exposure, buffer address, the outputs it writes) are one
 `Lens`; its lens coefficients are per world (`Cameras.camera_distortion`). The kernels' primary
@@ -36,7 +36,7 @@ from raywarp.core.kernels.abi.structs import (
 )
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.trace.rays.projection import camera_window, compute_ray
+from raywarp.core.trace.rays.projection import camera_window
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -44,7 +44,7 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 TILE_ROWS: Final = 8
 # Floor of -z of camera-frame ray directions when converting the planar far plane to a distance.
 _MIN_FORWARD: Final = 1.0e-6
-# Fixed-point iterations of `undistort` (OpenCV's undistortPoints default is 5; 10 converge to
+# Fixed-point iterations of `undistort_valid` (OpenCV's undistortPoints default is 5; 10 converge to
 # float precision for the usual |k1| < 0.5 lenses).
 UNDISTORT_ITERATIONS: Final = 10
 # Floor of the depth -z of a camera-frame point projected by `project` (a point at the eye).
@@ -709,18 +709,6 @@ def undistort_valid(
 
 
 @wp.func
-def undistort(
-  # In:
-  k: lens_coefficients,
-  xd: wp.float32,
-  yd: wp.float32,
-) -> wp.vec2:
-  """Convenience wrapper around `undistort_valid` returning `(xd, yd)` when invalid."""
-  u, _ok = undistort_valid(k, xd, yd)
-  return u
-
-
-@wp.func
 def fisheye_theta_d(
   # In:
   k: lens_coefficients,
@@ -1249,54 +1237,38 @@ def camera_frame_ray(
   The pixel is divided into subdiv × subdiv cells; the ray goes through the centre of cell
   (sx, sy), so subdiv 1 and (0, 0) give the pixel centre (and (1, 0) the next pixel's). No lens
   distortion (`distorted_frame_ray`).
+
+  Without jitter the arithmetic is that of MuJoCo Warp's `compute_ray`, but for an orthographic
+  ray's x: upstream multiplies by the sensor width directly (equal up to one rounding).
   """
   lens = pix.lens
   znear = image_plane(lens)
-  if subdiv <= 1:
-    if pix.jitter[0] == 0.0 and pix.jitter[1] == 0.0:
-      return compute_ray(
-        lens.projection,
-        pix.fovy,
-        lens.sensorsize,
-        pix.intrinsics,
-        pix.width,
-        pix.height,
-        pix.px + sx,
-        pix.py + sy,
-        znear,
-      )
-    window = camera_window(lens.projection, pix.fovy, lens.sensorsize, pix.intrinsics, pix.width, pix.height, znear)
-    u = (wp.float32(pix.px + sx) + 0.5 + pix.jitter[0]) / wp.float32(pix.width)
-    v = (wp.float32(pix.py + sy) + 0.5 + pix.jitter[1]) / wp.float32(pix.height)
-    x = window[0] + (window[1] - window[0]) * u
-    y = window[2] + (window[3] - window[2]) * v
-    if lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)):
-      return wp.vec3(0.0, 0.0, -1.0), wp.vec3(x, y, 0.0)
-    return wp.normalize(wp.vec3(x, y, -znear)), wp.vec3(0.0, 0.0, 0.0)
-  img_w = pix.width * subdiv
-  img_h = pix.height * subdiv
+  cells = wp.max(subdiv, 1)
+  img_w = pix.width * cells
+  img_h = pix.height * cells
   window = camera_window(lens.projection, pix.fovy, lens.sensorsize, pix.intrinsics, img_w, img_h, znear)
   jx, jy = _sample_offset(pix.px, pix.py, subdiv, sx, sy)
-  u = (wp.float32(pix.px * subdiv + sx) + jx) / wp.float32(img_w)
-  v = (wp.float32(pix.py * subdiv + sy) + jy) / wp.float32(img_h)
-  x = window[0] + (window[1] - window[0]) * u
-  y = window[2] + (window[3] - window[2]) * v
+  px = wp.float32(pix.px * cells + sx) + jx
+  py = wp.float32(pix.py * cells + sy) + jy
+  if subdiv <= 1:
+    px += pix.jitter[0]
+    py += pix.jitter[1]
+  x = window[0] + (window[1] - window[0]) * (px / wp.float32(img_w))
+  y = window[2] + (window[3] - window[2]) * (py * (1.0 / wp.float32(img_h)))
   if lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)):
     return wp.vec3(0.0, 0.0, -1.0), wp.vec3(x, y, 0.0)
   return wp.normalize(wp.vec3(x, y, -znear)), wp.vec3(0.0, 0.0, 0.0)
 
 
 @wp.func
-def opencv_frame_ray(
+def opencv_ray(
   # In:
   pix: Pixel,
-  subdiv: wp.int32,
-  sx: wp.int32,
-  sy: wp.int32,
+  direction: wp.vec3,
+  offset: wp.vec3,
 ) -> tuple[wp.vec3, wp.vec3, bool]:
-  """Single-projection perspective + OpenCV `undistort_valid` camera-frame ray (zero wide-angle
-  fisheye / f-theta / double-sphere code), returning `(direction, offset, valid)`."""
-  direction, offset = camera_frame_ray(pix, subdiv, sx, sy)
+  """`(direction, offset, valid)` of a perspective camera's ray (`camera_frame_ray`) bent by the
+  camera's OpenCV distortion."""
   if pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)) or wp.length_sq(pix.distortion) == 0.0:
     return direction, offset, True
   inv_z = -1.0 / direction[2]
@@ -1327,13 +1299,8 @@ def distorted_frame_ray_valid(
     ftheta_direction, ftheta_valid = ftheta_frame_ray(pix, subdiv, sx, sy)
     return ftheta_direction, wp.vec3(0.0), ftheta_valid
   direction, offset = camera_frame_ray(pix, subdiv, sx, sy)
-  if pix.lens.projection == wp.static(int(ProjectionType.ORTHOGRAPHIC)) or wp.length_sq(pix.distortion) == 0.0:
-    return direction, offset, True
-  inv_z = -1.0 / direction[2]
-  u, ok = undistort_valid(pix.distortion, direction[0] * inv_z, -direction[1] * inv_z)
-  if not ok:
-    return wp.vec3(0.0, 0.0, -1.0), wp.vec3(0.0, 0.0, 0.0), False
-  return wp.normalize(wp.vec3(u[0], -u[1], -1.0)), offset, True
+  bent, bent_offset, valid = opencv_ray(pix, direction, offset)
+  return bent, bent_offset, valid
 
 
 @wp.func

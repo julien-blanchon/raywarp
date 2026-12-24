@@ -8,9 +8,17 @@ uv sync --all-extras   # also fetches the OptiX headers and the MDL SDK, and com
 uv run raywarp info
 ```
 
-[`loops.cpp`](raywarp/scene/images/loops/loops.cpp) holds the few image loops that NumPy runs slowly when a scene loads.
+You need a C++17 compiler. `loops.cpp` holds the few image loops that NumPy runs slowly when a scene loads.
 
-Read [how it works](docs/how-it-works.md) first. It explains the words used below.
+Then read [how it works](docs/how-it-works.md). It explains the words used below.
+
+| you want to | go to |
+| --- | --- |
+| find your way in the code | [Where things are](#where-things-are) |
+| change how something looks | [Change a kernel](#change-a-kernel-and-see-the-result) |
+| add a setting, material input, light, post effect, output, preset, scene or simulator | [Recipes](#recipes) |
+| run the right tests | [Tests](#tests) |
+| open a pull request | [Before a pull request](#before-a-pull-request) |
 
 ## Where things are
 
@@ -45,6 +53,8 @@ A good place to start reading is `Renderer.eager_frame` in
 
 ## Change a kernel and see the result
 
+A kernel is a function that runs on the device, written in Python and compiled by Warp.
+
 1. Find the function. What happens at a hit is in `core/shade/`; what happens to the finished image is in `core/post/`.
    The path of a camera ray, from the first hit to the reflections, is in
    [`thin_fast_rich_programs.py`](raywarp/core/trace/optix/device/thin_fast_rich_programs.py), for both tracers.
@@ -63,38 +73,52 @@ A good place to start reading is `Renderer.eager_frame` in
    software tracer with `performance.traversal="software"`.
 5. Compare the reference images (below) and measure the time.
 
+### If a pixel program gets slower
+
+With OptiX, two things cost more than the arithmetic you see:
+
+- **What a program still needs after a ray.** OptiX saves it to memory before each ray and loads it afterwards. Read a
+  value again after the ray instead of keeping it, and trace first, then shade.
+- **Rays that skip a call.** The GPU runs rays in groups. If some skip a ray that others trace, the group splits, and the
+  code that follows runs once for each part. Before long code, let every ray make the call and give those that do not
+  need it an empty mask (`make_closest_ray` in `closest.py`).
+
+Time the change on several scenes, with and without moving objects. A gain on one scene is often a loss on another.
+
+## Recipes
+
+Each recipe lists every place to edit. Paths start at `raywarp/` unless they name another folder.
+
 ### Add a setting
 
-Add a field to its group in `raywarp/settings/`, with a line in the docstring (the docs show its first sentence) and
-its limits. For the light and the materials, use it in `core/build/variants/resolve.py`, which turns settings into what
-the kernels read, then in the kernel. For the finished image, see [post effects](#add-a-post-effect). Then run
-`python tools/settings_table.py --write` to update the table in the docs. A setting that has no
-effect together with another one must be refused by `RenderSettings.check`.
+1. Add a field to its group in `settings/`, with its limits and a line in the docstring. The docs show the first
+   sentence of that line.
+2. Use it. For light and materials: in `core/build/variants/resolve.py`, which turns settings into what the kernels
+   read, then in the kernel. For the finished image: see [post effects](#add-a-post-effect).
+3. If it does nothing while another setting is off, add a row to `_NEEDS` in `settings/render.py`.
+   `RenderSettings.check` then refuses it and says what to turn on.
+4. Run `python tools/settings_table.py --write` to update the table in the docs.
 
 ### Add a material input
 
-`material.reflectance` is a small one to follow: search for `material_reflectance`. The kernels and
-`PerWorld(material=[...])` need these:
+`material.reflectance` is a small one to follow: search for `material_reflectance`.
+
+For the kernels and `PerWorld(material=[...])`:
 
 1. A `row(...)` in `core/pipeline/frame.py`, with its limits and its neutral value. Randomisation and checks follow from it.
 2. Its first values: the dict that `_tables` returns in `core/pipeline/upload/build.py`.
 3. A member `material_<name>` of `Materials` and `LayeredMaterials` in `core/shade/materials/material.py`.
 4. The same member for the camera's rays, in `core/trace/optix/device/`: `COMMON_MATS_FIELDS` in `thin_fast_common.py`,
    `FastCoatMaterials` in `thin_fast_programs.py`, `RichMaterials` in `thin_fast_rich_programs.py`.
-5. The code that reads it: `core/shade/materials/evaluate.py`.
+5. The code that reads it: `core/shade/materials/evaluate.py`. Cloth and other flexes read it on their own, in
+   `core/shade/materials/flex.py` and in `thin_fast_rich_programs.py`.
 
-For a value that `rw.Material` and scene files can set, add these:
+For a value that `rw.Material` and scene files can set, also:
 
 6. The field and its limits: `material.py`, `tables.py` and `checks.py` in `scene/model/`, and a row in `COVERAGE` in
    `openpbr.py` there.
 7. From the scene to the GPU: `core/pipeline/derive/materials.py`.
 8. The formats: `formats/usd/materials/mtlx_direct.py` and `formats/gltf/to_scene.py`.
-
-### Add a source
-
-An adapter has two functions. `load(source)` fills an `rw.SceneBuilder` and reports everything it drops
-or approximates. `binding(scene, source)` returns the arrays of a simulator state on each frame. The Newton adapter is the
-one to copy. `tests/fixtures/conformance.py` holds the checks that every adapter has to pass.
 
 ### Add a light
 
@@ -121,8 +145,7 @@ value missing there has no effect when it changes.
 
 **An effect that reads neighbouring pixels** needs its own kernels. Bloom is the one to copy.
 
-1. Its settings go into a group in `raywarp/settings/`: `Post` in `surfaces.py`. A setting that does nothing while the
-   effect is off gets a row in `_NEEDS` in `render.py`.
+1. Its settings go into `Post` in `settings/surfaces.py`, as in [add a setting](#add-a-setting).
 2. An effect on the linear image makes `deferred` in `settings/imaging.py` return true; `deferred_without_auto` in
    `render.py` gives it the setting.
 3. The kernels go into `core/post/display/`. `Imaging` in `deferred.py` there runs them; add them to
@@ -153,10 +176,19 @@ value missing there has no effect when it changes.
 
 ### Add a preset
 
-Add a dict to `raywarp/settings/presets.py` with the same fields as the others, and its name to `PRESETS`: the command
-line and the viewer read that. Export it in `settings/__init__.py` and `raywarp/__init__.py`, list it in
+Add a dict to `settings/presets.py` with the same fields as the others, and its name to `PRESETS`: the command
+line and the viewer read that. Export it in `settings/__init__.py` and in raywarp's own `__init__.py`, list it in
 `tests/contracts/test_namespace.py`, and add a column to the table in [settings](docs/settings.md#presets) and a line to
 `MODES` in `benchmarks/renderers/raywarp.py`.
+
+### Add a simulator or file format
+
+The code that reads one source is called an adapter. The Newton adapter is the one to copy. It has two functions:
+
+- `load(source)` fills an `rw.SceneBuilder` and reports everything it drops or approximates.
+- `binding(scene, source)` says which arrays of the simulator's state to read on each frame. A file format has none.
+
+`tests/fixtures/conformance.py` holds the checks that every adapter has to pass.
 
 ### Add a scene
 
@@ -167,7 +199,7 @@ line and the viewer read that. Export it in `settings/__init__.py` and `raywarp/
 
 ## Tests
 
-Run the tests of what you changed, not all of them:
+Run the tests of what you changed. The full suite is slow.
 
 ```bash
 uv run pytest tests/render/test_shadows.py -n 2
@@ -184,17 +216,18 @@ uv run pytest tests/tooling/test_docs.py -k quickstart
 | `tests/contracts` | the API, imports, types, and rules for the code |
 | `tests/tooling` | docs, examples, command line, viewer |
 
-The first run compiles many kernels and is slow. The full suite takes two steps on a machine with a GPU:
+The first run compiles many kernels. To run everything on a machine with a GPU, take two steps:
 
 ```bash
 CUDA_VISIBLE_DEVICES= uv run pytest -n 2                            # everything, on the CPU; tests that need CUDA are skipped
 uv run pytest tests/optix_backend tests/render tests/golden -n 2    # these also on the GPU
 ```
 
-Hide the GPU for the first step. With a GPU as Warp's default device, about a hundred tests fail, because they
-build their data on the CPU.
+The first step hides the GPU, because many tests build their data on the CPU and fail when Warp picks the GPU.
 
-**Reference images.** `tests/golden` renders fixed scenes and compares them with stored images.
+### Reference images
+
+`tests/golden` renders fixed scenes and compares them with stored images.
 
 ```bash
 uv run pytest tests/golden -n 2                         # CPU
@@ -205,7 +238,7 @@ uv run pytest tests/golden --update-golden              # accept the new look
 
 If an image changes, look at the old and the new one before you accept it, and say in the commit why it changed.
 
-**Before a pull request:**
+### Before a pull request
 
 ```bash
 uv run ruff check && uv run ruff format --check
@@ -245,6 +278,8 @@ For one renderer on your own scene, `raywarp profile` is quicker.
 
 ## Docs
 
-The tests run every Python block of `README.md` and `docs/`, in order, on the CPU. A block that cannot run there starts with
-`# docs: skip (reason)` or `# docs: requires cuda`. Keep pages short, and write each fact in one place.
-Diagrams are SVG files in `docs/figures/` with a dark mode; look at both before you commit.
+- The tests run every Python block of `README.md` and `docs/`, in order. A block that cannot run everywhere starts with
+  `# docs: skip (reason)` or `# docs: requires cuda` (or `torch`, `mjlab`, ...).
+- Each page answers one question. Start with what the reader can do and an example, put exceptions last.
+- Write each fact in one place and link to it.
+- Diagrams are SVG files in `docs/figures/` with a dark mode. Look at both modes before you commit.

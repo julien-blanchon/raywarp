@@ -72,7 +72,7 @@ class Exposure:
     ev100: the manual exposure value (R; read under "manual" only).
     metering: pixel weights: "average" (all equal), "center" (a smooth fall-off around the image
       centre, a fifth of the half height wide) or "spot" (a disc of that radius) (R).
-    key: exposed luminance of the metered mean (middle grey) (R).
+    key: brightness that the measured average gets in the image, in linear light (middle grey) (R).
     compensation: exposure compensation [EV] (+1: one stop brighter) (R).
     min_ev, max_ev: range of the metered EV100 (R).
     adaptation: "locked", "continuous" or "per_frame" (above) (R; the state is always kept).
@@ -131,10 +131,10 @@ class Grading:
     saturation: scale of the chroma around the luminance, 1: unchanged, 0: grey (R).
     lut: optional 3D color-grading LUT preset name (`"filmic"`, `"warm"`, `"cool"`, ...) or path
       to an Adobe `.cube` file applied after tone mapping on display RGB (R; zero recompilation).
-    lut_strength: blend strength of the post-display 3D LUT in `[0, 1]` (R; 0: identity, 1: full).
-    lut_input_space: input space for the 3D LUT: `"display"` (sRGB display RGB after tone mapping,
-      default) or `"log_hdr"` (log2-encoded scene-linear HDR `[-10, +6]` EV fused into the deferred
-      display pass) (R).
+    lut_strength: how strongly the colour table `lut` applies (R; 0: not at all, 1: fully).
+    lut_input_space: whether `lut` reads the finished display colours or the light before them:
+      `"display"` (sRGB display RGB after tone mapping, default) or `"log_hdr"` (log2-encoded
+      scene-linear HDR `[-10, +6]` EV fused into the deferred display pass) (R).
   """
 
   kelvin: float = memory_field(D65_KELVIN, ge=1000, le=40000)

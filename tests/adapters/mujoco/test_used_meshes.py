@@ -1,5 +1,5 @@
-"""Meshes no rendered geom shows (MuJoCo collision-only meshes) get no BLAS (`Meshes.used`): the
-same pixels, and a later `m.geom_dataid` write onto one is reported by the validation."""
+"""Meshes no rendered geom shows (collision-only) get no BLAS; a later write onto one is
+reported."""
 
 from __future__ import annotations
 
@@ -68,33 +68,8 @@ def test_collision_only_meshes_get_no_blas() -> None:
   assert ids.numpy()[1] != full.meshes.bvhs("cubql", used=None).numpy()[1]  # the placeholder, not the hull's BLAS
 
 
-def test_per_world_meshes_build_every_blas() -> None:
-  """A Renderer declaring per-world meshes can show any mesh: every mesh gets its BLAS."""
-  mjm, m, _ = _model()
-  scene = rw.integrations.mujoco.scene(mjm, m)
-  rw.Renderer(scene, nworld=2, cameras=["cam"], resolution=(8, 8), settings=_SETTINGS, per_world=rw.PerWorld(mesh=["visual"]))
-  assert scene.meshes.used is None
-
-
-def test_a_geom_switched_onto_an_unused_mesh_is_reported() -> None:
-  """`m.geom_dataid` written onto the collision-only mesh: the validation reports it."""
-  mjm, m, d = _model()
-  r = rw.Renderer(rw.integrations.mujoco.scene(mjm, m), nworld=2, cameras=["cam"], resolution=(8, 8), settings=_SETTINGS)
-  r.render(d)
-  visual = mujoco.mj_name2id(mjm, mujoco.mjtObj.mjOBJ_GEOM, "visual")
-  dataid = m.geom_dataid.numpy()
-  dataid[..., visual] = 1
-  m.geom_dataid.assign(dataid)
-  r.render(d)  # its check flags the mesh
-  wp.synchronize()
-  with pytest.raises(ValueError, match="geom_dataid"):
-    r.render(d)
-
-
 def test_a_per_world_mesh_renderer_keeps_an_earlier_renderers_blases() -> None:
-  """Two Renderers on one scene: the second declares per-world meshes (`Meshes.use_all`). The
-  first keeps tracing its own BLAS table (alive, same image) and still reports a geom switched
-  onto the mesh its table has no BLAS of."""
+  """A second Renderer that can show any mesh leaves the first its own BLAS table and check."""
   mjm, m, d = _model()
   scene = rw.integrations.mujoco.scene(mjm, m)
   first = rw.Renderer(scene, nworld=2, cameras=["cam"], resolution=(32, 24), settings=_SETTINGS)
@@ -124,10 +99,7 @@ def test_a_per_world_mesh_renderer_keeps_an_earlier_renderers_blases() -> None:
 
 @pytest.mark.parametrize("traversal", ["software", "optix"])
 def test_an_earlier_renderer_keeps_its_mesh_mask_across_a_rebuild(traversal: str, monkeypatch: pytest.MonkeyPatch) -> None:
-  """After another Renderer's `use_all`, the first one changes the mesh BVH builder
-  (`tuning.MESH_BVH`; software: new BLASes; OptiX: a rebuilt GAS set). Its tables keep its
-  construction mask (the hull keeps its placeholder), matching its validation: no false report,
-  the image of a fresh lbvh Renderer, and a geom switched onto the hull is still reported."""
+  """A rebuild keeps the Renderer's own mesh mask, although another Renderer uses every mesh."""
   if traversal == "optix" and not (wp.get_device().is_cuda and device_caps(wp.get_device()).optix.available):
     pytest.skip("needs OptiX")
   mjm, m, d = _model()

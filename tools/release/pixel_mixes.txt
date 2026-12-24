@@ -1,0 +1,201 @@
+# The mixes of features (`pixel_versions.FEATURES`) of training scenes, each after its weight: 20 for
+# a whole scene, 10 for a robot's scene of MuJoCo, 1 for a small scene made to use one or two features.
+13 area boxes rounds reflect twosided shared compact
+2 area boxes rounds reflect twosided shared compact envlit sky
+1 area boxes rounds reflect twosided shared compact o_light o_surface o_hits o_display
+1 area boxes rounds reflect twosided shared compact o_surface
+1 area boxes rounds reflect twosided shared compact o_surface o_hits
+1 area boxes rounds reflect twosided shared tex compact
+2 area boxes rounds twosided shared compact
+1 area boxes twosided shared compact envlit sky
+1 area coat boxes rounds reflect twosided shared compact
+1 area coat boxes rounds reflect twosided shared compact envlit sky
+1 area coat boxes rounds reflect twosided shared tex compact
+1 area coat glass boxes rounds reflect twosided shared compact
+1 area coat horizon boxes rounds reflect twosided shared tex maps compact normal orm
+1 area coat layers boxes rounds reflect twosided shared compact fuzz
+1 area custom boxes rounds reflect twosided shared compact
+1 area custom boxes rounds reflect twosided shared tex compact
+2 area cutout boxes rounds reflect twosided shared tex maps compact opacity
+1 area cutout glass boxes rounds reflect twosided shared tex maps compact opacity
+1 area fog boxes rounds reflect twosided shared compact
+1 area fog boxes rounds reflect twosided shared compact envlit sky
+1 area fog glass boxes rounds reflect twosided shared compact
+5 area glass boxes rounds reflect twosided shared compact
+2 area glass boxes rounds reflect twosided shared compact envlit sky
+1 area glass boxes rounds reflect twosided shared compact o_light o_surface o_hits o_display
+1 area glass boxes rounds reflect twosided shared tex compact
+1 area glass boxes rounds twosided shared compact
+1 area grid boxes rounds reflect twosided shared compact
+1 area grid panels ranking cap spot boxes rounds reflect twosided shared compact
+1 area grid panels ranking cap spot boxes twosided shared compact envlit sky
+20 area grid panels ranking cap spot coat horizon uv glass reflect twosided shared tex maps compact envlit sky normal orm
+20 area grid panels ranking cap spot coat layers horizon cutout glass reflect twosided shared tex maps compact envlit sky anisotropy fuzz normal orm opacity
+20 area grid panels ranking cap spot coat layers horizon cutout glass reflect twosided shared tex maps compact envlit sky anisotropy normal orm emissive opacity
+20 area grid panels ranking cap spot coat layers horizon cutout glass reflect twosided shared tex maps compact envlit sky normal orm opacity
+20 area grid panels ranking cap spot coat layers horizon cutout glass reflect twosided shared tex maps compact normal orm emissive opacity
+20 area grid panels ranking cap spot horizon cutout glass reflect twosided shared tex maps compact envlit sky normal orm emissive opacity
+20 area grid panels ranking cap spot horizon cutout glass reflect twosided shared tex maps compact envlit sky normal orm opacity
+20 area grid panels ranking cap spot horizon uv cutout glass reflect twosided shared tex maps compact envlit sky normal orm emissive opacity
+20 area grid panels ranking cap spot materials horizon uv cutout glass reflect twosided shared tex maps compact normal orm opacity
+20 area grid panels ranking cap spot materials horizon uv glass reflect twosided shared tex maps compact envlit sky normal orm emissive opacity
+3 area grid ranking cap boxes rounds reflect twosided shared compact
+3 area grid ranking cap boxes twosided shared compact envlit sky
+1 area grid ranking cap soft boxes rounds reflect twosided shared compact
+1 area grid ranking cap soft boxes twosided shared compact envlit sky
+2 area grid ranking cap spot boxes rounds reflect twosided shared compact
+2 area grid ranking cap spot boxes twosided shared compact envlit sky
+1 area headlight boxes rounds reflect twosided shared compact
+1 area headlight glass boxes rounds reflect twosided shared compact
+1 area headlight horizon boxes rounds reflect twosided shared tex maps compact normal orm
+4 area horizon boxes rounds reflect twosided shared tex maps compact normal orm
+1 area horizon boxes rounds reflect twosided shared tex maps compact normal orm o_light o_surface o_hits o_display
+1 area horizon boxes rounds reflect twosided shared tex maps compact normal orm o_surface o_hits
+2 area horizon glass boxes rounds reflect twosided shared tex maps compact normal orm
+2 area horizon lens boxes rounds reflect twosided shared tex maps compact normal orm
+1 area layers boxes rounds reflect twosided shared compact anisotropy
+1 area layers boxes rounds reflect twosided shared compact envlit sky fuzz
+1 area layers boxes rounds reflect twosided shared compact fuzz
+1 area layers boxes rounds reflect twosided shared tex compact anisotropy
+1 area layers boxes rounds reflect twosided shared tex compact fuzz
+1 area layers horizon boxes rounds reflect twosided shared tex maps compact fuzz normal orm
+6 area lens boxes rounds reflect twosided shared compact
+2 area lens glass boxes rounds reflect twosided shared compact
+1 area materials boxes rounds reflect twosided shared compact
+1 area materials boxes rounds reflect twosided shared compact envlit sky
+2 area panels ranking spot boxes rounds reflect twosided shared compact
+20 area panels ranking spot coat layers horizon glass reflect twosided shared tex maps compact anisotropy normal orm emissive
+2 area panels spot boxes twosided shared compact envlit sky
+1 area ranking boxes rounds reflect twosided shared compact
+20 area ranking cap spot horizon uv cutout reflect twosided shared tex maps compact normal orm emissive opacity
+8 area ranking spot boxes rounds reflect twosided shared compact
+2 area ranking spot boxes rounds reflect twosided shared compact envlit sky
+1 area ranking spot coat boxes rounds reflect twosided shared compact
+1 area ranking spot coat boxes rounds reflect twosided shared compact envlit sky
+1 area ranking spot cutout boxes rounds reflect twosided shared tex maps compact opacity
+1 area ranking spot glass boxes reflect twosided shared compact envlit sky
+1 area ranking spot glass boxes rounds reflect twosided shared compact
+20 area ranking spot horizon cutout reflect twosided shared tex maps compact envlit sky normal orm opacity
+1 area ranking spot layers boxes rounds reflect twosided shared compact anisotropy
+1 area ranking spot layers boxes rounds reflect twosided shared compact envlit sky anisotropy
+1 area ranking spot layers boxes rounds reflect twosided shared compact fuzz
+1 area ranking spot lens boxes rounds reflect twosided shared compact
+1 area ranking spot materials boxes rounds reflect twosided shared compact
+1 area ranking spot materials boxes rounds reflect twosided shared compact envlit sky
+1 area ranking spot soft boxes rounds reflect twosided shared compact
+2 area soft boxes rounds reflect twosided shared compact
+7 area spot boxes twosided shared compact envlit sky
+20 area spot custom glass boxes reflect twosided shared tex maps compact emissive
+20 area spot glass boxes reflect twosided shared tex compact envlit sky
+1 area spot layers boxes rounds twosided shared compact envlit sky fuzz
+1 area spot lens boxes twosided shared compact envlit sky
+1 area spot soft boxes twosided shared compact envlit sky
+1 boxes reflect shared sky
+1 boxes rounds reflect twosided shared compact envlit sky
+1 boxes rounds twosided shared compact
+1 boxes rounds twosided shared compact envlit sky
+1 boxes twosided shared compact
+34 boxes twosided shared compact envlit sky
+1 boxes twosided shared compact envlit sky o_light o_surface o_hits o_display
+1 boxes twosided shared compact envlit sky o_surface
+1 boxes twosided shared compact envlit sky o_surface o_hits
+1 boxes twosided shared tex compact envlit sky
+2 coat boxes rounds reflect twosided shared compact envlit sky
+1 coat boxes rounds reflect twosided shared tex compact envlit sky
+1 coat glass boxes rounds reflect twosided shared compact envlit sky
+1 coat horizon boxes rounds reflect twosided shared tex maps compact envlit sky normal orm
+1 coat layers boxes rounds reflect twosided shared compact envlit sky fuzz
+1 custom boxes rounds twosided shared compact envlit sky
+1 custom boxes rounds twosided shared tex compact envlit sky
+2 cutout boxes twosided shared tex maps compact envlit sky opacity
+21 cutout glass boxes reflect twosided shared tex maps compact envlit sky opacity
+2 fog boxes twosided shared compact envlit sky
+1 fog glass boxes reflect twosided shared compact envlit sky
+3 glass boxes reflect twosided shared compact envlit sky
+1 glass boxes reflect twosided shared compact envlit sky o_light o_surface o_hits o_display
+1 glass boxes reflect twosided shared tex compact envlit sky
+4 glass boxes rounds reflect twosided shared compact envlit sky
+1 glass boxes twosided shared compact envlit sky
+1 grid boxes twosided shared compact envlit sky
+1 headlight boxes twosided shared compact envlit sky
+1 headlight custom glass boxes reflect own shared sky
+10 headlight custom planes boxes own shared tex sky
+10 headlight custom planes boxes rounds own shared tex sky
+1 headlight custom planes boxes rounds reflect own shared tex sky
+1 headlight custom planes rounds reflect own shared tex sky
+1 headlight flex planes boxes reflect own shared tex sky
+1 headlight flex planes glass boxes reflect own shared tex sky
+1 headlight flex planes lens reflect own tex sky
+4 headlight flex planes reflect own tex sky
+1 headlight glass boxes reflect twosided shared compact envlit sky
+1 headlight glass reflect shared tex
+1 headlight glass reflect shared tex maps orm
+1 headlight glass reflect shared tex maps orm emissive
+1 headlight grid planes reflect own tex sky
+1 headlight grid ranking cap planes boxes reflect own shared tex sky
+1 headlight grid ranking cap planes reflect own tex sky
+1 headlight grid ranking cap spot planes reflect own tex sky
+1 headlight horizon boxes reflect twosided shared tex maps compact envlit sky normal orm
+1 headlight horizon glass reflect shared tex maps normal orm
+1 headlight horizon glass reflect shared tex maps normal orm emissive
+1 headlight horizon reflect shared tex maps normal
+1 headlight horizon reflect shared tex maps normal orm
+1 headlight horizon reflect shared tex maps normal orm emissive
+1 headlight own tex
+20 headlight planes boxes own shared
+2 headlight planes boxes reflect own shared tex sky
+1 headlight planes boxes reflect own shared tex sky o_light o_surface o_hits o_display
+1 headlight planes fog reflect own tex sky
+2 headlight planes glass boxes reflect own shared tex sky
+1 headlight planes glass boxes rounds reflect own shared tex sky
+2 headlight planes lens reflect own tex sky
+31 headlight planes own tex sky
+8 headlight planes reflect own tex sky
+1 headlight planes reflect own tex sky o_light o_surface o_hits o_display
+1 headlight planes reflect own tex sky o_surface o_hits
+1 headlight planes rounds reflect own shared tex sky
+1 headlight reflect shared
+1 headlight reflect shared tex
+1 headlight reflect shared tex maps emissive
+1 headlight reflect shared tex maps orm
+1 headlight shared tex
+1 headlight shared tex maps emissive
+1 headlight spot custom planes rounds own tex sky
+1 headlight spot flex custom planes boxes own tex sky
+1 headlight spot flex custom planes own tex sky
+1 headlight spot flex custom planes rounds own tex sky
+1 headlight spot flex planes boxes own shared tex sky
+1 headlight spot flex planes boxes own tex sky
+1 headlight spot flex planes own
+1 headlight spot flex planes own tex sky
+1 headlight spot flex planes reflect own tex sky
+1 headlight spot flex planes rounds own shared tex sky
+1 headlight spot flex planes rounds own tex sky
+10 headlight spot planes boxes rounds own shared tex sky
+10 headlight spot planes own shared tex sky
+10 headlight spot planes own tex sky
+1 headlight spot planes reflect own tex sky
+1 headlight spot planes rounds own shared tex
+10 headlight spot planes rounds own tex sky
+1 headlight spot planes tex sky
+3 horizon boxes reflect twosided shared tex maps compact envlit sky normal orm
+1 horizon boxes reflect twosided shared tex maps compact envlit sky normal orm o_light o_surface o_hits o_display
+1 horizon boxes reflect twosided shared tex maps compact envlit sky normal orm o_surface o_hits
+1 horizon boxes rounds reflect twosided shared tex maps compact envlit sky normal orm
+1 horizon glass boxes reflect twosided shared tex maps compact envlit sky normal orm
+1 horizon glass boxes rounds reflect twosided shared tex maps compact envlit sky normal orm
+2 horizon lens boxes reflect twosided shared tex maps compact envlit sky normal orm
+1 layers boxes rounds reflect twosided shared compact envlit sky anisotropy
+1 layers boxes rounds reflect twosided shared tex compact envlit sky anisotropy
+2 layers boxes rounds twosided shared compact envlit sky fuzz
+1 layers boxes rounds twosided shared tex compact envlit sky fuzz
+1 layers horizon boxes rounds reflect twosided shared tex maps compact envlit sky fuzz normal orm
+6 lens boxes twosided shared compact envlit sky
+2 lens glass boxes reflect twosided shared compact envlit sky
+2 materials boxes rounds reflect twosided shared compact envlit sky
+1 ranking spot planes reflect tex envlit sky
+3 soft boxes twosided shared compact envlit sky
+1 spot boxes twosided shared compact envlit sky
+1 spot cutout boxes twosided shared tex maps compact envlit sky opacity
+1 spot horizon glass rounds reflect shared tex maps normal orm emissive
+1 spot planes own tex envlit sky

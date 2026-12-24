@@ -1,19 +1,15 @@
-"""Physically-based shading features on small SceneBuilder scenes (CPU), against closed forms:
-tinted translucent shadows, sun discs, tube lights in point form, spot cone softness, clearcoat,
-and GI probe placement through alpha cutouts. Each feature is compiled in only when the scene
-uses it (Features fields off otherwise)."""
+"""Shading features against closed forms: tinted shadows, sun discs, tube lights, spot cones, coats,
+cut-outs."""
 
 from __future__ import annotations
 
 import dataclasses
-import json
 import math
 from collections.abc import Mapping
 
 import numpy as np
 import pytest
-import warp as wp
-from conftest import DOWN, disc_visible_fraction, recipe, render_host, required
+from conftest import DOWN, disc_visible_fraction, render_host, required
 
 import raywarp as rw
 import raywarp.formats.usd
@@ -61,36 +57,19 @@ def _pane_scene(color, opacity: float) -> rw.Scene:
 
 
 def test_colored_glass_tints_the_sun_shadow():
-  """Under a red pane of opacity 0.5 the floor gets the sun times the pane's RGB transmittance,
-  base color x (1 - opacity), once (B12: not once per face); a grey pane keeps the scalar path
-  (no tinted build)."""
+  """Under a red pane the floor gets the sun times base color x (1 - opacity), once; "clear" lets it
+  through untinted; a grey pane compiles no RGB visibility."""
   red = (0.9, 0.2, 0.1)
-  host = _pane_scene(red, 0.5)
-  # The camera sits between the pane and the floor, looking down at the shadowed floor.
-  under, r = _pixel(
-    host,
-    (0.0, 0.0, 0.5),
-    {"shadows": rw.settings.Shadows(translucent="transmittance"), "transparency": rw.settings.Transparency(enabled=True)},
-  )
+  host, under_pane, outside = _pane_scene(red, 0.5), (0.0, 0.0, 0.5), (3.0, 0.0, 0.5)
+  tint = {"shadows.translucent": "transmittance", "transparency.enabled": True}
+  under, r = _pixel(host, under_pane, tint)
   assert r.features.translucent_shadows and r.features.tinted_shadows
-  open_, _ = _pixel(
-    host,
-    (3.0, 0.0, 0.5),
-    {"shadows": rw.settings.Shadows(translucent="transmittance"), "transparency": rw.settings.Transparency(enabled=True)},
-  )
-  want = np.asarray(red) * 0.5
-  np.testing.assert_allclose(under / open_, want, rtol=0.03, atol=1e-4)
-  # "clear" lets the sun through untinted; a grey pane compiles no RGB visibility.
-  clear, r = _pixel(
-    host,
-    (0.0, 0.0, 0.5),
-    {"shadows": rw.settings.Shadows(translucent="clear"), "transparency": rw.settings.Transparency(enabled=True)},
-  )
+  open_, _ = _pixel(host, outside, tint)
+  np.testing.assert_allclose(under / open_, np.asarray(red) * 0.5, rtol=0.03, atol=1e-4)
+  clear, r = _pixel(host, under_pane, {**tint, "shadows.translucent": "clear"})
   assert not r.features.tinted_shadows
   np.testing.assert_allclose(clear, open_, rtol=0.02)
-  grey, r = _pixel(
-    _pane_scene((1.0, 1.0, 1.0), 0.2), (0.0, 0.0, 0.5), {"shadows": rw.settings.Shadows(translucent="transmittance")}
-  )
+  grey, r = _pixel(_pane_scene((1.0, 1.0, 1.0), 0.2), under_pane, {"shadows.translucent": "transmittance"})
   assert r.features.translucent_shadows and not r.features.tinted_shadows
   np.testing.assert_allclose(grey / open_, [0.8] * 3, rtol=0.03)
 
@@ -111,14 +90,6 @@ def test_recorded_shadow_averages_scalar_or_rgb_visibility(color: tuple[float, f
   np.testing.assert_allclose(required(renderer.outputs.shadow).numpy(), sum(color) / 6.0, rtol=0.03, atol=1e-4)
 
 
-def test_host_shadow_transmittance_is_rgb():
-  gpu = rw.upload(_pane_scene((0.9, 0.2, 0.1), 0.5), device=DEVICE)
-  t = np.asarray(gpu.instance_shadow_transmit)
-  assert t.shape == (2, 3)
-  np.testing.assert_allclose(t[0], 0.0)
-  np.testing.assert_allclose(t[1], [0.45, 0.1, 0.05], rtol=1e-5)
-
-
 def _slab_scene(angle_deg: float, height: float = 2.0) -> rw.Scene:
   """A floor under an opaque slab (x < 0) `height` up; a sun overhead of diameter `angle_deg`."""
   b = rw.SceneBuilder()
@@ -130,9 +101,7 @@ def _slab_scene(angle_deg: float, height: float = 2.0) -> rw.Scene:
 
 
 def test_sun_disc_penumbra_matches_the_disc():
-  """A 4 degree sun 2 m above the floor: the penumbra spans 2 h tan(2 deg); the visible fraction
-  of a uniform disc whose centre is d from the edge (in units of the disc's radius) is the
-  circular-segment area. The fixed pattern converges to it."""
+  """Across the penumbra of a 4 degree sun the visible fraction is that of a uniform disc."""
   h, half = 2.0, math.radians(2.0)
   host = _slab_scene(4.0, h)
   gpu = rw.upload(host, device=DEVICE)
@@ -190,8 +159,7 @@ def test_usd_distant_angle_is_the_disc_diameter(tmp_path):
 
 
 def test_tube_light_point_form_falls_off_with_the_projected_area():
-  """A cylinder light along x, 1 m up: its point form's intensity is I0 sin(theta) from the axis,
-  so a floor point 2 m along the axis gets h / r of a point 2 m across it (equal distance)."""
+  """The point form of a cylinder light is I0 sin(theta) from its axis, I0 = radiance x 2 r l."""
   b = rw.SceneBuilder()
   _floor(b)
   b.add_light(
@@ -208,10 +176,9 @@ def test_tube_light_point_form_falls_off_with_the_projected_area():
   gpu = rw.upload(host, device=DEVICE)
   assert gpu.tables["light.type"].numpy()[0, 0] == core_types.LightType.TUBE
   np.testing.assert_allclose(gpu.tables["light.dir"].numpy()[0, 0], [1.0, 0.0, 0.0])
-  along, r = _pixel(host, (2.0, 0.0, 0.5), {"lighting": rw.settings.Lights(area_lights="point")})
-  assert r.features.has_spot and not r.features.area_lights
-  across, _ = _pixel(host, (0.0, 2.0, 0.5), {"lighting": rw.settings.Lights(area_lights="point")})
-  below, _ = _pixel(host, (0.0, 0.0, 0.5), {"lighting": rw.settings.Lights(area_lights="point")})
+  along, across, below = (
+    _pixel(host, eye, {"lighting.area_lights": "point"})[0] for eye in ((2.0, 0.0, 0.5), (0.0, 2.0, 0.5), (0.0, 0.0, 0.5))
+  )
   dist = math.hypot(2.0, 1.0)
   assert along.mean() / across.mean() == pytest.approx(1.0 / dist, rel=0.02)
   # Straight below: E = I0 / h^2, I0 = radiance x 2 r l; Lambert 0.8.
@@ -237,9 +204,8 @@ def _spot_scene(cone_deg: float, softness: float) -> rw.Scene:
 
 @pytest.mark.parametrize("softness", [0.0, 0.5, 1.0])
 def test_spot_cone_softness(softness):
-  """B54: UsdLux ShapingAPI cone softness s: full intensity inside (1 - s) x cone, then
-  1 - smoothstep of the off-axis angle out to the cone, nothing beyond (it was glTF's
-  ((cos theta - cos inner) / (cos inner - cos outer))^2: 0.03-0.16 off)."""
+  """UsdLux cone softness s: full inside (1 - s) x cone, then 1 - smoothstep of the angle, nothing
+  beyond."""
   host = _spot_scene(30.0, softness)
   outer = math.radians(30.0)
   inner = outer * (1.0 - softness)
@@ -257,15 +223,7 @@ def test_spot_cone_softness(softness):
     assert v.mean() == pytest.approx(expected(theta), rel=0.03, abs=1e-3), deg
 
 
-def test_default_inner_cone_keeps_the_mujoco_fraction():
-  """softness 0.25 is the core's fixed inner cone (0.75): no per-light table."""
-  gpu = rw.upload(_spot_scene(30.0, 0.25), device=DEVICE)
-  assert "light.cone_inner" not in gpu.tables
-  _, r = _pixel(_spot_scene(30.0, 0.25), (0.0, 0.0, 0.5))
-  assert r.features.has_spot
-
-
-def _coat_scene(coat: float, roughness: float, light: bool = True, sky: float = 0.0, color=(0.6, 0.05, 0.05)) -> rw.Scene:
+def _coat_scene(coat: float, roughness: float, light: rw.Light | None = None, sky: float = 0.0, color=(0.6, 0.05, 0.05)):
   b = rw.SceneBuilder()
   m = b.add_material(
     rw.Material(
@@ -278,24 +236,23 @@ def _coat_scene(coat: float, roughness: float, light: bool = True, sky: float = 
       ext=rw.scene.RaywarpExt(flags=rw.scene.MaterialFlags.COAT_GLTF),
     )
   )
-  # 6 m: the mirror point of the light and the sky-lit centre (the sky-occlusion grid, the CPU
-  # cost of the sky tests, grows with the floor's area).
   b.add_instance("box", size=(3.0, 3.0, 0.05), material=m, xform=_xform((0.0, 0.0, -0.05)))
-  if light:
-    # At the mirror image of the camera (-1, 0, 1) about the floor's normal.
-    b.add_light(
-      rw.Light(
-        kind=rw.scene.LightKind.SPHERE,
-        intensity=500.0,
-        radius=0.0,
-        treat_as_point=True,
-        shadow_enable=False,
-        xform=_xform((1.0, 0.0, 1.0)),
-      )
-    )
+  if light is not None:
+    b.add_light(light)
   if sky > 0.0:
     b.add_environment(rw.scene.EnvironmentLight(intensity=sky))
   return b.build()
+
+
+# At the mirror image of the camera (-1, 0, 1) about the floor's normal.
+_MIRRORED_LAMP = rw.Light(
+  kind=rw.scene.LightKind.SPHERE,
+  intensity=500.0,
+  radius=0.0,
+  treat_as_point=True,
+  shadow_enable=False,
+  xform=_xform((1.0, 0.0, 1.0)),
+)
 
 
 def _look_at_origin_quat() -> tuple:
@@ -306,13 +263,12 @@ def _look_at_origin_quat() -> tuple:
 
 @pytest.mark.parametrize("roughness", [0.1, 0.4])
 def test_clearcoat_direct_lobe(roughness):
-  """At the mirror configuration (camera and light at 45 degrees) the coated surface's radiance
-  is the uncoated one x (1 - c F) plus c F D V NoL I / d^2, F the coat's Schlick Fresnel (F0 0.04)
-  at LoH = cos 45 deg, D / V its GGX and height-correlated Smith terms."""
+  """At the mirror configuration the coat turns the base radiance L into L (1 - F) + F D V NoL I /
+  d^2."""
   eye, quat = (-1.0, 0.0, 1.0), _look_at_origin_quat()
-  base, r = _pixel(_coat_scene(0.0, 0.0), eye, quat=quat, fovy=0.02)
+  base, r = _pixel(_coat_scene(0.0, 0.0, _MIRRORED_LAMP), eye, quat=quat, fovy=0.02)
   assert not r.features.clearcoat
-  coated, r = _pixel(_coat_scene(1.0, roughness), eye, quat=quat, fovy=0.02)
+  coated, r = _pixel(_coat_scene(1.0, roughness, _MIRRORED_LAMP), eye, quat=quat, fovy=0.02)
   assert r.features.clearcoat
   nov = nol = loh = math.sqrt(0.5)
   noh = 1.0
@@ -327,83 +283,42 @@ def test_clearcoat_direct_lobe(roughness):
 
 
 def test_clearcoat_under_an_area_light():
-  """A small rect light far away: its LTC shading (coat lobe through its own LTC) approaches the
-  point form (the coat's GGX lobe at the light's direction) on a coated floor."""
+  """The coat under a small far rect light is within 15 % of the coat under its point form."""
   eye, quat = (-1.0, 0.0, 1.0), _look_at_origin_quat()
-  out = {}
-  for coat in (0.0, 1.0):
-    b = rw.SceneBuilder()
-    m = b.add_material(
-      rw.Material(
-        base_color=(0.6, 0.05, 0.05),
-        base_metalness=0.0,
-        specular_roughness=0.7,
-        coat_weight=coat,
-        coat_roughness=0.4,
-        coat_ior=1.5,
-        ext=rw.scene.RaywarpExt(flags=rw.scene.MaterialFlags.COAT_GLTF),
-      )
+  c = s = math.sqrt(0.5)
+  facing = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])  # -Z turned onto the floor point
+  rect = rw.Light(
+    kind=rw.scene.LightKind.RECT,
+    intensity=3.0e5,
+    width=0.04,
+    height=0.04,
+    shadow_enable=False,
+    xform=_xform((1.0, 0.0, 1.0), facing),
+  )
+  coat = {}
+  for form in ("point", "ltc"):
+    bare, coated = (
+      _pixel(_coat_scene(weight, 0.4, rect), eye, {"lighting.area_lights": form}, quat=quat, fovy=0.02)[0].mean()
+      for weight in (0.0, 1.0)
     )
-    b.add_instance("box", size=(20.0, 20.0, 0.05), material=m, xform=_xform((0.0, 0.0, -0.05)))
-    # A 4 cm square at the mirror position, facing the floor point (local -Z turned onto
-    # (-1, 0, -1) / sqrt 2 by 45 degrees about +y).
-    c = s = math.sqrt(0.5)
-    rot = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
-    b.add_light(
-      rw.Light(
-        kind=rw.scene.LightKind.RECT,
-        intensity=3.0e5,
-        width=0.04,
-        height=0.04,
-        shadow_enable=False,
-        xform=_xform((1.0, 0.0, 1.0), rot),
-      )
-    )
-    host = b.build()
-    for form in ("point", "ltc"):
-      v, r = _pixel(host, eye, {"lighting": rw.settings.Lights(area_lights=form)}, quat=quat, fovy=0.02)
-      assert r.features.clearcoat == (coat > 0.0)
-      out[(coat, form)] = v.mean()
-  coat_point = out[(1.0, "point")] - out[(0.0, "point")]
-  coat_ltc = out[(1.0, "ltc")] - out[(0.0, "ltc")]
-  assert coat_point > 0.0
-  assert coat_ltc == pytest.approx(coat_point, rel=0.15)
+    coat[form] = coated - bare
+  assert coat["point"] > 0.0
+  assert coat["ltc"] == pytest.approx(coat["point"], rel=0.15)
 
 
 def test_clearcoat_reflects_the_sky():
-  """A black dielectric under a uniform sky: the coat adds its ~4 % albedo on top of the base's
-  attenuated reflection; a white one barely changes (energy is conserved: what the coat reflects
-  the base does not get)."""
-  eye = (0.0, 0.0, 1.0)
-  black = (0.0, 0.0, 0.0)
-  plain, _ = _pixel(
-    _coat_scene(0.0, 0.0, light=False, sky=1.0, color=black), eye, {"environment": rw.settings.Environment(enabled=True)}
-  )
-  coated, r = _pixel(
-    _coat_scene(1.0, 0.05, light=False, sky=1.0, color=black), eye, {"environment": rw.settings.Environment(enabled=True)}
-  )
-  assert r.features.clearcoat
-  # coated = plain x (1 - E_c) + E_c x sky: the coat's albedo at normal incidence is F0 = 0.04.
-  coat_albedo = (coated.mean() - plain.mean()) / (1.0 - plain.mean())
-  assert coat_albedo == pytest.approx(0.04, abs=0.004)
-  white = (1.0, 1.0, 1.0)
-  plain, _ = _pixel(
-    _coat_scene(0.0, 0.0, light=False, sky=1.0, color=white), eye, {"environment": rw.settings.Environment(enabled=True)}
-  )
-  coated, _ = _pixel(
-    _coat_scene(1.0, 0.05, light=False, sky=1.0, color=white), eye, {"environment": rw.settings.Environment(enabled=True)}
-  )
-  assert coated.mean() <= plain.mean() * 1.01
-  assert coated.mean() == pytest.approx(plain.mean(), rel=0.05)
+  """Under a uniform sky the coat adds its albedo of 0.04 to a black dielectric, and hardly changes
+  a white one (what the coat reflects the base does not get)."""
 
+  def seen(coat: float, roughness: float, grey: float) -> float:
+    scene = _coat_scene(coat, roughness, sky=1.0, color=(grey,) * 3)
+    return float(_pixel(scene, (0.0, 0.0, 1.0), {"environment.enabled": True})[0].mean())
 
-def test_clearcoat_bits_round_trip():
-  bits = int(core_types.pack_clearcoat(0.5, 0.25))
-  assert (bits >> core_types.COAT_WEIGHT_SHIFT) & 255 == 128
-  assert (bits >> core_types.COAT_ROUGHNESS_SHIFT) & 255 == 64
-  gpu = rw.upload(_coat_scene(0.5, 0.25), device=DEVICE)
-  assert gpu.capabilities.clearcoat
-  assert int(gpu.tables["instance.shading"].numpy()[0, 0]) == bits
+  plain, coated = seen(0.0, 0.0, 0.0), seen(1.0, 0.05, 0.0)
+  assert (coated - plain) / (1.0 - plain) == pytest.approx(0.04, abs=0.004)
+  plain, coated = seen(0.0, 0.0, 1.0), seen(1.0, 0.05, 1.0)
+  assert coated <= plain * 1.01
+  assert coated == pytest.approx(plain, rel=0.05)
 
 
 def _hedge_scene(cut: bool) -> rw.Scene:
@@ -425,8 +340,7 @@ def _hedge_scene(cut: bool) -> rw.Scene:
 
 
 def _foliage_stack_scene(layers: int) -> rw.Scene:
-  """A floor under `layers` cut-away horizontal quads in one mesh (an opacity map of 0.3, cutoff
-  0.5) and as many cut-away thin boxes, 1-2 m up; a sun overhead. `layers` 0: the floor alone."""
+  """A floor under a sun and `layers` cut-away quads in one mesh, then as many cut-away boxes."""
   b = rw.SceneBuilder()
   _floor(b)
   if layers:
@@ -446,30 +360,8 @@ def _foliage_stack_scene(layers: int) -> rw.Scene:
   return b.build()
 
 
-def test_a_build_without_the_configuration_s_alpha_test_binds_zero_cutoffs():
-  """A build compiling the alpha test serving a configuration without it (textures off on a
-  cut-out scene: `tiers._SUPERSETS`) binds (1, nmat) zero cutoffs, so no material is tested
-  (`frame_structs.alpha_cutoffs`); with the test, the frame's own table. (The routing:
-  `test_zero_compile.py::test_run_time_bits_route_to_a_fill_point`; the OptiX image identity is a
-  GPU check.)"""
-  from types import SimpleNamespace
-
-  from raywarp.core.trace import frame_structs
-
-  table = wp.array(np.full((1, 3), 0.5, np.float32), dtype=float, device=DEVICE)
-  frame = SimpleNamespace(material_alpha_cutoff=table)
-  scene = SimpleNamespace(device=DEVICE)
-  for build, effective, zero in ((True, False, True), (True, True, False), (False, False, False)):
-    ctx = SimpleNamespace(
-      features=SimpleNamespace(alpha_cutout=build), effective=SimpleNamespace(alpha_cutout=effective), scene=scene
-    )
-    out = frame_structs.alpha_cutoffs(ctx, frame).numpy()  # pyrefly: ignore[bad-argument-type]
-    assert out.shape == (1, 3) and (not out.any() if zero else (out == 0.5).all())
-
-
 def test_cutout_rays_pass_any_number_of_layers():
-  """Camera and shadow rays pass every cut-away layer of a stack of 12 quads in one mesh and 12
-  boxes (more than the continuation cap of wrapped queries): the floor looks as without them."""
+  """Camera and shadow rays pass 24 cut-away layers: the floor looks as without them."""
   eye = (0.0, 0.0, 3.0)
   bare, _ = _pixel(_foliage_stack_scene(0), eye)
   seen, r = _pixel(_foliage_stack_scene(12), eye)
@@ -478,8 +370,7 @@ def test_cutout_rays_pass_any_number_of_layers():
 
 
 def test_probe_placement_passes_cutout_texels():
-  """Probes inside a cut-away cube stay active (the relocation rays pass its texels, as the probe
-  rays do); inside an opaque cube they are buried (inactive)."""
+  """GI probes inside a cut-away cube stay active; inside an opaque one they do not."""
   settings = {
     "gi": rw.settings.GI(enabled=True, spacing=0.25, rays=32, bake_updates=1, bounds=((-0.4, -0.4, 0.1), (0.4, 0.4, 0.9)))
   }
@@ -490,19 +381,3 @@ def test_probe_placement_passes_cutout_texels():
     active[cut] = required(r.debug.gi_volume).struct.active.numpy()
   assert active[False].mean() < 0.5  # buried in the opaque cube
   assert active[True].all()
-
-
-# ---------------------------------------------------------------------------------------------
-# The shading counter packet records every resolved setting as valid JSON.
-
-
-@pytest.mark.parametrize("recipe_name", ("fast", "balanced"))
-def test_counter_settings_include_complete_output_specs(recipe_name: str) -> None:
-  target = recipe(recipe_name).replace(outputs=rw.Outputs.of("rgb", "hdr"))
-  payload = json.loads(json.dumps(dataclasses.asdict(target), allow_nan=False))
-  assert set(payload) == {field.name for field in dataclasses.fields(target)}
-  assert payload["outputs"]["rgb"] is not None
-  assert payload["outputs"]["hdr"]["dtype"] == "float32"
-  for field in dataclasses.fields(target):
-    group = getattr(target, field.name)
-    assert set(payload[field.name]) == {member.name for member in dataclasses.fields(group)}

@@ -99,8 +99,7 @@ class Renderer[S](RendererControls[S]):
     cameras: the CameraSpecs, one per camera.
     layout: which instances are shared and where poses live (`sharing.Layout`).
     per_world_fields: the per-world appearance fields declared (qualified names).
-    features: what the settings resolve to (`resolve.Resolution.effective`; the kernels compile
-      their tier's build, `context().features`).
+    features: what the settings resolve to (`resolve.Resolution.effective`).
 
   A context manager: `with Renderer(...) as r:` closes it on exit (`close`). One thread at a time:
   a Renderer is not thread-safe (its own background compiles are). Several Renderers on several
@@ -596,10 +595,9 @@ class Renderer[S](RendererControls[S]):
       )
     geometry = geometry_settings(s)
     self._centres = PixelCentres(geometry, resolve(geometry)) if geometry is not None else None
-    self.features, self._params, self._build = resolved.effective, resolved.params, resolved.features
+    self.features, self._params, self._build = resolved.effective, resolved.params, resolved.effective
     if self._decals.active and self._build.out_word != 0:
       self._build = dataclasses.replace(self._build, out_word=self._buffers.layout.word)
-    self._relight = resolved.relight
     self._camera_model = resolved.camera
     self._arm_casters(self._casters)
     self._set_lens_optics()
@@ -642,11 +640,9 @@ class Renderer[S](RendererControls[S]):
 
   def _configure_materials(self) -> None:
     """The material tables the resolved kernels read."""
-    # The relight build's carrier (`resolve.relight_build`: every material lobe) reads them too.
-    build, tables = self._build, self._tables
-    carrier = build if self._relight is None else self._relight
-    tables.prepare_layers(self.scene, enabled=build.layered or carrier.layered)
-    self._per_world.derived.specular_weight = build.specular_weight
+    tables = self._tables
+    tables.prepare_layers(self.scene, enabled=self.features.layered)
+    self._per_world.derived.specular_weight = self.features.specular_weight
     self._report_material_limits()
     translucent = self.settings.shadows.translucent
     if self._transmit_mode != translucent:
@@ -853,7 +849,6 @@ class Renderer[S](RendererControls[S]):
       features=self._build,
       params=self._params,
       effective=self.features,
-      relight=self._relight,
       camera_model=self._camera_model,
       nworld=self.nworld,
       cameras=self._rig if full_res else self._trace_rig(),

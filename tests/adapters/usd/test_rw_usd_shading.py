@@ -1,5 +1,5 @@
-"""USD adapter materials: UsdPreviewSurface networks, and MDL through the MDL SDK (the Omniverse
-library from raywarp's copy, Unreal exports with the OmniUe4 modules the Isaac stages ship)."""
+"""UsdPreviewSurface networks and MDL library materials (raywarp's copy, Unreal exports with OmniUe4
+modules)."""
 
 from __future__ import annotations
 
@@ -29,12 +29,7 @@ UE4_MODULES = ("OmniUe4Base.mdl", "OmniUe4Function.mdl", "OmniUe4Translucent.mdl
 
 
 @pytest.fixture
-def sdk():
-  """MDL tests need the MDL SDK wheel."""
-
-
-@pytest.fixture
-def ue4(tmp_path, sdk):
+def ue4(tmp_path):
   """The OmniUe4 modules next to the test stage (the stage's own copy, as Unreal exports ship)."""
   for m in UE4_MODULES:
     shutil.copy(UE4_DIR / m, tmp_path / m)
@@ -68,8 +63,6 @@ def test_preview_surface_constants(tmp_path):
 
 
 def test_preview_surface_out_of_range_constants_are_clamped_and_reported(tmp_path):
-  """An out-of-range UsdPreviewSurface constant loads clamped and reported, as on the MaterialX
-  path (it used to fail the whole stage in `checks.material`)."""
   stage = new_stage(tmp_path)
   mat, _ = preview_material(stage, "/Looks/M", (-1.0, 0.5, 0.5), roughness=2.0, ior=0.0, opacityThreshold=2.0)
   bind(quad(stage, "/Q"), mat)
@@ -141,7 +134,7 @@ def test_preview_surface_textures(tmp_path):
   assert builder.build().meshes.uv_num[0] == 4  # the UV set named by the primvar reader was read
 
 
-def test_omnipbr_field_map_with_vendored_defaults(tmp_path, sdk):
+def test_omnipbr_field_map_with_vendored_defaults(tmp_path):
   stage = new_stage(tmp_path)
   write_png(tmp_path / "d.png", np.zeros((2, 2, 3), np.uint8))
   write_png(tmp_path / "r.png", np.array([[0, 255], [128, 64]], np.uint8))
@@ -178,19 +171,6 @@ def test_omnipbr_field_map_with_vendored_defaults(tmp_path, sdk):
   assert normal is not None and normal.scale[:3] == (1.0, -1.0, 2.0) and normal.bias[:3] == (-0.5, 0.5, -1.0)
   assert "mdl.baked" not in builder.report.counts and not any("normal_map.flip" in k for k in builder.report.approximated)
   np.testing.assert_allclose(normal.uv_xform, base.uv_xform)
-
-
-def test_omniglass(tmp_path, sdk):
-  stage = new_stage(tmp_path)
-  mat = _mdl_shader(stage, "/Looks/Glass", "OmniGlass.mdl", "OmniGlass", glass_ior=(Sdf.ValueTypeNames.Float, 1.2))
-  bind(quad(stage, "/Q"), mat)
-  m = material_of(rw.formats.usd.read(stage), "/Looks/Glass")
-  assert (
-    m.transmission_weight == 1.0
-    and m.specular_ior == pytest.approx(1.2)
-    and m.specular_roughness == 0.0
-    and m.base_metalness == 0.0
-  )
 
 
 UE_MDL = """mdl 1.3;
@@ -282,9 +262,7 @@ export material M_Spec(uniform texture_2d Mask = texture_2d("./{file}",::tex::ga
 
 @pytest.mark.parametrize("file", ["mask.png", "missing.png"])
 def test_unreal_textured_specular_is_twice_the_level(tmp_path, file, ue4):
-  """w = 2 s (F0 = 0.08 s against 0.04), a texture's mean (the core renders no specular_weight
-  texture: none is bound); the black mask and a texture that cannot be read (0) both leave
-  2 x 0.1."""
+  """w = 2 s, a texture's mean (no specular_weight texture is bound); a missing texture reads 0."""
   stage = new_stage(tmp_path)
   (tmp_path / "M_Spec.mdl").write_text(UE_SPECULAR.format(file=file))
   write_png(tmp_path / "mask.png", np.zeros((2, 2, 4), np.uint8))
@@ -311,10 +289,8 @@ export material M_Emit(float B = 1.0)
 
 
 def test_omnipbr_and_unreal_emission_agree(tmp_path, ue4):
-  """OmniPBR and OmniUe4Base both emit `material_emission(diffuse_edf(), intensity: I)` (radiant
-  exitance): the same I gives the same radiance, I / pi (Omniverse RTX shows them equal).
-  OmniPBR's I = color x emissive_intensity; OmniUe4Base's I = emissive color x
-  emissive_multiplier() (2560)."""
+  """Both intensities are radiant exitance: the same I gives the radiance I / pi (as Omniverse
+  RTX)."""
   stage = new_stage(tmp_path)
   (tmp_path / "M_Emit.mdl").write_text(UE_EMITTER)
   pbr = _mdl_shader(
@@ -338,11 +314,9 @@ def test_omnipbr_and_unreal_emission_agree(tmp_path, ue4):
   np.testing.assert_allclose(radiance["Pbr"], [2560.0 / np.pi] * 3, rtol=1e-6)
 
 
-def test_omnisurface_emission_reads_its_emission_mode(tmp_path, sdk):
-  """OmniSurfaceBase.mdl: I = weight x intensity x color x (emission_lx ? 1 : pi) as radiant
-  exitance. The default emission_lx gives OmniPBR's radiance I / pi for the same intensity (RTX
-  shows the two quads equal); emission_nt (1, or its
-  token) makes the intensity the radiance [nits]."""
+def test_omnisurface_emission_reads_its_emission_mode(tmp_path):
+  """emission_lx (the default): radiance I / pi, as OmniPBR; emission_nt (1 or its token): the
+  radiance itself."""
   stage = new_stage(tmp_path)
   t = Sdf.ValueTypeNames
   pbr = _mdl_shader(
@@ -371,9 +345,8 @@ def test_omnisurface_emission_reads_its_emission_mode(tmp_path, sdk):
   np.testing.assert_allclose(radiance["Tok"], [1000.0] * 3, rtol=1e-6)
 
 
-def test_omnisurface_transmission_and_thin_walled_follow_its_inputs(tmp_path, sdk):
-  """OmniSurfaceBase.mdl: specular_transmission_weight counts only with
-  enable_specular_transmission (default false); the thin-walled input is `thin_walled`."""
+def test_omnisurface_transmission_and_thin_walled_follow_its_inputs(tmp_path):
+  """specular_transmission_weight counts only with enable_specular_transmission (default false)."""
   stage = new_stage(tmp_path)
   t = Sdf.ValueTypeNames
   off = _mdl_shader(stage, "/Looks/Off", "OmniSurface.mdl", "OmniSurface", specular_transmission_weight=(t.Float, 1.0))
@@ -405,9 +378,8 @@ def test_omnisurface_transmission_and_thin_walled_follow_its_inputs(tmp_path, sd
   assert m_on.coat_weight == pytest.approx(1.0) and m_on.ext.flags & rw.scene.MaterialFlags.COAT_GLTF
 
 
-def test_omnisurface_partial_transmission_keeps_the_base(tmp_path, sdk):
-  """t < 1 with no authored transmission color: the color is the base's, so derive's
-  lerp(base, transmission_color, t) leaves today's base unchanged."""
+def test_omnisurface_partial_transmission_keeps_the_base(tmp_path):
+  """Without an authored transmission color, OmniSurface's white default."""
   stage = new_stage(tmp_path)
   t = Sdf.ValueTypeNames
   mat = _mdl_shader(
@@ -426,8 +398,7 @@ def test_omnisurface_partial_transmission_keeps_the_base(tmp_path, sdk):
 
 
 def test_mdl_specular_levels_become_openpbr_weights(tmp_path, ue4):
-  """OmniPBR's specular_level s and Unreal's specular s are both linear in F0 = 0.08 s (their
-  custom_curve_layer's weight): w = 2 s."""
+  """OmniPBR's specular_level and Unreal's specular s are linear in F0 = 0.08 s: w = 2 s."""
   stage = new_stage(tmp_path)
   t = Sdf.ValueTypeNames
   pbr = _mdl_shader(stage, "/Looks/Pbr", "OmniPBR.mdl", "OmniPBR", specular_level=(t.Float, 0.25))
@@ -488,21 +459,6 @@ def test_unreal_translucent_and_an_unknown_argument(tmp_path, ue4):
   assert glass.ext.flags & rw.scene.MaterialFlags.DIELECTRIC_SPECULAR_LEVEL
 
 
-def test_unknown_mdl_material_is_an_error(tmp_path, sdk):
-  """Any MDL material is compiled as written; one that does not load is ERROR, reported."""
-  stage = new_stage(tmp_path)
-  (tmp_path / "Custom.mdl").write_text(
-    "mdl 1.6;\nexport material Custom(uniform texture_2d BaseColor = texture_2d()) = material(surface: material_surface());\n"
-  )
-  bind(quad(stage, "/A"), _mdl_shader(stage, "/Looks/C", "Custom.mdl", "Custom"))
-  bind(quad(stage, "/B", 2.0), _mdl_shader(stage, "/Looks/M", "Missing.mdl", "Missing"))
-  builder = rw.formats.usd.read(stage)
-  # `material(surface: material_surface())` is a valid black material; a missing module is ERROR.
-  assert material_of(builder, "/Looks/C").base_color == (0.0, 0.0, 0.0)
-  assert material_of(builder, "/Looks/M").base_color == ERROR.base_color
-  assert any(k.startswith("mdl.load_failed:Missing") for k in builder.report.dropped)
-
-
 def test_unbound_gprim_uses_display_color(tmp_path):
   stage = new_stage(tmp_path)
   mesh = quad(stage, "/Q")
@@ -512,8 +468,7 @@ def test_unbound_gprim_uses_display_color(tmp_path):
 
 
 def test_vertex_display_opacity_blends(tmp_path):
-  """An unbound mesh with per-vertex displayColor and displayOpacity below 1 gets a blended
-  vertex-color material (the vertex alpha is its opacity); opaque vertices stay opaque."""
+  """Per-vertex displayOpacity below 1 blends; opaque vertices stay opaque."""
   for opacity, mode in ((0.5, rw.scene.AlphaMode.BLEND), (1.0, rw.scene.AlphaMode.OPAQUE)):
     (tmp_path / str(opacity)).mkdir()
     stage = new_stage(tmp_path / str(opacity))
@@ -527,8 +482,6 @@ def test_vertex_display_opacity_blends(tmp_path):
 
 
 def test_a_uv_texture_inside_a_usdz_decodes_from_the_package(tmp_path):
-  """A UsdUVTexture of a `.usdz` stage resolves to `<package>[member]` and decodes from the
-  package (it was reported missing: the decoders read files only)."""
   src = tmp_path / "src"
   (src / "tex").mkdir(parents=True)
   write_png(src / "tex" / "c.png", np.full((2, 2, 3), (0, 255, 0), np.uint8))
@@ -552,10 +505,7 @@ def test_a_uv_texture_inside_a_usdz_decodes_from_the_package(tmp_path):
 
 
 def test_udim_set_is_one_atlas_texture(tmp_path):
-  """A UsdUVTexture whose file is a UDIM template (`<UDIM>`) binds one atlas of its tiles: tile
-  1001 + u + 10 v at column u, row v from the bottom, the UV scaled by 1 / (cols, rows) after the
-  UsdTransform2d chain, missing grid cells at the fallback (the SimReady plywood crate rendered
-  grey: UDIM sets were dropped)."""
+  """Tile 1001 + u + 10 v is at column u, row v from the bottom; missing cells take the fallback."""
   stage = new_stage(tmp_path)
   colors = {1001: (255, 0, 0), 1002: (0, 255, 0), 1011: (0, 0, 255)}
   for tile, rgb in colors.items():
@@ -579,11 +529,7 @@ def test_udim_set_is_one_atlas_texture(tmp_path):
 
 
 def test_float_udim_set_is_one_half_float_atlas_in_its_color_space(tmp_path):
-  """A UDIM set of half-float OpenEXR tiles (Netflix ALab's `usd_full` materials: ACEScg) binds a
-  float16 atlas in the authored color space (it was dropped, `UsdUVTexture.udim.float_tiles`,
-  leaving every asset untextured); two nodes reading one set share one image (the first one's
-  fallback fills the empty cells); files of the directory that do not match the template are not
-  tiles."""
+  """Two readers of one set share one image; files that do not match the template are no tiles."""
   pytest.importorskip("OpenEXR")
   stage = new_stage(tmp_path)
   values = {1001: (0.25, 0.5, 2.0), 1012: (1.5, 0.125, 0.0)}

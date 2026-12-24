@@ -1,15 +1,13 @@
 """The tangent-space normal map and every map at a hit's texture frame.
 
-make_normal_map   the tangent-space normal map (Toksvig roughness, back faces); its
-                  per-axis strengths / offsets variant (`Features.scaled_normal_map`)
+make_normal_map   the tangent-space normal map (Toksvig roughness, back faces)
 make_uv_maps      all maps at a hit's texture frame (`uv_frame.make_apply_maps`,
                   `shade/materials/flex.py`)
 """
 
 from __future__ import annotations
 
-from collections.abc import Callable
-from typing import Final, cast
+from typing import Final
 
 import warp as wp
 
@@ -17,7 +15,7 @@ from raywarp._base.types import TexRole, tex_affine
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.rays import GeometryFields
-from raywarp.core.kernels.abi.tables import batched, table_row, texture_id
+from raywarp.core.kernels.abi.tables import batched, table_row
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials import maps
 from raywarp.core.shade.materials.material import MaterialTables, Surface
@@ -30,27 +28,6 @@ _ROLE_COAT_NORMAL: Final = int(TexRole.COAT_NORMAL)
 # step of 2/255, so a unit normal decodes up to sqrt(3)/255 short; one full step (2/255) also
 # covers the bilinear blend of rounded texels. Toksvig ignores shortening below it.
 _NORMAL_QUANTISATION: Final = 2.0 / 255.0
-
-
-type NormalMaps = Callable[
-  [
-    MaterialTables,
-    int,
-    int,
-    int,
-    wp.vec2,
-    maps.Footprint,
-    float,
-    wp.vec3,
-    wp.vec3,
-    wp.vec3,
-    wp.vec3,
-    float,
-    bool,
-    Surface,
-  ],
-  tuple[Surface, wp.vec3],
-]
 
 
 @wp.func
@@ -98,26 +75,17 @@ def _apply_toksvig(
 
 
 @specialize
-def make_normal_map(specular_aa: bool, scaled: bool, fetch: maps.FetchTexel):
+def make_normal_map(specular_aa: bool):
   """normal_map(...) -> (surface, shading normal) with the tangent-space normal map applied.
 
-  `scaled`: Features.scaled_normal_map, some material's normal texel map changes the decoded
-  length (a strength, an offset: `pipeline.upload.materials.scaled_normal_maps`): Toksvig reads the
-  fetched texel's own length (the filtered map's spread, whatever the strength), and the texel map
-  applies unclamped (a strength above 1 decodes beyond [-1, 1]); without it the code is the plain
-  decode's (unit per-axis scales: the unpack and its flips)."""
+  Toksvig reads the fetched texel's own length (the filtered map's spread, whatever the material's
+  strength), and the texel map applies unclamped (a strength above 1 decodes beyond [-1, 1])."""
 
   @wp.func
-  @device_generic
-  def normal_map[M: MaterialTables](
-    # Model:
-    mats: M,
+  def normal_map(
     # In:
-    tex_id: int,
+    raw: wp.vec4,
     affine: tex_affine,
-    uv: wp.vec2,
-    fp: maps.Footprint,
-    uv_per_length: float,
     tangent: wp.vec3,
     bitangent: wp.vec3,
     shading: wp.vec3,
@@ -129,25 +97,14 @@ def make_normal_map(specular_aa: bool, scaled: bool, fetch: maps.FetchTexel):
     """`surface` (Toksvig-widened roughness with specular AA on, `aa`) and the mapped normal (else
     `shading`).
 
-    `side`: +1 front, -1 back (the back's normal is minus the front's mapped one);
-    `affine`: the material's normal texel map (its binding's per-axis scales / flips:
+    `raw`: the fetched texel; `side`: +1 front, -1 back (the back's normal is minus the front's
+    mapped one); `affine`: the material's normal texel map (its binding's per-axis scales / flips:
     `pipeline.upload.materials.normal_rows`).
     """
-    raw = fetch(mats, tex_id, uv, fp, uv_per_length)
-    if wp.static(scaled):
-      texel = maps.texel_map(affine, raw)
-      if wp.static(specular_aa):
-        if aa:
-          spread = wp.vec3(raw[0], raw[1], raw[2]) * 2.0 - wp.vec3(1.0)
-          surface = _apply_toksvig(surface, spread)
-      nts = wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0)
-    else:
-      texel = maps.data_texel_map(affine, raw)
-      nts = wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0)
-      if wp.static(specular_aa):
-        if aa:
-          surface = _apply_toksvig(surface, nts)
-    return surface, _mapped_normal(nts, tangent, bitangent, shading, local_normal, side)
+    if wp.static(specular_aa):
+      if aa:
+        surface = _apply_toksvig(surface, _decoded(raw))
+    return surface, _mapped_normal(_decoded(maps.texel_map(affine, raw)), tangent, bitangent, shading, local_normal, side)
 
   return normal_map
 
@@ -192,62 +149,6 @@ def _decoded(
 
 
 @specialize
-def make_layer_normals(specular_aa: bool, *, coat: bool, fetch: maps.FetchTexel):
-  """layer_normals(...) -> (surface, shading normal): the base normal map and the coat's own
-  normal map (Features.coat_normal: from the unmapped normal, its Toksvig on the coat roughness),
-  for `LayeredMaterials`."""
-
-  @wp.func
-  @device_generic
-  def layer_normals[M: MaterialTables](
-    # Model:
-    mats: M,
-    # In:
-    mat_world: int,
-    affine_world: int,
-    mat_id: int,
-    uv: wp.vec2,
-    fp: maps.Footprint,
-    uv_per_length: float,
-    tangent: wp.vec3,
-    bitangent: wp.vec3,
-    shading: wp.vec3,
-    local_normal: wp.vec3,
-    side: float,
-    aa: bool,
-    surface: Surface,
-  ) -> tuple[Surface, wp.vec3]:
-    """`surface` (Toksvig-widened roughness with specular AA on, `aa`; the coat's normal) and the
-    mapped normal."""
-    unmapped = shading
-    tex_id = maps.optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_NORMAL))
-    if tex_id >= 0:
-      affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_NORMAL)]
-      raw = fetch(mats, tex_id, uv, fp, uv_per_length)
-      texel = maps.texel_map(affine, raw)
-      nts = wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0)
-      if wp.static(specular_aa):  # each map's filtered spread adds its variance to α²
-        if aa:
-          surface = _apply_toksvig(surface, _decoded(raw))
-      shading = _mapped_normal(nts, tangent, bitangent, shading, local_normal, side)
-    if wp.static(coat):
-      tex_id = maps.optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_COAT_NORMAL))
-      if tex_id >= 0:
-        affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_COAT_NORMAL)]
-        raw = fetch(mats, tex_id, uv, fp, uv_per_length)
-        texel = maps.texel_map(affine, raw)
-        cts = wp.vec3(texel[0], texel[1], texel[2]) * 2.0 - wp.vec3(1.0)
-        if wp.static(specular_aa):
-          if aa:
-            surface.clearcoat_roughness = _toksvig_roughness(surface.clearcoat_roughness, _decoded(raw))
-        surface.coat_normal_local = _mapped_normal(cts, tangent, bitangent, unmapped, local_normal, side)
-    return surface, shading
-
-  # The caller's carrier is `LayeredMaterials` under the same Features (`material_type`).
-  return cast(NormalMaps, layer_normals)
-
-
-@specialize
 def make_taps(f: Features):
   """taps(geo, mats) -> the anisotropic filter's most taps at a hit (`maps.Footprint.taps`): the
   settings' (`MaterialTables.texture_taps`) in a tier build where its `toggles.ANISOTROPY` is on
@@ -282,17 +183,14 @@ def make_uv_maps(f: Features):
   """uv_maps(...) -> (surface, shading normal, emission): the material's maps at a hit whose
   texture frame is known (`uv_frame.make_apply_maps` for instances, `shade/materials/flex.py` for
   flex)."""
-  normal_maps = f.normal_map
   # The most taps compiled: the build's, the capacity where it reads them at run time.
   most = toggles.TAPS_CAPACITY if toggles.reads(f, toggles.ANISOTROPY) else f.anisotropy
   footprint = maps.make_footprint(most)
-  fetch = maps.make_fetch(most)
-  sample_maps = maps.make_sample_maps(f, fetch)
-  normal_map = make_normal_map(f.specular_aa, f.scaled_normal_map, fetch)
-  layer_normals = f.coat_normal_map
-  composed = make_layer_normals(f.specular_aa, coat=f.coat_normal_map, fetch=fetch)
-  gate = toggles.bound_on(f.bound)  # the maps and layer-maps class bits
-  field = toggles.bound_on(f.bound, high=True)  # the normal map's field bit (`toggles.MAP_NORMAL`)
+  sample_maps = maps.make_sample_maps(f, maps.make_fetch(most))
+  sampled_roles = maps.make_sampled_roles(f)
+  normal_map = make_normal_map(f.specular_aa)
+  specular_aa = f.specular_aa
+  coat_map = f.coat_normal_map
 
   @wp.func
   @device_generic
@@ -300,6 +198,7 @@ def make_uv_maps(f: Features):
     # Model:
     mats: M,
     # In:
+    roles: int,
     worldid: int,
     mat_id: int,
     has_uv: bool,
@@ -318,10 +217,11 @@ def make_uv_maps(f: Features):
     surface: Surface,
     emission: float,
   ) -> tuple[Surface, wp.vec3, float]:
-    """The maps at texture frame (uv, tangent = dp/du, bitangent = dp/dv) of the hit (shape frame:
-    `local_dir` the ray, `local_normal` the viewer-facing geometric normal); `width`: the ray
-    cone's width at the hit, `cone` its footprint on the surface; `aa`: specular AA on (the
-    normal maps' Toksvig widening), `taps`: the anisotropic filter's most taps (`make_taps`)."""
+    """The maps `roles` (`maps.make_bound_roles`) at the hit's texture frame (uv, tangent = dp/du,
+    bitangent = dp/dv; shape frame: `local_dir` the ray, `local_normal` the viewer-facing geometric
+    normal); `width`: the ray cone's width at the hit, `cone` its footprint on the surface; `aa`:
+    specular AA on (the normal maps' Toksvig widening), `taps`: the anisotropic filter's most taps
+    (`make_taps`)."""
     mat_world = table_row(worldid, mats.material_texture.shape[0])
     affine_world = table_row(worldid, mats.material_tex_affine.shape[0])
     variation = batched(mats.material_tex_variation, worldid, mat_id)
@@ -338,27 +238,24 @@ def make_uv_maps(f: Features):
       uv_per_length = 1.0
     fp = footprint(uv_cone, width, local_dir, local_normal, tangent, bitangent)
     fp.taps = taps
-    surface, emission = sample_maps(
-      mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, variation[3], surface, emission
+    if not has_uv:
+      roles = roles & ~wp.static(maps.NORMAL_ROLES)
+    surface, emission, texel, coat_texel = sample_maps(
+      mats, roles, mat_world, affine_world, mat_id, uv, fp, uv_per_length, variation[3], surface, emission
     )
-    # The layered normals (base, detail and coat maps) with the layer-maps class, else the base's.
-    layered = False
-    if wp.static(layer_normals):
-      layered = gate(mats.bits, wp.static(toggles.CLASS_LAYER_MAPS))
-    if layered:
-      if has_uv:
-        surface, shading = composed(
-          mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, tangent, bitangent, shading, local_normal, side, aa,
-          surface,
-        )  # fmt: skip
-    elif wp.static(normal_maps):
-      if gate(mats.bits, wp.static(toggles.CLASS_MAPS)) and field(surface.bits2, wp.static(toggles.MAP_NORMAL)):
-        tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_NORMAL)
-        if has_uv and tex_id >= 0:
-          affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_NORMAL]
-          surface, shading = normal_map(
-            mats, tex_id, affine, uv, fp, uv_per_length, tangent, bitangent, shading, local_normal, side, aa, surface
-          )
+    roles = roles & sampled_roles(mats.bits, surface.bits2)
+    unmapped = shading
+    if roles & wp.static(1 << _ROLE_NORMAL) != 0:
+      affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_NORMAL)]
+      surface, shading = normal_map(texel, affine, tangent, bitangent, shading, local_normal, side, aa, surface)
+    if wp.static(coat_map):
+      if roles & wp.static(1 << _ROLE_COAT_NORMAL) != 0:
+        if wp.static(specular_aa):
+          if aa:
+            surface.clearcoat_roughness = _toksvig_roughness(surface.clearcoat_roughness, _decoded(coat_texel))
+        affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_COAT_NORMAL)]
+        bent = _decoded(maps.texel_map(affine, coat_texel))
+        surface.coat_normal_local = _mapped_normal(bent, tangent, bitangent, unmapped, local_normal, side)
     return surface, shading, emission
 
   return uv_maps

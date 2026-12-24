@@ -48,8 +48,6 @@ class SoftwareBackend:
 
   name: ClassVar[str] = "software"
   mesh_frames: ClassVar[bool] = True
-  supersamples: ClassVar[bool] = False
-  shape_types: ClassVar[tuple[int, ...]] = tuple(int(t) for t in ShapeType if t != ShapeType.FLEX)
 
   def __init__(self) -> None:
     """Nothing compiled yet."""

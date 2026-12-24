@@ -1,6 +1,4 @@
-"""Each importer derives a normal map's per-axis transform from the authored data
-(scene/model/normal_map.py): UsdUVTexture scale / bias, MaterialX `normalmap` (file and USD
-readers), glTF `normalTexture.scale`, MuJoCo's normal layer."""
+"""Each importer derives a normal map's per-axis transform from the authored data."""
 
 from __future__ import annotations
 

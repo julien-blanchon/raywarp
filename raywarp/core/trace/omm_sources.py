@@ -149,10 +149,9 @@ def source_of(h: HostTables, gi: int) -> CutSource | None:
 
 def allowed(ctx: FrameContext) -> bool:
   """Whether cut-out meshes may get opacity micromaps (`tuning.Tuning.opacity_micromaps`): the
-  configuration tests alpha (a build compiling the test for one that does not reads zero
-  cutoffs, `frame_structs.alpha_cutoffs`, which baked micromaps would ignore) and every table the
-  alpha test reads is static (no per-world declaration, no batched/dynamic binding slot, no live
-  material UVs), so a bake holds in every world and frame."""
+  configuration tests alpha and every table the alpha test reads is static (no per-world
+  declaration, no batched/dynamic binding slot, no live material UVs), so a bake holds in every
+  world and frame."""
   effective = ctx.effective
   if (
     not tuning.current().opacity_micromaps

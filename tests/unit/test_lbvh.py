@@ -1,6 +1,4 @@
-"""`trace.accel.lbvh.Rebuild`: the in-place grouped LBVH of the world BVH is a valid tree (every
-finite item found by Warp's own query after the refit, each world under its own root), on degenerate
-inputs too (one item, one world, coincident centres, NaN boxes)."""
+"""The rebuilt tree of the worlds finds every item, on degenerate inputs too."""
 
 import numpy as np
 import pytest
@@ -76,9 +74,7 @@ def _rebuilt(centres: np.ndarray, moved: np.ndarray, nworld: int) -> tuple[np.nd
   [(1, 1, 1.0), (3, 1, 1.0), (1, 2, 1.0), (2, 13, 1.0), (4, 64, 1.0), (2, 500, 1.0), (1, 3000, 1e-3), (2, 2000, 0.0)],
 )
 def test_rebuilt_tree_finds_every_item_under_its_world(nworld: int, group: int, spread: float) -> None:
-  """Worlds 100 m apart, items scattered (or all at one point: `spread` 0, the deepest ladders,
-  packed below the stack depth): every item is found, from the whole tree and from its world's
-  root only."""
+  """Items scattered, or all at one point (`spread` 0: the deepest trees)."""
   rng = np.random.default_rng(group)
   n = nworld * group
   offsets = np.repeat(np.arange(nworld)[:, None] * 100.0, group, 0)

@@ -1,6 +1,4 @@
-"""The sun rule of `latlong.extract_sun` on synthetic skies: a sun disc is cut out (direction,
-size, irradiance), an overcast sky and studio softboxes are not, at most one source per map, and
-the map's light is conserved (the remainder plus the sun)."""
+"""The sun of an environment map is cut out as a light; softboxes and overcast skies have none."""
 
 import math
 
@@ -71,9 +69,7 @@ def test_a_sun_disc_is_cut_out():
 
 @pytest.mark.parametrize("degrees", [1.4, 2.0, 3.0])
 def test_a_sun_at_the_pole_has_its_size(degrees):
-  """A resolved sun (2-4 texels round) straight overhead has the size it has at mid elevation:
-  the row-0 texels are thin wedges around the pole, not discs of their tiny solid angle (which
-  gave 0.38 degrees for a 1 degree sun)."""
+  """Straight overhead, where texels are thin wedges, the sun has the size it has lower down."""
   sizes = []
   for direction in (SUN, np.array([0.0, 0.0, 1.0])):
     sky = _sky()

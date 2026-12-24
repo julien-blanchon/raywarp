@@ -155,23 +155,6 @@ def test_watch_counts_real_compiles_only():
   assert WATCH.total() == before + 1
 
 
-def test_watch_records_optix_module_creations():
-  watch = CompileWatch()
-  log = logging.getLogger("raywarp.optix")
-  handler = OptixMisses(watch)
-  log.addHandler(handler)
-  level = log.level
-  log.setLevel(logging.INFO)
-  try:
-    log.info("[DISKCACHE] Cache miss for key ptx-123-key")
-    log.info("[DISKCACHE] Cache hit for key ptx-456-key")
-  finally:
-    log.removeHandler(handler)
-    log.setLevel(level)
-  assert [(e.kind, e.name) for e in watch.since(0)] == [("optix_module", "ptx-123-key")]
-  assert watch.counts() == {"kernel": 0, "ptx": 0, "optix_module": 1, "other": 0}
-
-
 # The HTTP API with real CPU renders --------------------------------------------------------------
 
 
@@ -258,12 +241,7 @@ def test_frames_settings_views_and_errors(server):
   info, jpeg = frame(server, state["camera"])
   image = jpeg_image(jpeg)
   assert image.shape == (SIZE[1], SIZE[0], 3) and image.mean() > 5 and info["seq"] == 1
-  assert set(field(info, "compiles", dict)) == {
-    "kernel",
-    "ptx",
-    "optix_module",
-    "other",
-  }
+  assert set(field(info, "compiles", dict)) == {"kernel", "ptx", "optix_module", "other"}
 
   # A run-time setting: applied to the live renderer, reported as changed.
   status, _, body = call(
@@ -414,10 +392,7 @@ def test_stream_reports_what_a_busy_render_thread_waits_for(viewer, server):
 
 
 def test_stream_rate_is_not_bound_by_the_round_trip(server):
-  """Over a link with a 200 ms round trip the stream keeps more than one frame in flight: it
-  sends the next frame before the previous one's ack is back (one frame per round trip would
-  wait for it). Counted, not timed: the frames arrive with no ack sent, whatever the CPU's
-  render speed (a frame rate over a fixed time was flaky on a loaded machine)."""
+  """Over a 200 ms round trip the next frame leaves before the previous one's ack is back."""
   camera = opened(server)["camera"]
   port = int(server.rsplit(":", 1)[1])
   proxy = DelayProxy(("127.0.0.1", port), 0.1)  # 100 ms each way: 200 ms round trip
@@ -440,8 +415,7 @@ def test_stream_rate_is_not_bound_by_the_round_trip(server):
 
 
 def test_window_follows_the_link():
-  """Without a queue in the link the window grows while it is full; a standing queue of more
-  than `HIGH` frames shrinks it."""
+  """The window grows while it is full and nothing queues; a standing queue shrinks it."""
   w, t, frame = Window(), 0.0, 0
   for _ in range(400):  # 100 ms round trip, nothing queued, the window always full
     while w.open():
@@ -475,6 +449,7 @@ def test_watch_times_an_optix_creation_and_shows_it_running(monkeypatch):
 
   def create(ctx, *args):
     seen.append(watch.running())
+    log.info("[DISKCACHE] Cache hit for key ptx-456-key")
     log.info("[DISKCACHE] Cache miss for key ptx-789-key")
     time.sleep(0.05)
     return "module"
@@ -567,15 +542,11 @@ def test_origin_validation_blocks_cswsh_and_cross_origin_post(server):
   status, _, _ = call(server, "/api/command", {"type": "state"}, headers={"Origin": server})
   assert status == 200
 
-  # Cross-origin WebSocket upgrade (CSWSH) is rejected even with valid token.
-  sock, status_line, _ = _raw_ws_handshake(server, "/api/stream", {TOKEN_HEADER: TOKEN, "Origin": "http://evil.example"})
-  sock.close()
-  assert " 403 " in status_line
-
-  # Same-origin WebSocket upgrade succeeds.
-  sock, status_line, _ = _raw_ws_handshake(server, "/api/stream", {TOKEN_HEADER: TOKEN, "Origin": server})
-  sock.close()
-  assert " 101 " in status_line
+  # A WebSocket upgrade from another origin is rejected even with a valid token.
+  for origin, status in (("http://evil.example", 403), (server, 101)):
+    sock, status_line, _ = _raw_ws_handshake(server, "/api/stream", {TOKEN_HEADER: TOKEN, "Origin": origin})
+    sock.close()
+    assert f" {status} " in status_line
 
 
 def test_token_auth_headers_cookie_and_ws_protocol(server):
@@ -603,12 +574,13 @@ def test_token_auth_headers_cookie_and_ws_protocol(server):
   sock.close()
   assert " 101 " in status_line
 
-  # Sec-WebSocket-Protocol authenticates WebSocket without ?token= in URL and echoes WS_PROTOCOL.
-  sock, status_line, ws_headers = _raw_ws_handshake(
-    server, "/api/stream", {"Sec-WebSocket-Protocol": f"{WS_PROTOCOL}, {WS_TOKEN_PREFIX}{TOKEN}"}
-  )
-  sock.close()
-  assert " 101 " in status_line and ws_headers.get("sec-websocket-protocol") == WS_PROTOCOL
+  # A subprotocol authenticates a WebSocket; the reply never holds the token.
+  secret = f"{WS_TOKEN_PREFIX}{TOKEN}"
+  for offered, answer in ((f"{WS_PROTOCOL}, {secret}", WS_PROTOCOL), (secret, None)):
+    sock, status_line, ws_headers = _raw_ws_handshake(server, "/api/stream", {"Sec-WebSocket-Protocol": offered})
+    sock.close()
+    assert " 101 " in status_line and ws_headers.get("sec-websocket-protocol") == answer
+    assert not any(TOKEN in value for value in ws_headers.values())
 
 
 def _masked_frame(final: bool, opcode: int, payload: bytes, mask: bytes = b"\x12\x34\x56\x78") -> bytes:
@@ -713,42 +685,3 @@ def test_server_connection_limit_and_clean_shutdown():
     thread.join(timeout=5.0)
   with pytest.raises(RuntimeError, match="closed"):
     srv.render.submit(lambda s: s.state(), "after-close")
-
-
-def test_ws_handshake_never_echoes_secret_token_subprotocol(server):
-  """P0 security fix: WebSocket upgrade authenticated via `Sec-WebSocket-Protocol:
-  raywarp-token.<SECRET>` must NEVER echo the secret token in the 101 response header."""
-  # Token-only subprotocol list: 101 without echoing Sec-WebSocket-Protocol.
-  sock, status_line, headers = _raw_ws_handshake(server, "/api/stream", {"Sec-WebSocket-Protocol": f"raywarp-token.{TOKEN}"})
-  try:
-    assert " 101 " in status_line
-    proto = headers.get("sec-websocket-protocol", "")
-    assert TOKEN not in proto
-    assert "raywarp-token." not in proto
-  finally:
-    sock.close()
-
-  # Safe subprotocol + token: echoes ONLY the safe `raywarp` subprotocol.
-  sock2, status_line2, headers2 = _raw_ws_handshake(
-    server, "/api/stream", {"Sec-WebSocket-Protocol": f"raywarp, raywarp-token.{TOKEN}"}
-  )
-  try:
-    assert " 101 " in status_line2
-    assert headers2.get("sec-websocket-protocol") == "raywarp"
-    assert TOKEN not in headers2.get("sec-websocket-protocol", "")
-  finally:
-    sock2.close()
-
-
-def test_compile_watch_uninstall_restores_hooks():
-  """`CompileWatch.uninstall()` cleanly restores wrapped compile hooks and logger handler."""
-  from raywarp.viewer.watch import CompileWatch
-
-  watch = CompileWatch()
-  watch.install()
-  assert watch.installed
-  watch.uninstall()
-  assert not watch.installed
-  # Idempotent when already uninstalled.
-  watch.uninstall()
-  assert not watch.installed

@@ -34,7 +34,7 @@ from typing import ClassVar, Final, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.threads import process_cores
+from raywarp._base.threads import compile_threads
 from raywarp.cache.paths import cache_dir
 from raywarp.core.trace.optix import api
 
@@ -132,13 +132,13 @@ def _execute(task: int, room: int) -> list[int]:
 @functools.cache
 def _task_pool() -> concurrent.futures.ThreadPoolExecutor:
   """The threads that run OptiX's compile tasks, shared by the modules created at the same time."""
-  return concurrent.futures.ThreadPoolExecutor(process_cores(), thread_name_prefix="rw_optix_task")
+  return concurrent.futures.ThreadPoolExecutor(compile_threads(), thread_name_prefix="rw_optix_task")
 
 
 def _run_tasks(first: int) -> int:
   """Executes the task tree rooted at `first` on `_task_pool` until none is left; the tasks
   executed."""
-  room = process_cores()
+  room = compile_threads()
   pool = _task_pool()
   executed = 0
   pending = {pool.submit(_execute, first, room)}
@@ -171,20 +171,6 @@ class DeviceContext:
     self.handle = handle.value or 0
     # OptiX's disk cache: its directory (None: OptiX's default, or off).
     self.location: str | None = None
-    self._ser_supported: bool | None = None
-
-  def ser_supported(self) -> bool:
-    """Whether this device supports OptiX 9.0 Shader Execution Reordering (`optixReorder`)."""
-    if self._ser_supported is None:
-      flags = ctypes.c_uint(0)
-      result = api.table().optixDeviceContextGetProperty(
-        self.handle,
-        api.DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING,
-        byref(flags),
-        ctypes.sizeof(flags),
-      )
-      self._ser_supported = result == 0 and bool(flags.value & api.DEVICE_PROPERTY_SHADER_EXECUTION_REORDERING_FLAG_STANDARD)
-    return self._ser_supported
 
   def set_cache_enabled(self, enabled: bool) -> None:  # noqa: FBT001  # OptiX's switch
     """Turns OptiX's module disk cache on or off."""
@@ -448,11 +434,17 @@ def _own_location() -> Generator[str | None]:
       os.environ[_CACHE_PATH_ENV] = saved
 
 
-def _set_cache(ctx: DeviceContext, own: str | None) -> None:
-  """Points OptiX's module disk cache at OPTIX_CACHE_PATH's directory `own`, else at
-  `<cache dir>/optix`, and bounds it at `CACHE_HIGH` unless OPTIX_CACHE_MAXSIZE is set."""
+def cache_location(own: str | None) -> str | None:
+  """The directory of OptiX's module disk cache: OPTIX_CACHE_PATH's value `own`, else
+  `<cache dir>/optix`."""
   root = cache_dir()
-  location = own or (None if root is None else str(root / "optix"))
+  return own or (None if root is None else str(root / "optix"))
+
+
+def _set_cache(ctx: DeviceContext, own: str | None) -> None:
+  """Points OptiX's module disk cache at its directory, and bounds it at `CACHE_HIGH` unless
+  OPTIX_CACHE_MAXSIZE is set."""
+  location = cache_location(own)
   try:
     if location is None:
       ctx.set_cache_enabled(False)

@@ -120,7 +120,7 @@ def shown_weight[P: ReflectParamsFields](
   adds rays but never attenuates a contribution that the previous hard cutoff traced.
   """
   if p.rt.glossy == 0:
-    return 0.0  # reflections off at run time (a tier build compiles them)
+    return 0.0  # reflections off at run time
   w = trace_weight(p, lobes.perceptual_roughness) * share
   if w <= 0.0:
     return 0.0
@@ -221,7 +221,6 @@ def _blend_translucent_hit(
   surface_alpha: float,
   surface_base: wp.vec3,
   specular_only: bool,
-  transmissive: bool,
 ) -> wp.vec3:
   """Blends a translucent reflection hit with the background behind it without leaking outdoor
   skybox indoors: weights sky by the hit's GI sky visibility and indoor background by GI probe
@@ -230,7 +229,7 @@ def _blend_translucent_hit(
   if opacity >= 1.0:
     return radiance
   behind = unoccluded * sky_seen + probe_irrad * (1.0 - sky_seen)
-  if transmissive and specular_only:
+  if specular_only:
     reflected = wp.clamp((lobes.spec_albedo[0] + lobes.spec_albedo[1] + lobes.spec_albedo[2]) * wp.static(1.0 / 3.0), 0.0, 1.0)
     tint = wp.vec3(
       wp.clamp(surface_base[0], 0.0, 1.0),

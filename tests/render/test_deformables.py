@@ -80,8 +80,8 @@ def test_create_primitives():
 
 
 def test_create_rejects_out_of_range_topology():
-  """The kernels index the vertices unchecked: a part past the given vertices, or topology past
-  its own range, is refused at creation."""
+  """The kernels index the vertices unchecked: a part past the given vertices, or topology past its
+  own range, is refused at creation."""
   rope = _PARTS[1]
   with pytest.raises(ValueError, match="outside the 11 given"):
     Deformables.create([dataclasses.replace(rope, vertadr=9)], _VERT, device=wp.get_device())
@@ -90,8 +90,8 @@ def test_create_rejects_out_of_range_topology():
 
 
 def test_create_rejects_invalid_parts():
-  """Review C O1: an unknown dim (built as a surface), a NaN or negative radius, a color outside
-  [0, 1] and a material id below -1 were accepted and reached the kernels."""
+  """An unknown dim (built as a surface), a NaN or negative radius, a color outside [0, 1] and a
+  material id below -1 were accepted and reached the kernels."""
   rope = _PARTS[1]
   for bad, match in (
     (dataclasses.replace(rope, dim=4), "dim must be 1, 2 or 3"),  # pyrefly: ignore[bad-argument-type]  # deliberately invalid
@@ -107,8 +107,8 @@ def test_create_rejects_invalid_parts():
 
 
 def test_check_materials_bounds_the_material_ids():
-  """Review C O1: a part's material id >= the scene's material count reached the flex shading
-  kernels, which read it unchecked (`Renderer` checks it against `GpuScene.nmaterial`)."""
+  """A part's material id >= the scene's material count reached the flex shading kernels, which read
+  it unchecked (`Renderer` checks it against `GpuScene.nmaterial`)."""
   d = Deformables.create([dataclasses.replace(_PARTS[0], material=MaterialId(3)), _PARTS[1]], _VERT, device=wp.get_device())
   assert d.max_material == 3
   d.check_materials(4)
@@ -170,15 +170,7 @@ def test_corner_uvs_follow_the_mesh_triangles():
   np.testing.assert_array_equal(corners[1], uv[[0, 2, 1]])  # face 0, -radius copy (rewound)
   np.testing.assert_array_equal(corners[4], uv[[0, 1, 1]])  # border (0, 1): (b0+, b1-, b1+)
   np.testing.assert_array_equal(corners[5], uv[[1, 0, 0]])  # (b1-, b0+, b0-)
-  bad = dataclasses.replace(cloth, face_texcoord=np.array([[0, 1, 4], [0, 2, 3]], np.int32))
-  with pytest.raises(ValueError, match="face_texcoord"):
-    Deformables.create([bad], _VERT[:4], device=wp.get_device())
-
-
-def test_negative_face_texcoord_is_rejected():
-  """A negative `face_texcoord` row passed the check (only the maximum was bounded) and NumPy's
-  indexing then read a corner UV from the end of `texcoord`."""
-  uv = np.array([[0, 0], [1, 0], [1, 1], [0, 1]], np.float32)
-  bad = dataclasses.replace(_PARTS[0], texcoord=uv, face_texcoord=np.array([[0, 1, -1], [0, 2, 3]], np.int32))
-  with pytest.raises(ValueError, match="face_texcoord"):
-    Deformables.create([bad], _VERT[:4], device=wp.get_device())
+  for outside in (4, -1):
+    bad = dataclasses.replace(cloth, face_texcoord=np.array([[0, 1, outside], [0, 2, 3]], np.int32))
+    with pytest.raises(ValueError, match="face_texcoord"):
+      Deformables.create([bad], _VERT[:4], device=wp.get_device())

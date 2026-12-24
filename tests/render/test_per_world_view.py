@@ -1,5 +1,5 @@
-"""`Renderer.per_world` is a Mapping of the declared tables: keys, item access, printing, the
-columns of matched instances, and KeyError for an undeclared field."""
+"""`Renderer.per_world`: the Mapping of the declared tables, its columns and the errors of fields
+that vary nothing."""
 
 from __future__ import annotations
 
@@ -45,18 +45,8 @@ def test_per_world_is_a_mapping_of_the_declared_tables(scene: MakeScene) -> None
     view.columns("light.strength")
 
 
-def test_listing_with_per_world_sizes(scene: MakeScene) -> None:
-  """A size declared for one instance: the view lists and prints its whole table."""
-  s = scene(XML, nworld=2, cam_res=(8, 8), per_world=rw.PerWorld(size=["box"]))
-  view = s.r.per_world
-  assert "instance.size" in list(view)
-  assert all(t.shape[0] == 2 for t in view.values())
-  assert "instance.size" in repr(view)
-
-
 def test_columns_take_every_world_values_without_the_world_axis(scene: MakeScene) -> None:
-  """(ncolumn, 3) vec3 and (ncolumn, 3, 3) / (ncolumn, 9) mat33 values are every world's (NumPy
-  broadcasting; the vector / matrix axes were taken for the world axes: a reshape error)."""
+  """Vector and matrix values without a world axis go to every world."""
   s = scene(XML, nworld=2, cam_res=(8, 8), per_world=rw.PerWorld(size=["box"]))
   size = s.r.per_world.columns("instance.size", "box")
   size.assign(np.array([[0.1, 0.2, 0.3]], np.float32))

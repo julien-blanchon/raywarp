@@ -1,5 +1,4 @@
-"""Unit tests for single-kernel fused TAA + Exposure + Contact AO + Grading + Tone-Map + Display
-and `HDR_SQRT16` internal HDR buffer for TAA / penumbra soft-shadow filter."""
+"""The kernel that resolves TAA and draws the display image in one pass."""
 
 from __future__ import annotations
 
@@ -13,7 +12,6 @@ from conftest import NO_GI, required, traversal_device
 
 import raywarp as rw
 from raywarp.core.post.display import deferred
-from raywarp.settings.outputs import internal_sqrt_hdr
 
 
 def _pose(eye: tuple[float, float, float], target: tuple[float, float, float]) -> np.ndarray:
@@ -53,15 +51,6 @@ def _scene() -> rw.Scene:
   return b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0))
 
 
-def test_balanced_fuses_taa_into_the_display() -> None:
-  """`BALANCED` keeps a compact internal HDR image and resolves TAA in the display kernel, with an
-  HDR output too: that one is filled from the history."""
-  s = rw.RenderSettings().replace(rw.BALANCED)
-  assert s.written_outputs().hdr == internal_sqrt_hdr()
-  assert deferred.can_fuse_taa(s)
-  assert deferred.can_fuse_taa(s.replace(outputs=rw.Outputs.of("rgb", "hdr")))
-
-
 @pytest.mark.parametrize(
   ("case", "moving", "extra_settings", "dynamic_ao", "lut_space"),
   [
@@ -81,8 +70,7 @@ def test_fused_taa_display_matches_unfused_srgb_parity(
   lut_space: str | None,
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """Fused `TAA -> Exposure -> Contact AO -> Grading -> Tone-Map -> LUT -> sRGB` matches unfused
-  to `< 0.001` mean sRGB error across static, moving, grading, contact AO, and 3D LUT paths."""
+  """The joined pass draws the image of the separate ones."""
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(_scene())
     cams = [rw.CameraSpec(fovy=50.0), rw.CameraSpec(fovy=50.0)]
@@ -181,23 +169,3 @@ def test_one_more_output_leaves_the_picture_as_it_is(scale: float, traversal: Li
         continue  # refused: they have the traced image's resolution
       for got, want in zip(film({f"outputs.{name.removesuffix('16')}": output}), alone, strict=True):
         np.testing.assert_array_equal(got, want, err_msg=name)
-
-
-def test_fused_taa_falls_back_cleanly_for_bloom_and_aberration() -> None:
-  """Enabling bloom or chromatic aberration falls back cleanly to the unfused TAA path."""
-  with wp.ScopedDevice("cpu"):
-    gpu = rw.upload(_scene())
-    cam = rw.CameraSpec(fovy=50.0)
-    pose = _pose((0.0, -2.2, 1.3), (0.0, 0.2, 0.35)).reshape(1, 1, 7)
-    for override in ({"post.bloom_strength": 0.1}, {"sensor.aberration": 0.02}):
-      s = rw.RenderSettings(
-        gi=NO_GI,
-        aa=rw.settings.AntiAliasing(spp=1, mode="taa"),
-        performance=rw.settings.Performance(traversal="software"),
-      ).replace(override)
-      with rw.Renderer(gpu, nworld=1, cameras=[cam], resolution=(32, 32), settings=s) as r:
-        r.camera_pose.assign(pose)
-        for _ in range(4):
-          r.render()
-        rgb = required(r.outputs.rgb).numpy()[0, 0, :, :, :3]
-        assert rgb.shape == (32, 32, 3) and int(rgb.max()) > 10

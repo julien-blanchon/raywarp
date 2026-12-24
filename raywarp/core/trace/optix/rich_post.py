@@ -145,8 +145,7 @@ def make_write_rich_motion(model: primary.CameraModel) -> wp.Kernel:
   """Tiny Warp motion/history kernel for `thin_fast_rich` TAA frames.
 
   `vis_inst` holds the worlds of one launch, from world unit `unit_offset` on (`local_unit * nray +
-  adr`). When `vis_t` is empty (`vis_t.shape[0] == 0`), recovers exact `hit.dist` directly from
-  `out.depth` so `_rich_vis_t` (`-512 MiB` @ 512w) is never allocated. `model`: the rays of the
+  adr`). An empty `vis_t`: the distances come from `out.depth`. `model`: the rays of the
   renderer's cameras; each model has its own kernel, so a pinhole's carries no lens code."""
   motion_f = dataclasses.replace(WAVEFRONT_FEATURES, motion=True)
   write_history = temporal_state.make_write_history(motion_f, model)
@@ -267,14 +266,13 @@ def make_filter_soft_shadows() -> wp.Kernel:  # noqa: C901, PLR0915 (edge-only p
       local_unit = uc // ncam
       c = uc - local_unit * ncam
       c_adr = cams.lens[c].adr
-    unit = local_unit + unit_offset if unit_offset >= 0 else local_unit
+    unit = local_unit + unit_offset
     worldid = camera.launch_world(cams, unit)
     if worldid < 0 or (cams.lens[c].wants & wp.static(kernel_structs.WANT_RGB)) == 0:
       return
     i = y * width + x
     adr = c_adr + i
-    buf_row = local_unit if unit_offset >= 0 else worldid
-    w_base = buf_row * nray + c_adr
+    w_base = local_unit * nray + c_adr
     m0 = soft_meta[w_base + i]
     st0 = int((m0 >> wp.uint32(30)) & wp.uint32(3))
     if st0 == 0:
@@ -457,55 +455,27 @@ def launch_filter_soft_shadows(
   sf_samples: int,
   device: wp.Device,
   *,
-  unit_offset: int = -1,
-  nunit: int | None = None,
+  unit_offset: int,
+  nunit: int,
 ) -> None:
-  """Launches `make_filter_soft_shadows()` across all rendered cameras on `device` (CUDA or CPU).
+  """Filters the soft shadows of `nunit` world units from `unit_offset` on, whose pixels the
+  buffers hold."""
+  sizes, ncam = ctx.cameras.sizes, cams.nrender
+  filter_shadows = make_filter_soft_shadows()
+  # (camera, its first pixel, size, launch units): cameras of one size share a launch.
+  if len(sizes) == ncam and len(set(sizes)) == 1:
+    views = [(-ncam, 0, sizes[0], nunit * ncam)]
+  else:
+    views = [(cam, ctx.cameras.adr[cam], size, nunit) for cam, size in enumerate(sizes[:ncam])]
+  for cam, cam_adr, (width, height), units in views:
 
-  `unit_offset >= 0` indexes chunked `(nunit, nray)` buffers by `local_unit`; `unit_offset < 0`
-  indexes legacy unchunked `(nworld, nray)` buffers by `worldid`."""
-  ncam = cams.nrender
-  launch_units = ctx.nunit if nunit is None else nunit
-  if ncam <= 0 or launch_units <= 0:
-    return
-  k_filt = make_filter_soft_shadows()
-  uniform_tiled = len(ctx.cameras.sizes) == ncam and len(set(ctx.cameras.sizes)) == 1
-  if uniform_tiled:
-    w0, h0 = ctx.cameras.sizes[0]
-    tx0 = (w0 + 7) // 8
-    ty0 = (h0 + 3) // 4
-
-    def _band_all(a: int, b: int) -> None:
+    def launch_rows(first: int, end: int, *, view=(cam, cam_adr, width, height), units: int = units) -> None:
       wp.launch(
-        k_filt,
-        dim=(launch_units * ncam, b - a, tx0, 32),
-        inputs=[cams, soft_buf, unsh_buf, soft_meta, -ncam, 0, w0, h0, ctx.nray, sf_samples, unit_offset, a],
+        filter_shadows,
+        dim=(units, end - first, (view[2] + 7) // 8, 32),
+        inputs=[cams, soft_buf, unsh_buf, soft_meta, *view, ctx.nray, sf_samples, unit_offset, first],
         outputs=[out],
         device=device,
       )
 
-    launch_bands(k_filt.module, device=device, n=ty0, launch=_band_all, min_band=2, per_core=2)
-  else:
-    for ci, (wc, hc) in enumerate(ctx.cameras.sizes[:ncam]):
-      txc = (wc + 7) // 8
-      tyc = (hc + 3) // 4
-      cam_adr_c = ctx.cameras.adr[ci]
-
-      def _band_cam(
-        a: int,
-        b: int,
-        ci_c: int = ci,
-        adr_c: int = cam_adr_c,
-        wc_c: int = wc,
-        hc_c: int = hc,
-        txc_c: int = txc,
-      ) -> None:
-        wp.launch(
-          k_filt,
-          dim=(launch_units, b - a, txc_c, 32),
-          inputs=[cams, soft_buf, unsh_buf, soft_meta, ci_c, adr_c, wc_c, hc_c, ctx.nray, sf_samples, unit_offset, a],
-          outputs=[out],
-          device=device,
-        )
-
-      launch_bands(k_filt.module, device=device, n=tyc, launch=_band_cam, min_band=2, per_core=2)
+    launch_bands(filter_shadows.module, device=device, n=(height + 3) // 4, launch=launch_rows, min_band=2, per_core=2)

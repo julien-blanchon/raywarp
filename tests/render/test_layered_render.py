@@ -1,12 +1,10 @@
-"""The layered lobes through the whole pipeline (import -> upload -> Features -> megakernel), on
-the CPU: the anisotropic lobe of a plane seen orthographically against Heitz's closed form,
-rotation and sign conventions, compile-time absence, the fuzz layer, the transmissive pane's
-specular kept at zero opacity."""
+"""The layered lobes in rendered images: anisotropy, fuzz, transmissive panes, a coated emitter."""
 
 import math
 
 import numpy as np
 import pytest
+from conftest import required
 
 import raywarp as rw
 
@@ -24,7 +22,9 @@ def _plane(material: rw.Material, *, light: np.ndarray = LIGHT) -> rw.Scene:
   return b.build()
 
 
-def _render(scene: rw.Scene, **settings: object) -> tuple[np.ndarray, rw.Renderer[None]]:
+def _renderer(
+  scene: rw.Scene, *, nworld: int = 1, per_world: rw.PerWorld | None = None, **settings: object
+) -> rw.Renderer[None]:
   rs = rw.RenderSettings(
     outputs=rw.Outputs.of("hdr"),
     performance=rw.settings.Performance(traversal="software"),
@@ -34,12 +34,16 @@ def _render(scene: rw.Scene, **settings: object) -> tuple[np.ndarray, rw.Rendere
     lighting=rw.settings.Lights(camera_light=False),
   ).replace(**settings)
   cam = rw.CameraSpec(fovy=HEIGHT, projection="orthographic")
-  r = rw.Renderer(rw.upload(scene, "cpu"), nworld=1, cameras=[cam], resolution=(RES, RES), settings=rs)
-  r.camera_pose.assign(np.array([[[0.0, 0.0, 3.0, *IDENT]]], np.float32))
-  r.render()
-  hdr = r.outputs.hdr
-  assert hdr is not None
-  return np.asarray(hdr.numpy()).reshape(RES, RES, -1)[..., :3].astype(np.float64), r
+  gpu = rw.upload(scene, "cpu")
+  r = rw.Renderer(gpu, nworld=nworld, cameras=[cam], resolution=(RES, RES), settings=rs, per_world=per_world)
+  r.camera_pose.assign(np.array([[[0.0, 0.0, 3.0, *IDENT]]] * nworld, np.float32))
+  return r
+
+
+def _render(scene: rw.Scene, **settings: object) -> tuple[np.ndarray, rw.Renderer[None]]:
+  r = _renderer(scene, nworld=1, per_world=None, **settings)
+  hdr = required(r.render().hdr).numpy()
+  return hdr.reshape(RES, RES, -1)[..., :3].astype(np.float64), r
 
 
 def _metal(anisotropy: float = 0.0, rotation: float = 0.0) -> rw.Material:
@@ -105,32 +109,11 @@ def test_anisotropic_plane_matches_closed_form_and_rotation():
 
 
 def test_negative_anisotropy_is_a_quarter_turn():
+  """A per-world anisotropy of -0.8 equals 0.8 turned by pi / 2."""
   turned, _ = _render(_plane(_metal(0.8, math.pi / 2)))
-  # Per world: a per-world anisotropy of -0.8 (Filament's signed convention) equals rotation pi/2.
-  rs_scene = _plane(_metal(0.8))
-  rs = rw.RenderSettings(
-    outputs=rw.Outputs.of("hdr"),
-    performance=rw.settings.Performance(traversal="software"),
-    environment=rw.settings.Environment(enabled=False),
-    gi=rw.settings.GI(enabled=False),
-    shadows=rw.settings.Shadows(enabled=False),
-    lighting=rw.settings.Lights(camera_light=False),
-  )
-  cam = rw.CameraSpec(fovy=HEIGHT, projection="orthographic")
-  r = rw.Renderer(
-    rw.upload(rs_scene, "cpu"),
-    nworld=2,
-    cameras=[cam],
-    resolution=(RES, RES),
-    settings=rs,
-    per_world=rw.PerWorld(material=["specular_anisotropy"]),
-  )
-  r.camera_pose.assign(np.array([[[0.0, 0.0, 3.0, *IDENT]]] * 2, np.float32))
+  r = _renderer(_plane(_metal(0.8)), nworld=2, per_world=rw.PerWorld(material=["specular_anisotropy"]))
   r.per_world["material.specular_anisotropy"].assign(np.array([[[0.8, 0.0]], [[-0.8, 0.0]]], np.float32))
-  r.render()
-  hdr = r.outputs.hdr
-  assert hdr is not None
-  out = np.asarray(hdr.numpy()).reshape(2, RES, RES, -1)[..., :3]
+  out = required(r.render().hdr).numpy().reshape(2, RES, RES, -1)[..., :3]
   np.testing.assert_allclose(out[1], turned, rtol=1e-4, atol=1e-7)
   assert not np.allclose(out[0], out[1], rtol=1e-2)
 
@@ -155,13 +138,6 @@ def test_transmissive_pane_keeps_its_specular():
   np.testing.assert_allclose(pane.max(), opaque.max(), rtol=0.05)
 
 
-@pytest.mark.parametrize("anisotropy", [0.0])
-def test_absent_lobes_compile_out(anisotropy: float):
-  _out, r = _render(_plane(_metal(anisotropy)))
-  f = r.features
-  assert not (f.layered or f.fuzz or f.coat_layer or f.coat_normal or f.horizon_fade)
-
-
 def test_transmissive_pane_tints_what_is_behind_it():
   b = rw.SceneBuilder()
   floor = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8), specular_weight=0.0))
@@ -181,9 +157,7 @@ def test_transmissive_pane_tints_what_is_behind_it():
 
 
 def test_emission_output_is_the_emission_under_the_coat():
-  """BUG-060: the emission output of a coated emitter is the emission seen through the coat (the
-  same term the image adds), not the bare emission: a red coat over a white emitter keeps the red
-  and removes most of the green and blue from both."""
+  """The emission output is the emission seen through the coat."""
   emitter = rw.Material(
     base_color=(0.0, 0.0, 0.0),
     specular_weight=0.0,

@@ -1,7 +1,9 @@
-"""B37: the published extras resolve together (uv, PyPI + NVIDIA index; needs the network)."""
+"""The published extras resolve together (uv, PyPI + NVIDIA index; needs the network)."""
 
+import fnmatch
 import shutil
 import subprocess
+import tomllib
 from importlib import metadata
 
 import pytest
@@ -15,7 +17,7 @@ ROOT = REPO
 @pytest.mark.skipif(shutil.which("uv") is None, reason="needs uv")
 @pytest.mark.parametrize("extras", ["mujoco,newton", "newton,usd"])
 def test_extras_resolve(tmp_path, extras):
-  """B37: the `newton` extra holds Newton's `[sim]` (its MuJoCo / MuJoCo Warp pin) beside the
+  """The `newton` extra holds Newton's `[sim]` (its MuJoCo / MuJoCo Warp pin) beside the
   `mujoco` extra."""
   requirements = tmp_path / "requirements.in"
   requirements.write_text(f"raywarp[{extras}] @ {ROOT.as_uri()}\n")
@@ -27,8 +29,7 @@ def test_extras_resolve(tmp_path, extras):
   assert result.returncode == 0, result.stderr[-2000:]
   pins = dict(line.split("==", 1) for line in result.stdout.splitlines() if "==" in line and not line.startswith(" "))
   assert "newton" in pins and "pyglet" in pins and "mujoco-warp" in pins
-  if "mujoco" in extras:
-    assert "mujoco" in pins and "mujoco-warp" in pins
+  assert "mujoco" in pins or "mujoco" not in extras
 
 
 def locked(*selection: str) -> dict[str, str]:
@@ -67,9 +68,6 @@ def test_one_lock_holds_newtons_mujoco_pins():
 def test_only_the_library_ships() -> None:
   """The wheel's packages are raywarp's (benchmarks/, tools/, tests/ never), the sdist
   prunes them too, and the one console script is `raywarp`."""
-  import fnmatch
-  import tomllib
-
   cfg = tomllib.loads((ROOT / "pyproject.toml").read_text())
   find = cfg["tool"]["setuptools"]["packages"]["find"]
   tops = [p.name for p in ROOT.iterdir() if p.is_dir() and not p.name.startswith(".") and not p.name.endswith(".egg-info")]

@@ -1,5 +1,4 @@
-"""The user's fill lighting: `lighting.fill` (a runtime, display-relative diffuse term added on
-top of everything else) and `rw.Lighting.fill_lights` (display-relative directional fills)."""
+"""The user's fill lighting: `lighting.fill` and `rw.Lighting.fill_lights`."""
 
 import math
 
@@ -33,8 +32,8 @@ def _dark(rgb: tuple[float, float, float] = (0.5, 0.5, 0.5), metal: float = 0.0)
 
 
 def test_ambient_is_base_color_times_ambient_display_relative(scene):
-  """A white-lit diffuse plane shows base x ambient x color of display white at the exposure:
-  hdr radiance = base x ambient x color / exposure; 0 adds nothing; linear in the ambient."""
+  """A white-lit diffuse plane shows base x ambient x color of display white at the exposure: hdr
+  radiance = base x ambient x color / exposure; 0 adds nothing; linear in the ambient."""
   s = scene(_dark((0.5, 0.25, 0.125)), outputs=rw.Outputs.of("hdr"), **{"lighting.fill": 0.0})
   assert np.all(s.render().hdr()[0] == 0.0)
   exposure = exposure_from_ev100(DEFAULT_EV100)
@@ -42,20 +41,10 @@ def test_ambient_is_base_color_times_ambient_display_relative(scene):
   hdr = s.render().hdr()[0, 16, 16].copy()
   want = np.asarray([0.5, 0.25 * 0.5, 0.125]) * 0.05 / exposure
   np.testing.assert_allclose(hdr, want, rtol=1e-4)
-  s.r.update_settings(**{"lighting.fill": 0.1})
-  np.testing.assert_allclose(s.render().hdr()[0, 16, 16], 2.0 * hdr, rtol=1e-5)
-
-
-def test_ambient_change_recompiles_nothing(scene):
-  """`lighting.fill` is a runtime field: the Features (the compiled kernels' key) stay."""
-  s = scene(_dark(), outputs=rw.Outputs.of("hdr"))
-  before = s.render().hdr()
-  features = s.r.features
   with module_loads() as loads:
-    s.r.update_settings(**{"lighting.fill": 0.08, "lighting.fill_color": (0.2, 0.4, 0.6)})
-    after = s.render().hdr()
-  assert s.r.features == features and not loads, loads
-  assert after.max() > before.max()  # the change took effect
+    s.r.update_settings(**{"lighting.fill": 0.1})
+    np.testing.assert_allclose(s.render().hdr()[0, 16, 16], 2.0 * hdr, rtol=1e-5)
+  assert not loads, loads
 
 
 def test_ambient_skips_metals(scene):
@@ -65,8 +54,8 @@ def test_ambient_skips_metals(scene):
 
 
 def test_ambient_adds_on_top_of_gi_without_rebake(scene):
-  """With GI the ambient is added to the probes' light, not replaced by it, and changing it
-  leaves the baked volume and its maps alone (the probes do not see it)."""
+  """With GI the ambient is added to the probes' light, not replaced by it, and changing it leaves
+  the baked volume and its maps alone (the probes do not see it)."""
   xml = _dark().replace("<worldbody>", '<worldbody><light pos="0 0 3" dir="0 0 -1" castshadow="false"/>')
   gi = rw.settings.GI(enabled=True, spacing=1.0, rays=32, bake_updates=2, max_probes=64)
   s = scene(xml, outputs=rw.Outputs.of("hdr"), gi=gi)
@@ -99,11 +88,7 @@ _LIT = """
 
 @pytest.mark.parametrize("k", [1.0, 0.01])
 def test_ambient_under_auto_exposure_is_a_small_fill(scene, k):
-  """Under automatic exposure (the default) the fill is relative to the metered exposure, in any
-  light units (the light 100x dimmer: the same images): ambient 0.05 lifts the image's mean by a
-  small bounded amount, keeps the shading contrast (lit floor vs its shadow) and the metered EV
-  within a fraction of a stop; the first frame (not metered yet) has no fill. It used to be
-  relative to the reference exposure: a scene in physical units became a flat, unshaded image."""
+  """Under automatic exposure the fill is relative to the metered exposure, in any light units."""
   auto = {"exposure.mode": "auto", "exposure.adaptation": "locked", "outputs": rw.Outputs.of("rgb")}
   plain = scene(_LIT.format(k=k), cameras=["cam"], cam_res=(48, 48), **auto)
   base_first = plain.render().rgb()[0].copy()
@@ -138,8 +123,8 @@ def test_ambient_is_validated(field: str, value: object):
 
 @pytest.mark.parametrize("up", ["x", "y", "z"])
 def test_fill_lights_surround_the_scene_from_above(up: str):
-  """n unshadowed directional lights, unit directions pointing down along the up axis at the
-  elevation, evenly spread in azimuth (they cancel horizontally), colors summing to brightness."""
+  """N unshadowed directional lights, unit directions pointing down along the up axis at the
+  elevation, evenly spread in azimuth, colors summing to brightness."""
   lights = rw.Lighting.fill_lights(4, brightness=0.4, elevation=30.0, up=up)  # pyrefly: ignore[bad-argument-type]
   axis = "xyz".index(up)
   # A distant light's frame: -Z travels along its direction.
@@ -151,18 +136,19 @@ def test_fill_lights_surround_the_scene_from_above(up: str):
   np.testing.assert_allclose(np.asarray([light.color for light in lights]).sum(axis=0), 0.4, atol=1e-12)
 
 
-@pytest.mark.parametrize("kw", [{"n": 0}, {"brightness": -1.0}, {"elevation": 0.0}, {"elevation": 95.0}])
-def test_fill_lights_are_validated(kw: dict[str, float]):
-  with pytest.raises(ValueError, match="fill_lights"):
+@pytest.mark.parametrize(
+  ("kw", "match"),
+  [
+    ({"n": 0}, "fill_lights"),
+    ({"brightness": -1.0}, "fill_lights"),
+    ({"elevation": 0.0}, "fill_lights"),
+    ({"elevation": 95.0}, "fill_lights"),
+    ({"up": "-z"}, "up must be one of"),
+  ],
+)
+def test_fill_lights_are_validated(kw: dict[str, object], match: str):
+  with pytest.raises(ValueError, match=match):
     rw.Lighting.fill_lights(**kw)  # pyrefly: ignore[bad-argument-type]
-
-
-def test_unknown_up_axis_is_named():
-  """An up axis other than x / y / z fails with a message naming it (not str.index's)."""
-  with pytest.raises(ValueError, match="up must be one of"):
-    rw.Lighting.studio(up="w")  # pyrefly: ignore[bad-argument-type]
-  with pytest.raises(ValueError, match="up must be one of"):
-    rw.Lighting.fill_lights(up="-z")  # pyrefly: ignore[bad-argument-type]
 
 
 def test_fill_lights_light_a_scene_without_lights(scene):

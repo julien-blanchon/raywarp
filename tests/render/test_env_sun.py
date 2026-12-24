@@ -1,6 +1,4 @@
-"""The environment's sun (`SceneOptions.env_sun`, on by default) on MuJoCo scenes: a shadowed
-directional light after the model's lights, following each world's env.id / env.yaw /
-env.intensity as run-time data (no compile), none (and no change) for a map without one."""
+"""The environment's sun on MuJoCo scenes."""
 
 import math
 from collections.abc import Sequence
@@ -13,7 +11,6 @@ from fixtures.conformance import module_loads
 
 import raywarp as rw
 import raywarp.integrations.mujoco
-from raywarp._base.records import record_field
 from raywarp.core.build.variants.resolve import GRID_MIN_LIGHTS
 from raywarp.scene.images import latlong
 from raywarp.scene.lighting import rig
@@ -104,9 +101,8 @@ def test_the_sun_is_a_light_after_the_models():
 
 
 def test_the_sky_shows_the_sun_disc():
-  """A camera looking at the sun sees its disc drawn over the refilled map (`background.sun_disc`):
-  where the map had its sun, holding the light the map's sun texel held (the excess over the sky
-  times the pixels' solid angle; env_sun off shows the map's own texel), and nothing past it."""
+  """A camera looking at the sun sees its disc drawn over the refilled map: where the map had its
+  sun, holding the light the map's sun texel held, and nothing past it."""
   views = []
   for env_sun in (True, False):
     d, _, r = _scene(_sky(sun=True), env_sun=env_sun, outputs=rw.Outputs.of("hdr"), camera="sky")
@@ -123,8 +119,8 @@ def test_the_sky_shows_the_sun_disc():
 
 
 def test_the_sun_follows_each_worlds_yaw_and_intensity():
-  """Two worlds turned half a turn apart: their shadows fall on opposite sides; a world at
-  intensity 0 is black (no sun left in it)."""
+  """Two worlds turned half a turn apart: their shadows fall on opposite sides; a world at intensity
+  0 is black (no sun left in it)."""
   per_world = rw.PerWorld(env=["yaw", "intensity"])
   d, _, r = _scene(_sky(sun=True), nworld=3, per_world=per_world)
   r.per_world["env.yaw"].assign(np.array([0.0, math.pi, 0.0], np.float32))
@@ -137,9 +133,8 @@ def test_the_sun_follows_each_worlds_yaw_and_intensity():
 
 
 def test_a_sun_turned_per_world_keeps_the_light_grid():
-  """BUG-737: worlds turning the map (env.yaw) turn its sun, a directional light listed in every
-  grid cell: every world keeps its culled light lists (a turned sun made the world evaluate every
-  light: Office 4x slower under per-world yaw)."""
+  """Worlds turning the map turn its sun, a directional light listed in every grid cell: every world
+  keeps its culled light lists."""
   points = "".join(f'<light type="point" pos="{k * 0.3 - 1.0} 0 2" castshadow="false"/>' for k in range(GRID_MIN_LIGHTS))
   xml = _XML.replace("<worldbody>", f"<worldbody>{points}")
   d, _, r = _scene(_sky(sun=True), nworld=3, per_world=rw.PerWorld(env=["yaw"]), xml=xml)
@@ -152,9 +147,8 @@ def test_a_sun_turned_per_world_keeps_the_light_grid():
 
 
 def test_switching_sunny_and_overcast_maps_never_compiles():
-  """A bank (sunny, overcast) over two worlds: switching which world shows which, turning and
-  dimming them loads no Warp module and keeps the Features; the sun lights only the world that
-  shows the sunny map."""
+  """A bank over two worlds: switching which world shows which, turning and dimming them loads no
+  Warp module and keeps the Features."""
   per_world = rw.PerWorld(env=["id", "yaw", "intensity"])
   d, gpu, r = _scene([_sky(sun=True), _sky(sun=False)], nworld=2, per_world=per_world)
   assert gpu.environment.suns.env.tolist() == [0]
@@ -187,8 +181,8 @@ def test_a_map_without_a_sun_changes_nothing():
 
 
 def test_env_sun_off_keeps_the_sun_in_the_map():
-  """SceneOptions(env_sun=False): no light; the sun lights the scene through the map (its
-  irradiance kept, no sharp shadow)."""
+  """SceneOptions(env_sun=False): no light; the sun lights the scene through the map (its irradiance
+  kept, no sharp shadow)."""
   d, gpu, r = _scene(_sky(sun=True), env_sun=False)
   assert len(gpu.environment.suns) == 0 and gpu.nlight == 0
   r.render(d)
@@ -222,8 +216,8 @@ _DARK = """
 
 
 def test_gi_bakes_over_worlds_without_lights(scene):
-  """A scene without lights over two worlds bakes GI (its (nworld, 0) light rows are no per-world
-  GI input; they once failed the bake: `Invalid indexing in slice 0:0:1`)."""
+  """A scene without lights over two worlds bakes GI (its (nworld, 0) light rows are no per-world GI
+  input; they once failed the bake: `Invalid indexing in slice 0:0:1`)."""
   s = scene(_DARK, nworld=2, cam_res=(16, 16), outputs=rw.Outputs.of("hdr"), **{"gi.enabled": True}).render()
   hdr = s.hdr()
   assert np.isfinite(hdr).all()
@@ -261,8 +255,8 @@ def test_a_host_scene_with_panels_and_a_sun_renders():
 
 
 def test_the_shadow_output_takes_the_sun():
-  """outputs.shadow on a scene lit by a sunny map only: "sun" and "strongest" are the env sun
-  (light `source_lights`), its shadow under the box."""
+  """Outputs.shadow on a scene lit by a sunny map only: "sun" and "strongest" are the env sun (light
+  `source_lights`), its shadow under the box."""
   for light in ("sun", "strongest"):
     outputs = rw.Outputs.of("hdr", shadow=rw.settings.ShadowOutput(light=light))
     d, _, r = _scene(_sky(sun=True), outputs=outputs)
@@ -276,8 +270,7 @@ def test_environment_off_turns_the_sun_off():
   d, _, r = _scene(_sky(sun=True))
   r.update_settings(**{"environment.enabled": False})
   r.render(d)
-  packed = r._tables.light_pack.lights.numpy()  # the packed sun
-  assert not record_field(packed, "active").any()
+  assert _floor(r)[0].max() == 0.0
 
 
 def test_a_sky_authored_off_lights_the_worlds_that_switch_it_on():

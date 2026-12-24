@@ -1,5 +1,4 @@
-"""Cold-start helpers: texture mip chains, first-frame warm-up, the OptiX programs' one PTX
-compile."""
+"""The first start: texture mip chains, the warm-up of the first frame, OptiX's PTX compiles."""
 
 import numpy as np
 import pytest
@@ -51,49 +50,35 @@ def test_mip_chain_matches_warp(dtype, shape):
     np.testing.assert_array_equal(a.view(np.uint8), b.view(np.uint8))
 
 
-@pytest.mark.skipif(not wp.is_cuda_available(), reason="needs CUDA")
-def test_warmup_lists_the_first_frame_modules():
-  """The warm-up compiles the feature kernels the first frame launches (GI: the probe rays and the
-  free-path survey that relocates them; light grid, the motion output's history)."""
-  s = make_scene(
-    _XML,
-    cam_res=(16, 16),
-    gi=rw.settings.GI(enabled=True),
-    lighting=rw.settings.Lights(light_grid=True),
-    outputs=rw.Outputs.of("rgb", "motion"),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  ctx, backend = s.r.context(), s.r._backend
-  names = {m.name for m in warmup.first_frame(ctx, backend)}
-  assert "raywarp.core.pipeline.cameras" in names  # the camera poses, every frame
-  for part in ("bounds", "flood", "history"):
-    assert any(part in n for n in names), (part, names)
-  warmup.start(ctx, backend).wait()
-  assert np.isfinite(s.render().rgb()).all()
+_GI = rw.settings.GI(enabled=True)
 
 
-def test_warmup_lists_the_validation_kernels():
-  """A renderer with shared scenery validates every frame: the warm-up compiles that module (it
-  listed `core.pipeline.worlds.validator`, which holds no kernel: the first frame compiled the check
-  serially)."""
-  s = make_scene(_XML, cam_res=(16, 16), performance=rw.settings.Performance(traversal="software"))
-  assert s.r.layout.nshared
-  modules = warmup.first_frame(s.r.context(), s.r._backend)
-  assert "raywarp.core.pipeline.worlds.validator_kernels" in {m.name for m in modules}
-
-
-def test_warmup_lists_the_relight_and_rebuild_modules():
-  """Per-world radiance inputs (a relit GI bake on the first re-randomisation) and periodic BVH
-  rebuilds: the warm-up compiles their modules, so no later frame does; none without them."""
-  kw = {"cam_res": (8, 8), "nworld": 2, "gi": rw.settings.GI(enabled=True)}
-  sw = rw.settings.Performance(traversal="software")
-  dr = make_scene(_XML, per_world=rw.PerWorld(material=["color"], pose=["*"]), performance=sw, **kw)
-  names = {m.name for m in warmup.first_frame(dr.r.context(), dr.r._backend)}
-  assert "raywarp.core.shade.gi.relight" in names and "raywarp.core.shade.gi.slots" in names, names
-  assert "raywarp.core.trace.accel.lbvh" in names  # the default rebuild cadence
-  plain = make_scene(_XML, performance=sw, **kw)  # no per-world input, no world BVH
-  names = {m.name for m in warmup.first_frame(plain.r.context(), plain.r._backend)}
-  assert not any("relight" in n for n in names) and "raywarp.core.trace.accel.lbvh" not in names
+@pytest.mark.parametrize(
+  ("settings", "listed", "absent"),
+  [
+    ({}, ("pipeline.cameras", "pipeline.worlds.validator_kernels"), ("kernels.abi.rays",)),
+    (
+      {"gi": _GI, "lighting": rw.settings.Lights(light_grid=True), "outputs": rw.Outputs.of("rgb", "motion")},
+      ("trace.accel.bounds", "shade.lights.pack", "shade.lights.flood", "post.temporal.history"),
+      ("shade.gi.relight", "trace.accel.lbvh"),
+    ),
+    (
+      {"gi": _GI, "per_world": rw.PerWorld(material=["color"], pose=["*"]), "nworld": 2},
+      ("shade.gi.relight", "shade.gi.slots", "trace.accel.lbvh"),
+      (),
+    ),
+  ],
+  ids=["plain", "indirect light, light grid and motion", "random worlds"],
+)
+def test_the_warm_up_lists_the_modules_of_the_first_frames(settings, listed, absent) -> None:
+  """Each module once, with kernels; a missing one compiles alone in a frame, one too many is a
+  compile for nothing."""
+  s = make_scene(_XML, cam_res=(16, 16), performance=rw.settings.Performance(traversal="software"), **settings)
+  names = [m.name for m in warmup.first_frame(s.r.context(), s.r._backend)]
+  assert len(names) == len(set(names)), names
+  assert all(wp.get_module(n).kernels for n in names), names
+  assert {f"raywarp.core.{m}" for m in listed} <= set(names)
+  assert not {f"raywarp.core.{m}" for m in absent} & set(names)
 
 
 def _optix_available() -> bool:
@@ -125,38 +110,6 @@ def test_cold_optix_build_compiles_each_program_once(tmp_path, monkeypatch):
   assert compiled and len(set(compiled)) == len(compiled)
   software = make_scene(_XML, performance=rw.settings.Performance(traversal="software"), **kw).render()
   np.testing.assert_allclose(optix.rgb(), software.rgb(), atol=3 / 255)
-
-
-def _warm_names(**kw) -> list[str]:
-  """The warm-up's module names (with repeats) for a software renderer of `_XML` with `kw`."""
-  s = make_scene(_XML, performance=rw.settings.Performance(traversal="software"), **kw)
-  return [m.name for m in warmup.first_frame(s.r.context(), s.r._backend)]
-
-
-def test_warmup_lists_each_module_once_and_only_modules_with_kernels():
-  """Q4: every warm-up entry is a module holding kernels, listed once (`trace.accel.bounds` was
-  listed by the backend and again for the light grid: two threads compiled it; an entry naming a
-  module without kernels warmed nothing)."""
-  names = _warm_names(cam_res=(128, 128), lighting=rw.settings.Lights(light_grid=True))
-  assert len(names) == len(set(names)), names
-  assert all(wp.get_module(n).kernels for n in names), names
-  for module in ("trace.accel.bounds", "shade.lights.pack", "shade.lights.flood"):
-    assert f"raywarp.core.{module}" in names, (module, names)
-
-
-def test_warmup_skips_the_mesh_frames_kernel_without_mesh_frames():
-  """The meshes' trace-frame kernel (`kernels.abi.rays`) is warmed only when the frame launches
-  it."""
-  names = _warm_names(cam_res=(16, 16))
-  assert "raywarp.core.kernels.abi.rays" not in names
-
-
-def test_warmup_module_kernels_rejects_a_module_without_kernels():
-  """A warm-up entry naming a module without module-level kernels fails loudly."""
-  from raywarp.core.kernels.abi import toggles
-
-  with pytest.raises(RuntimeError, match="no module-level Warp kernel"):
-    warmup.module_kernels(toggles)
 
 
 def test_warmup_compile_error_is_raised_by_wait(monkeypatch):

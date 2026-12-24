@@ -40,12 +40,13 @@ class ProgramModule[Params]:
 
   Attributes:
     module: the Warp module.
+    params: the launch parameters' struct.
   """
 
   def __init__(self, params: type[Params], program: str) -> None:
     """An empty module for `program` (a raygen's name, or `HIT_PROGRAMS`), whose programs take the
     launch parameters `params`."""
-    self._params = params
+    self.params = params
     self._program = program
     self.module = wp.Module(f"raywarp_optix_{params.__name__}_{program}", None)
     wp.set_module_options(
@@ -68,7 +69,7 @@ class ProgramModule[Params]:
 
     def add(fn: Callable[[Params], None]) -> None:
       if self._selects(name):
-        fn.__annotations__ = {fn.__code__.co_varnames[0]: self._params}  # Warp reads types, not their names
+        fn.__annotations__ = {fn.__code__.co_varnames[0]: self.params}  # Warp reads types, not their names
         wp.kernel(fn, module=self.module, name=name, enable_backward=False, entry_point_abi="external_constant_params")
 
     return add

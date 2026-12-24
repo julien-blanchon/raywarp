@@ -1,4 +1,4 @@
-"""Speed and accuracy tests for the vectorized Hosek-Wilkie sky bake (`scene/lighting/sky.py`)."""
+"""The sky's fast evaluation is the published formula."""
 
 from __future__ import annotations
 

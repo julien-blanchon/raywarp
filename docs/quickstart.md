@@ -1,13 +1,18 @@
 # Quickstart
 
-Every example has the same three steps: turn a simulation or a file into a scene, create a
-`Renderer`, call `render`. They run on the CPU as well as on a GPU.
+Render a first image from the source you have:
+[MuJoCo Warp](#mujoco-warp), [Newton](#newton), or [a USD or glTF file](#a-usd-or-gltf-file).
+
+The steps are always the same: make a scene, create a `Renderer` for it, call `render`. The examples
+run on a GPU or on the CPU. Run `raywarp warmup` before ([setup](install.md)), or the first image waits
+for the programs to compile.
 
 ## MuJoCo Warp
 
 ```python
 import mujoco
 import mujoco_warp as mjw
+from PIL import Image
 
 import raywarp as rw
 import raywarp.integrations.mujoco
@@ -37,12 +42,12 @@ for _ in range(3):
 assert out.rgb.shape == (8, 2, 48, 64)  # worlds, cameras, height, width; RGBA bytes
 depth = out.depth.numpy()  # metres along the view axis, 0 where nothing is hit
 seg = out.seg.numpy()  # geom ids, -1 where nothing is hit
+Image.fromarray(out.rgb.numpy()[0, 1]).save("side.png")  # world 0, camera "side"
 ```
 
-- `render` returns arrays on the device. They are the same arrays every frame, overwritten in place.
-- `.numpy()` waits for the GPU and copies to the host. For training, use `out.torch()`, which copies
+- `render` returns the same arrays every frame and overwrites them. Copy an image that you want to keep.
+- `.numpy()` copies to the CPU and makes the GPU wait. In a training loop use `out.torch()`, which copies
   nothing ([robotics](robotics.md#observations-in-torch)).
-- raywarp reads MuJoCo Warp's arrays in place. A change to `m.geom_rgba` shows in the next frame.
 
 ## Newton
 
@@ -69,8 +74,8 @@ r.camera_pose.fill_(eye)  # one pose per world and camera; the camera looks alon
 rgb = r.render(state).rgb
 ```
 
-To keep the materials of the USD file, and Newton's own camera API, see
-[robotics](robotics.md#newton).
+This draws the plain colours of Newton's shapes. To use the materials of the USD file, or Newton's own
+camera classes, see [robotics](robotics.md#newton).
 
 ## A USD or glTF file
 
@@ -101,10 +106,11 @@ r = rw.Renderer(scene, nworld=1, cameras=None, resolution=(64, 48))  # None: the
 rgb = r.render().rgb  # no simulation: nothing to pass
 ```
 
-`rw.formats.gltf.scene("model.glb")` does the same for glTF (`import raywarp.formats.gltf`). The
-converted scene is kept in the cache, so the second load is quick.
+For glTF, import `raywarp.formats.gltf` and call `rw.formats.gltf.scene("model.glb")`. raywarp keeps the
+converted scene on disk, so the second load is quick. More on files, lights and materials:
+[scenes](scenes.md).
 
-## Try another preset
+## Trade quality for speed
 
 ```python
 r.update_settings(rw.FAST)  # fewer effects, for training
@@ -112,9 +118,10 @@ r.render()
 r.update_settings(rw.BALANCED)  # the default
 ```
 
-[Settings and presets](settings.md) explains the difference.
+There is also `rw.QUALITY`, for stills and video. [Settings and presets](settings.md) shows the three side by side.
 
 ## Next
 
-If the image is black, dark or not what you expect, see [troubleshooting](faq.md). Otherwise, the
-[documentation index](README.md) lists the pages by topic.
+- The image is black, dark or not what you expect: [troubleshooting](faq.md).
+- Train on the images: [robotics](robotics.md).
+- Everything else: [all pages](README.md).

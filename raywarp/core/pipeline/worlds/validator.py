@@ -39,8 +39,7 @@ whole or not at all.
 from __future__ import annotations
 
 import dataclasses
-import inspect
-from collections.abc import Sequence
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Final, NamedTuple, final
 
 import numpy as np
@@ -106,12 +105,6 @@ class Range(NamedTuple):
 if Flags._fields != tuple(w.name.lower() for w in Word):
   raise ImportError(f"validator.Flags {Flags._fields} differ from the Word bits {[w.name for w in Word]}")
 NO_FLAGS: Final = Flags(*(False for _ in Word))
-
-# The validation kernel's inputs by name, in its parameter order (`flags`, its output, last). Not a
-# `wp.struct`: the recorded launch already packs them once, so a struct would add a second cache
-# and change the per-frame kernel for no win; named (`Validator._inputs`), same-typed inputs
-# cannot swap places.
-VALIDATE_INPUTS: Final = tuple(inspect.signature(checks.validate).parameters)[:-1]  # the kernel wraps its function
 
 
 @final
@@ -358,13 +351,12 @@ class Validator:
       int(frame.light_cast_shadow.shape[0]),
       int(self.camera_poses[0].shape[0]) if self.camera_poses is not None else 1,
     )
-    named = self._inputs(source, frame, snap=snap, npose=npose, instance_type=instance_type)
-    inputs = [named[name] for name in VALIDATE_INPUTS]
-    # The packed launch is reused while its inputs are the same objects (33 arguments: packing them
-    # is most of the check's host cost).
+    inputs = self._inputs(source, frame, snap=snap, npose=npose, instance_type=instance_type)
+    # The packed launch is reused while its inputs are the same objects (packing them is most of
+    # the check's host cost).
     width = self._width(frame, snap, npose)
     use_block = nworld * width <= checks.VALIDATE_BLOCK_MAX_ITEMS
-    key = (use_block, nworld, width, *(Same(a) if isinstance(a, wp.array) else a for a in inputs))
+    key = (use_block, nworld, width, *(Same(a) if isinstance(a, wp.array) else a for a in inputs.values()))
     launch = self._recorded(key, (nworld, width), inputs, use_block=use_block)
     if not use_block:
       self.flags.zero_()
@@ -419,8 +411,7 @@ class Validator:
     npose: int,
     instance_type: wp.array[int, [int]],
   ) -> dict[str, object]:
-    """The validation kernel's inputs by parameter name (`VALIDATE_INPUTS`: every parameter of
-    `validator_kernels.validate` before `flags`)."""
+    """The fields of `validator_kernels.Checked`, by name."""
     w = self.watched
     e = self._empty
     rows_pos, rows_rot, transforms = self._source_arrays(source)
@@ -474,16 +465,21 @@ class Validator:
       "epoch": self._epoch,
     }
 
-  def _recorded(self, key: tuple[object, ...], dim: tuple[int, int], inputs: Sequence[object], *, use_block: bool) -> wp.Launch:
+  def _recorded(
+    self, key: tuple[object, ...], dim: tuple[int, int], inputs: Mapping[str, object], *, use_block: bool
+  ) -> wp.Launch:
     """The recorded launch of the validation kernel for `inputs` (reused while `key` holds)."""
     if self._launch is not None and self._launch[0] == key:
       return self._launch[1]
+    checked = checks.Checked()
+    for name, value in inputs.items():
+      setattr(checked, name, value)
     if use_block:
       cmd = recorded(
         wp.launch_tiled(
           checks.validate_block,
           dim=(1,),
-          inputs=[dim[0], dim[1], *inputs],
+          inputs=[dim[0], dim[1], checked],
           outputs=[self.flags],
           block_dim=checks.VALIDATE_BLOCK,
           device=self.device,
@@ -492,7 +488,7 @@ class Validator:
       )
     else:
       cmd = recorded(
-        wp.launch(checks.validate, dim=dim, inputs=inputs, outputs=[self.flags], device=self.device, record_cmd=True)
+        wp.launch(checks.validate, dim=dim, inputs=[checked], outputs=[self.flags], device=self.device, record_cmd=True)
       )
     self._launch = (key, cmd)
     return cmd

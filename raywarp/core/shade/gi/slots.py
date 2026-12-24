@@ -89,13 +89,15 @@ def slot_power(
   packed: wp.array2d[Light],
   slot_of: wp.array1d[wp.int32],
   env_intensity: wp.array1d[float],
-  nworld: int,
+  gate: wp.array1d[int],
   # Out:
   power: wp.array2d[wp.vec3],
 ):
   """World w's power per slot (colour x intensity of its active lights, summed per slot; the sky
   slot: its environment intensity, grey; the final constant slot: 1.0 for emissive meshes and
-  `ambient_radiance`). One thread per world."""
+  `ambient_radiance`), when the gate is open. One thread per world."""
+  if gate[0] == 0:
+    return
   w = wp.tid()
   nslot = power.shape[1] - 2
   for k in range(nslot):
@@ -111,7 +113,6 @@ def slot_power(
   e = env_intensity[w % env_intensity.shape[0]] if env_intensity.shape[0] > 0 else float(0.0)
   power[w, nslot] = wp.vec3(e)
   power[w, nslot + 1] = wp.vec3(1.0)
-  _ = nworld
 
 
 @wp.kernel
@@ -157,11 +158,15 @@ def split_linear(
 def shares_of(
   # In:
   sums: wp.array3d[wp.vec3],
+  gate: wp.array1d[int],
   # Out:
   shares: wp.array2d[wp.vec3],
 ):
   """Slot k's share of entry i (cell i // FACES, face i % FACES) of the slots' summed sample
-  sums: its sum over all slots' (per channel; a dark entry: all of it to the rest slot)."""
+  sums: its sum over all slots' (per channel; a dark entry: all of it to the rest slot), when
+  the gate is open."""
+  if gate[0] == 0:
+    return
   k, i = wp.tid()
   nslot = sums.shape[0]
   c = i // 6
@@ -188,10 +193,14 @@ def store_shares(
   # In:
   shares: wp.array2d[wp.vec3],
   slot: int,
+  gate: wp.array1d[int],
   # Out:
   texels: wp.array4d[wp.float16],
 ):
-  """Slot `slot`'s shares as a one-row tint (share - 1: `probes.relit` reads 1 + it), entry i."""
+  """Slot `slot`'s shares as a one-row tint (share - 1: `probes.relit_pair_at` reads 1 + it),
+  entry i, when the gate is open."""
+  if gate[0] == 0:
+    return
   i = wp.tid()
   c = i // 6
   n = field.counts

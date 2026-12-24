@@ -15,10 +15,10 @@ from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import TexRole, tex_affine
+from raywarp._base.types import TEX_LAYOUT_BC5_NORMAL, TexRole, tex_affine
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.tables import texture_id
+from raywarp.core.kernels.abi.tables import table_row, texture_id
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials import texture
 from raywarp.core.shade.materials.material import MaterialTables, Surface
@@ -27,17 +27,6 @@ from raywarp.scene.images.colorspace import REC709_Y
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 _ROLE_RGB: Final = int(TexRole.RGB)
-_ROLE_RGBA: Final = int(TexRole.RGBA)
-_ROLE_ORM: Final = int(TexRole.ORM)
-_ROLE_OCCLUSION: Final = int(TexRole.OCCLUSION)
-_ROLE_ROUGHNESS: Final = int(TexRole.ROUGHNESS)
-_ROLE_METALLIC: Final = int(TexRole.METALLIC)
-_ROLE_EMISSIVE: Final = int(TexRole.EMISSIVE)
-_ROLE_OPACITY: Final = int(TexRole.OPACITY)
-_ROLE_DIFFUSE_ROUGHNESS: Final = int(TexRole.DIFFUSE_ROUGHNESS)
-_ROLE_ANISOTROPY: Final = int(TexRole.ANISOTROPY)
-_ROLE_FUZZ: Final = int(TexRole.FUZZ)
-_ROLE_SPECULAR_COLOR: Final = int(TexRole.SPECULAR_COLOR)
 
 
 @wp.struct
@@ -251,10 +240,17 @@ def make_fetch(anisotropy: int):
       step = axis / float(ntap)
       lod = wp.log2(wp.max(wp.max(longer / float(ntap), shorter), 1.0e-8))
     texel = wp.vec4(0.0)
+    two_channel_normal = (layout & wp.static(TEX_LAYOUT_BC5_NORMAL)) != 0
     for k in range(ntap):
       along = float(k) - 0.5 * float(ntap - 1)
-      texel += texture.sample_layout(mats.textures[tex_id], layout, uv + step * along, lod)
-    return texel / float(ntap)
+      tap = texture.sample(mats.textures[tex_id], uv + step * along, lod)
+      if two_channel_normal:
+        tap = texture.bc5_normal(tap)
+      texel += tap
+    texel = texel / float(ntap)
+    if two_channel_normal:
+      return texel
+    return texture.stored_channels(texel, layout)
 
   return fetch
 
@@ -336,33 +332,6 @@ def rotate_hue(
 
 
 @wp.func
-def color_texel_map(
-  # In:
-  affine: tex_affine,
-  hue: float,
-  texel: wp.vec4,
-) -> wp.vec4:
-  """`texel_map` of a color texel, then its luminance-preserving Oklab/OKLCH hue rotation by
-  `hue` [rad] (the material's `tex_variation`), with luminance-preserving gamut mapping."""
-  t = texel_map(affine, texel)
-  if hue == 0.0:
-    return t
-  r = rotate_hue(wp.vec3(t[0], t[1], t[2]), hue)
-  return wp.vec4(r[0], r[1], r[2], t[3])
-
-
-@wp.func
-def data_texel_map(
-  # In:
-  affine: tex_affine,
-  texel: wp.vec4,
-) -> wp.vec4:
-  """`texel_map` of a data texel (ORM, normal, opacity), saturated to [0, 1] like its texels."""
-  t = texel_map(affine, texel)
-  return wp.vec4(wp.clamp(t[0], 0.0, 1.0), wp.clamp(t[1], 0.0, 1.0), wp.clamp(t[2], 0.0, 1.0), wp.clamp(t[3], 0.0, 1.0))
-
-
-@wp.func
 def widen_roughness(
   # In:
   perceptual_roughness: float,
@@ -375,156 +344,121 @@ def widen_roughness(
 
 
 @wp.func
-@device_generic
-def optional_texture[M: MaterialTables](
-  # Model:
-  mats: M,
+def role_bit(
   # In:
-  mat_world: int,
-  mat_id: int,
   role: int,
 ) -> int:
-  """Texture id of an optional role (-1: unbound, or the prepared table is narrower)."""
-  if mats.material_texture.shape[2] <= role:
-    return -1
-  return texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, role)
+  """The bit of texture role `role` in a word of roles."""
+  return 1 << role
+
+
+def _roles(*roles: TexRole) -> int:
+  return sum(1 << int(r) for r in roles)
+
+
+_COLOR_ROLES: Final = _roles(TexRole.RGB, TexRole.RGBA, TexRole.EMISSIVE, TexRole.FUZZ, TexRole.SPECULAR_COLOR)
+_BASE_ROLES: Final = _roles(TexRole.RGB, TexRole.RGBA)
+NORMAL_ROLES: Final = _roles(TexRole.NORMAL, TexRole.COAT_NORMAL)
 
 
 @specialize
-def make_diffuse_map(fetch: FetchTexel):
-  """diffuse_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, roughness) -> the EON
-  roughness times the material's diffuse-roughness map (TexRole.DIFFUSE_ROUGHNESS, an optional role
-  of the shared texture and texel-map tables)."""
+def make_sampled_roles(f: Features):
+  """sampled_roles(bits, bits2) -> the word of the texture roles this build reads: those of `f`
+  whose class and slot bits (`toggles.CLASS_*`, `MAP_*`) are on; a constant once they are bound."""
+  base = _BASE_ROLES if f.base_color_map else 0
+  orm = _roles(TexRole.ORM, TexRole.OCCLUSION, TexRole.ROUGHNESS, TexRole.METALLIC) if f.orm_map else 0
+  normal = _roles(TexRole.NORMAL) if f.normal_map else 0
+  opacity = _roles(TexRole.OPACITY) if f.opacity_map else 0
+  emissive = _roles(TexRole.EMISSIVE) if f.emissive_map else 0
+  diffuse = _roles(TexRole.DIFFUSE_ROUGHNESS) if f.diffuse_roughness_map else 0
+  layers = (_roles(TexRole.ANISOTROPY) if f.layered_maps and f.specular_anisotropy else 0) | (
+    _roles(TexRole.FUZZ) if f.layered_maps and f.fuzz else 0
+  )
+  layers |= NORMAL_ROLES if f.coat_normal_map else 0
+  gate = toggles.bound_on(f.bound)
+  field = toggles.bound_on(f.bound, high=True)
+
+  @wp.func
+  def sampled_roles(
+    # In:
+    bits: int,
+    bits2: int,
+  ) -> int:
+    """The roles read (see `make_sampled_roles`)."""
+    on = int(0)
+    if gate(bits, wp.static(toggles.CLASS_BASE_MAP)):
+      on = on | wp.static(base)
+    if gate(bits, wp.static(toggles.CLASS_MAPS)):
+      if field(bits2, wp.static(toggles.MAP_ORM)):
+        on = on | wp.static(orm)
+      if field(bits2, wp.static(toggles.MAP_NORMAL)):
+        on = on | wp.static(normal)
+      if field(bits2, wp.static(toggles.MAP_OPACITY)):
+        on = on | wp.static(opacity)
+      if field(bits2, wp.static(toggles.MAP_EMISSIVE)):
+        on = on | wp.static(emissive)
+      if field(bits2, wp.static(toggles.MAP_DIFFUSE_ROUGHNESS)):
+        on = on | wp.static(diffuse)
+    if gate(bits, wp.static(toggles.CLASS_LAYER_MAPS)):
+      on = on | wp.static(layers)
+    if field(bits2, wp.static(toggles.SURF_EXT)):
+      on = on | wp.static(_roles(TexRole.SPECULAR_COLOR))
+    return on
+
+  return sampled_roles
+
+
+@specialize
+def make_bound_roles(f: Features):
+  """bound_roles(mats, bits2, worldid, mat_id) -> the word of the roles read (`make_sampled_roles`)
+  that material `mat_id` binds a texture to in world `worldid`. The color without opacity wins
+  against the one with it, the packed map against its parts."""
+  sampled_roles = make_sampled_roles(f)
 
   @wp.func
   @device_generic
-  def diffuse_map[M: MaterialTables](
+  def bound_roles[M: MaterialTables](
     # Model:
     mats: M,
     # In:
-    mat_world: int,
-    affine_world: int,
+    bits2: int,
+    worldid: int,
     mat_id: int,
-    uv: wp.vec2,
-    fp: Footprint,
-    uv_per_length: float,
-    roughness: float,
-  ) -> float:
-    """EON roughness `roughness` times material `mat_id`'s diffuse-roughness map (unchanged for a
-    smooth lobe, an unbound role or a prepared table without the role)."""
-    if roughness <= 0.0 or mats.material_texture.shape[2] <= wp.static(_ROLE_DIFFUSE_ROUGHNESS):
-      return roughness
-    tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_DIFFUSE_ROUGHNESS)
-    if tex_id < 0:
-      return roughness
-    affine = tex_affine(1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
-    if mats.material_tex_affine.shape[2] > wp.static(_ROLE_DIFFUSE_ROUGHNESS):
-      affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_DIFFUSE_ROUGHNESS]
-    return roughness * data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
+  ) -> int:
+    """The material's maps (see `make_bound_roles`)."""
+    ids = mats.material_texture
+    row = table_row(worldid, ids.shape[0])
+    on = sampled_roles(mats.bits, bits2)
+    bound = int(0)
+    for role in range(wp.static(len(TexRole))):
+      if (on >> role) & 1 != 0 and role < ids.shape[2]:
+        if ids[row, mat_id, role] >= 0:
+          bound = bound | (1 << role)
+    if bound & wp.static(_roles(TexRole.RGB)) != 0:
+      bound = bound & ~wp.static(_roles(TexRole.RGBA))
+    if bound & wp.static(_roles(TexRole.ORM)) != 0:
+      bound = bound & ~wp.static(_roles(TexRole.OCCLUSION, TexRole.ROUGHNESS, TexRole.METALLIC))
+    return bound
 
-  return diffuse_map
+  return bound_roles
 
 
 @specialize
-def make_layer_maps(f: Features, fetch: FetchTexel):
-  """layer_maps(...) -> `surface` with the layered roles' maps (Features.layered_maps): the
-  anisotropy strength (x) and the fuzz color (rgb, hue-varied) and roughness (a) factors."""
-  anisotropy = f.specular_anisotropy
-  fuzz = f.fuzz
-
-  @wp.func
-  @device_generic
-  def layer_maps[M: MaterialTables](
-    # Model:
-    mats: M,
-    # In:
-    mat_world: int,
-    affine_world: int,
-    mat_id: int,
-    uv: wp.vec2,
-    fp: Footprint,
-    uv_per_length: float,
-    hue: float,
-    surface: Surface,
-  ) -> Surface:
-    """`surface` with the anisotropy / fuzz maps of material `mat_id` (as `sample_maps`)."""
-    if wp.static(anisotropy):
-      if surface.anisotropy != 0.0:
-        tex_id = optional_texture(mats, mat_world, mat_id, _ROLE_ANISOTROPY)
-        if tex_id >= 0:
-          affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_ANISOTROPY]
-          surface.anisotropy = surface.anisotropy * data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
-    if wp.static(fuzz):
-      if surface.fuzz_weight > 0.0:
-        tex_id = optional_texture(mats, mat_world, mat_id, _ROLE_FUZZ)
-        if tex_id >= 0:
-          affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_FUZZ]
-          texel = color_texel_map(affine, hue, fetch(mats, tex_id, uv, fp, uv_per_length))
-          surface.fuzz_color = wp.cw_mul(surface.fuzz_color, wp.vec3(texel[0], texel[1], texel[2]))
-          surface.fuzz_alpha = surface.fuzz_alpha * wp.clamp(texel[3], 0.0, 1.0)
-    return surface
-
-  return layer_maps
-
-
-@specialize
-def make_spec_color_map(fetch: FetchTexel):
-  """spec_color_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface) ->
-  `surface` with the optional `TexRole.SPECULAR_COLOR` map applied."""
-
-  @wp.func
-  @device_generic
-  def spec_color_map[M: MaterialTables](
-    # Model:
-    mats: M,
-    # In:
-    mat_world: int,
-    affine_world: int,
-    mat_id: int,
-    uv: wp.vec2,
-    fp: Footprint,
-    uv_per_length: float,
-    hue: float,
-    surface: Surface,
-  ) -> Surface:
-    """Applies the optional `TexRole.SPECULAR_COLOR` map to `surface`."""
-    spec_tex = optional_texture(mats, mat_world, mat_id, wp.static(_ROLE_SPECULAR_COLOR))
-    if spec_tex < 0:
-      return surface
-    affine = tex_affine(1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0)
-    if mats.material_tex_affine.shape[2] > wp.static(_ROLE_SPECULAR_COLOR):
-      affine = mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_SPECULAR_COLOR)]
-    texel = color_texel_map(affine, hue, fetch(mats, spec_tex, uv, fp, uv_per_length))
-    if not surface.has_specular_color:
-      surface.specular_color = wp.vec3(1.0)
-      surface.has_specular_color = True
-    surface.specular_color = wp.cw_mul(surface.specular_color, wp.vec3(texel[0], texel[1], texel[2]))
-    return surface
-
-  return spec_color_map
-
-
-@specialize
-def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
-  """sample_maps(...) -> (surface, emission) with the material's color / ORM / opacity /
-  emissive maps applied (each compiled in with its `Features` flag)."""
-  base_color_map = f.base_color_map
-  orm_map = f.orm_map
+def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (one branch per role)
+  """sample_maps(...) -> (surface, emission, normal texel, coat normal texel) with the maps of the
+  material's `roles` (`make_bound_roles`), read one after the other: the code holds one texture
+  fetch and one color rotation, whatever the number of maps. The normal maps' texels come back as
+  they are (`uv_maps.normal_map` applies them last)."""
+  sampled_roles = make_sampled_roles(f)
   specular_aa = f.specular_aa
-  opacity_map = f.opacity_map
-  diffuse_map = make_diffuse_map(fetch)
-  emissive_map = f.emissive_map
-  layer_maps = make_layer_maps(f, fetch)
-  spec_color_map = make_spec_color_map(fetch)
-  gate = toggles.bound_on(f.bound)  # the base-map, maps and layer-maps class bits
-  field = toggles.bound_on(f.bound, high=True)  # each map slot's field bit (`toggles.MAP_*`)
 
   @wp.func
   @device_generic
-  def sample_maps[M: MaterialTables](  # noqa: C901, PLR0915 (one static branch and class gate per lobe / role)
+  def sample_maps[M: MaterialTables](  # noqa: C901, PLR0915 (one branch per role)
     # Model:
     mats: M,
     # In:
+    roles: int,
     mat_world: int,
     affine_world: int,
     mat_id: int,
@@ -534,93 +468,84 @@ def make_sample_maps(f: Features, fetch: FetchTexel):  # noqa: C901, PLR0915 (on
     hue: float,
     surface: Surface,
     emission: float,
-  ) -> tuple[Surface, float]:
+  ) -> tuple[Surface, float, wp.vec4, wp.vec4]:
     """`surface` (and its emission strength, 0 once an emissive map took it) with the maps.
 
     `mat_world` / `affine_world`: the rows of the texture and texel-map tables of the hit's world;
     `uv` / `fp`: varied (`vary_uv`); `hue`: the color roles' hue rotation.
     """
-    other_maps = False
-    if wp.static(orm_map or opacity_map or emissive_map or f.diffuse_roughness_map):
-      other_maps = gate(surface.bits, wp.static(toggles.CLASS_MAPS))
-    base_sampled = False
-    if wp.static(base_color_map):
-      if gate(surface.bits, wp.static(toggles.CLASS_BASE_MAP)):
-        role = _ROLE_RGB
-        tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_RGB)
-        if tex_id < 0:
-          role = _ROLE_RGBA
-          tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_RGBA)
-        if tex_id >= 0:
-          affine = mats.material_tex_affine[affine_world, mat_id, role]
-          texel = color_texel_map(affine, hue, fetch(mats, tex_id, uv, fp, uv_per_length))
-          surface.base_color = wp.cw_mul(surface.base_color, wp.vec3(texel[0], texel[1], texel[2]))
-          surface.alpha = surface.alpha * texel[3]
-          base_sampled = True
-    if not base_sampled and hue != 0.0:
-      if mats.material_tex_affine[affine_world, mat_id, _ROLE_RGB][1][3] != 0.0:
+    on = sampled_roles(mats.bits, surface.bits2)
+    normal = wp.vec4(0.0)
+    coat_normal = wp.vec4(0.0)
+    if roles & wp.static(_BASE_ROLES) == 0 and hue != 0.0:
+      if mats.material_tex_affine[affine_world, mat_id, wp.static(_ROLE_RGB)][1][3] != 0.0:
         surface.base_color = rotate_hue(surface.base_color, hue)
-
-    if wp.static(orm_map):
-      if other_maps and field(surface.bits2, wp.static(toggles.MAP_ORM)):
-        tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_ORM)
-        if tex_id >= 0:
-          affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_ORM]
-          texel = data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))
-          surface.occlusion = texel[0]
-          surface.perceptual_roughness = surface.perceptual_roughness * texel[1]
-          own = affine[0][3]  # takes a carried normal spread back out of the map's roughness
-          surface.own_roughness = surface.own_roughness * texel[1] * own
-          if wp.static(not specular_aa):  # bounces read the map's own roughness
-            surface.perceptual_roughness = surface.perceptual_roughness * own
-          surface.metallic = surface.metallic * texel[2]
-        else:
-          tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_OCCLUSION)
-          if tex_id >= 0:
-            affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_OCCLUSION]
-            surface.occlusion = data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
-          tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_ROUGHNESS)
-          if tex_id >= 0:
-            affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_ROUGHNESS]
-            rough = data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
-            surface.perceptual_roughness = surface.perceptual_roughness * rough
-            surface.own_roughness = surface.own_roughness * rough
-          tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_METALLIC)
-          if tex_id >= 0:
-            affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_METALLIC]
-            surface.metallic = surface.metallic * data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
-
-    if wp.static(f.diffuse_roughness_map):
-      if other_maps and field(surface.bits2, wp.static(toggles.MAP_DIFFUSE_ROUGHNESS)):
-        surface.diffuse_roughness = diffuse_map(
-          mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, surface.diffuse_roughness
+    left = roles
+    role = int(-1)
+    while left != 0:
+      role += 1
+      here = left & 1
+      left = left >> 1
+      if here == 0:
+        continue
+      texel = fetch(
+        mats, texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, role), uv, fp, uv_per_length
+      )
+      bit = role_bit(role) & on
+      if bit == wp.static(_roles(TexRole.NORMAL)):
+        normal = texel
+        continue
+      if bit == wp.static(_roles(TexRole.COAT_NORMAL)):
+        coat_normal = texel
+        continue
+      own = float(0.0)
+      if role < mats.material_tex_affine.shape[2]:
+        affine = mats.material_tex_affine[affine_world, mat_id, role]
+        texel = texel_map(affine, texel)
+        own = affine[0][3]  # a packed map's: takes a carried normal spread back out of its roughness
+      if bit & wp.static(_COLOR_ROLES) != 0:
+        if hue != 0.0:
+          turned = rotate_hue(wp.vec3(texel[0], texel[1], texel[2]), hue)
+          texel = wp.vec4(turned[0], turned[1], turned[2], texel[3])
+      else:
+        texel = wp.vec4(
+          wp.clamp(texel[0], 0.0, 1.0), wp.clamp(texel[1], 0.0, 1.0), wp.clamp(texel[2], 0.0, 1.0), wp.clamp(texel[3], 0.0, 1.0)
         )
-
-    if wp.static(f.layered_maps):
-      if gate(surface.bits, wp.static(toggles.CLASS_LAYER_MAPS)):
-        surface = layer_maps(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface)
-
-    if wp.static(opacity_map):
-      if other_maps and field(surface.bits2, wp.static(toggles.MAP_OPACITY)):
-        tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_OPACITY)
-        if tex_id >= 0:
-          affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_OPACITY]
-          surface.alpha = surface.alpha * data_texel_map(affine, fetch(mats, tex_id, uv, fp, uv_per_length))[0]
-
-    if wp.static(emissive_map):
-      if other_maps and field(surface.bits2, wp.static(toggles.MAP_EMISSIVE)):
-        tex_id = texture_id(mats.material_texture, mats.textures.shape[0], mat_world, mat_id, _ROLE_EMISSIVE)
-        if tex_id >= 0:
-          affine = mats.material_tex_affine[affine_world, mat_id, _ROLE_EMISSIVE]
-          texel = color_texel_map(affine, hue, fetch(mats, tex_id, uv, fp, uv_per_length))
-          surface.emissive = wp.vec3(texel[0], texel[1], texel[2]) * emission
-          emission = 0.0
-
-    # Gate `spec_color_map` on register-only table/flag checks so scenes without a specular_color
-    # texture skip the per-pixel global `material_texture` load entirely (`FastCoatMaterials`
-    # omits `surface_ext`, and `spec_color_map` only reads `material_texture`).
-    if mats.material_texture.shape[2] > wp.static(_ROLE_SPECULAR_COLOR) and field(surface.bits2, wp.static(toggles.SURF_EXT)):
-      surface = spec_color_map(mats, mat_world, affine_world, mat_id, uv, fp, uv_per_length, hue, surface)
-    return surface, emission
+      color = wp.vec3(texel[0], texel[1], texel[2])
+      if bit & wp.static(_BASE_ROLES) != 0:
+        surface.base_color = wp.cw_mul(surface.base_color, color)
+        surface.alpha = surface.alpha * texel[3]
+      elif bit == wp.static(_roles(TexRole.ORM)):
+        surface.occlusion = texel[0]
+        surface.perceptual_roughness = surface.perceptual_roughness * texel[1]
+        surface.own_roughness = surface.own_roughness * texel[1] * own
+        if wp.static(not specular_aa):  # bounces read the map's own roughness
+          surface.perceptual_roughness = surface.perceptual_roughness * own
+        surface.metallic = surface.metallic * texel[2]
+      elif bit == wp.static(_roles(TexRole.OCCLUSION)):
+        surface.occlusion = texel[0]
+      elif bit == wp.static(_roles(TexRole.ROUGHNESS)):
+        surface.perceptual_roughness = surface.perceptual_roughness * texel[0]
+        surface.own_roughness = surface.own_roughness * texel[0]
+      elif bit == wp.static(_roles(TexRole.METALLIC)):
+        surface.metallic = surface.metallic * texel[0]
+      elif bit == wp.static(_roles(TexRole.OPACITY)):
+        surface.alpha = surface.alpha * texel[0]
+      elif bit == wp.static(_roles(TexRole.EMISSIVE)):
+        surface.emissive = color * emission
+        emission = 0.0
+      elif bit == wp.static(_roles(TexRole.DIFFUSE_ROUGHNESS)):
+        surface.diffuse_roughness = surface.diffuse_roughness * texel[0]
+      elif bit == wp.static(_roles(TexRole.ANISOTROPY)):
+        surface.anisotropy = surface.anisotropy * texel[0]
+      elif bit == wp.static(_roles(TexRole.FUZZ)):
+        surface.fuzz_color = wp.cw_mul(surface.fuzz_color, color)
+        surface.fuzz_alpha = surface.fuzz_alpha * wp.clamp(texel[3], 0.0, 1.0)
+      elif bit == wp.static(_roles(TexRole.SPECULAR_COLOR)):
+        if not surface.has_specular_color:
+          surface.specular_color = wp.vec3(1.0)
+          surface.has_specular_color = True
+        surface.specular_color = wp.cw_mul(surface.specular_color, color)
+    return surface, emission, normal, coat_normal
 
   return sample_maps

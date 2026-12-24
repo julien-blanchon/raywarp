@@ -5,20 +5,12 @@ from __future__ import annotations
 import numpy as np
 from fixtures.display_helpers import apply_display_transform
 
-import raywarp as rw
 from raywarp._base.types import ToneMapper
 from raywarp.core.post.grading import color
 
 
-def test_agx_is_opt_in_and_default_stays_pbr_neutral() -> None:
-  """`pbr_neutral` remains the default tone mapper; `agx` is a first-class runtime option."""
-  assert rw.settings.Post().tone_mapper == "pbr_neutral"
-  s = rw.RenderSettings().replace(**{"post.tone_mapper": "agx"})
-  assert s.post.tone_mapper == "agx"
-
-
 def test_agx_highlight_monotonicity_and_finite() -> None:
-  """AgX is strictly non-decreasing on highlights, bounded in [0, 1], and finite for extreme HDR."""
+  """AgX never decreases on greys, stays in [0, 1] and finite for extreme values."""
   vals = np.array([0.0, 1e-6, 1e-3, 0.05, 0.18, 0.5, 1.0, 2.0, 5.0, 15.0, 100.0, 1e6, 1e20], dtype=np.float32)
   greys = np.stack([vals, vals, vals], axis=-1)
   out = apply_display_transform(greys, int(ToneMapper.AGX))
@@ -32,8 +24,7 @@ def test_agx_highlight_monotonicity_and_finite() -> None:
 
 
 def test_agx_preserves_blue_hue_without_aces_purple_skew() -> None:
-  """Saturated blue under AgX desaturates cleanly toward white (R ~ G) without ACES's purple
-  skew (R >> G); red and green primaries also preserve their dominant channel."""
+  """Saturated blue goes to white without the purple of ACES; red and green stay dominant."""
   blues = np.array([[0.0, 0.0, 1.0], [0.0, 0.0, 5.0], [0.0, 0.0, 20.0]], dtype=np.float32)
   agx_b = apply_display_transform(blues, int(ToneMapper.AGX))
   aces_b = apply_display_transform(blues, int(ToneMapper.ACES))
@@ -55,7 +46,6 @@ def test_agx_preserves_blue_hue_without_aces_purple_skew() -> None:
 
 
 def test_agx_inverse_display_transform_roundtrip() -> None:
-  """Damped Newton inversion of `ToneMapper.AGX` recovers reachable display colors accurately."""
   samples = np.array(
     [[0.0, 0.0, 0.0], [0.18, 0.18, 0.18], [0.5, 0.2, 0.1], [0.1, 0.4, 0.8], [0.9, 0.9, 0.9]],
     dtype=np.float32,

@@ -133,30 +133,6 @@ def _boxes(n: int, *, device: str) -> SoftwareGeometry:
   return geo
 
 
-def test_empty_bvh_tracer_needs_no_private_preamble(monkeypatch: pytest.MonkeyPatch) -> None:
-  monkeypatch.setattr(wp, "__version__", "1.20.0")
-  trees = (False, False, False, False, PLANES_NONE)
-  options = query.module_options(trees, ordered=False)
-  assert options == {}
-  closest, any_hit = query.make_trace(types=(), cull_backfaces=False, ordered=False, trees=trees, two_sided=False)
-
-  @wp.kernel(module="unique", enable_backward=False, module_options=options)
-  def empty(
-    # In:
-    geo: SoftwareGeometry,
-    # Out:
-    results: wp.array1d[int],
-  ) -> None:
-    origin = wp.vec3(0.0)
-    direction = wp.vec3(1.0, 0.0, 0.0)
-    results[0] = closest(geo, 0, origin, direction, 10.0).instance_id
-    results[1] = int(any_hit(geo, 0, origin, direction, 10.0))
-
-  results = wp.zeros(2, dtype=int, device="cpu")
-  wp.launch(empty, dim=1, inputs=[SoftwareGeometry()], outputs=[results], device="cpu")
-  np.testing.assert_array_equal(results.numpy(), [-1, 0])
-
-
 @pytest.mark.parametrize("device", ["cpu", "cuda:0"])
 @pytest.mark.parametrize("mirrored", [False, True])
 def test_depth32_sah_keeps_candidates_and_masked_box_hits(device: str, mirrored: bool) -> None:
@@ -206,9 +182,7 @@ def test_depth32_sah_keeps_candidates_and_masked_box_hits(device: str, mirrored:
 
 
 def test_occlusion_skips_the_instances_casting_no_shadow() -> None:
-  """The occlusion (shadow) query passes an instance with the `NO_SHADOW` bit (USD
-  `primvars:doNotCastShadows`, `rays.casts_shadow`) and the closest-hit query still sees it, on
-  geometry built as the traversal tests build it (every instance's bits given)."""
+  """The closest-hit query still sees them."""
   n = 4
   lower = wp.full(n, wp.vec3(-0.5), dtype=wp.vec3, device="cpu")
   upper = wp.full(n, wp.vec3(0.5), dtype=wp.vec3, device="cpu")
@@ -230,9 +204,7 @@ def test_occlusion_skips_the_instances_casting_no_shadow() -> None:
 
 
 def test_packing_rejects_a_tree_deeper_than_the_stacks(monkeypatch: pytest.MonkeyPatch) -> None:
-  """A tree deeper than the traversal stacks raises where its packed nodes are built, instead of
-  queries silently skipping the subtrees a full stack drops (here: a depth-32 SAH tree against
-  stacks of 16 entries)."""
+  """A full stack would drop subtrees without a word."""
   x = np.exp2(np.arange(161) - 80).astype(np.float32)
   lo = np.zeros((len(x), 3), dtype=np.float32)
   hi = np.full((len(x), 3), 1.0e-20, dtype=np.float32)

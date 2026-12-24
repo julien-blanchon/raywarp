@@ -1,6 +1,4 @@
-"""Editing a scene file and loading it again: after every edit of `fixtures/edit_walk.py` the image
-from the filled caches is the image of a copy of the files that nothing has seen before, loaded with
-an empty cache. All in one process, so what is kept in memory is tested too."""
+"""Editing a scene file and loading it again."""
 
 from __future__ import annotations
 

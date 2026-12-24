@@ -45,8 +45,8 @@ type Columns = tuple[int, int]
 # j) -> light id (`make_cell`).
 type CellRange = Callable[[Lights, int, wp.vec3, wp.vec3], tuple[int, int, int, wp.vec3]]
 type CellLight = Callable[[Lights, int, int], int]
-# estimate(lit, worldid, li, point, normal) -> cheap irradiance (`_make_estimate`); with IES
-# profiles (ranking, remainder) irradiance (`_make_ies_estimate`).
+# estimate(lit, worldid, li, point, normal) -> cheap (ranking, remainder) irradiance
+# (`_make_estimate`).
 type Estimate = Callable[[Lights, int, int, wp.vec3, wp.vec3], wp.vec3]
 # A `Source`'s functions (module doc): begin, light_of, remainder.
 type Begin[S] = Callable[[GeometryFields, Lights, int, wp.vec3, wp.vec3], tuple[S, int, int, wp.vec3]]
@@ -172,7 +172,7 @@ def make_source(
   """The source of a light loop: the cell's lights (`cap` 0: `resolve` zeroes a cap not below the
   light count), else the `cap` strongest of them (`has_spot`: Features.has_spot for the
   cheap estimate; `ies`: Features.ies, profiled lights ranked by their coarse profile's bound and
-  their remainder by its azimuthal mean, `_make_ies_estimate`). `counts` (`Counts`): with `toggle`
+  their remainder by its azimuthal mean, `_make_estimate`). `counts` (`Counts`): with `toggle`
   CAMERA_CAP / HIT_CAP and `dual` (a counted tier build, `Features.run_counts`)
   `cap` is the capacity, the cap read at run time (`Toggles`), 0 every light of the cell; with
   `run` (a tier build reading `toggles.RUN_COUNTS`, `switches`: its run-time switches) a run-time
@@ -425,17 +425,21 @@ def _uncapped(
 
 
 @specialize
-def _make_estimate(*, has_spot: bool, bound: int):
+def _make_estimate(*, has_spot: bool, bound: int, ies: bool = False):
   """estimate(lit, worldid, li, point, normal) -> `(ranking irradiance, front remainder irradiance)`
   that ranks the lights of `_capped`, from the lights' hot records (`punctual.LightHot`; `bound`:
   Features.bound, the spot cones' bit).
+
+  `ies`: times the light's coarse profile toward the point (`ies.coarse`: a bound of the profile for
+  the ranking, never below it, and its azimuthal mean for the remainder), not the exact profile
+  (acos, atan2 and four loads per cell light): the exact set evaluates it exactly.
 
   Back-lit lights (`nol < 0`) keep `remainder = 0` (no back-side leak on opaque surfaces) while
   receiving a small positive ranking weight (`1e-4 * (-nol)`) so thin-walled foliage and wrapped
   cloth still select the strongest back-lit lights instead of dropping them as zero."""
   gate = toggles.bound_on(bound)
 
-  @wp.func
+  @wp.func(inline=ies)
   def estimate(
     # Model:
     lit: Lights,
@@ -458,48 +462,13 @@ def _make_estimate(*, has_spot: bool, bound: int):
     back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
     rank_cos = wp.where(nol > 0.0, nol, wp.where(back_ok, -nol * 1.0e-4, 0.0))
     rank_e = wp.where(active, scale * rank_cos, wp.vec3(0.0))
+    if wp.static(ies):
+      instance = hot.flags >> wp.static(punctual.HOT_IES_SHIFT)
+      # A tube's nadir is not in the hot record: its peak bounds it (and estimates its remainder).
+      if instance != 0 and (hot.flags & wp.static(punctual.HOT_TYPE_MASK)) != wp.static(punctual.LIGHT_TUBE):
+        w = ies_lib.coarse(lit.ies, instance, wp.dot(-l, hot.dir))
+        return rank_e * w[0], front_e * w[1]
     return rank_e, front_e
-
-  return estimate
-
-
-@specialize
-def _make_ies_estimate(*, has_spot: bool, bound: int):
-  """estimate(lit, worldid, li, point, normal) -> (ranking irradiance, remainder irradiance) of
-  `_capped` with IES profiles: the hot record's estimate times the light's coarse profile toward
-  the point (`ies.coarse`: a bound of the profile for the ranking, never below it, and its
-  azimuthal mean for the remainder), not the exact profile (acos, atan2 and four loads per cell
-  light): the exact set evaluates it exactly. `bound`: Features.bound (the spot cones' bit)."""
-  gate = toggles.bound_on(bound)
-
-  @wp.func(inline=True)
-  def estimate(
-    # Model:
-    lit: Lights,
-    # In:
-    worldid: int,
-    li: int,
-    point: wp.vec3,
-    normal: wp.vec3,
-  ) -> tuple[wp.vec3, wp.vec3]:
-    """`(ranking, front remainder)` unshadowed irradiance of light `li` (IES-weighted)."""
-    hot = punctual.fetch_hot(lit, worldid, li)
-    spotted = False
-    if wp.static(has_spot):
-      spotted = gate(lit.bits, wp.static(toggles.SCENE_SPOT))
-    l, _dist, scale = punctual.eval_hot(lit, worldid, li, hot, spotted, point)
-    active = (hot.flags & wp.static(punctual.HOT_ACTIVE)) != 0
-    nol = wp.dot(normal, l)
-    front_e = wp.where(active, scale * wp.max(nol, 0.0), wp.vec3(0.0))
-    back_ok = (lit.bits & wp.static(toggles.CLASS_LAYERS | toggles.CLASS_GLASS)) != 0
-    rank_cos = wp.where(nol > 0.0, nol, wp.where(back_ok, -nol * 1.0e-4, 0.0))
-    rank_e = wp.where(active, scale * rank_cos, wp.vec3(0.0))
-    instance = hot.flags >> wp.static(punctual.HOT_IES_SHIFT)
-    # A tube's nadir is not in the hot record: its peak bounds it (and estimates its remainder).
-    if instance == 0 or (hot.flags & wp.static(punctual.HOT_TYPE_MASK)) == wp.static(punctual.LIGHT_TUBE):
-      return rank_e, front_e
-    w = ies_lib.coarse(lit.ies, instance, wp.dot(-l, hot.dir))
-    return rank_e * w[0], front_e * w[1]
 
   return estimate
 
@@ -525,7 +494,7 @@ def _capped[N: int](  # noqa: C901, PLR0915  # the IES ranking and the run-time 
   Ids = wp.types.vector(length=cap + 1 if dual else cap, dtype=int)
   Lums = wp.types.vector(length=cap, dtype=float)
   estimate = _make_estimate(has_spot=has_spot, bound=bound)
-  ies_estimate = _make_ies_estimate(has_spot=has_spot, bound=bound)
+  ies_estimate = _make_estimate(has_spot=has_spot, bound=bound, ies=True)
 
   @wp.func
   def rank_light(

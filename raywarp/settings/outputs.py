@@ -5,8 +5,7 @@ when it is not requested; only requested outputs are allocated and written. The 
 data (an output word each frame reads: requesting another one compiles nothing), except `motion`
 (its temporal history is a build of its own) and a request without a shaded output (the
 geometry-only form, prebuilt). What each output holds (first hit, misses, spp behavior) is
-documented on `RenderOutputs` and in docs/robotics.md ("Outputs: what you can request and what it
-costs").
+documented on `RenderOutputs` and in docs/cameras.md ("Outputs").
 
     rw.Outputs(rgb=rw.settings.ColorOutput(channels=3), depth=rw.settings.DepthOutput())
     rw.Outputs.of("rgb", "depth", "seg")  # default specs by name
@@ -276,13 +275,13 @@ class Outputs:
   """What a Renderer writes: one field per output, its spec when requested, else None.
 
   Attributes:
-    rgb: the display color (`ColorOutput`).
+    rgb: the display colour (`ColorOutput`).
     depth: depth of the first hit (`DepthOutput`).
     seg: instance segment id of the first hit, -1 on a miss (`IdOutput`).
     semantic: semantic class id of the first hit (`Renderer.set_semantics`), 0 on a miss, 1
       unlabeled (`IdOutput`).
     hdr: linear radiance before exposure and tone mapping, averaged like rgb (`FloatOutput`).
-    albedo: base color of the first hit (`FloatOutput`).
+    albedo: base colour of the first hit (`FloatOutput`).
     normal: normal of the first hit (`NormalOutput`).
     position: world-space point of the first hit [m] (`FloatOutput`).
     uv: texture coordinate of the first hit (`FloatOutput`).
@@ -294,7 +293,7 @@ class Outputs:
       emission (`FloatOutput`).
     shadow: visibility of one light at the first hit (`ShadowOutput`). Beside a color output under
       TAA, direct, indirect and shadow follow the image's moved ray, not the pixel center.
-    luminance: luminance of the display color (`LuminanceOutput`).
+    luminance: luminance of the display colour (`LuminanceOutput`).
     motion: screen-space motion of the first hit (`MotionOutput`).
 
   Color spaces (`RenderOutputs.color_spaces`, Color Interop Forum IDs): rgb and luminance are

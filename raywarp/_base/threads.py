@@ -102,6 +102,16 @@ def process_cores() -> int:
   return cores
 
 
+# Threads that compile programs. More shorten nothing: a build waits for its longest program.
+_COMPILERS: Final = 32
+
+
+def compile_threads() -> int:
+  """The threads of a pool that compiles programs, one per core up to `_COMPILERS`: a machine of
+  many cores may still limit the threads of a container."""
+  return min(_COMPILERS, process_cores())
+
+
 def parallel_map[T, R](fn: Callable[[T], R], items: Sequence[T], threads: int | None = None) -> list[R]:
   """`[fn(x) for x in items]` on at most `threads` of the worker threads (None: all of them); in
   place for one item, on one core and from a worker thread. `fn` must not block on other work.

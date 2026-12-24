@@ -1,15 +1,18 @@
 # Video and datasets
 
+[Record a video](#record-a-video), [save images with their labels](#save-a-dataset), or
+[go through many scenes](#render-many-scenes-quickly).
+
 ## Record a video
 
-From the shell, with the camera moving around the scene:
+From the shell, the camera turns once around the scene:
 
 ```bash
 raywarp record robot/scene.xml robot.mp4 --worlds 16 --size 1280x720
 ```
 
-Options: `--frames 150`, `--fps 30`, `--orbit 360` (degrees), `--settings fast`, `--codec hevc`,
-`--backend nvenc`. Several worlds are tiled on one picture.
+Several worlds are tiled in one picture. `raywarp record --help` lists the options, such as `--frames`, `--orbit`
+(degrees) and `--settings fast`. Recording needs the `ffmpeg` command.
 
 From Python, inside your own loop:
 
@@ -26,27 +29,29 @@ with recorder("run.mp4", (nworld, ncam, height, width), fps=30, layout="mosaic")
 print(rec.stats)  # which encoder was used, and how long `write` had to wait
 ```
 
+The recorder takes the default `rgb` output. With a captured graph, call `write` after `graph.launch`, never inside the
+capture.
+
 | option | default | meaning |
 | --- | --- | --- |
-| `layout` | `"streams"` | one file per world and camera; put `{world}` and `{cam}` in the name. `"mosaic"` tiles all of them in one file. |
-| `backend` | `"auto"` | `"nvenc"` encodes on the GPU (needs `raywarp[video]`), `"x264"` on the CPU. `auto` takes NVENC if it can and says why not in `rec.stats.reason`. |
-| `codec` | `"h264"` | NVENC writes H.264 up to 4096 pixels per side; `"hevc"` goes up to 8192 |
+| `layout` | `"streams"` | one file per world and camera; put `{world}` and `{cam}` in the file name. `"mosaic"` tiles all of them in one file. |
+| `backend` | `"auto"` | `"nvenc"` encodes on the GPU and needs `raywarp[video]`, `"x264"` encodes on the CPU. `"auto"` uses the GPU if it can. |
+| `codec` | `"h264"` | `"hevc"` allows larger pictures on the GPU: 8192 pixels per side, not 4096 |
 | `bits_per_pixel` | 0.15 | quality; the bitrate is this times width, height and fps |
 | `depth` | 6 | frames in flight before `write` waits |
 
-- The recorder needs the default `rgb` output, and the `ffmpeg` command.
-- With a captured graph, call `write` after `graph.launch`, never inside the capture.
-- A picture larger than NVENC allows is encoded on the CPU with `auto`, and raises with `backend="nvenc"`. A
-  mosaic of many worlds gets there quickly: 64 worlds of 1280 x 720 are 10240 pixels wide.
-- HEVC on the CPU cannot encode frames 34 to 48 pixels wide, and raises. Use `h264` for those.
-- A100 and H100 have no video encoder, so there `auto` uses the CPU.
-- GeForce drivers limit how many files can be encoded at once. Use a mosaic if you hit the limit.
-- If `rec.stats.blocked_s` is above zero, the encoder is slower than the renderer. Try
-  `nvenc_preset="P1"`, a mosaic, or fewer worlds.
+| problem | cause and remedy |
+| --- | --- |
+| `rec.stats.backend` is `x264` | `rec.stats.reason` says why the GPU did not encode. A100 and H100 have no video encoder. |
+| the picture is too large for the GPU's encoder | `"auto"` encodes it on the CPU, `"nvenc"` raises. A mosaic gets there quickly: 64 worlds of 1280 x 720 are 10240 pixels wide. Use `"hevc"`, smaller images or fewer worlds. |
+| `rec.stats.blocked_s` is above zero | The encoder is slower than the renderer. Try `nvenc_preset="P1"`, a mosaic, or fewer worlds. |
+| too many files at once on a GeForce card | The driver limits how many videos it encodes at a time. Use a mosaic. |
+| `hevc` raises on the CPU | It cannot encode pictures 34 to 48 pixels wide. Use `"h264"`. |
 
 ## Save a dataset
 
-Labels come from the same render as the image ([outputs](cameras.md#outputs), [labels](cameras.md#labels)):
+Labels come from the same render as the image. This writes colour, depth, object ids and the camera matrix of two
+scenes:
 
 ```python
 import numpy as np
@@ -74,19 +79,24 @@ for i, host in enumerate([room((0.8, 0.2, 0.2)), room((0.2, 0.4, 0.8))]):
     np.savez(f"scene{i}.npz", rgb=out.rgb.numpy()[..., :3], depth=out.depth.numpy(), seg=out.seg.numpy(), k=cameras.k.numpy())
 ```
 
-With `aa.mode="none"` every frame stands alone and one render is enough.
+With `aa.mode="none"` every frame stands alone and one render is enough. For the other images, classes and boxes you can
+save, see [outputs](cameras.md#outputs) and [labels](cameras.md#labels).
 
-## Many scenes, quickly
+## Render many scenes quickly
 
-A renderer belongs to one scene. For the next scene, close it and create another; the compiled
-programs are shared.
+A renderer belongs to one scene. For the next scene, close it and create another; nothing compiles again. To lose
+little time between scenes:
 
-- Convert USD files once with `raywarp prepare`, and load the next `.rayw` in a thread while the
-  current scene renders. `rw.Scene.load` does not touch the GPU.
-- Save compiled MuJoCo models with `mujoco.mj_saveModel(model, "scene.mjb")`. They load faster than
-  XML. The file only works with the same version of MuJoCo.
-- `Renderer(output_arrays={"rgb": array})` makes every renderer write to the same memory.
-- `.numpy()` makes the GPU and the loop wait for each other. To keep both busy, copy into pinned memory and let another thread write the files:
+- **USD:** convert the files once with `raywarp prepare`. Load the next `.rayw` in a thread while the current scene
+  renders; `rw.Scene.load` does not touch the GPU.
+- **MuJoCo:** save compiled models with `mujoco.mj_saveModel(model, "scene.mjb")`. They load faster than XML, but only
+  with the same version of MuJoCo.
+- **Memory:** `Renderer(output_arrays={"rgb": array})` makes every renderer write to the same array.
+
+### Write files without waiting for the GPU
+
+`.numpy()` makes the GPU and the loop wait for each other. To keep both busy, copy each image into pinned CPU memory
+and let another thread write the files:
 
 ```python
 # docs: skip (needs a GPU, a renderer `r`, a simulation `sim` and STEPS)

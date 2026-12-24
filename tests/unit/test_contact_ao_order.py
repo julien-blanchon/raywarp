@@ -56,7 +56,7 @@ def test_the_kept_proxies_are_the_largest_in_instance_order(crowd) -> None:
   crowd.render()
   proxies = required(crowd._display.proxies)  # noqa: SLF001
   assert proxies.raw_count == _SIDE * _SIDE > contact.MAX_PROXIES
-  ids = proxies._ids.numpy()  # noqa: SLF001
+  ids = proxies._instances.ids.numpy()  # noqa: SLF001
   place = {_cell(crowd.scene.init_pose.pos[i]): k for k, i in enumerate(ids)}
   for world in range(2):
     centre, half = proxies.proxies.centre.numpy()[world], proxies.proxies.half.numpy()[world]

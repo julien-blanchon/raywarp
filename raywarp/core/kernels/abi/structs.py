@@ -107,8 +107,6 @@ class Lens:
     adr: first flat index of the camera's pixels in the output buffers (`render_outputs.Buffers`).
     wants: the `WANT_RGB | WANT_DEPTH | WANT_SEG` outputs the camera writes (`CameraSpec.outputs`;
       AND-ed with the Renderer's `OutputTable.wants`).
-    scale: the image's scale n over the camera's resolution: 1, or the OptiX supersampled image's
-      `aa.spp` (`CameraRig.scaled_lens`: its n x n pixels per output pixel, run-time data).
     footprint: the width that textures and surfaces are filtered over, in pixels of the image (below
       1 for an image that TAA brings to a larger size: `aa.scale`).
     aperture_radius: thin-lens aperture radius [m] for stochastic ray DoF (0: pinhole).
@@ -123,7 +121,6 @@ class Lens:
   exposure: float
   adr: int
   wants: int
-  scale: int
   footprint: float
   aperture_radius: float
   focus_distance: float
@@ -240,8 +237,8 @@ class EnvironmentArrays:
   view_exposure: wp.array1d[float]
   gi: Volume
   params: Params
-  # The build word's environment copy (`trace/frame_structs.word`: the GI bit and the classes
-  # the ambient code reads; an OptiX module binds it, `trace/optix/device/params.bound_words`).
+  # The build word's environment copy (`kernels/abi/toggles.py`: the GI bit and the
+  # classes the ambient code reads).
   bits: int
   bits2: int
 
@@ -542,7 +539,6 @@ vec3s: Final = buffer_view(wp.vec3)
 vec3hs: Final = buffer_view(wp.vec3h)
 vec3h_steps: Final = planes_view(wp.vec3h)
 vec2s: Final = buffer_view(wp.vec2)
-vec2hs: Final = buffer_view(wp.vec2h)
 
 
 @wp.func

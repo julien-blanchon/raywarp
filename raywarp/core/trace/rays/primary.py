@@ -17,14 +17,12 @@ bundle rays (`bundle.update_cones`); the bundles' device buffers are `trace/rays
 from __future__ import annotations
 
 import enum
-from collections.abc import Callable
 from typing import Final, final
 
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp.core.kernels.abi.rays import GeometryFields
-from raywarp.core.kernels.abi.structs import BundleFields, CameraFields, Cameras, OutputArrays
+from raywarp.core.kernels.abi.structs import BundleFields, CameraFields
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.rays.camera import (
   Pixel,
@@ -276,14 +274,6 @@ def bundle_cone[C: BundleFields](
   )
 
 
-# primary_ray(cams, pix, subdiv, sx, sy) -> (world origin, world direction, max distance, depth
-# axis) and pixel_cone(cams, pix) -> (spread, width) (`make_camera_rays`).
-type PrimaryRay = Callable[[Cameras, Pixel, int, int, int], tuple[wp.vec3, wp.vec3, float, wp.vec3]]
-type PixelCone = Callable[[Cameras, Pixel], tuple[float, float]]
-# geometry_only(geo, cams, out, pix, worldid, subdiv, centre) (`make_geometry_only`).
-type GeometryOnly = Callable[[GeometryFields, Cameras, OutputArrays, Pixel, int, int, int], None]
-
-
 @specialize
 def make_pinhole_rays(*, distortion: bool, ray_dof: bool = True):
   """(primary_ray, pixel_cone) of the pinhole / orthographic / fisheye / f-theta / double-sphere
@@ -365,9 +355,6 @@ def make_bundle_primary_ray(*, ray_dof: bool = True):
     return origin, pix.rot @ ray_dir_cam, wp.max(max_dist - near, 0.0), _ALONG_RAY
 
   return _bundle_primary_ray
-
-
-bundle_primary_ray: Final = make_bundle_primary_ray(ray_dof=True)
 
 
 @specialize

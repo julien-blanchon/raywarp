@@ -1,9 +1,12 @@
 # raywarp
 
-raywarp renders many simulated worlds at once on one GPU. It is a physically based ray tracer for robot
-learning, written in Python on [NVIDIA Warp](https://github.com/NVIDIA/warp) and OptiX. It reads
-MuJoCo Warp, Newton and Isaac Lab simulations and USD, glTF and MJCF scenes, and writes images,
-depth, segmentation and other labels into arrays on the GPU.
+raywarp renders the cameras of thousands of simulated worlds at once, on one GPU. It is a physically
+based ray tracer for robot learning, written in Python on [NVIDIA Warp](https://github.com/NVIDIA/warp)
+and OptiX.
+
+- **In:** simulations in MuJoCo Warp, Newton and Isaac Lab; scenes in USD, glTF and MJCF.
+- **Out:** colour, depth, segmentation and other labels, as arrays on the GPU that torch and JAX read
+  without a copy.
 
 <p align="center"><img src="docs/images/atelier.webp" alt="A brick workshop in the evening sun with a robot arm on a table and a robot dog, rendered by raywarp" width="100%"></p>
 
@@ -11,13 +14,12 @@ depth, segmentation and other labels into arrays on the GPU.
 
 ```bash
 pip install "raywarp[mujoco]"   # or [newton], [usd], [video], [all]; Python 3.12 or newer
+raywarp info                    # shows the GPU, the driver and the ray tracer that will run
 raywarp warmup                  # once per machine: compiles the GPU programs
-raywarp info                    # GPU, driver, and which ray tracer will be used
 ```
 
-GPUs with RT cores need NVIDIA driver R580 or newer. Data-centre GPUs without RT cores and the CPU
-use raywarp's own tracer. The [setup page](docs/install.md#the-one-time-setup) says what the warmup
-covers and when to run it again.
+raywarp runs on NVIDIA GPUs with or without RT cores, and on the CPU for tests. GPUs with RT cores
+need driver R580 or newer. Details: [install and setup](docs/install.md).
 
 ## First image
 
@@ -46,15 +48,19 @@ rgb = r.render(d).rgb  # (4 worlds, 1 camera, 96, 128) RGBA bytes, on the device
 Image.fromarray(rgb.numpy()[0, 0]).save("first.png")
 ```
 
-`r.render(d).torch()` gives the same memory as torch tensors, without a copy.
+## Where to go next
 
-## Documentation
+| you want to | read |
+| --- | --- |
+| render your own robot or scene | [Quickstart](docs/quickstart.md) |
+| train a policy on images | [Robotics](docs/robotics.md) |
+| give every world another look | [Randomisation](docs/domain_randomisation.md) |
+| choose between speed and image quality | [Settings and presets](docs/settings.md) |
+| see what raywarp can do | [Gallery](docs/gallery.md) |
+| find anything else | [All pages](docs/README.md) |
 
-- [Quickstart](docs/quickstart.md): a first render from MuJoCo, Newton, USD or glTF
-- [Documentation index](docs/README.md): every page
-- [Gallery](docs/gallery.md): the demo scripts and what they show
-- [Contributing](CONTRIBUTING.md): the layout of the code, tests and benchmarks
-- [Changelog](CHANGELOG.md)
+What changed between versions is in the [changelog](CHANGELOG.md). To work on raywarp itself, read
+[CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Citation
 

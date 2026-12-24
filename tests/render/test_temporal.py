@@ -94,8 +94,7 @@ def test_motion_is_zero_when_still_and_reprojects_moving_geometry(scene):
 
 
 def test_motion_follows_a_change_of_projection(scene):
-  """W23: the reprojection uses the previous frame's projection: a zoom (fovy change) of a still
-  camera moves every pixel away from the centre by the ratio of the half-angle tangents."""
+  """A zoom of a still camera moves each pixel by the ratio of the half-angle tangents."""
   s = scene(XML, cam_res=(48, 36), outputs=rw.Outputs.of("seg", "motion"), per_world=rw.PerWorld(camera=["fovy"]))
   s.render().render()
   assert np.abs(s.out.motion.numpy()).max() == 0.0
@@ -137,8 +136,7 @@ def _zoom(s, ratio: float) -> None:
 
 @pytest.mark.parametrize("move", ["body", "zoom"])
 def test_motion_of_a_world_resumed_after_a_skip_restarts(scene, move):
-  """A world rendered again after a skip restarts its history: its motion is that of a first
-  frame of the moved scene, not one measured against poses or cameras from before the skip."""
+  """A world rendered again after a skip has the motion of a first frame."""
   kw = {
     "nworld": 2,
     "cam_res": (24, 16),
@@ -167,8 +165,8 @@ def test_motion_of_a_world_resumed_after_a_skip_restarts(scene, move):
 
 
 def test_frame_index_wraps_before_int32_overflow(scene):
-  """The per-world frame index (the previous-depth slot frame % 2) is an int32: past 2^31 frames it
-  turned negative and indexed slot -1. It wraps to 0 after FRAME_WRAP frames."""
+  """The per-world frame index wraps to 0 after FRAME_WRAP frames, before an int32 turns
+  negative."""
   s = scene(XML, cam_res=(24, 16), outputs=rw.Outputs.of("rgb", "motion"))
   s.render()
   frame = s.r.context().history.struct.frame
@@ -179,7 +177,6 @@ def test_frame_index_wraps_before_int32_overflow(scene):
 
 @pytest.mark.parametrize("pose", ["nan_position", "zero_quaternion"])
 def test_invalid_camera_pose_raises(scene, pose):
-  """A NaN camera position or a zero quaternion rendered a silent black view."""
   s = scene(XML, cam_res=(8, 6), outputs=rw.Outputs.of("rgb"), cameras=[rw.CameraSpec(fovy=50.0)])
   p = np.array([[[0.0, -2.0, 1.0, 0.0, 0.0, 0.0, 1.0]]], np.float32)
   s.r.camera_pose.assign(p)

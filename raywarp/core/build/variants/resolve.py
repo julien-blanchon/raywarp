@@ -23,14 +23,11 @@ import numpy as np
 import warp as wp
 
 from raywarp._base.types import ROW_MEDIUM, TWO_SIDED, ShadingFlag, ShapeType, TexRole
-from raywarp.core.build.variants import tiers
 from raywarp.core.kernels import reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import (
   LIGHT_FORM_GENERAL,
-  PLANES_SOME,
-  RUNTIME_LIGHTS,
   SMALL_LIGHTS_MAX,
   Features,
   LayerFeatures,
@@ -96,17 +93,13 @@ class Resolution(NamedTuple):
   """What `resolve_features` resolves.
 
   Attributes:
-    features: effective `Features` (what the host and kernels inspect).
-    params: runtime parameters (`Params`, with `Toggles` of the effective Features).
-    effective: same as `features` (kept as explicit field for callers).
-    relight: the GI relight kernel's build (`relight_build`; None without GI).
+    effective: the `Features` of the settings over the scene.
+    params: runtime parameters (`Params`, with `Toggles` of those Features).
     camera: the cameras' model (`camera_model`): the ray-generation program launched.
   """
 
-  features: Features
-  params: kernel_structs.Params
   effective: Features
-  relight: Features | None
+  params: kernel_structs.Params
   camera: primary.CameraModel
 
 
@@ -124,10 +117,8 @@ def resolve_features(
   effective = _resolve(settings, caps, per_world_decl, device, casters=casters)
   params = _params(settings, caps)
   params.rt = toggles.of(effective)
-  relight = relight_build(settings, caps, per_world_decl, device, casters=casters) if effective.gi else None
   declared = frozenset(per_world_decl.fields()) if per_world_decl is not None else frozenset()
-  model = camera_model(caps, declared)
-  return Resolution(effective, params, effective, relight, model)
+  return Resolution(effective, params, camera_model(caps, declared))
 
 
 def camera_model(caps: RenderCaps, declared: frozenset[str]) -> primary.CameraModel:
@@ -141,32 +132,13 @@ def camera_model(caps: RenderCaps, declared: frozenset[str]) -> primary.CameraMo
   return primary.PINHOLE
 
 
-def relight_build(
-  settings: RenderSettings, caps: RenderCaps, per_world_decl: PerWorld | None, device: DeviceCaps, *, casters: int
-) -> Features:
-  """The GI relight kernel's build of `settings` (`kernels/probe.relight_features`): resolved
-  without the scene in every field a tier build can take from it (`tiers.SCENE_FREE`,
-  `tiers.BOUND_FREE`: every class, structure and light), the general light loop; the same for
-  every scene, so that the relight kernel is one per probe-relevant settings (the prebuilt
-  bundle's: one per tier). The translucent layers are compiled in whatever the settings say, read
-  from the relight word (`tiers.SETTING_FIELDS`). The live material UV mappings stay the scene's:
-  the relight launches the software geometry struct of the frame, whose layout they select
-  (`frame_structs.geometry`)."""
-  from raywarp.core.kernels import probe  # noqa: PLC0415  # import cycle: probe -> features.gi -> ... -> resolve
-
-  free = (tiers.SCENE_FREE | tiers.BOUND_FREE) - {"live_material_uv"}
-  layered = settings.replace(**{"transparency.enabled": "auto"})
-  f = _resolve(layered, caps, per_world_decl, device, casters=casters, free=free, general=True)
-  return probe.relight_features(f)
-
-
 # The analytic primitives whose solid glass `Features.glass_shapes` is on for.
 _GLASS_SHAPE_TYPES: Final = tuple(
   int(t) for t in (ShapeType.SPHERE, ShapeType.BOX, ShapeType.CAPSULE, ShapeType.ELLIPSOID, ShapeType.CYLINDER)
 )
 _GLASS_SHAPE_SET: Final = frozenset(_GLASS_SHAPE_TYPES)
 # Per-GpuScene weak caches (keyed by `id(scene)` since `GpuScene` is an unhashable dataclass) for
-# immutable device arrays so repeated `resolve_features` / `relight_build` / `settings.replace`
+# immutable device arrays so repeated `resolve_features` / `settings.replace`
 # calls never stall on redundant GPU->CPU `host_copy` syncs.
 _INSTANCE_TYPE_CACHE: Final[dict[int, tuple[weakref.ref[object], np.ndarray]]] = {}
 _FOLDED_RGB_CACHE: Final[dict[int, tuple[weakref.ref[object], bool]]] = {}
@@ -261,7 +233,7 @@ def canonical(f: Features) -> Features:
     f = dataclasses.replace(f, diffuse_roughness_map=False)
   if not f.shadows:
     f = dataclasses.replace(f, shadow_samples=1, budget=0)
-  elif not 0 < f.budget < (f.light_cap or (f.nlight if f.nlight != RUNTIME_LIGHTS else f.budget + 1)):
+  elif not 0 < f.budget < (f.light_cap or f.nlight):
     f = dataclasses.replace(f, budget=0)
   if small_form(f.light_forms):
     f = dataclasses.replace(f, budget=0, light_cap=0)
@@ -383,11 +355,8 @@ def _resolve(
   device: DeviceCaps,
   *,
   casters: int,
-  free: frozenset[str] = frozenset(),
-  general: bool = False,
 ) -> Features:
-  """The Features of `settings` (`resolve_features`); `free`: fields resolved without the scene
-  (used by `relight_build`); `general`: force the general light loop."""
+  """The Features of `settings` (`resolve_features`)."""
   s, scene, layout = settings, caps.scene, caps.layout
   declared = frozenset(per_world_decl.fields()) if per_world_decl is not None else frozenset()
   small_max = tuning.current().small_workload_software_max_pixels
@@ -395,52 +364,49 @@ def _resolve(
   if traversal == "auto" and small_max > 0 and caps.npix > 0 and caps.nworld * caps.npix <= small_max:
     traversal = "software"
   backend = trace_backend.select(traversal, scene, device)
+  if s.performance.scene_compile and backend.name != "optix":
+    raise ValueError(
+      "performance.scene_compile=True compiles programs for OptiX, and this scene is traced by the software traversal: "
+      "set performance.scene_compile=False."
+    )
   shaded, sc, nflexprim = s.outputs.shaded, scene.capabilities, scene.deformables.nprim
   grid = _grid(s, scene.nlight)
-  lights, glossy = _lights(s, scene, declared, free, grid=grid), _glossy(s)
+  lights, glossy = _lights(s, scene, declared, grid=grid), _glossy(s)
   check_outputs(s, scene)
   alpha = per_world_decl is not None and per_world_decl.alpha
-  surfaces = _surfaces(s, scene, declared, free, alpha=alpha)
-  types = tuple(sc.shape_types)
+  surfaces = _surfaces(s, scene, declared, alpha=alpha)
   motion = s.written_outputs().motion is not None
-  if free:
-    # A scene-free relight build's shape types.
-    inlined = backend.name != "optix"
-    types = tiers.geometry_kinds(types, backend.shape_types, every="shape_types" in free, flex="flex" in free, inlined=inlined)
   features = Features(
-    shape_types=types,
+    shape_types=tuple(sc.shape_types),
     traversal=backend.name,
     spp=1,
     any_rgb=shaded,
-    fog=shaded and ("fog" in free or s.atmosphere.fog or "fog.range" in declared),
+    fog=shaded and (s.atmosphere.fog or "fog.range" in declared),
     unlit=shaded and s.surfaces.shading == "unlit",
     **lights,
-    **_shadows(s, scene, declared, free, casters=casters, glossy=glossy),
+    **_shadows(s, scene, declared, casters=casters, glossy=glossy),
     **surfaces,
-    **(_layers(scene, declared, free, shaded=shaded, surfaces=surfaces) if s.openpbr.layers is not False else NO_LAYERS),
+    **(_layers(scene, declared, shaded=shaded, surfaces=surfaces) if s.openpbr.layers is not False else NO_LAYERS),
     specular_aa=shaded,  # always on (no setting): `canonical` turns it off where unread
-    **_materials(s, scene, declared, free, glossy=glossy, area_lights=lights["area_lights"]),
-    mesh_frames=("mesh_frames" in free or sc.mesh_frames) and backend.mesh_frames,
+    **_materials(s, scene, declared, glossy=glossy, area_lights=lights["area_lights"]),
+    mesh_frames=sc.mesh_frames and backend.mesh_frames,
     motion=motion,
-    gi=(s.gi.enabled or "gi" in free) and shaded,
+    gi=s.gi.enabled and shaded,
     glossy=glossy,
-    visible_lights=shaded and ("visible_lights" in free or (sc.visible_lights and s.lighting.visible_lights)),
-    shared="shared" in free or layout.nshared > 0,
-    world_tree="world_tree" in free or len(scene.rendered) - layout.nshared - len(layout.planes) + nflexprim > 0,
-    compact_poses="compact_poses" in free or layout.compact,
-    visibility="visibility" in free or layout.nvisible > 0,
-    planes=PLANES_SOME if "planes" in free else plane_form(backend.analytic_planes(scene, layout)),
-    run_sampling=False,
+    visible_lights=shaded and sc.visible_lights and s.lighting.visible_lights,
+    shared=layout.nshared > 0,
+    world_tree=len(scene.rendered) - layout.nshared - len(layout.planes) + nflexprim > 0,
+    compact_poses=layout.compact,
+    visibility=layout.nvisible > 0,
+    planes=plane_form(backend.analytic_planes(scene, layout)),
     switches=0,
-    scene_free=bool(free),
     out_word=0 if backend.name == "optix" else layout_of(s.written_outputs()).word,
   )
-  surface_only = shaded and not s.outputs.lit and not free
+  surface_only = shaded and not s.outputs.lit
   if surface_only:
     features = _surface_aovs_only(features, s.outputs)
-  nlight_for_loop = 0 if surface_only else scene.nlight
-  formed = dataclasses.replace(features, light_forms=_light_forms(features, nlight_for_loop, grid=grid or general))
-  return canonical(dataclasses.replace(formed, nlight=_light_count(formed, nlight_for_loop)))
+  nlight = 0 if surface_only else scene.nlight
+  return canonical(dataclasses.replace(features, light_forms=_light_forms(features, nlight, grid=grid)))
 
 
 def _grid(s: RenderSettings, nlight: int) -> bool:
@@ -450,31 +416,13 @@ def _grid(s: RenderSettings, nlight: int) -> bool:
 
 
 def _light_forms(f: Features, nlight: int, *, grid: bool) -> int:
-  """Features.light_forms of `f` for a scene of `nlight` lights (also in a tier build:
-  `tiers.LOOP_FORM`): none without the camera rays' shadowed loop, else the small form when the
-  table fits it (SMALL_LIGHTS_MAX lights, whatever the budget and the cap: a lower count never
-  leaves it) and the scene builds no light grid (`grid`; an OptiX tier build compiles the grid's
-  lookup in and binds it, `tiers.BOUND_FREE`), the general one when not. The small form has
-  `nlight` entries, also in a tier build (each entry compiled in unused costs its light term and
-  shadow-ray site: a 2-light fast raygen +9.6 % SASS with one more; the count bound within a
-  larger form left +0.40-0.95 %), but with soft shadows (`Features.shadow_samples` > 1, the
-  sampled variants: their few small-light scenes do not pay for their own builds) the largest.
-  IES builds follow the same rule: an interior with IES profiles and 4 lights ran default 3.3x
-  slower in the general form than in its small form (RTX PRO 6000, 512 worlds at 512^2)."""
+  """Features.light_forms of `f` for a scene of `nlight` lights: none without the camera rays'
+  shadowed loop, else the small form (`nlight` entries) when the table fits it (SMALL_LIGHTS_MAX
+  lights, whatever the budget and the cap) and the scene builds no light grid (`grid`), else the
+  general one."""
   if not (f.any_rgb and f.shadows and not f.unlit):
     return 0
-  size = SMALL_LIGHTS_MAX
-  if not 0 < nlight <= size or grid:
-    return LIGHT_FORM_GENERAL
-  return size if f.nlight == RUNTIME_LIGHTS and f.shadow_samples > 1 else nlight
-
-
-def _light_count(f: Features, nlight: int) -> int:
-  """Features.nlight of `f` with light-loop form `f.light_forms` for a scene of `nlight` lights:
-  a tier build's run-time count (RUNTIME_LIGHTS) is the scene's where its small form has exactly
-  that many entries (one build per count either way; a constant bound: a 2-light fast raygen
-  -7.1 % SASS)."""
-  return nlight if f.nlight == RUNTIME_LIGHTS and 0 < small_form(f.light_forms) == nlight else f.nlight
+  return nlight if 0 < nlight <= SMALL_LIGHTS_MAX and not grid else LIGHT_FORM_GENERAL
 
 
 def _env_lit(s: RenderSettings, scene: GpuScene) -> bool:
@@ -490,32 +438,27 @@ def _env_lit(s: RenderSettings, scene: GpuScene) -> bool:
   return s.environment.enabled
 
 
-def _lights(s: RenderSettings, scene: GpuScene, declared: frozenset[str], free: frozenset[str], *, grid: bool) -> LightFeatures:
+def _lights(s: RenderSettings, scene: GpuScene, declared: frozenset[str], *, grid: bool) -> LightFeatures:
   """The light loop's Features: light caps, the light grid (`grid`: the scene's lights take it),
-  area lights, headlight, environment (`free`: the fields resolved without the scene,
-  `tiers.SCENE_FREE`)."""
+  area lights, headlight, environment."""
   lit, n = s.lighting, scene.nlight
-  some = n > 0 or "nlight" in free
   return {
-    "nlight": RUNTIME_LIGHTS if "nlight" in free else n,
-    "has_spot": "has_spot" in free or scene.capabilities.has_spot or "light.type" in declared,
+    "nlight": n,
+    "has_spot": scene.capabilities.has_spot or "light.type" in declared,
     # IES profiles: a fixed per-light assignment (no per-world slot), so the scene's alone.
-    "ies": some and ("ies" in free or scene.capabilities.has_ies),
+    "ies": n > 0 and scene.capabilities.has_ies,
     # UsdLux light/shadow linking: compiled only for scenes that use it.
-    "light_linking": some and ("light_linking" not in free) and scene.capabilities.has_light_linking,
+    "light_linking": n > 0 and scene.capabilities.has_light_linking,
     # "auto" builds the light grid from GRID_MIN_LIGHTS lights: with fewer, its lookup and the
     # cell's dynamic light loop cost shading time for little or nothing (a single sun is listed in
-    # every cell: 15 % of fast on an L4). Scene-free: the lookup is compiled wherever a grid may be
-    # built; a scene without one binds the one-cell placeholder.
-    "culling": (lit.light_grid is not False) if "culling" in free else grid,
-    "light_cap": (lit.max_exact or 0) if "light_cap" in free else _cap(lit.max_exact, n),
-    "hit_light_cap": (s.reflections.max_exact or 0) if "hit_light_cap" in free else _cap(s.reflections.max_exact, n),
-    "area_lights": _area_lights(s, scene, declared, free),
-    # Scene-free: compiled in, its intensity data (0 when off: `_params`).
-    "headlight": True if "headlight" in free else (scene.headlight.active if lit.camera_light == "auto" else lit.camera_light),
-    # Scene-free: compiled wherever the settings allow it, switched at run time (`tiers.SWITCHES`).
-    "env_lit": (s.environment.enabled is not False) if "env_lit" in free else _env_lit(s, scene),
-    "env_background": s.environment.background and ("env_background" in free or scene.environment.has_maps),
+    # every cell: 15 % of fast on an L4).
+    "culling": grid,
+    "light_cap": _cap(lit.max_exact, n),
+    "hit_light_cap": _cap(s.reflections.max_exact, n),
+    "area_lights": _area_lights(s, scene, declared),
+    "headlight": scene.headlight.active if lit.camera_light == "auto" else lit.camera_light,
+    "env_lit": _env_lit(s, scene),
+    "env_background": s.environment.background and scene.environment.has_maps,
   }
 
 
@@ -529,12 +472,10 @@ def _glossy(s: RenderSettings) -> int:
   return GLOSSY_DOMINANT if s.outputs.shaded and s.reflections.enabled else 0
 
 
-def _area_lights(s: RenderSettings, scene: GpuScene, declared: frozenset[str], free: frozenset[str]) -> bool:
+def _area_lights(s: RenderSettings, scene: GpuScene, declared: frozenset[str]) -> bool:
   """Features.area_lights: LTC area lights, when the scene has some or declares their shape (or
   resolved without the scene)."""
-  return s.lighting.area_lights == "ltc" and (
-    "area_lights" in free or scene.capabilities.has_area_lights or "light.shape" in declared
-  )
+  return s.lighting.area_lights == "ltc" and (scene.capabilities.has_area_lights or "light.shape" in declared)
 
 
 def _prepared(scene: GpuScene, declared: frozenset[str]) -> PreparedMaterialCapabilities | None:
@@ -561,56 +502,40 @@ def _materials(
   s: RenderSettings,
   scene: GpuScene,
   declared: frozenset[str],
-  free: frozenset[str],
   *,
   glossy: int,
   area_lights: bool,
 ) -> MaterialFeatures:
   """The material capabilities a build compiles: what the rendered (or, with declared material
-  selection, the prepared) materials use, or a declared per-world field that can turn them on;
-  resolved without the scene, every field in `free` (`glossy`, `area_lights`: the build's)."""
+  selection, the prepared) materials use, or a declared per-world field that can turn them on
+  (`glossy`, `area_lights`: the build's)."""
   sc, shaded = scene.capabilities, s.outputs.shaded
   prepared = _prepared(scene, declared)
   live_shading = "instance.shading" in declared
   return {
-    "uv_maps": "uv_maps" in free or sc.uv_maps,
-    # An OptiX tier build compiles the live UV address in, read from its word (`tiers.BOUND_FREE`).
-    "live_material_uv": "live_material_uv" in free or (scene.material_uv is not None and "instance.material" in declared),
-    "world_uv": "world_uv" in free
-    or sc.world_uv
-    or (prepared is not None and prepared.world_uv)
-    or "material.uv_world" in declared,
-    "scaled_normal_map": "scaled_normal_map" in free
-    or (prepared.textures.scaled_normal if prepared is not None else sc.textures.scaled_normal)
+    "uv_maps": sc.uv_maps,
+    "live_material_uv": scene.material_uv is not None and "instance.material" in declared,
+    "world_uv": sc.world_uv or (prepared is not None and prepared.world_uv) or "material.uv_world" in declared,
+    "scaled_normal_map": (prepared.textures.scaled_normal if prepared is not None else sc.textures.scaled_normal)
     or "material.tex_affine" in declared,
-    "diffuse_roughness": shaded and _diffuse_roughness(s, scene, declared, free),
+    "diffuse_roughness": shaded and _diffuse_roughness(s, scene, declared),
     "clearcoat": shaded
-    and (
-      "clearcoat" in free
-      or sc.clearcoat
-      or (prepared is not None and prepared.clearcoat)
-      or live_shading
-      or bool(declared & set(COAT_FIELDS))
-    ),
-    "specular_weight": shaded and ("specular_weight" in free or _specular_weight(scene, declared) or live_shading),
+    and (sc.clearcoat or (prepared is not None and prepared.clearcoat) or live_shading or bool(declared & set(COAT_FIELDS))),
+    "specular_weight": shaded and (_specular_weight(scene, declared) or live_shading),
     "transmissive": shaded
     and s.transparency.enabled
-    and ("transmissive" in free or sc.transmissive or (prepared is not None and prepared.transmissive) or live_shading),
-    "refraction": shaded
-    and s.transparency.enabled
-    and ("refraction" in free or bool(np.any(scene.instance_optics[scene.rendered, ROW_MEDIUM] != 0.0))),
-    "glass_shapes": (shaded and s.transparency.enabled and ("glass_shapes" in free or _glass_shapes(scene))),
-    "light_panels": bool(glossy and area_lights and ("light_panels" in free or sc.light_panels) and s.lighting.emissive_lights),
-    "vertex_colors": shaded
-    and ("vertex_colors" in free or sc.vertex_colors or (prepared is not None and prepared.vertex_colors)),
+    and (sc.transmissive or (prepared is not None and prepared.transmissive) or live_shading),
+    "refraction": shaded and s.transparency.enabled and bool(np.any(scene.instance_optics[scene.rendered, ROW_MEDIUM] != 0.0)),
+    "glass_shapes": shaded and s.transparency.enabled and _glass_shapes(scene),
+    "light_panels": bool(glossy and area_lights and sc.light_panels and s.lighting.emissive_lights),
+    "vertex_colors": shaded and (sc.vertex_colors or (prepared is not None and prepared.vertex_colors)),
     # Unlit materials (`ShadingFlag.UNLIT`, per instance; a declared shading table can set it).
-    "unlit_emission": shaded
-    and ("unlit_emission" in free or sc.unlit_emission or (prepared is not None and prepared.unlit_emission) or live_shading),
-    "flex_materials": shaded and ("flex_materials" in free or scene.deformables.has_material),
+    "unlit_emission": shaded and (sc.unlit_emission or (prepared is not None and prepared.unlit_emission) or live_shading),
+    "flex_materials": shaded and scene.deformables.has_material,
   }
 
 
-def _diffuse_roughness(s: RenderSettings, scene: GpuScene, declared: frozenset[str], free: frozenset[str]) -> bool:
+def _diffuse_roughness(s: RenderSettings, scene: GpuScene, declared: frozenset[str]) -> bool:
   """Features.diffuse_roughness (of a shaded build): forced by the setting, else used by a
   material or texture of the scene, or settable per world (a declared roughness field, or a
   material selection over prepared roughness rows)."""
@@ -621,7 +546,6 @@ def _diffuse_roughness(s: RenderSettings, scene: GpuScene, declared: frozenset[s
   mutable = bool(declared & {"instance.material", "instance.visible"}) and rows is not None and rows.shape[1] > 0
   return (
     setting is True
-    or "diffuse_roughness" in free
     or sc.diffuse_roughness
     or sc.textures.diffuse_roughness
     or mutable
@@ -646,16 +570,14 @@ def _shadows(
   s: RenderSettings,
   scene: GpuScene,
   declared: frozenset[str],
-  free: frozenset[str],
   *,
   casters: int,
   glossy: int,
 ) -> ShadowFeatures:
   """The shadow Features: samples, budget (none when it covers every potential caster:
-  `shadow_casters`; resolved without the scene: the setting, which traces every caster when they
-  fit), sun discs, translucent casters (`glossy`: the build's)."""
+  `shadow_casters`), sun discs, translucent casters (`glossy`: the build's)."""
   sh = s.shadows
-  budget = (sh.max_casters or 0) if "budget" in free else _cap(sh.max_casters, casters)
+  budget = _cap(sh.max_casters, casters)
   shaded = s.outputs.shaded
   transmit = shadow_transmit(scene)
   free_sh = shadow_free(scene)
@@ -663,10 +585,10 @@ def _shadows(
     transmit = transmit.copy()
     transmit[: len(free_sh)][free_sh] = 0.0
   see = bool(np.any(transmit > 0.0))
-  translucent = sh.translucent != "off" and sh.enabled and ("translucent_shadows" in free or see)
+  translucent = sh.translucent != "off" and sh.enabled and see
   # Soft sun shadows (the disc of a directional light's angular radius): a fixed pattern like the
   # area shadows' (one fixed sample is the hard shadow: off).
-  discs = "sun_disc" in free or scene.capabilities.sun_disc or "light.radius" in declared
+  discs = scene.capabilities.sun_disc or "light.radius" in declared
   sun_disc = shaded and sh.enabled and discs and sh.samples > 1
   return {
     "shadows": sh.enabled,
@@ -675,28 +597,18 @@ def _shadows(
     "reflection_shadows": settings_fields.REFLECTION_SHADOWS[s.reflections.shadows] if glossy and sh.enabled else 0,
     "translucent_shadows": translucent,
     "tinted_shadows": bool(
-      translucent
-      and sh.translucent == "transmittance"
-      and ("translucent_shadows" in free or np.any(np.ptp(transmit, axis=1) > _TINT_SPREAD))
+      translucent and sh.translucent == "transmittance" and np.any(np.ptp(transmit, axis=1) > _TINT_SPREAD)
     ),
     "sun_disc": sun_disc,
   }
 
 
-def _surfaces(
-  s: RenderSettings, scene: GpuScene, declared: frozenset[str], free: frozenset[str], *, alpha: bool
-) -> SurfaceFeatures:
-  """Culling, normals, texture slots, translucency, cut-outs (`alpha`: per world; `free`: the
-  fields resolved without the scene, "textures": the base color slot, "maps": every other slot
-  "auto" compiles, each read only where a material binds a texture)."""
+def _surfaces(s: RenderSettings, scene: GpuScene, declared: frozenset[str], *, alpha: bool) -> SurfaceFeatures:
+  """Culling, normals, texture slots, translucency, cut-outs (`alpha`: per world)."""
   sc = scene.capabilities
   auto = s.surfaces.textures == "auto"
   prepared = _prepared(scene, declared)
   t = prepared.textures if prepared is not None else sc.textures
-  if "textures" in free:
-    t = dataclasses.replace(t, base_color=True)
-  if "maps" in free:
-    t = dataclasses.replace(t, normal=True, orm=True, emissive=True, opacity=True, diffuse_roughness=True)
   texture_rows = scene.tables.get("material.texture")
   # Folded constant RGB textures keep `texid = -1` and mark `tex_affine[RGB, 1, 3] = 1.0` so
   # per-world `tex_variation` hue rotation still applies when declared (short-circuited when
@@ -719,8 +631,8 @@ def _surfaces(
   # A texture slot is compiled in when textures are on and ("auto") the scene binds it (or declares
   # per-world `material.texture`, e.g. `DynamicTextureBank`). Opaque scenes declaring
   # `material.texture` without alpha/cutout keep `opacity_map` off for fast opaque paths.
-  opacity_possible = alpha or sc.has_alpha or sc.alpha_map or _cutouts(scene, declared, free)
-  opacity_bound = t.opacity or (declared_textures and opacity_possible) or "opacity_map" in free
+  opacity_possible = alpha or sc.has_alpha or sc.alpha_map or _cutouts(scene, declared)
+  opacity_bound = t.opacity or (declared_textures and opacity_possible)
   bound = (
     (
       t.base_color or folded_rgb or declared_textures,
@@ -733,14 +645,14 @@ def _surfaces(
     else (True, True, True, True, opacity_bound)
   )
   base_color, normal, orm, emissive, opacity = (on and b for b in bound)
-  auto_transparency = "transparency" in free or sc.has_alpha or (sc.alpha_map and on) or alpha
+  auto_transparency = sc.has_alpha or (sc.alpha_map and on) or alpha
   if prepared is not None:
     auto_transparency |= prepared.has_alpha or (prepared.alpha_map and on)
   transparency = auto_transparency if s.transparency.enabled == "auto" else s.transparency.enabled
   culling = s.surfaces.backface_culling
   return {
     "backface_culling": culling,
-    "two_sided": bool(culling and ("two_sided" in free or np.any(scene.instance_twosided[scene.rendered] & TWO_SIDED))),
+    "two_sided": bool(culling and np.any(scene.instance_twosided[scene.rendered] & TWO_SIDED)),
     "vertex_normals": s.outputs.shaded,  # always on (no setting): `canonical` turns it off where unread
     "textures": on,
     "anisotropy": s.surfaces.anisotropy if on else 1,
@@ -751,42 +663,28 @@ def _surfaces(
     "opacity_map": opacity,
     "diffuse_roughness_map": on and diffuse,
     "transparency": transparency,
-    "alpha_cutout": _cutouts(scene, declared, free) and opacity,
+    "alpha_cutout": _cutouts(scene, declared) and opacity,
   }
 
 
-def _cutouts(scene: GpuScene, declared: frozenset[str], free: frozenset[str]) -> bool:
+def _cutouts(scene: GpuScene, declared: frozenset[str]) -> bool:
   """Whether a material of the scene can be cut out (its alpha cutoff; with declared material
-  selection a prepared one; a declared per-world cutoff; resolved without the scene: `free`)."""
+  selection a prepared one; a declared per-world cutoff)."""
   prepared = _prepared(scene, declared)
   sc = scene.capabilities
-  return (
-    "alpha_cutout" in free
-    or sc.alpha_cutout
-    or (prepared is not None and prepared.alpha_cutout)
-    or "material.alpha_cutoff" in declared
-  )
+  return sc.alpha_cutout or (prepared is not None and prepared.alpha_cutout) or "material.alpha_cutoff" in declared
 
 
-def _layers(
-  scene: GpuScene, declared: frozenset[str], free: frozenset[str], *, shaded: bool, surfaces: SurfaceFeatures
-) -> LayerFeatures:
+def _layers(scene: GpuScene, declared: frozenset[str], *, shaded: bool, surfaces: SurfaceFeatures) -> LayerFeatures:
   """The layered lobes' Features (`Features.layered`): what the rendered (or, with declared
-  material selection, the prepared) materials use, or a declared per-world layer field; resolved
-  without the scene, every lobe (`free` "layers") and every layered map (`free` "layer_maps"), each
-  read per material."""
+  material selection, the prepared) materials use, or a declared per-world layer field."""
   sc = scene.capabilities
   prepared = _prepared(scene, declared)
   layers = sc.layers if prepared is None else sc.layers.union(prepared.layers)
   t = prepared.textures if prepared is not None else sc.textures
-  if "layers" in free:
-    layers = dataclasses.replace(layers, anisotropy=True, fuzz=True, coat=True, coat_own_normal=True)
-  if "layer_maps" in free:
-    t = dataclasses.replace(t, coat_normal=True, layered=True)
   maps = surfaces["textures"]
   coated = (
-    "layers" in free
-    or sc.clearcoat
+    sc.clearcoat
     or (prepared is not None and prepared.clearcoat)
     or "instance.shading" in declared
     or bool(declared & set(COAT_FIELDS))
@@ -800,11 +698,8 @@ def _layers(
     "coat_layer": shaded
     and coated
     and (layers.coat or bool(declared & {"material.coat_weight", "material.coat_color", "material.coat_ior"})),
-    # The coat's normal differs from the base's: its own map, or a mapped base it does not share
-    # (outside the "layers" class, a base the scene maps: the "maps" class compiling the normal map
-    # in must not turn a scene's own-normal coat into a layered one).
-    "coat_normal": coat_map
-    or (shaded and coated and surfaces["normal_map"] and layers.coat_own_normal and ("layers" in free or t.normal)),
+    # The coat's normal differs from the base's: its own map, or a mapped base it does not share.
+    "coat_normal": coat_map or (shaded and coated and surfaces["normal_map"] and layers.coat_own_normal and t.normal),
     "coat_normal_map": coat_map,
     "layered_maps": shaded and maps and t.layered,
     "horizon_fade": shaded and surfaces["normal_map"],
@@ -817,7 +712,7 @@ def _params(s: RenderSettings, caps: RenderCaps) -> kernel_structs.Params:
   p = kernel_structs.Params()
   p.headlight_color = wp.vec3(*scene.headlight.color)
   # Data, not a switch: 0 when off (the scene's or the settings'), so a build with the headlight
-  # compiled in adds nothing (`tiers.SWITCHES`).
+  # compiled in adds nothing.
   lit = s.lighting.camera_light
   on = s.outputs.lit and (scene.headlight.active if lit == "auto" else lit)
   p.headlight_intensity = float(scene.headlight.intensity) if on else 0.0

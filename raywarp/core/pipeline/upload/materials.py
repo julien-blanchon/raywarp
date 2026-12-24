@@ -89,9 +89,6 @@ type RoleAffines[NRoles: IntVar] = np.ndarray[[NRoles, 2, 4], np.dtype[np.float3
 _UNIT_TOL: Final = 1e-6
 # An alpha-test cutoff no texel in [0, 1] passes.
 _NEVER_PASSES: Final = 2.0
-# Condition number of a UV transform's linear part above which it has no usable inverse (a zero
-# scale): float32 UVs keep ~7 digits, so larger ratios lose the inverse's precision entirely.
-_SINGULAR: Final = 1e7
 # Max component distance from tangent-space (0, 0, 1) treated as a flat normal map: covers float
 # (0, 0, 1) and 8-bit (127..128, 127..128, 255) whose decode error is 1/255 = 0.00392.
 _FLAT_NORMAL_TOL: Final = 5.0e-3
@@ -107,10 +104,10 @@ class _ConstantFolder:
   def __init__(self, scene: Scene, report: LoadReport) -> None:
     self._scene = scene
     self._report = report
-    self._converted: dict[tuple[int, ColorSpace, bool], tuple[Texels, ColorSpace]] = {}
+    self._converted: dict[tuple[int, ColorSpace], tuple[Texels, ColorSpace]] = {}
     self.folded: int = 0
 
-  def _source_linear(self, texture: TextureId, *, color: bool, hdr: bool) -> np.ndarray[[4], np.dtype[np.float64]] | None:
+  def _source_linear(self, texture: TextureId, *, color: bool) -> np.ndarray[[4], np.dtype[np.float64]] | None:
     """Linear float64 RGBA value of constant non-BORDER host `texture`, or None."""
     textures = self._scene.textures
     wrap = textures.wrap[texture]
@@ -124,10 +121,10 @@ class _ConstantFolder:
     if color:
       pixel = int(self._scene.images.pixel[image])
       if not stored_as_is(space, float_texels=pixel != PixelType.U8):
-        key = (image, space, hdr)
+        key = (image, space)
         cached = self._converted.get(key)
         if cached is None:
-          done = converted_view(px, space, hdr=hdr)
+          done = converted_view(px, space)
           cached = (done.texels, done.space)
           self._converted[key] = cached
           where = f"texture {texture}"
@@ -147,7 +144,7 @@ class _ConstantFolder:
     f = px[0, 0].astype(np.float64) / 255.0 if px.dtype == np.uint8 else px[0, 0].astype(np.float64)
     return f if np.all(np.isfinite(f)) else None
 
-  def recipe_value(self, recipe: Recipe, *, color: bool, hdr: bool = False) -> np.ndarray[[4], np.dtype[np.float64]] | None:
+  def recipe_value(self, recipe: Recipe, *, color: bool) -> np.ndarray[[4], np.dtype[np.float64]] | None:
     """Linear float64 4-channel value of `recipe` when every bound source is constant and
     non-BORDER, else None."""
     out = np.ones(4, np.float64)
@@ -157,7 +154,7 @@ class _ConstantFolder:
         continue
       vals = per_tex.get(t)
       if vals is None:
-        vals = self._source_linear(t, color=color, hdr=hdr)
+        vals = self._source_linear(t, color=color)
         if vals is None:
           return None
         per_tex[t] = vals
@@ -762,11 +759,6 @@ def _as_vec3(val: Json, default: tuple[float, float, float]) -> wp.vec3:
   return wp.vec3(*default)
 
 
-def _as_int(val: Json, default: int = 0) -> int:
-  """Converts a JSON integer into int (`default` if not an int)."""
-  return val if isinstance(val, int) and not isinstance(val, bool) else default
-
-
 _SURFACE_EXT_KEYS: Final = frozenset({"specular_color", "medium_priority"})
 
 
@@ -779,7 +771,8 @@ def _apply_surface_ext_override(ext: SurfaceExt, ov: Mapping[str, Json], flags: 
     ext.specular_color = _as_vec3(ov["specular_color"], (1.0, 1.0, 1.0))
     flags |= int(LayerFlag.SPECULAR_COLOR)
   if "medium_priority" in ov:
-    ext.medium_priority = _as_int(ov["medium_priority"])
+    priority = ov["medium_priority"]
+    ext.medium_priority = priority if isinstance(priority, int) and not isinstance(priority, bool) else 0
   return flags
 
 

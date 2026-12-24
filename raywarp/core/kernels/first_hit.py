@@ -39,10 +39,10 @@ def split_lighting(f: Features) -> bool:
 
 
 @specialize
-def _make_hit_material(f: Features, *, uv: bool):
+def _make_hit_material(f: Features):
   """hit_material(geo, worldid, hit, point, direction) -> (material id, uv) of a camera-ray hit:
-  -1 / 0 on a miss; flex hits read their flex's material and UVs; `uv`: else uv 0."""
-  hit_uv = make_hit_uv(f.shape_types, compact=f.compact_poses, world_uv=f.world_uv, live_uv=f.live_material_uv, bound=f.bound)
+  -1 / 0 on a miss; flex hits read their flex's material and UVs."""
+  hit_uv = make_hit_uv(f.shape_types, compact=f.compact_poses, bound=f.bound)
   flex = int(ShapeType.FLEX) in f.shape_types  # deformables
   gate = toggles.bound_on(f.bound)  # the deformables bit
 
@@ -63,14 +63,12 @@ def _make_hit_material(f: Features, *, uv: bool):
     t = wp.vec2(0.0)
     if gi >= 0:
       mat = material_id(geo.instance_material, geo.material_base_color.shape[1], worldid, gi)
-      if wp.static(uv):
-        if mat >= 0:
-          t, _has = hit_uv(geo, worldid, hit, point, direction, mat)
+      if mat >= 0:
+        t, _has = hit_uv(geo, worldid, hit, point, direction, mat)
     if wp.static(flex):
       if gate(geo.bits, wp.static(toggles.FLEX)) and gi == wp.static(FLEX_HIT):
         mat = geo.flex_part[hit.mesh_id].material
-        if wp.static(uv):
-          t = flex_uv(geo, worldid, hit, mat)
+        t = flex_uv(geo, worldid, hit, mat)
     return mat, t
 
   return hit_material
@@ -80,7 +78,7 @@ def _make_hit_material(f: Features, *, uv: bool):
 def make_write_hit(f: Features):
   """write_hit(geo, out, worldid, adr, hit, origin, direction): the hit outputs of a camera ray:
   misses write 0 (semantic, position, uv, normal) and -1 (material)."""
-  hit_material = _make_hit_material(f, uv=True)
+  hit_material = _make_hit_material(f)
 
   @wp.func
   @device_generic

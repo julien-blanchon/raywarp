@@ -1,9 +1,11 @@
-"""Loader fidelity: image formats, EXR, second UV sets, vertex colors, UV transforms, baked
-specular-glossiness and MDL outputs, opacityMode, the .rayw writer on rename-copying mounts."""
+"""Loader fidelity: image modes, UV sets and transforms, vertex colors, baked textures, opacityMode,
+the .rayw writer."""
 
 from __future__ import annotations
 
+import concurrent.futures
 import os
+import shutil
 
 import numpy as np
 import pytest
@@ -32,8 +34,7 @@ def _srgb_to_linear(c: np.ndarray) -> np.ndarray:
 
 @pytest.mark.parametrize("mode", ["P", "PA", "LA", "CMYK", "I;16", "1"])
 def test_pillow_modes_decode(tmp_path, mode):
-  """Palette (with / without transparency), grey + alpha, CMYK, 16-bit grey and 1-bit images
-  decode to their probed layout (no 1x1 mid-grey fallback)."""
+  """Every Pillow mode decodes to its probed layout (no 1x1 mid-grey fallback)."""
   Image = pytest.importorskip("PIL.Image")
   rgb = np.zeros((4, 4, 3), np.uint8)
   rgb[:, 2:] = (255, 0, 0)
@@ -124,10 +125,8 @@ def _albedo(host) -> np.ndarray:
 
 
 def test_second_uv_set_and_rotated_uv_transform(tmp_path):
-  """A texture reading st1 (OmniPBR uv_space_index 1) samples the mesh's second UV set (its own
-  corner indices: the core mesh gets its own face rows); a UsdTransform2d rotation and
-  translation (180 degrees about the origin, then (1, 1)) is applied in full (baked into the
-  core mesh's texcoords): both quads show the image mirrored / rotated."""
+  """OmniPBR's uv_space_index 1 samples the mesh's second UV set; a UsdTransform2d rotation and
+  translation applies in full."""
   pytest.importorskip("pxr")
   stage = new_stage(tmp_path)
   quadrant_png(tmp_path / "quad.png")
@@ -155,8 +154,8 @@ def test_second_uv_set_and_rotated_uv_transform(tmp_path):
 
 
 def test_vertex_colors_multiply_the_base_color(tmp_path):
-  """An unbound mesh's per-vertex displayColor becomes vertex colors (kernel compiled with
-  Features.vertex_colors); a constant one stays the fallback material's color."""
+  """A per-vertex displayColor becomes vertex colors; a constant one is the fallback material's
+  color."""
   pytest.importorskip("pxr")
   from pxr import Sdf, UsdGeom
 
@@ -222,8 +221,7 @@ def test_material_vertex_color_attribute_and_primvar_reader(tmp_path):
 
 
 def test_specular_workflow_textures_are_baked_to_metallic(tmp_path):
-  """useSpecularWorkflow with diffuse and specularColor textures: base color and metallic
-  textures computed per texel with the KHR_materials_pbrSpecularGlossiness conversion."""
+  """Per texel with the KHR_materials_pbrSpecularGlossiness conversion."""
   pytest.importorskip("pxr")
   from pxr import Sdf, UsdShade
 
@@ -339,8 +337,7 @@ export material MI_Bake(
 
 @pytest.mark.parametrize("desaturation", [0.0, 0.5])
 def test_mdl_non_affine_outputs_are_baked(tmp_path, desaturation):
-  """math::dot (affine), lerp by a texture (a product of two textures), pow / min / max: outputs
-  that are not one channel's affine function are baked per texel by the MDL SDK."""
+  """Outputs that are not one channel's affine function are baked per texel by the MDL SDK."""
   pytest.importorskip("pxr")
   from pxr import Sdf, UsdShade
 
@@ -389,52 +386,37 @@ def _small_scene() -> rw.SceneBuilder:
 
 
 def test_rayw_writer_leaves_no_temporary_file_when_rename_copies(tmp_path, monkeypatch):
-  """A rename that copies and leaves its source behind (some network mounts): the writer still
-  removes its temporary file."""
-  real_replace = os.replace
-
-  def copying_replace(src, dst):
-    import shutil
-
-    shutil.copyfile(src, dst)  # the source stays
-
-  monkeypatch.setattr(os, "replace", copying_replace)
+  """Also when a rename copies and leaves its source behind (some network mounts)."""
   path = tmp_path / "s.rayw"
-  scene = _small_scene().build(path)
-  monkeypatch.setattr(os, "replace", real_replace)
+  with monkeypatch.context() as patch:
+    patch.setattr(os, "replace", shutil.copyfile)
+    scene = _small_scene().build(path)
   assert len(scene.instances) == 1
-  assert sorted(p.name for p in tmp_path.iterdir()) == ["s.rayw"]
+  assert [p.name for p in tmp_path.iterdir()] == ["s.rayw"]
   rayw.read_header(path)
 
 
 def test_stale_temporary_files_are_removed(tmp_path):
+  """Those of a dead process, and old ones: of another host or of a pid since reused."""
   path = tmp_path / "s.rayw"
-  dead = tmp_path / f"s.rayw.tmp-{paths._host()}-999999999-a1"
-  live = tmp_path / f"s.rayw.tmp-{paths._host()}-{os.getpid()}-a2"
-  old = tmp_path / "s.rayw.tmp-otherhost-12-a3"
-  fresh = tmp_path / "s.rayw.tmp-otherhost-13-a4"
-  for p in (dead, live, old, fresh):
-    p.write_bytes(b"x")
-  os.utime(old, (0, 0))
+  names = {
+    "dead": f"s.rayw.tmp-{paths._host()}-999999999-a1",
+    "live": f"s.rayw.tmp-{paths._host()}-{os.getpid()}-a2",
+    "reused": f"s.rayw.tmp-{paths._host()}-{os.getpid()}-a3",
+    "old": "s.rayw.tmp-otherhost-12-a4",
+    "fresh": "s.rayw.tmp-otherhost-13-a5",
+  }
+  for name in names.values():
+    (tmp_path / name).write_bytes(b"x")
+  for stale in ("reused", "old"):
+    os.utime(tmp_path / names[stale], (0, 0))
   removed = paths.remove_stale(path)
-  assert sorted(p.name for p in removed) == sorted([dead.name, old.name])
-  assert live.exists() and fresh.exists()
-
-
-def test_old_temporary_file_of_a_reused_pid_is_removed(tmp_path):
-  """A temporary file of this pid space whose pid now names another, live process (pid reuse)
-  is stale once it was last written STALE_SECONDS ago: it is not kept forever."""
-  path = tmp_path / "s.rayw"
-  reused = tmp_path / f"s.rayw.tmp-{paths._host()}-{os.getpid()}-a1"
-  reused.write_bytes(b"x")
-  os.utime(reused, (0, 0))
-  assert paths.remove_stale(path) == [reused]
+  assert {p.name for p in removed} == {names["dead"], names["reused"], names["old"]}
+  assert {p.name for p in tmp_path.iterdir()} == {names["live"], names["fresh"]}
 
 
 def test_concurrent_writers_of_one_file_use_their_own_temporary_file(tmp_path):
   """Two writers of the same `.rayw` in one process (threads) never share a temporary file."""
-  import concurrent.futures
-
   path = tmp_path / "s.rayw"
   with rayw.Writer(path) as first, rayw.Writer(path) as second:
     assert first.tmp != second.tmp
@@ -446,8 +428,6 @@ def test_concurrent_writers_of_one_file_use_their_own_temporary_file(tmp_path):
 
 def test_a_reader_always_finds_the_file_while_it_is_replaced(tmp_path):
   """The new `.rayw` takes the name of the old one in one step."""
-  import concurrent.futures
-
   path = tmp_path / "s.rayw"
   _small_scene().build(path)
   with concurrent.futures.ThreadPoolExecutor(1) as pool:

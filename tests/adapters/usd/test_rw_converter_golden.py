@@ -1,12 +1,5 @@
-"""Fixture stages convert to the checked-in golden digests: any change of what a stage converts to
-(the USD adapter, the scene builder, a library) shows here. When the change is meant, regenerate
-the golden with
-
-  PYTHONPATH=. python tests/adapters/usd/test_rw_converter_golden.py
-
-(the MDL and MaterialX fixtures need the bundled MDL SDK, `raywarp._native`: the script refuses
-to write a golden without their digests).
-"""
+"""Fixture stages convert to the golden digests. When a change is meant, regenerate (needs the MDL
+SDK) with `PYTHONPATH=. python tests/adapters/usd/test_rw_converter_golden.py`."""
 
 from __future__ import annotations
 

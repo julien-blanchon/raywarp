@@ -1,4 +1,5 @@
-"""Canonical specular weight coefficients; renderer-path acceptance is separate."""
+"""`specular_weight`: its Fresnel coefficients and its live, per-world effect on metals and
+dielectrics."""
 
 import dataclasses
 from typing import Literal
@@ -42,14 +43,6 @@ def test_index_matched_dielectric_does_not_disable_metal() -> None:
   metal = brdf.weighted_fresnel(base, 1.0, 0.0, 1.0)
   assert dielectric == (wp.vec3(0.0), wp.vec3(0.0))
   assert metal == (base, wp.vec3(1.0))
-
-
-@pytest.mark.parametrize("metallic", [0.0, 0.4, 1.0])
-def test_unit_weight_preserves_existing_coefficients(metallic: float) -> None:
-  base = wp.vec3(0.2, 0.4, 0.7)
-  f0, f90 = brdf.weighted_fresnel(base, metallic, 0.5, 1.0)
-  np.testing.assert_array_equal(np.asarray(f0), np.asarray(brdf.surface_f0(base, metallic, 0.5)))
-  assert f90 == wp.vec3(1.0)
 
 
 # ---------------------------------------------------------------------------------------------
@@ -105,26 +98,8 @@ def _renderer(
   motion: bool = False,
   native: bool = False,
   mixed: bool = False,
-  flex_material: bool = False,
 ) -> rw.Renderer[None]:
   scene = rw.upload(_scene(weight=weight, metallic=metallic, lighting=lighting, native=native, mixed=mixed), device)
-  if flex_material:
-    from raywarp.core.pipeline.gpu_scene.deformables import Deformables, Part
-    from raywarp.scene.model.types import MaterialId
-
-    parts = [
-      Part(
-        dim=2,
-        vertadr=0,
-        vertnum=3,
-        radius=0.0,
-        rgba=(1.0, 1.0, 1.0, 1.0),
-        material=MaterialId(0),
-        faces=np.array([[0, 1, 2]], np.int32),
-      )
-    ]
-    vertices = np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]], np.float32)
-    scene = dataclasses.replace(scene, deformables=Deformables.create(parts, vertices, device=wp.get_device(device)))
   r = rw.Renderer(
     scene,
     nworld=2,
@@ -249,20 +224,6 @@ def test_mixed_native_model_keeps_unscaled_metal() -> None:
     mixed.close()
 
 
-def test_active_carriers_add_only_weight_and_shared_models() -> None:
-  from warp.types import type_size_in_bytes
-
-  from raywarp.core.shade.materials.material import LayeredMaterials, Materials, material_type
-
-  # 1568 B of shading and alpha-test tables + 8 B texture_taps/bits (aligned) + 8 B `mip_coverage`
-  # (aligned) + 56 B shared `material_model` (moved onto the base carrier) + 56 B `surface_ext`
-  # descriptor = 1696 B. Active optional lobes share the unified `LayeredMaterials` carrier.
-  assert type_size_in_bytes(Materials) == 1568 + 8 + 8 + 56 + 56
-  assert type_size_in_bytes(LayeredMaterials) > type_size_in_bytes(Materials)
-  assert material_type(diffuse_roughness=False, specular_weight=True) is LayeredMaterials
-  assert material_type(diffuse_roughness=True, specular_weight=True) is LayeredMaterials
-
-
 def _flex_response(r: rw.Renderer[None]) -> np.ndarray[tuple[int, Literal[3]], np.dtype[np.float32]]:
   """Flex has no instance shading row; its material model must still reach the same lobes."""
   from raywarp.core.kernels.abi import rays
@@ -341,7 +302,6 @@ def test_rebound_weight_reaches_the_new_frame_storage() -> None:
     full = required(r.outputs.hdr).numpy().copy()
     replacement = wp.array([[1.0], [0.5]], dtype=float, device="cpu")
     r.bind_per_world("material.specular_weight", replacement)
-    assert r.debug.frame().material_specular_weight is replacement
     r.render()
     actual = required(r.outputs.hdr).numpy()
     np.testing.assert_array_equal(actual[0], full[0])

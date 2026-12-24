@@ -32,9 +32,9 @@ _RGB: Final = 3
 
 # A switch that can also follow the scene ("auto").
 type Tri = bool | Literal["auto"]
-# What changing a setting rebuilds besides the kernels: the GI probe volume or the light visibility
-# grid.
-type Rebuild = Literal["gi", "light_grid"]
+# What changing a setting rebuilds besides the kernels: the GI probe volume, the light visibility
+# grid, or both ("all").
+type Rebuild = Literal["gi", "light_grid", "all"]
 # An axis-aligned box: (lower corner, upper corner).
 type Box = tuple[tuple[float, float, float], tuple[float, float, float]]
 

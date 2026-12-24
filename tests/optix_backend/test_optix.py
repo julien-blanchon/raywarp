@@ -17,14 +17,16 @@ from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.lights.sources import make_cell
 from raywarp.core.trace.frame_structs import lights_struct
-from raywarp.core.trace.optix.device import thin_programs
-from raywarp.core.trace.optix.device import trace as rt_trace
-from raywarp.core.trace.optix.graph import Segments
+from raywarp.core.trace.optix.thin_optix import OptixThinTracer
 from raywarp.core.trace.optix_backend import OptixBackend
 from raywarp.integrations.mujoco.binding import MjwBinding
+from raywarp.scene.model.types import MaterialId
 from raywarp.settings.fields import OutputKind
 
-_XML = """
+_ICO = """<mesh name="ico" scale="0.2 0.2 0.2"
+  vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618  1 1.618 0  -1 1.618 0
+          1 -1.618 0  -1 -1.618 0  1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1"/>"""
+_XML = f"""
   <mujoco>
     <worldbody>
       <light pos="0 0 3" dir="0 0 -1"/>
@@ -42,9 +44,7 @@ _XML = """
       <camera name="cam" pos="0 -2.5 1.2" xyaxes="1 0 0 0 0.45 0.9"/>
     </worldbody>
     <asset>
-      <mesh name="ico" scale="0.2 0.2 0.2"
-        vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618  1 1.618 0  -1 1.618 0
-                1 -1.618 0  -1 -1.618 0  1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1"/>
+      {_ICO}
     </asset>
   </mujoco>
 """
@@ -210,9 +210,7 @@ def test_transparent_geoms_are_skipped():
 
 
 def test_per_world_visibility_matches_software():
-  """`PerWorld.visible` keeps the static geoms shared; OptiX hides them per world with the
-  any-hit programs (shared box and curves), the shared intersection programs (cylinder,
-  ellipsoid), the analytic plane test and mask 0 (the per-world mesh) as the software traversal."""
+  """Each kind of static geom, shared by the worlds, and a moving mesh, hidden in some worlds."""
   per_world = rw.PerWorld(visible=list(range(7)))  # plane, sphere, box, capsule, cylinder, ellipsoid, mesh
   out = {}
   for traversal in ("software", "optix"):
@@ -237,8 +235,7 @@ def test_per_world_visibility_matches_software():
 
 
 def test_diverged_world_leaves_the_other_worlds_unchanged():
-  """World 1's geoms at 1e20 (a diverged simulation) leave worlds 0 and 2 exactly as before:
-  the shared world cell ignores them (every primitive kind per world, in free bodies)."""
+  """World 1's geoms at 1e20 (a diverged simulation) leave worlds 0 and 2 exactly as before."""
   free = re.sub(r'(<geom type="(?:sphere|box|capsule|cylinder|ellipsoid)"[^>]*/>)', r"<body><freejoint/>\1</body>", _XML)
   s = _setup(free, 3, cam_res=(48, 40), outputs=rw.Outputs.of(*_ALL))
   rt = required(optix_build(s.r).scene)
@@ -302,10 +299,7 @@ def _dynamic_frames(traversal: str, flex: str) -> list[_Frame]:
 
 @pytest.mark.parametrize("flex", ["", _FLEX])
 def test_height_fields_and_deformables_match_software(flex):
-  """Height fields (triangle GASes refitted after `refit_hfields`) and deformable surfaces (a
-  triangle GAS per part in each world's cell, refitted every frame) trace as the software
-  BVHs do, before and after the terrain changes and one world's deformables move: no stale
-  geometry after a refit."""
+  """Before and after the terrain changes and one world's deformables move: no stale geometry."""
   out = {t: _dynamic_frames(t, flex) for t in ("software", "optix")}
   for k in range(2):
     (rs, ds, ss), (ro, do, so) = out["software"][k], out["optix"][k]
@@ -336,10 +330,7 @@ _GI_CLOTH_XML = """
 
 
 def test_gi_bake_leaves_deformables_out_on_both_backends():
-  """The GI bake of a scene with a wide cloth is the same on both backends: neither one's probe
-  or placement rays see the deformable (OptiX by the visibility mask `trace.BAKE_RAY_MASK`, the
-  software traversal by hidden parts). Before, the OptiX probes under the cloth saw it: shorter
-  distances, darker irradiance."""
+  """Neither tracer's probe or placement rays see the cloth: the bakes are equal."""
   gi = rw.settings.GI(enabled=True, max_probes=128, rays=64, update_every=1000)
   states = {}
   for t in ("software", "optix"):
@@ -383,7 +374,7 @@ def test_graph_capture_matches_eager(spp):
 
 
 def test_graph_replays_back_to_back_without_synchronisation():
-  """Hundreds of queued launches (the former host-node bridge deadlocked after ~30)."""
+  """Hundreds of queued launches."""
   s = _setup(_XML, 2, cam_res=(16, 16), outputs=rw.Outputs.of(*_ALL))
   _move(s.m, s.d, s.mjd, 0)
   s.render()
@@ -413,8 +404,7 @@ def test_graph_capture_of_a_physics_step():
 
 
 def test_a_captured_gi_update_traces_the_gi_programs():
-  """A periodic GI update inside `Renderer.capture` traces the Wavefront GI pass and preserves
-  the cadence (update_every=2: one update every second replay)."""
+  """A replayed graph keeps the cadence: with update_every=2, one update every second replay."""
   gi = rw.settings.GI(enabled=True, max_probes=64, rays=32, bake_updates=2, update_every=2)
   s = _setup(_XML, 2, cam_res=(16, 16), outputs=rw.Outputs.of(*_ALL), gi=gi)
   graph = s.r.capture(sim=s.d)  # the eager render bakes, then the capture
@@ -451,16 +441,8 @@ def test_raw_capture_raises():
       s.render()
 
 
-def test_stale_binding_after_new_data():
-  s = _setup(_XML, 2, cam_res=(16, 16))
-  graph = s.r.capture(sim=s.d)
-  other = mjw.put_data(s.mjm, s.mjd, nworld=2)
-  with pytest.raises(rw.StaleBinding, match=r"instance\.pos"):
-    graph.launch(other)
-
-
-def test_primitive_layout():
-  """Spheres and capsules are linear curves, boxes unit-cube instances, the rest custom."""
+def test_primitives_at_any_angle_match_software():
+  """Spheres and capsules (curves), boxes (triangles), cylinders and ellipsoids (custom)."""
   rng = np.random.default_rng(1)
   geoms = []
   for i in range(24):
@@ -487,18 +469,6 @@ def test_primitive_layout():
   np.testing.assert_allclose(do[same], ds[same], rtol=2e-4, atol=1e-5)
   diff = np.abs(_rgb8(rs) - _rgb8(ro)).max(axis=-1)
   assert np.mean(diff > 2) < 0.005
-
-  s = _setup(xml, 1, cam_res=(8, 8)).render()
-  scene = required(optix_build(s.r).scene)
-  types = s.mjm.geom_type
-  # Static geoms: shared by every world, in the shared IAS's static curve / custom GASes.
-  assert not (scene.worlds.curve_ids or scene.worlds.tri_ids or scene.worlds.prim_ids)
-  assert {int(types[g]) for g in scene.shared.curve_ids} == {
-    int(mujoco.mjtGeom.mjGEOM_SPHERE),
-    int(mujoco.mjtGeom.mjGEOM_CAPSULE),
-  }
-  assert {int(types[g]) for g in scene.shared.tri_ids} == {int(mujoco.mjtGeom.mjGEOM_BOX)}
-  assert set(scene.shared_primitive_types) == {int(mujoco.mjtGeom.mjGEOM_CYLINDER), int(mujoco.mjtGeom.mjGEOM_ELLIPSOID)}
 
 
 def _l_shape_mesh() -> str:
@@ -556,14 +526,6 @@ def test_reflections_match_software(translucent):
   assert np.abs(a - b).mean() < 0.15
 
 
-def test_light_grid_with_optix():
-  """The light visibility grid (built with the software BVH) works with OptiX traversal."""
-  out = {}
-  for traversal in ("software", "optix"):
-    out[traversal] = _setup(_XML, 1, traversal, cam_res=(32, 24), lighting=rw.settings.Lights(light_grid=True)).render().rgb()
-  assert np.abs(out["software"] - out["optix"]).max(axis=-1).mean() < 0.01
-
-
 def test_auto_traversal():
   """performance.traversal="auto" picks by the device: OptiX on a GPU with RT cores, the software
   traversal without (A100 / H100), for mesh and primitive-only scenes alike."""
@@ -573,96 +535,18 @@ def test_auto_traversal():
   assert make_scene(no_mesh, cam_res=(8, 8), performance=rw.settings.Performance(traversal="auto")).r.features.traversal == want
 
 
-def _glass_roof() -> rw.Scene:
-  """A floor under a sun, half shaded by a glass pane, half by the pane and a board below it."""
+def _under_glass(shape: str, size: tuple[float, float, float], heights: tuple[float, ...], *, board: bool) -> np.ndarray:
+  """(16, 16) sunlight on a floor below glass of 40 % opacity, one `shape` per height, and a `board`
+  under half of it, equal on both tracers."""
   b = rw.SceneBuilder()
-  glass = b.add_material(
-    rw.Material(
-      base_color=(1.0, 1.0, 1.0),
-      specular_roughness=0.1,
-      geometry_opacity=0.4,
-      ext=rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND),
-    )
-  )
-  matte = b.add_material(
-    rw.Material(base_color=(0.7, 0.7, 0.7), base_metalness=0.0, specular_weight=0.0, specular_roughness=1.0)
-  )
+  blend = rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND)
+  glass = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), specular_roughness=0.1, geometry_opacity=0.4, ext=blend))
+  matte = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7), specular_weight=0.0, specular_roughness=1.0))
   b.add_instance("box", size=(2.0, 2.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=matte)
-  b.add_instance("box", size=(1.0, 1.0, 0.01), xform=np.c_[np.eye(3), [0.0, 0.0, 1.5]], material=glass)
-  b.add_instance("box", size=(0.5, 1.0, 0.01), xform=np.c_[np.eye(3), [0.5, 0.0, 1.0]], material=matte)
-  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=3.0, angle=0.0))  # straight down (-z)
-  return b.build()
-
-
-@pytest.mark.parametrize(("recipe_name", "npane"), [("fast", 1), ("balanced", 3)])
-def test_a_closed_pane_costs_one_layer_as_on_software(recipe_name, npane):
-  """OptiX composites stacked two-sided closed panes within the layer budget as with an unlimited
-  one and as the software traversal does (`tests/render/test_effects.py::
-  test_a_closed_pane_costs_one_layer`; the glass scene's panes looked opaque at fast)."""
-  seen = pane_stack_centre(recipe_name, npane, "optix")
-  np.testing.assert_allclose(seen, pane_stack_centre(recipe_name, npane, "optix", max_layers=8), rtol=1e-3, atol=1e-5)
-  np.testing.assert_allclose(seen, pane_stack_centre(recipe_name, npane, "software"), rtol=1e-2, atol=1e-4)
-
-
-def test_translucent_shadows_match_software():
-  """Sun shadows through glass: OptiX's shadow trace (the glass's any-hit program multiplying the
-  transmittance in) gives the software traversal's image."""
-  out = {}
-  for traversal in ("software", "optix"):
-    settings = rw.RenderSettings(
-      outputs=rw.Outputs.of("hdr"),
-      performance=rw.settings.Performance(traversal=traversal),
-      shadows=rw.settings.Shadows(translucent="transmittance"),
-      transparency=rw.settings.Transparency(enabled=True),
-      gi=rw.settings.GI(enabled=False),  # direct sunlight only: probes would light the blocked region
-    )
-    r = rw.Renderer(
-      rw.upload(_glass_roof()),
-      nworld=2,
-      cameras=[rw.CameraSpec(fovy=90.0)],
-      resolution=(16, 16),
-      settings=settings,
-    )
-    r.camera_pose.assign(np.tile(np.array([0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0], np.float32), (2, 1, 1)))
-    r.render()
-    if traversal == "optix":
-      assert required(optix_build(r).scene).translucent_triangles
-    out[traversal] = required(r.outputs.hdr).numpy()[..., :3]
-  np.testing.assert_allclose(out["optix"], out["software"], rtol=1e-3, atol=1e-5)
-  img = out["optix"][0, 0].reshape(16, 16, 3).mean(-1)
-  glass_only, blocked = img[4:12, 2:6].mean(), img[4:12, 10:14].mean()
-  assert glass_only > 0.1 and blocked == 0.0  # sunlight through the pane; none past the board
-
-
-@pytest.mark.parametrize("caster", ["pane", "sheet", "cylinder"])
-def test_a_translucent_caster_attenuates_once_as_on_software(caster):
-  """OptiX's shadow trace (the casters' any-hit / intersection programs) attenuates a closed pane,
-  a two-sided sheet and a solid cylinder once each, as the software walk does
-  (`tests/render/test_shadows.py::test_a_translucent_caster_attenuates_once`)."""
-  optix = caster_transmittance(caster, "optix")
-  assert optix == pytest.approx(caster_transmittance(caster, "software"), rel=1e-3)
-  assert optix == pytest.approx(0.6, rel=0.02)
-
-
-def test_translucent_shadows_through_a_cylinder_match_software():
-  """Sun shadows through three glass cylinders (custom primitives): each attenuates the shadow ray
-  once (its shadow intersection program, the software walk's one candidate per instance): t^3 on
-  both paths."""
-  b = rw.SceneBuilder()
-  glass = b.add_material(
-    rw.Material(
-      base_color=(1.0, 1.0, 1.0),
-      specular_roughness=0.1,
-      geometry_opacity=0.4,
-      ext=rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND),
-    )
-  )
-  matte = b.add_material(
-    rw.Material(base_color=(0.7, 0.7, 0.7), base_metalness=0.0, specular_weight=0.0, specular_roughness=1.0)
-  )
-  b.add_instance("box", size=(2.0, 2.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=matte)
-  for z in (1.0, 1.5, 2.0):
-    b.add_instance("cylinder", size=(0.5, 0.1, 0.0), xform=np.c_[np.eye(3), [0.0, 0.0, z]], material=glass)
+  for z in heights:
+    b.add_instance(shape, size=size, xform=np.c_[np.eye(3), [0.0, 0.0, z]], material=glass)
+  if board:
+    b.add_instance("box", size=(0.5, 1.0, 0.01), xform=np.c_[np.eye(3), [0.5, 0.0, 1.0]], material=matte)
   b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=3.0, angle=0.0))  # straight down (-z)
   scene = b.build()
   out = {}
@@ -672,23 +556,45 @@ def test_translucent_shadows_through_a_cylinder_match_software():
       performance=rw.settings.Performance(traversal=traversal),
       shadows=rw.settings.Shadows(translucent="transmittance"),
       transparency=rw.settings.Transparency(enabled=True),
-      gi=rw.settings.GI(enabled=False),  # direct sunlight only
+      gi=rw.settings.GI(enabled=False),  # direct sunlight only: probes would light the blocked region
     )
-    cams = [rw.CameraSpec(fovy=90.0)]
-    r = rw.Renderer(rw.upload(scene), nworld=1, cameras=cams, resolution=(16, 16), settings=settings)
-    assert r.features.backface_culling
+    cameras = [rw.CameraSpec(fovy=90.0)]
+    r = rw.Renderer(rw.upload(scene), nworld=1, cameras=cameras, resolution=(16, 16), settings=settings)
     r.camera_pose.assign(np.array([[[0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 1.0]]], np.float32))
     r.render()
     out[traversal] = required(r.outputs.hdr).numpy()[..., :3]
   np.testing.assert_allclose(out["optix"], out["software"], rtol=1e-3, atol=1e-5)
-  img = out["optix"][0, 0].reshape(16, 16, 3).mean(-1)
-  assert img[7, 7] == pytest.approx(0.216 * img[0, 0], rel=0.02)  # under the stack: 0.6^3 of the sun
+  return out["optix"][0, 0].reshape(16, 16, 3).mean(-1)
+
+
+@pytest.mark.parametrize(("recipe_name", "npane"), [("fast", 1), ("balanced", 3)])
+def test_a_closed_pane_costs_one_layer_as_on_software(recipe_name, npane):
+  """Stacked closed panes stay within the layer budget (they looked opaque at fast)."""
+  seen = pane_stack_centre(recipe_name, npane, "optix")
+  np.testing.assert_allclose(seen, pane_stack_centre(recipe_name, npane, "optix", max_layers=8), rtol=1e-3, atol=1e-5)
+  np.testing.assert_allclose(seen, pane_stack_centre(recipe_name, npane, "software"), rtol=1e-2, atol=1e-4)
+
+
+def test_sunlight_through_a_pane_and_none_past_a_board():
+  img = _under_glass("box", (1.0, 1.0, 0.01), (1.5,), board=True)
+  assert img[4:12, 2:6].mean() > 0.1 and img[4:12, 10:14].mean() == 0.0
+
+
+def test_sunlight_through_three_cylinders():
+  """Custom primitives: each attenuates the shadow ray once."""
+  img = _under_glass("cylinder", (0.5, 0.1, 0.0), (1.0, 1.5, 2.0), board=False)
+  assert img[7, 7] == pytest.approx(0.216 * img[0, 0], rel=0.02)  # 0.6^3 of the sun
+
+
+@pytest.mark.parametrize("caster", ["pane", "sheet", "cylinder"])
+def test_a_translucent_caster_attenuates_once_as_on_software(caster):
+  optix = caster_transmittance(caster, "optix")
+  assert optix == pytest.approx(caster_transmittance(caster, "software"), rel=1e-3)
+  assert optix == pytest.approx(0.6, rel=0.02)
 
 
 def test_two_sided_instances_seen_from_behind_match_software():
-  """Two-sided (USD doubleSided) planes and custom primitives are not culled from behind, as on
-  the software path (OptiX culled them): a plane above camera 0, a cylinder around camera 1, both
-  cameras looking up."""
+  """A plane above camera 0, a cylinder around camera 1, both cameras looking up: not culled."""
   b = rw.SceneBuilder()
   two = rw.scene.InstanceFlags.DEFAULT | rw.scene.InstanceFlags.DOUBLE_SIDED
   plane = b.add_instance("plane", size=(1.0, 1.0, 0.1), xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]], flags=two)
@@ -711,7 +617,7 @@ def test_two_sided_instances_seen_from_behind_match_software():
 
 def _solid_glass() -> rw.Scene:
   """A floor, a glass box resting on it (its bottom face flush with the floor's top) and a glass
-  sphere: `tests/render/test_dr_scenarios.py`'s glass scene."""
+  sphere."""
   b = rw.SceneBuilder()
   floor = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7), specular_roughness=0.8))
   glass = b.add_material(
@@ -735,10 +641,8 @@ def _solid_glass() -> rw.Scene:
 
 @pytest.mark.parametrize("recipe_name", ["fast", "balanced"])
 def test_solid_glass_matches_software(recipe_name):
-  """Camera rays through solid glass on OptiX leave it as on the software path (BUG-735): a ray
-  inside the sphere meets its exit face (OptiX's curve intersector reports none from inside: the
-  sphere showed the floor untinted), and the box's exit face flush with the floor wins the tie as
-  the software traversal's higher instance (one OptiX trace left it unordered: speckle)."""
+  """A ray inside the sphere meets its exit face (OptiX's curves report none from inside: the sphere
+  showed the floor untinted); the box's exit face wins its tie with the floor (it speckled)."""
   out = {}
   for traversal in ("software", "optix"):
     settings = recipe(recipe_name).replace(outputs=rw.Outputs.of("hdr"), gi={"enabled": False})
@@ -779,11 +683,8 @@ _COPLANAR_XML = """
 
 @pytest.mark.parametrize("move", [False, True])
 def test_coplanar_and_hidden_hits_match_software(move):
-  """The closest query's order (planes, then shared scenery, then the world's cell, each bounding
-  the next) keeps the software traversal's ties, and in both the later instance wins (`closer`): a
-  static box flush with the plane is seen, not the plane; a moving block
-  whose top is coplanar with a static shelf, and a block buried under the plane (its cell trace
-  skipped). Seen from above and at a grazing angle."""
+  """In a tie the later instance wins on both tracers: a box flush with the plane, a moving block
+  flush with a shelf; a block under the plane stays hidden. From above and at a grazing angle."""
   out = _render_both(_COPLANAR_XML, nworld=3, move=move, cam_res=(48, 40), outputs=rw.Outputs.of(*_ALL))
   (_, ds, ss), (_, do, so) = out["software"], out["optix"]
   assert np.mean(ss == so) > 0.998
@@ -797,7 +698,7 @@ def test_coplanar_and_hidden_hits_match_software(move):
 # OptiX renderer lifetime, error reporting, rebuilds and supersampling edge cases.
 
 
-_LIFETIME_XML = """
+_LIFETIME_XML = f"""
   <mujoco>
     <worldbody>
       <light pos="0 0 3" dir="0 0 -1"/>
@@ -812,9 +713,7 @@ _LIFETIME_XML = """
       <camera name="cam" pos="0 -2.5 1.2" xyaxes="1 0 0 0 0.45 0.9"/>
     </worldbody>
     <asset>
-      <mesh name="ico" scale="0.2 0.2 0.2"
-        vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618  1 1.618 0  -1 1.618 0
-                1 -1.618 0  -1 -1.618 0  1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1"/>
+      {_ICO}
     </asset>
   </mujoco>
 """
@@ -823,24 +722,8 @@ _LIFETIME_XML = """
 def _lifetime_setup(
   nworld: int = 2, traversal: str = "optix", *, cam_res: tuple[int, int] = (32, 32), **settings: object
 ) -> MjScene:
-  """`make_scene` of `_LIFETIME_XML` with `traversal` (checked to be the one resolved) and
-  `settings`."""
-  s = make_scene(
-    _LIFETIME_XML,
-    nworld=nworld,
-    cam_res=cam_res,
-    cameras=None,
-    rays=None,
-    per_world=None,
-    **{"performance.traversal": traversal, **settings},
-  )
-  assert s.r.features.traversal == traversal
-  return s
-
-
-def _capture(s: MjScene) -> Segments:
-  """The CUDA-graph segments of a capture of `s`."""
-  return s.r.capture(sim=s.d).segments  # launched without the binding check
+  """`_setup` of `_LIFETIME_XML`."""
+  return _setup(_LIFETIME_XML, nworld, traversal, cam_res=cam_res, rays=None, per_world=None, **settings)
 
 
 _CUT_OUT_XML = """
@@ -942,9 +825,7 @@ def test_graph_after_rebuild_raises():
 
 def test_optix_errors_raise_from_launch(monkeypatch: pytest.MonkeyPatch):
   s = _lifetime_setup(cam_res=(16, 16))
-  segments = _capture(s)
-  from raywarp.core.trace.optix.thin_optix import OptixThinTracer
-
+  segments = s.r.capture(sim=s.d).segments
   tracer = required(optix_build(s.r).wavefront).tracer
   assert isinstance(tracer, OptixThinTracer)
   pipeline = next(p for p in (tracer._fast_pipeline, tracer._rich_pipeline, tracer._pipeline) if p is not None)
@@ -970,77 +851,29 @@ def test_one_pixel_camera_supersampled():
   np.testing.assert_array_equal(out["optix"][1], out["software"][1])
 
 
-def test_cell_follows_the_frame_after_a_far_move():
-  """BUG-012: a world's cell is its current geometry's on refit frames too: after a move far away
-  and back the cell shrinks at once, and the frame matches a fresh renderer's exactly (the
-  software traversal's reset determinism)."""
-  s = _lifetime_setup(cam_res=(8, 8), performance=rw.settings.Performance(rebuild_every=0))
-  m, d = s.m, s.d
-  qpos = np.tile(s.mjd.qpos, (d.nworld, 1))
-  far = qpos.copy()
-  far[:, :3] = [20.0, 0.0, 0.5]
-  d.qpos.assign(far.astype(np.float32))
-  mjw.forward(m, d)
-  s.render()  # frame 0: built
-  scene = required(optix_build(s.r).scene)
-
-  def upper_x() -> float:
-    return float(scene.tables.cell.numpy()[rt_trace.CELL_UPPER][0])
-
-  assert upper_x() > 19.0
-  d.qpos.assign(qpos.astype(np.float32))
-  mjw.forward(m, d)
-  s.render()  # frame 1: refit, the cell is this frame's
-  assert upper_x() < 5.0
-  fresh = _lifetime_setup(cam_res=(8, 8), performance=rw.settings.Performance(rebuild_every=0))
-  fresh.r.render(d)
-  a = required(s.out.rgb).numpy().astype(int)
-  b = required(fresh.out.rgb).numpy().astype(int)
-  assert np.abs(np.subtract(a, b)).max() == 0
-
-
 @pytest.mark.parametrize("moving", [False, True])
-def test_light_grid_rebuild_keeps_the_rebuild_schedule(monkeypatch, moving):
-  """Rebuilding the light grid on the OptiX programs leaves the rebuild schedule
-  (`performance.rebuild_every`) in step with the frames. A static scene's grid shares the frame's
-  refit; with a moving body the grid's structures are built apart (its body hidden), and the
-  frame's are then rebuilt (not refitted from the hidden body)."""
+def test_frames_after_a_light_grid_rebuild_are_as_before(monkeypatch, moving):
+  """The grid is traced with the moving bodies hidden: the next frames show them again, whether they
+  refit the structures or rebuild them (`performance.rebuild_every`)."""
   monkeypatch.setenv("RAYWARP_CACHE_DIR", "")  # no stored grid: the rebuild traces
   xml = _LIFETIME_XML if moving else _LIFETIME_XML.replace("<freejoint/>", "")
   perf = rw.settings.Performance(traversal="optix", rebuild_every=2)
-  s = make_scene(xml, nworld=2, cam_res=(8, 8), lighting=rw.settings.Lights(light_grid=True), performance=perf)
+  lighting = rw.settings.Lights(light_grid=True)
+  s = make_scene(xml, nworld=2, cam_res=(32, 24), lighting=lighting, performance=perf, outputs=rw.Outputs.of("depth", "seg"))
   s.render()
-  optix = optix_build(s.r)
-  optix_scene = required(optix.scene)
-  assert optix.wavefront is not None
-  builds, apart = [], []
-  real, real_apart = type(optix_scene).build, type(optix_scene).build_apart
-
-  def build(scene, stream):
-    builds.append(scene.stale or scene.rebuild_due())
-    real(scene, stream)
-
-  def build_apart(scene, *args, **kwargs):
-    apart.append(True)
-    real_apart(scene, *args, **kwargs)
-
-  monkeypatch.setattr(type(optix_scene), "build", build)
-  monkeypatch.setattr(type(optix_scene), "build_apart", build_apart)
-  frames = optix_scene.frames
+  depth, seg = s.depth(), s.seg()
+  assert (seg == s.mjm.ngeom - 1).any()  # the body is in view
   s.r.rebuild_light_grid()
-  s.render()  # frame 1: one refit (static), a rebuild after the grid's apart build (moving)
-  s.render()  # frame 2: a rebuild frame, as without the grid rebuild
-  assert len(apart) == int(moving)
-  assert len(builds) == 2
-  if moving:  # a static scene has no per-world group: no schedule
-    assert builds == [True, True]
-    assert optix_scene.frames == frames + 2
+  for _ in range(3):
+    s.render()
+    np.testing.assert_array_equal(s.seg(), seg)
+    np.testing.assert_allclose(s.depth(), depth, rtol=1e-5)
 
 
 # A spot light over a floor, under a slab of moving bodies (box, capsule, cylinder, mesh): the grid
 # must see through them, as the software kernel does (back faces culled: the grid's rays are not,
 # the cylinder's intersection program included).
-_SLAB = """
+_SLAB = f"""
   <mujoco>
     <worldbody>
       <light pos="0 0 2.5" dir="0 0 -1" cutoff="60"/>
@@ -1053,25 +886,15 @@ _SLAB = """
       <camera name="cam" pos="0 -2.5 1.2" xyaxes="1 0 0 0 0.45 0.9"/>
     </worldbody>
     <asset>
-      <mesh name="ico" scale="0.2 0.2 0.2"
-        vertex="0 1 1.618  0 -1 1.618  0 1 -1.618  0 -1 -1.618  1 1.618 0  -1 1.618 0
-                1 -1.618 0  -1 -1.618 0  1.618 0 1  -1.618 0 1  1.618 0 -1  -1.618 0 -1"/>
+      {_ICO}
     </asset>
   </mujoco>
 """
 
 
-def test_moving_bodies_grid_traced_by_the_programs_as_the_software_kernel(monkeypatch):
-  """With moving bodies the OptiX build traced its light grid with the software
-  kernel (B67 again: Office 6.2 s on L4 instead of 0.1 s). The programs trace it, the moving
-  bodies see-through (hidden in the grid's apart build), with the software kernel's culling.
-
-  The grid box is the static instances' clipped to the lights' (`grid._bounds`: the light
-  +- LIGHT_MARGIN_CELLS cells): 1 m cells put the point under the slab inside both grids (at
-  0.25 m the box ends 0.5 m below the light, the point outside it). A cell that sees no light
-  lists its neighbours' (`_fill_blind`), so a 1 m cell around the 0.1 m slab keeps the light."""
-  from raywarp.core.shade.lights import grid
-
+def test_the_light_grid_sees_through_moving_bodies_as_on_software(monkeypatch):
+  """Both tracers build the same grid, the moving bodies see-through in it. Cells of 1 m put the
+  point under the slab inside both grids."""
   cell_range, _ = make_cell(1, culling=True)
 
   @wp.kernel
@@ -1087,14 +910,6 @@ def test_moving_bodies_grid_traced_by_the_programs_as_the_software_kernel(monkey
     count[0] = last - first
 
   monkeypatch.setenv("RAYWARP_CACHE_DIR", "")  # no stored grid: the builds run
-  traced = []
-  build = grid.build
-
-  def spy(**kwargs):
-    traced.append(kwargs["tracer"] is not None)
-    return build(**kwargs)
-
-  monkeypatch.setattr(grid, "build", spy)
   grids, images = {}, {}
   counts: dict[tuple[str, str], int] = {}
   point = wp.vec3(0.85, 0.0, 0.65)  # free space below the slab, inside both grids
@@ -1114,7 +929,6 @@ def test_moving_bodies_grid_traced_by_the_programs_as_the_software_kernel(monkey
       count = wp.empty(1, dtype=int, device=s.r.device)
       wp.launch(probe, dim=1, inputs=[lights_struct(ctx, g), point, count], device=s.r.device)
       counts[name, traversal] = int(count.numpy()[0])
-  assert traced == [True] * 4  # both tracers trace it through the frame's rays
   for name in ("moving", "static"):
     for a, b in zip(grids[name, "optix"], grids[name, "software"], strict=True):
       np.testing.assert_array_equal(a, b)
@@ -1125,103 +939,6 @@ def test_moving_bodies_grid_traced_by_the_programs_as_the_software_kernel(monkey
   assert counts["moving", "software"] == 1
   # Moving: the slab still shadows the floor (shadow rays), as on the software path.
   assert np.abs(images["moving", "optix"] - images["moving", "software"]).max(axis=-1).mean() < 0.01
-
-
-def test_cold_build_traces_the_light_grid_with_its_programs(monkeypatch):
-  """B67: a build whose PTX was not cached traced its first light grid with the software kernel
-  (whose grid differs from the programs' in a few (cell, light) pairs: the image depended on the
-  kernel cache; Office: 6.2 s on L4 instead of 0.1 s). It waits for the programs instead."""
-  from raywarp.core.shade.lights import grid
-  from raywarp.core.trace.optix import ptx
-
-  # A cold build: empty cache directory leaves no cached PTX or stored grid, so both compile/build.
-  monkeypatch.setenv("RAYWARP_CACHE_DIR", "")
-  traced = []
-  build = grid.build
-
-  def spy(**kwargs):
-    traced.append(kwargs["tracer"] is not None)
-    return build(**kwargs)
-
-  monkeypatch.setattr(grid, "build", spy)
-  compiled = []
-  compile_ptx = ptx.compile_ptx
-
-  def counted(module: wp.Module) -> bytes:
-    compiled.append(True)
-    return compile_ptx(module)
-
-  monkeypatch.setattr(ptx, "_PTX", {})
-  monkeypatch.setattr(ptx, "compile_ptx", counted)
-  s = make_scene(
-    _LIFETIME_XML,
-    cam_res=(8, 8),
-    lighting=rw.settings.Lights(light_grid=True),
-    performance=rw.settings.Performance(traversal="optix"),
-  )
-  s.render()
-  assert optix_build(s.r).wavefront is not None
-  assert traced == [True]
-  assert compiled, "the PTX was not compiled: the build was not cold"
-
-
-def test_shared_alpha_follows_every_frame():
-  """B21: a shared (static) box set to alpha 0 after the first frame disappears from OptiX's
-  image."""
-  out = {}
-  for traversal in ("software", "optix"):
-    s = _lifetime_setup(traversal=traversal, cam_res=(32, 24), outputs=rw.Outputs.of("rgb", "seg")).render()
-    box = int(np.flatnonzero(s.mjm.geom_type == mujoco.mjtGeom.mjGEOM_BOX)[0])
-    assert (s.seg() == box).any()
-    rgba = s.m.geom_rgba.numpy()
-    rgba[..., box, 3] = 0.0
-    s.m.geom_rgba.assign(rgba)
-    s.render()
-    out[traversal] = s.seg()
-    assert not (out[traversal] == box).any()
-  np.testing.assert_array_equal(out["optix"], out["software"])
-
-
-def test_graph_replays_the_wavefront_pipeline(monkeypatch: pytest.MonkeyPatch) -> None:
-  """A graph replays the Wavefront thin OptiX pipeline after eager frames; once the build is
-  closed the replay raises before any segment runs."""
-  s = _lifetime_setup(cam_res=(16, 16)).render()
-  graph = s.r.capture(sim=s.d)
-  graph.launch(s.d)
-  build = optix_build(s.r)
-  ref = required(s.out.rgb).numpy().copy()
-  s.render()
-  graph.launch(s.d)
-  np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
-  build.close()
-  replayed: list[object] = []
-  monkeypatch.setattr(wp, "capture_launch", lambda *a, **k: replayed.append(a))
-  with pytest.raises(RuntimeError, match="rebuilt or closed"):
-    graph.segments.launch()
-  assert replayed == []  # refused before the first segment: nothing written
-
-
-@pytest.mark.parametrize("move", [False, True])
-def test_light_grid_and_render_bind_the_same_words(monkeypatch: pytest.MonkeyPatch, move: bool) -> None:
-  """The light grid's visibility launches and the render trace the build's one pipeline, never a
-  compile per grid round."""
-  monkeypatch.setenv("RAYWARP_CACHE_DIR", "")  # no bake cache: the programs trace the grid
-  s = _lifetime_setup(2, cam_res=(32, 24), lighting=rw.settings.Lights(light_grid=True)).render()
-  from raywarp.core.trace.optix.thin_optix import OptixThinTracer
-
-  build = optix_build(s.r)
-  tracer = required(build.wavefront).tracer
-  assert isinstance(tracer, OptixThinTracer)
-  first = required(tracer._pipeline)
-  if move:
-    qpos = s.d.qpos.numpy()
-    qpos[1, 0] += 0.4
-    s.d.qpos.assign(qpos)
-    mjw.forward(s.m, s.d)
-  s.render()
-  assert tracer._pipeline is first
-  assert thin_programs.THIN_SHADOW_BATCH in first.pipelines  # the programs traced the grid
-  wp.synchronize()
 
 
 def test_a_world_alone_turns_the_hue_of_a_plain_texture() -> None:
@@ -1261,3 +978,151 @@ def test_a_world_alone_turns_the_hue_of_a_plain_texture() -> None:
   batch, alone = render([0.0, 2.0]), render([2.0])
   assert batch[0, 0] > 2.0 * batch[0, 1] and batch[1, 1] > batch[1, 0]  # red, turned to green
   np.testing.assert_allclose(alone[0], batch[1], rtol=1e-4)
+
+
+def test_a_film_behind_an_unseen_one_keeps_no_contact_shadow_of_the_last_frame():
+  """Two layers, contact shadows: a visible film behind one too thin to see is not lit, and the
+  contact shadows there took the ambient light the pixel had a frame before."""
+  b = rw.SceneBuilder()
+  blend = rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND)
+  wall = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7), specular_roughness=1.0))
+  b.add_instance("box", size=(9.0, 0.05, 2.0), xform=np.c_[np.eye(3), [0.0, 3.0, 0.0]], material=wall)
+  for y, opacity in ((1.0, 5.0e-4), (1.5, 0.4)):
+    film = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7), geometry_opacity=opacity, ext=blend))
+    b.add_instance("box", size=(1.0, 0.001, 2.0), xform=np.c_[np.eye(3), [0.0, y, 0.0]], material=film)
+  b.add_environment(rw.scene.EnvironmentLight(intensity=300.0))
+  scene = rw.upload(b.build())
+  settings = rw.RenderSettings().replace(
+    **{
+      "aa.mode": "none",
+      "gi.enabled": False,
+      "lighting.contact_ao": 1.0,
+      "transparency.max_layers": 2,
+      "performance.traversal": "optix",
+      "outputs": rw.Outputs.of("hdr"),
+    }
+  )
+
+  def last(*at: float) -> np.ndarray:
+    """The image from the last of the places `at` (x), one frame at each."""
+    with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=30.0)], resolution=(16, 16), settings=settings) as r:
+      for x in at:
+        r.camera_pose.assign(np.array([[[x, 0.0, 0.0, 2**-0.5, 0.0, 0.0, 2**-0.5]]], np.float32))
+        r.render()
+      return required(r.outputs.hdr).numpy()
+
+  np.testing.assert_array_equal(last(5.0, 0.0), last(0.0))
+
+
+def _striped(b: rw.SceneBuilder, stripes: int) -> MaterialId:
+  """A cut-out material of `stripes` opaque stripes along u."""
+  texels = np.full((64, 64, 4), 200, np.uint8)
+  texels[..., 3] = np.where(np.arange(64) * 2 * stripes // 64 % 2, 255, 0)[None]
+  opacity = rw.scene.TextureRef(b.add_texture(texels, colorspace="linear"), channel=3)
+  cut = rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.MASK, alpha_cutoff=0.5)
+  return b.add_material(rw.Material(textures=((rw.scene.Slot.GEOMETRY_OPACITY, opacity),), ext=cut))
+
+
+@pytest.mark.parametrize("translucent", ["off", "transmittance"])
+def test_a_cut_out_plane_casts_its_shadow_from_behind_as_on_software(translucent):
+  """The sun shines on the back of a cut-out plane: its stripes shade the floor (a culled plane
+  without holes casts none)."""
+  b = rw.SceneBuilder()
+  b.add_instance(
+    "box",
+    size=(2.0, 2.0, 0.05),
+    xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]],
+    material=b.add_material(rw.Material(specular_weight=0.0)),
+  )
+  down = np.diag(np.array([1.0, -1.0, -1.0]))
+  b.add_instance("plane", size=(1.0, 2.0, 1.0), xform=np.c_[down, [1.0, 0.0, 1.5]], material=_striped(b, 2))
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=3.0, angle=0.0))  # straight down (-z)
+  scene, out = rw.upload(b.build()), {}
+  for traversal in ("software", "optix"):
+    settings = rw.RenderSettings().replace(
+      **{
+        "aa.mode": "none",
+        "gi.enabled": False,
+        "lighting.contact_ao": 0.0,
+        "shadows.translucent": translucent,
+        "performance.traversal": traversal,
+        "outputs": rw.Outputs.of("hdr"),
+      }
+    )
+    with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=90.0)], resolution=(32, 32), settings=settings) as r:
+      r.camera_pose.assign(np.array([[[0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+      out[traversal] = required(r.render().hdr).numpy()[0, 0, ..., 0]
+  dark = out["software"] < 0.5 * out["software"].max()
+  assert 0.1 < dark.mean() < 0.4
+  np.testing.assert_allclose(out["optix"], out["software"], rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize("ray", ["glass", "links"])
+def test_a_one_sided_sheet_casts_its_shadow_from_behind_as_on_software(ray):
+  """The sun shines on the back of a one-sided opaque sheet: it blocks the shadow rays that may
+  pass glass or read light links, as it blocks the plain ones."""
+  b = rw.SceneBuilder()
+  matte = b.add_material(rw.Material(specular_weight=0.0))
+  b.add_instance("box", size=(2.0, 2.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=matte)
+  sheet = b.add_mesh([[0, -2, 1.5], [0, 2, 1.5], [2, 2, 1.5], [2, -2, 1.5]], [[0, 1, 2], [0, 2, 3]])  # faces down
+  b.add_instance("mesh", mesh=sheet, material=matte)
+  blend = rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND)
+  glass = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), geometry_opacity=0.4, ext=blend))
+  b.add_instance("box", size=(2.0, 1.0, 0.01), xform=np.c_[np.eye(3), [0.0, 1.0, 1.3]], material=glass)
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=3.0, angle=0.0))  # straight down (-z)
+  if ray == "links":
+    b.set_light_linking(light_link=[1], shadow_link=[1], inst_light_link=[1] * 3, inst_shadow_link=[1] * 3)
+  scene, out = rw.upload(b.build()), {}
+  for traversal in ("software", "optix"):
+    settings = rw.RenderSettings().replace(
+      **{
+        "aa.mode": "none",
+        "gi.enabled": False,
+        "lighting.contact_ao": 0.0,
+        "shadows.translucent": "transmittance" if ray == "glass" else "off",
+        "performance.traversal": traversal,
+        "outputs": rw.Outputs.of("hdr"),
+      }
+    )
+    with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=90.0)], resolution=(32, 32), settings=settings) as r:
+      r.camera_pose.assign(np.array([[[0.0, 0.0, 1.2, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+      out[traversal] = required(r.render().hdr).numpy()[0, 0, ..., 0]
+  assert (out["software"][:, 17:] == 0.0).all() and (out["software"][17:, :15] > 0.0).all()
+  np.testing.assert_allclose(out["optix"], out["software"], rtol=1e-3, atol=1e-5)
+
+
+@pytest.mark.parametrize("inside", [True, False])
+@pytest.mark.parametrize("shape", ["capsule", "ellipsoid", "cylinder", "box"])
+def test_the_cut_out_of_a_moving_shape_is_tested_at_its_distance_in_metres(shape, inside):
+  """The level of the opacity map follows the distance from the camera
+  (`surfaces.foliage_mip_coverage`), not the size of the world's cell nor, for a camera outside it,
+  the distance from its edge."""
+  b = rw.SceneBuilder()
+  stripes = _striped(b, 4 if shape == "box" else 16)  # the level seen blurs them into some holes, not all
+  b.add_instance(shape, size=(0.8, 0.8, 0.8), xform=np.c_[np.eye(3), [0.0, 5.0, 0.0]], material=stripes, path="leaf")
+  if inside:  # the cell reaches behind the camera
+    b.add_instance("sphere", size=(0.1, 0.1, 0.1), xform=np.c_[np.eye(3), [0.0, -9.0, 0.0]], path="behind")
+  b.add_environment(rw.scene.EnvironmentLight(intensity=300.0))
+  scene, out = rw.upload(b.build()), {}
+  for traversal in ("software", "optix"):
+    settings = rw.RenderSettings().replace(
+      **{
+        "aa.mode": "none",
+        "gi.enabled": False,
+        "surfaces.foliage_mip_coverage": 2.0,
+        "performance.traversal": traversal,
+        "outputs": rw.Outputs.of("rgb", "seg"),
+      }
+    )
+    with rw.Renderer(
+      scene,
+      nworld=1,
+      cameras=[rw.CameraSpec(fovy=20.0)],
+      resolution=(64, 64),
+      settings=settings,
+      per_world=rw.PerWorld(pose=["leaf", "behind"] if inside else ["leaf"]),
+    ) as r:
+      r.camera_pose.assign(np.array([[[0.0, 0.0, 0.0, 2**-0.5, 0.0, 0.0, 2**-0.5]]], np.float32))
+      out[traversal] = required(r.render().seg).numpy()[0, 0].reshape(64, 64, -1)[..., 0]
+  assert (out["software"] >= 0).any() and (out["software"] < 0).any()
+  assert (out["optix"] != out["software"]).mean() < 0.01

@@ -150,9 +150,7 @@ def test_primitives(tmp_path):
 
 
 def test_primitives_of_invalid_size_are_dropped(tmp_path):
-  """A primitive with a negative or non-finite dimension, or a Plane / Cone with a zero one, is
-  dropped and reported: the stage still loads (a negative Cube size aborted it, a zero-width
-  Plane became an infinite one)."""
+  """Reported, and the stage still loads."""
   stage = new_stage(tmp_path)
   UsdGeom.Cube.Define(stage, "/Cube").CreateSizeAttr(-2.0)
   UsdGeom.Cylinder.Define(stage, "/Cylinder").CreateHeightAttr(-1.0)

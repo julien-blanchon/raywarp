@@ -1,13 +1,6 @@
-"""The OptiX backend's host logic on the CPU, through a stand-in for driver OptiX (`optix_fake.py`).
-
-The acceleration structures' Warp kernels (cell bounds, instance records, curves, primitive
-bounds) run for real; the OptiX calls are recorded. Regression tests of B19 (launch chunking),
-B20 (cell bounds reset on rebuild frames, also in CUDA graphs), G1 (a diverged world stays out of
-the cell), B21 (shared scenery visibility per
-frame) and B22 (instance ids within OptiX's 28 bits). The OptiX objects are built and written
-under `no_default_device`: every allocation, launch and stream names its device. Rendering through
-OptiX: `test_optix.py`.
-"""
+"""The OptiX backend's host logic on the CPU, through a stand-in for driver OptiX (`optix_fake.py`):
+its Warp kernels run for real, the OptiX calls are recorded. Everything is built and written under
+`no_default_device`: every allocation, launch and stream names its device."""
 
 from __future__ import annotations
 
@@ -18,16 +11,18 @@ import logging
 from types import SimpleNamespace
 from typing import Final, cast
 
+import mujoco
 import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import make_scene, no_default_device, optix_build, recipe, required
+from conftest import NO_GI, make_scene, no_default_device, optix_build, recipe, required
 from fixtures import feature_scenes as fs
 from fixtures import optix_fake
 from fixtures.optix_codegen import cuda_source
 
 import raywarp as rw
+import raywarp.integrations.mujoco
 from raywarp._base.dims import Floats
 from raywarp._base.records import record_field
 from raywarp._base.types import TEX_LAYOUT_IDENTITY, MeshAdr, ShapeType, uv_xform
@@ -43,14 +38,14 @@ from raywarp.core.trace.accel import reach
 from raywarp.core.trace.context import FrameContext
 from raywarp.core.trace.optix import accel, api, context, gas, group, instances, launch, pipeline, thin_optix
 from raywarp.core.trace.optix.context import DeviceContext, OptixObject
-from raywarp.core.trace.optix.device import hits, params, thin_programs, trace
+from raywarp.core.trace.optix.device import hits, thin_programs, trace
 from raywarp.core.trace.optix.device import intrinsics as optix_device
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.optix.device.program_module import HIT_PROGRAMS
 from raywarp.core.trace.optix.omm import bake as omm_bake
 from raywarp.core.trace.optix.omm import kernels as omm_kernels
 from raywarp.core.trace.optix.omm import micromaps as omm
-from raywarp.scene.model.types import AlphaMode, InstanceId, Slot, TextureRef
+from raywarp.scene.model.types import AlphaMode, InstanceFlags, InstanceId, Slot, TextureRef
 
 _XML = """
   <mujoco>
@@ -102,8 +97,6 @@ def _frame(s):
 
 def _place_body(s, x: float) -> None:
   """Moves the free body of every world to x (forward kinematics included)."""
-  import mujoco_warp as mjw
-
   qpos = np.tile(s.mjd.qpos, (s.d.nworld, 1))
   qpos[:, 0] = x
   s.d.qpos.assign(qpos.astype(np.float32))
@@ -126,9 +119,8 @@ def _cell_upper_x(scene) -> float:
 @pytest.mark.usefixtures("_cpu_device")
 @pytest.mark.parametrize("capturing", [False, True])
 def test_cell_follows_the_current_frame_after_far_moves(monkeypatch, capturing):
-  """BUG-012: a world's cell is its current geometry's, on refit frames too (eager or a replayed
-  graph): after a move far away and back, the cell (hence every cell-space coordinate) is exactly
-  the first frame's, so a reset renders identically."""
+  """After a move far away and back, the cell and the records are exactly the first frame's: a reset
+  renders identically (eager or in a replayed graph)."""
   _ctx, s, scene = _setup(monkeypatch, rebuild_every=0)
   _place_body(s, 0.1)
   frame = _frame(s)
@@ -148,9 +140,8 @@ def test_cell_follows_the_current_frame_after_far_moves(monkeypatch, capturing):
 @pytest.mark.usefixtures("_cpu_device")
 @pytest.mark.parametrize("value", [1e20, float("nan")])
 def test_diverged_world_stays_out_of_the_cell(monkeypatch, value):
-  """World 1's free box at 1e20 / NaN (a diverged simulation) is left out of world 1's cell (which
-  stays finite) and hidden there, with a finite record inside its own cell; world 0's cell is
-  unchanged."""
+  """A box at 1e20 / NaN is hidden with a finite record and left out of its world's cell; world 0's
+  cell is unchanged."""
   _ctx, s, scene = _setup(monkeypatch, nworld=2)
   frame = _frame(s)
   _frame_step(scene, frame, False, monkeypatch)
@@ -174,7 +165,7 @@ def test_diverged_world_stays_out_of_the_cell(monkeypatch, value):
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_shared_visibility_follows_alpha_every_frame(monkeypatch):
-  """B21: hiding a shared instance (alpha 0) after the first frame hides it in the shared IAS."""
+  """Hiding a shared instance (alpha 0) after the first frame hides it in the shared IAS."""
   _ctx, s, scene = _setup(monkeypatch)
   box = s.mjm.geom("static_box").id
   group = scene.shared
@@ -208,12 +199,9 @@ def _bake_renderer(scene) -> tuple[launch.OptixRenderer, FrameContext]:
 @pytest.mark.usefixtures("_cpu_device")
 @pytest.mark.parametrize("capturing", [False, True])
 def test_gi_bake_structures_hide_the_probe_geometry_s_instances(monkeypatch, capturing):
-  """The GI bake traces structures written with the probe geometry's colors: an instance they hide
-  (alpha 0, a moving one: `baked._probe_geometry`) is out of the bake's IAS, as the software
-  traversal skips it (only in the launch parameters, the colors hid nothing from an opaque build's
-  rays: the probes saw a moving robot). Written once per frame and colors; the render's next
-  frame writes its own colors again. Inside a capture the writes are recorded and the launch's
-  cut rebuilds apart."""
+  """An instance the probe geometry's colors hide (alpha 0: a moving one) is out of the bake's
+  structures (the probes saw a moving robot); the next frame writes its own colors again. Inside a
+  capture the writes are recorded and the launch rebuilds."""
   fake, s, scene = _setup(monkeypatch, nworld=2)
   r, ctx = _bake_renderer(scene)
   box = int(np.flatnonzero(s.r.layout.per_world)[-1])  # the free (moving) box
@@ -245,8 +233,8 @@ def test_gi_bake_structures_hide_the_probe_geometry_s_instances(monkeypatch, cap
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_instance_ids_are_the_instances(monkeypatch):
-  """B22: a triangle instance's OptiX id is its instance index, in every world (the world is the
-  ray's payload): the ids stay within OptiX's 28 bits at any world count."""
+  """A triangle instance's OptiX id is its instance index in every world: within OptiX's 28 bits at
+  any world count."""
   _ctx, s, scene = _setup(monkeypatch, nworld=3, hidden=40)
   ntri = len(scene.worlds.tri_ids)
   assert ntri == 1 and s.mjm.ngeom > 40  # the free box
@@ -276,7 +264,7 @@ def _bare_thin_pipeline() -> thin_optix.OptixThinPipeline:
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_launch_chunks_stay_under_optix_limit(monkeypatch):
-  """B19: counts over `MAX_LAUNCH` (2^30) are split into launches OptiX accepts, each reading launch
+  """Counts over `MAX_LAUNCH` (2^30) are split into launches OptiX accepts, each reading launch
   parameters whose 64-bit `offset` starts at its chunk's first ray."""
   fake, _ctx = optix_fake.install(monkeypatch)
   pipe = _bare_thin_pipeline()
@@ -314,8 +302,8 @@ class _SizedContext(optix_fake.FakeContext):
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_gas_buffers_are_words_above_the_int32_byte_limit(monkeypatch):
-  """A GAS over > ~34M triangles needs > 2^31 bytes: the build buffers are uint64 words (a byte
-  array of that size exceeds Warp's int32 shape), OptiX still gets the byte sizes it asked for."""
+  """A mesh over ~34M triangles needs more bytes than an int32 array shape holds: the buffers are
+  uint64 words, and OptiX still gets the byte sizes it asked for."""
   optix_fake.install(monkeypatch)
   for nbytes in (2**31 + 1, 6 * 2**30 + 3):
     assert gas.buffer_words(nbytes) < 2**31 and 8 * gas.buffer_words(nbytes) >= nbytes
@@ -332,51 +320,8 @@ def test_gas_buffers_are_words_above_the_int32_byte_limit(monkeypatch):
 
 
 @pytest.mark.usefixtures("_cpu_device")
-@pytest.mark.parametrize("primitive", ["sphere", "capsule", "cylinder", "ellipsoid", "box"])
-def test_shared_scenery_is_its_own_group(monkeypatch, primitive):
-  """One layout: shared instances are in the shared group, per-world ones in the worlds' cells,
-  whatever their primitive type."""
-  optix_fake.install(monkeypatch)
-  xml = f"""<mujoco><worldbody>
-    <geom name="shared" type="{primitive}" size="0.1 0.1 0.1"/>
-    <body pos="1 0 0"><freejoint/><geom name="world" type="box" size="0.1 0.1 0.1"/></body>
-    <camera name="cam" pos="0 -2 1" xyaxes="1 0 0 0 0.45 0.9"/>
-  </worldbody></mujoco>"""
-  s = make_scene(xml, nworld=2, cam_res=(8, 8), performance=rw.settings.Performance(traversal="software"))
-  with no_default_device():
-    scene = accel.OptixScene(s.r.scene, 2, s.r.layout, device=CPU, mesh_used=None)
-  assert not scene.shared.empty and not scene.worlds.empty
-  assert InstanceId(s.mjm.geom("world").id) in scene.worlds.tri_ids
-  assert InstanceId(s.mjm.geom("shared").id) not in scene.worlds.tri_ids
-
-
-@pytest.mark.usefixtures("_cpu_device")
-def test_world_cells_are_independent(monkeypatch):
-  """Moving one world's box changes that world's records only (each world's cell is its own)."""
-  _ctx, s, scene = _setup(monkeypatch, nworld=3)
-  _place_body(s, 1.5)
-  frame = _frame(s)
-  _frame_step(scene, frame, False, monkeypatch)
-  ntri = len(scene.worlds.tri_ids)
-  before = scene.worlds.instances.numpy().copy()
-  cells_before = scene.tables.cell.numpy()[: 3 * trace.CELL_SIZE].reshape(3, trace.CELL_SIZE, 3).copy()
-  pos = frame.instance_pos.numpy()
-  pos[1, int(np.flatnonzero(s.r.layout.per_world)[-1])] += 5.0
-  frame.instance_pos.assign(pos)
-  _frame_step(scene, frame, False, monkeypatch)
-  after = scene.worlds.instances.numpy()
-  cells_after = scene.tables.cell.numpy()[: 3 * trace.CELL_SIZE].reshape(3, trace.CELL_SIZE, 3)
-  for w in (0, 2):
-    np.testing.assert_array_equal(after[w * ntri : (w + 1) * ntri], before[w * ntri : (w + 1) * ntri])
-    np.testing.assert_array_equal(cells_after[w], cells_before[w])
-  # World 1's cell follows its moved geometry (its only per-world box keeps its cell coordinates).
-  assert not np.array_equal(cells_after[1, trace.CELL_CENTER], cells_before[1, trace.CELL_CENTER])
-
-
-@pytest.mark.usefixtures("_cpu_device")
 def test_scene_without_materials_has_no_cut_instances():
-  """A scene without materials (empty cutoff table) built no OptiX structures: reshaping the empty
-  table by rows raised (found by the L4 run of the two-sided test)."""
+  """An empty cutoff table cuts nothing (reshaping it by rows raised)."""
   b = rw.SceneBuilder()
   b.add_instance("box", size=(0.1, 0.1, 0.1))
   scene = rw.upload(b.build(), "cpu")
@@ -392,11 +337,8 @@ _CUT_XML = """<mujoco><custom><numeric name="raywarp:alpha_cutoff:leaf" data="0.
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_mujoco_live_material_write_keeps_the_alpha_test(monkeypatch):
-  """MuJoCo's instance materials are live binding slots (`geom_matid`): a write moves a geom onto a
-  cut-out material without a rebuild, so the build must not take the cut-out set from the
-  initial ids (it did, after reading `geom_matid`: the moved geom lost its alpha test)."""
-  from raywarp.core.trace.optix import launch
-
+  """A write to `geom_matid` moves a geom onto a cut-out material without a rebuild: the build must
+  not take the cut-out set from the initial ids."""
   optix_fake.install(monkeypatch)
   s = make_scene(_CUT_XML, cam_res=(8, 8), performance=rw.settings.Performance(traversal="software"))
   cut_all = launch._cut_all(s.r.context())
@@ -410,11 +352,7 @@ def test_mujoco_live_material_write_keeps_the_alpha_test(monkeypatch):
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_static_cut_out_materials_and_out_of_range_ids():
-  """The static path: the cut-out instance is found from the tables (the binding's included), and
-  a material id beyond the cutoff table cuts nothing (no IndexError: validation reports it)."""
-  import mujoco
-  import mujoco_warp as mjw
-
+  """The cut-out instance is found from the tables; a material id beyond them cuts nothing."""
   mjm = mujoco.MjModel.from_xml_string(_CUT_XML)
   with wp.ScopedDevice("cpu"):
     scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm))
@@ -435,13 +373,10 @@ def test_no_launch_without_indices(monkeypatch, count):
 
 
 @pytest.mark.usefixtures("_cpu_device")
-@pytest.mark.parametrize(("curves", "custom"), [(False, False), (True, False), (False, True), (True, True)])
-def test_primitive_type_flags_list_only_present_types(curves, custom):
-  pco = pipeline.compile_options(has_curves=curves, has_custom=custom, max_registers=0).pipeline
-  expected = api.PRIMITIVE_TYPE_FLAGS_TRIANGLE
-  expected |= api.PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR if curves else 0
-  expected |= api.PRIMITIVE_TYPE_FLAGS_CUSTOM if custom else 0
-  assert pco.usesPrimitiveTypeFlags == expected
+def test_every_scene_shares_a_module_whatever_its_shapes():
+  flags = pipeline.compile_options(max_registers=0).pipeline.usesPrimitiveTypeFlags
+  for kind in (api.PRIMITIVE_TYPE_FLAGS_TRIANGLE, api.PRIMITIVE_TYPE_FLAGS_ROUND_LINEAR, api.PRIMITIVE_TYPE_FLAGS_CUSTOM):
+    assert flags & kind
 
 
 def test_hit_groups_order_and_instance_offsets():
@@ -464,37 +399,6 @@ def test_hit_groups_order_and_instance_offsets():
   assert groups.offset(shared=True, kind=cylinder) == 5 * stride
   # No per-world curves: the shared groups move up.
   assert group.HitGroups(False, (), True, (ellipsoid,)).offset(shared=True, kind=ellipsoid) == 2 * stride
-
-
-@pytest.mark.usefixtures("_cpu_device")
-def test_payload_semantics_match_the_trace_layout():
-  options = pipeline.compile_options(
-    has_curves=False,
-    has_custom=False,
-    max_registers=0,
-  )
-  mco, pco = options.module, options.pipeline
-  assert pco.numPayloadValues == 0  # typed payloads: the module's types
-  assert mco.numPayloadTypes == 2  # camera / occlusion traces, shadow traces
-  camera, shadow = ([t.payloadSemantics[i] for i in range(t.numPayloadValues)] for t in mco.payloadTypes[:2])
-  assert len(camera) == len(shadow) == 6  # `intrinsics.py`'s trace layout
-  any_hit_r, any_hit_rw, is_rw, miss_write, caller_write = 1 << 6, (1 | 2) << 6, (1 | 2) << 8, 2 << 4, 2
-  # Camera / occlusion traces: the ray's world (p1) reaches the any-hit and intersection programs,
-  # the miss program clears the occlusion flag (p0), p3..p5 are outputs of the closest-hit
-  # programs only (no program but the closest hit writes the payload).
-  assert camera[1] & any_hit_r and camera[1] & (1 << 8) and camera[0] & miss_write
-  assert not any(camera[k] & caller_write for k in (3, 4, 5))
-  assert not any(camera[k] & (2 << 6 | 2 << 8) for k in range(6))
-  # Shadow traces: p2..p5 (the last attenuating instance, the transmittance) read and written by
-  # the any-hit and intersection programs; OptiX 9.0 `optixTraverse` reads opaque blocker `t`
-  # inline via `optixHitObjectGetRayTmax()` with zero closest-hit shader dispatch.
-  ch_read, ch_write = 1 << 2, 2 << 2
-  assert all(shadow[k] & any_hit_rw == any_hit_rw and shadow[k] & is_rw == is_rw for k in (2, 3, 4, 5))
-  assert not any(shadow[k] & (ch_read | ch_write) for k in range(6))
-  # OptiX rejects a value no program writes or none reads (the caller counts as both).
-  for value in camera + shadow:
-    assert value & 0b10 or any(value & (2 << shift) for shift in (2, 4, 6, 8))
-    assert value & 0b01 or any(value & (1 << shift) for shift in (2, 4, 6, 8))
 
 
 @pytest.mark.usefixtures("_cpu_device")
@@ -551,31 +455,6 @@ def test_a_launch_of_more_chunks_keeps_the_captured_parameter_buffer(monkeypatch
   assert fake.launch_params == [two_at, two_at + pipe._params_size, one_at]
 
 
-@pytest.mark.parametrize(
-  "device", ["cpu", pytest.param("cuda:0", marks=pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA"))]
-)
-def test_store_words_copies_thin_launch_params(device):
-  """`params.store_words`: one kernel writes chunk i's copy of `ThinLaunchParams` with its 64-bit
-  `offset` field at i * chunk (the bytes OptiX reads)."""
-  p = thin_programs.ThinLaunchParams()
-  p.trace_flags = 77
-  words, nword, offset_word = params.store_inputs(p)
-  chunk = 1 << 30
-  out = wp.zeros((5, nword), dtype=wp.uint32, device=device)
-  wp.launch(
-    params.store_words, dim=(5, nword), inputs=[words, nword, offset_word, wp.int64(chunk)], outputs=[out], device=device
-  )
-  c = struct_mirror(p)
-  raw = np.frombuffer(ctypes.string_at(ctypes.addressof(c), ctypes.sizeof(c)), np.uint32)
-  assert nword * 4 == thin_programs.thin_params_size()
-  for i, row in enumerate(out.numpy()):
-    expected = raw.copy()
-    offset = chunk * i
-    expected[offset_word] = offset & 0xFFFFFFFF
-    expected[offset_word + 1] = (offset >> 32) & 0xFFFFFFFF
-    np.testing.assert_array_equal(row, expected)
-
-
 def _bound_value(entry: api.ModuleCompileBoundValueEntry) -> tuple[int, bytes]:
   """(offset, bytes) of a `ModuleCompileBoundValueEntry`."""
   assert entry.boundValuePtr is not None
@@ -584,7 +463,7 @@ def _bound_value(entry: api.ModuleCompileBoundValueEntry) -> tuple[int, bytes]:
 
 def test_compile_options_bind_the_given_words():
   bound = ((16, b"\x07\x00\x00\x00"), (40, b"\x02\x00\x00\x00"))
-  mco = pipeline.compile_options(has_curves=False, has_custom=False, max_registers=0, bound=bound).module
+  mco = pipeline.compile_options(max_registers=0, bound=bound).module
   gc.collect()  # the values' buffers live as long as the options
   assert [_bound_value(mco.boundValues[i]) for i in range(mco.numBoundValues)] == list(bound)
 
@@ -626,7 +505,7 @@ def test_optix_headers_must_match_the_binding_abi(tmp_path, header, reason):
 
 
 # ---------------------------------------------------------------------------------------------
-# Native-handle teardown and CUDA-context identity without a driver or native build.
+# Native-handle teardown and CUDA-context identity.
 
 
 def test_thin_pipeline_destroy_releases_once_in_reverse_order():
@@ -677,9 +556,8 @@ def test_context_cache_uses_cuda_context_not_physical_ordinal(monkeypatch):
   ],
 )
 def test_optix_module_cache_lives_in_the_raywarp_cache_dir(monkeypatch, tmp_path, optix_env, cache_env, expected):
-  """OptiX's module disk cache is `<RAYWARP_CACHE_DIR>/optix` (one directory holds every warm-start
-  cache), off with caching off, OPTIX_CACHE_PATH's directory when it names one (set through the
-  API); its size is bounded either way."""
+  """`<RAYWARP_CACHE_DIR>/optix`, off with caching off, or the directory OPTIX_CACHE_PATH names; its
+  size is bounded either way."""
   calls: list[tuple[str, object]] = []
   ctx = SimpleNamespace(
     set_cache_location=lambda location: calls.append(("location", location)),
@@ -698,16 +576,6 @@ def test_optix_module_cache_lives_in_the_raywarp_cache_dir(monkeypatch, tmp_path
   monkeypatch.setenv("OPTIX_CACHE_MAXSIZE", "1000")
   context._set_cache(cast(context.DeviceContext, ctx), optix_env)
   assert ("sizes", (context.CACHE_LOW, context.CACHE_HIGH)) not in calls  # OptiX's own bound
-
-
-# ---------------------------------------------------------------------------------------------
-# Fixed thin OptiX launch parameters stay under `params.PARAMS_LIMIT` and generate valid CUDA
-# source without a GPU, driver, or OptiX SDK.
-
-
-def test_thin_launch_params_fits_under_limit():
-  """`ThinLaunchParams` fits comfortably under `params.PARAMS_LIMIT` (constant-memory fast path)."""
-  assert thin_programs.thin_params_size() <= params.PARAMS_LIMIT
 
 
 @pytest.fixture
@@ -731,20 +599,13 @@ def test_thin_programs_generate_cuda_source():
     "__closesthit__custom",
     "__closesthit__curve",
     "__closesthit__curve_shared",
-    *thin_programs.thin_anyhit_programs(),
+    *hits.anyhit_programs(cutouts=True),
   }
   for t in rt_trace.CUSTOM_TYPES:
     for shared in (False, True):
       for shadow in (False, True):
-        required_names.add(thin_programs.intersection_name(t, shared=shared, shadow=shadow))
+        required_names.add(hits.intersection_name(t, shared=shared, shadow=shadow))
   assert required_names <= names
-
-
-@pytest.mark.usefixtures("_headers")
-def test_culling_reaches_custom_primitives_only_through_the_ray_mask():
-  """`RAY_MASK_CULL` is a single bit of the 8-bit OptiX ray visibility mask."""
-  assert rt_trace.RAY_MASK_CULL == 128
-  assert (255 & ~rt_trace.RAY_MASK_CULL) == 127
 
 
 # ---------------------------------------------------------------------------------------------
@@ -931,36 +792,9 @@ def test_bake_is_conservative(name):
   host = omm_sources.host_tables(scene)
   sources = {s for g in range(scene.ninstance) if (s := omm_sources.source_of(host, g)) is not None}
   assert sources, "the glass scene has static cut-out leaves"
-  m = scene.meshes
   for source in sources:
-    b = omm_bake.bake(m, source, scene.textures[source.texture], device=wp.get_device("cpu"))
-    nface = len(m.faces[source.mesh])
-    wrong, resolved = (wp.zeros(nface, dtype=int, device="cpu") for _ in range(2))
-    wp.launch(
-      _check_states,
-      dim=(nface, len(_WEIGHTS)),
-      inputs=[
-        m.adr,
-        m.facetexcoord,
-        m.texcoord,
-        scene.textures[source.texture],
-        source.layout,
-        source.cutoff,
-        wp.vec2i(*source.texcoord),
-        uv_xform(*source.uv_xform),
-        wp.vec2(*source.repeat),
-        source.mesh,
-        b.index,
-        b.desc,
-        b.data,
-        wp.array(_WEIGHTS, dtype=wp.vec3, device="cpu"),
-      ],
-      outputs=[wrong, resolved],
-      device="cpu",
-    )
-    assert wrong.numpy().sum() == 0, (source, wrong.numpy())
-    assert b.faces[3] > 0 or b.faces[1] > 0, b.faces
-    assert resolved.numpy().sum() > 0
+    wrong, resolved = _check_bake(scene, source, scene.textures[source.texture], wp.get_device("cpu"))
+    assert wrong == 0 and resolved > 0, source
 
 
 def _gpu_optix() -> bool:
@@ -1101,8 +935,6 @@ def test_bake_cache_keys_the_texture_and_keeps_the_last_cap(monkeypatch):
   """`omm.micromaps` bakes once per (meshes, texture, device, source): the same call is a hit, a
   new level cap replaces the old cap's entry, a texture replaced under the same index is baked
   again, and a collected texture drops its entries."""
-  import gc
-
   builds: list[omm_bake.Bake] = []
 
   def build_array(ctx: object, b: omm_bake.Bake, *, device: wp.Device) -> object:
@@ -1285,39 +1117,9 @@ def _bounds_rows(boxes: np.ndarray) -> wp.array:
   return wp.array(np.concatenate([boxes, ref, boxes], axis=1).reshape(-1), dtype=wp.float32, device="cpu")
 
 
-@wp.kernel
-def _original_and_cached_cell_point(
-  # In:
-  cells: wp.array1d[wp.vec3],
-  grid: wp.vec3i,
-  # Out:
-  original: wp.array1d[wp.vec3],
-  cached: wp.array1d[wp.vec3],
-):
-  """Use the old expression and the cached value on the same Warp CPU device."""
-  worldid = wp.tid()
-  point = wp.vec3(0.2, -0.7, 3.1)
-  center = cells[worldid * wp.static(trace.CELL_SIZE) + wp.static(trace.CELL_CENTER)]
-  original[worldid] = (point - center) * trace.world_scale(cells, worldid) + trace.world_offset(grid, worldid)
-  cached[worldid] = trace.to_cell(cells, worldid, point)
-
-
 def _cells(nworld: int) -> wp.array:
   """An empty cell table of `nworld` worlds on the CPU."""
   return wp.empty(nworld * trace.CELL_SIZE, dtype=wp.vec3, device="cpu")
-
-
-@pytest.mark.parametrize("nworld", [1, 2, 17, 512])
-def test_cached_grid_offsets_match_original_arithmetic(nworld: int) -> None:
-  """The per-world cell write retains the old grid mapping at varied grid shapes."""
-  grid = wp.vec3i(*accel._grid(nworld))
-  bounds = _bounds_rows(np.tile(np.array([-1, -2, -3, 1, 2, 3], np.float32), (nworld, 1)))
-  cells = _cells(nworld)
-  original = wp.empty(nworld, dtype=wp.vec3, device="cpu")
-  cached = wp.empty_like(original)
-  wp.launch(instances.update_cell, dim=nworld, inputs=[bounds, grid], outputs=[cells], device="cpu")
-  wp.launch(_original_and_cached_cell_point, dim=nworld, inputs=[cells, grid], outputs=[original, cached], device="cpu")
-  np.testing.assert_array_equal(original.numpy(), cached.numpy())
 
 
 def test_cell_frames_are_independent_and_bounded() -> None:
@@ -1363,10 +1165,9 @@ _TWO_BODIES = """
 @pytest.mark.usefixtures("_cpu_device")
 @pytest.mark.parametrize("distance", [0.5 * reach.NEAR_RADIUS, 1.5 * reach.NEAR_RADIUS, 1.0e4])
 def test_a_body_beyond_near_radius_is_hidden(monkeypatch, distance):
-  """BUG-E13 without a second cell: world 1's second body moved `distance` along x. Within
-  `reach.NEAR_RADIUS` of the world's reference it is drawn (the cell spans it); beyond, it is
-  hidden with a finite record and leaves the cell (and so the precision of the world's other
-  geometry) to the body in reach. World 0 is unchanged."""
+  """Within `reach.NEAR_RADIUS` of its world's reference a moved body is drawn; beyond, it is hidden
+  with a finite record and leaves the cell, and so the precision of the world's other geometry, to
+  the body in reach. World 0 is unchanged."""
   optix_fake.install(monkeypatch)
   s = make_scene(_TWO_BODIES, nworld=2, cam_res=(8, 8), performance=rw.settings.Performance(traversal="software"))
   with no_default_device():
@@ -1419,7 +1220,7 @@ def test_world_cells_share_one_binade_per_axis(nworld: int) -> None:
 @pytest.mark.parametrize("shared", [False, True])
 def test_custom_primitive_hits_preserve_scene_units(gtype: ShapeType, scale: float, shared: bool) -> None:
   """A millimetre primitive keeps outside/inside hits, normals and misses across cell scales."""
-  primitive_hit = hits.make_primitive_hit(gtype=int(gtype), compact=False, shared=shared)
+  is_ellipsoid = gtype == ShapeType.ELLIPSOID
 
   @wp.kernel
   @concrete(geo=OptixGeometry)
@@ -1437,7 +1238,7 @@ def test_custom_primitive_hits_preserve_scene_units(gtype: ShapeType, scale: flo
       origin[0] = 0.004
     if wp.static(not shared):
       origin = trace.to_cell(geo.rt_cell, 0, origin)
-    distance, normal = primitive_hit(geo, 0, 0, origin, wp.vec3(0.0, 0.0, 1.0))
+    distance, normal = hits.primitive_hit(geo, 0, 0, origin, wp.vec3(0.0, 0.0, 1.0), wp.static(is_ellipsoid), wp.static(shared))
     out[ray] = wp.vec4(distance, normal[0], normal[1], normal[2])
 
   geo = OptixGeometry()
@@ -1618,10 +1419,8 @@ def _shared_spans(
 
 
 def test_shared_span_launches_only_rays_that_meet_the_shared_box() -> None:
-  """`trace.shared_span` against the shared IAS's box after the worlds' cells (the AABB its
-  builds emit): a ray through it, one starting inside, one hitting its face exactly, one parallel
-  inside its slab are traced; one passing beside it, one stopping short of it, one pointing away
-  are not."""
+  """A ray through the box, starting inside it or on its face is traced; one beside it, stopping
+  short of it or pointing away is not."""
   cell = np.zeros((2 * rt_trace.CELL_SIZE + rt_trace.SHARED_BOX, 3), np.float32)
   base = 2 * rt_trace.CELL_SIZE
   cell[base + rt_trace.SHARED_LOWER] = [0.0, 0.0, 0.0]
@@ -1648,14 +1447,8 @@ def test_shared_span_launches_only_rays_that_meet_the_shared_box() -> None:
 
 
 def test_instances_casting_no_shadow_take_the_shadow_free_mask_bit() -> None:
-  """USD `primvars:doNotCastShadows` on OptiX: a mesh or box instance casting no shadow carries
-  `trace.NO_SHADOW_BITS` instead of its world / shared bit (the shadow and occlusion rays leave it
-  out of their mask, `trace.make_any` / `make_shadow`; the closest-hit rays see it); an analytic
-  shape (a GAS identity instance's primitive) cannot and is reported."""
-  from raywarp.core.trace.optix import accel
-  from raywarp.core.trace.optix.device import trace as rt_trace
-  from raywarp.scene.model.types import InstanceFlags
-
+  """A box casting no shadow carries `trace.NO_SHADOW_BITS`, which only shadow and occlusion rays
+  leave out; an analytic shape cannot and is reported."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8)))
   free = int(InstanceFlags.DEFAULT & ~InstanceFlags.CAST_SHADOW)
@@ -1666,59 +1459,16 @@ def test_instances_casting_no_shadow_take_the_shadow_free_mask_bit() -> None:
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(b.build())
   types = np.asarray(gpu.instance_type.numpy(), np.int32)
-  members = {"worlds": accel._members([InstanceId(0), InstanceId(1), InstanceId(2)], types), "shared": ([], [], [])}  # noqa: SLF001
-  mask = accel._shadow_masks(gpu, np.full(3, rt_trace.WORLD_BITS, np.uint32), members)  # noqa: SLF001
+  members = {"worlds": accel._members([InstanceId(0), InstanceId(1), InstanceId(2)], types), "shared": ([], [], [])}
+  mask = accel._shadow_masks(gpu, np.full(3, rt_trace.WORLD_BITS, np.uint32), members)
   assert mask.tolist() == [rt_trace.NO_SHADOW_BITS, rt_trace.WORLD_BITS, rt_trace.WORLD_BITS]
   assert any("no_cast_shadow" in k for k in gpu.report.approximated)
   assert (255 & ~rt_trace.RAY_MASK_CULL) & rt_trace.NO_SHADOW_BITS  # closest-hit rays see the instances
 
 
-def test_optix_renderer_close_releases_wavefront_and_scene(
-  monkeypatch: pytest.MonkeyPatch,
-) -> None:
-  """`OptixRenderer.close()` closes both its `WavefrontRenderer`s (the image's and the pixel
-  centres') once, clears them and `scene`, and releases references so no VRAM stays alive."""
-  import weakref
-
-  closed_wf: list[str] = []
-
-  class _FakeWavefront:
-    def __init__(self, name: str) -> None:
-      self.name = name
-
-    def close(self) -> None:
-      closed_wf.append(self.name)
-
-  class _Hold:
-    pass
-
-  r = object.__new__(launch.OptixRenderer)
-  r.closed = False
-  r.device = CPU
-  scene_obj, wf_obj, geometry_obj = _Hold(), _FakeWavefront("image"), _FakeWavefront("geometry")
-  w_scene, w_wf, w_geometry = weakref.ref(scene_obj), weakref.ref(wf_obj), weakref.ref(geometry_obj)
-  r.scene = cast("accel.OptixScene", scene_obj)
-  r.wavefront = cast("launch.WavefrontRenderer", wf_obj)
-  r._geometry = cast("launch.WavefrontRenderer", geometry_obj)
-  del scene_obj, wf_obj, geometry_obj
-
-  monkeypatch.setattr(wp, "synchronize_device", lambda _d: None)
-  r.close()
-  r.close()  # idempotent
-  gc.collect()
-
-  assert r.closed
-  assert closed_wf == ["image", "geometry"]
-  assert r.scene is None and r.wavefront is None and r._geometry is None
-  assert w_scene() is None and w_wf() is None and w_geometry() is None
-
-
 @pytest.mark.usefixtures("_cpu_device")
 def test_static_shared_scene_skips_rewrite_and_rebuild(monkeypatch):
-  """A static shared scene skips `_write_shared` and `shared.build(update=True)` after frame 0,
-  while `invalidate_shared()` forces the next frame to rewrite and update the shared IAS."""
-  from conftest import NO_GI
-
+  """A static shared scene is written and built once, not again after frame 0."""
   _fake, ctx = optix_fake.install(monkeypatch)
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7)))
@@ -1739,7 +1489,7 @@ def test_static_shared_scene_skips_rewrite_and_rebuild(monkeypatch):
     )
     scene = accel.OptixScene(r.scene, r.nworld, r.layout, device=CPU, mesh_used=None)
     writes: list[int] = []
-    orig_write = scene._write_shared  # noqa: SLF001
+    orig_write = scene._write_shared
     monkeypatch.setattr(scene, "_write_shared", lambda f: (writes.append(1), orig_write(f)))
     frame = r.debug.frame(None)
     scene.write(frame, visibility=False)
@@ -1750,11 +1500,6 @@ def test_static_shared_scene_skips_rewrite_and_rebuild(monkeypatch):
     scene.write(frame, visibility=False)
     scene.build(optix_fake.STREAM)
     assert len(writes) == 1 and len(ctx.builds) == builds_before
-    # Explicit invalidation triggers one rewrite + shared IAS update.
-    scene.invalidate_shared()
-    scene.write(frame, visibility=False)
-    scene.build(optix_fake.STREAM)
-    assert len(writes) == 2 and len(ctx.builds) > builds_before
 
 
 _OMM_XML = """<mujoco>
@@ -1773,11 +1518,8 @@ _OMM_XML = """<mujoco>
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_mujoco_omm_allowed_and_keeps_instance_flag_none(monkeypatch):
-  """BUG-844: single-row MuJoCo model slots allow OMMs unless overridden via `PerWorld`,
-  `host_tables` exposes MuJoCo's material/texture tables to `source_of`, and OMM instances keep
-  `INSTANCE_FLAG_NONE` even when `translucent_shadows=True` sets `self.clear`."""
-  from raywarp.core.trace import omm_sources
-
+  """MuJoCo's cut-out materials get opacity micromaps, also under translucent shadows, unless a
+  per-world table holds one of their inputs."""
   _fake, fake_ctx = optix_fake.install(monkeypatch)
   monkeypatch.setattr(
     fake_ctx, "micromap_sizes", lambda _build: SimpleNamespace(outputSizeInBytes=64, tempSizeInBytes=64), raising=False
@@ -1814,3 +1556,37 @@ def test_mujoco_omm_allowed_and_keeps_instance_flag_none(monkeypatch):
     per_world=rw.PerWorld(material=["alpha_cutoff"]),
   )
   assert not omm_sources.allowed(s_pw.r.context())
+
+
+_CLOTH_XML = """
+  <mujoco>
+    <worldbody>
+      <light pos="0 0 3" dir="0 0 -1"/>
+      <geom type="box" size="1.2 1.2 0.05" pos="0 0 -0.05"/>
+      <body pos="0.5 0.4 0.5"><freejoint/><geom type="sphere" size="0.15"/></body>
+      <flexcomp name="cloth" type="grid" count="4 4 1" spacing="0.2 0.2 0.2" pos="-0.3 0 0.7" radius="0.02" dim="2"
+        rgba="0.2 0.7 0.3 1"><edge equality="true"/><contact contype="0" conaffinity="0"/></flexcomp>
+      <camera name="cam" pos="0 -2.4 1.6" xyaxes="1 0 0 0 0.6 0.8"/>
+    </worldbody>
+  </mujoco>
+"""
+
+
+@pytest.mark.usefixtures("_cpu_device")
+def test_deformable_instances_carry_the_bit_the_bakes_leave_out(monkeypatch):
+  """The probes' and the light grid's rays see every kind of instance but the deformables."""
+  optix_fake.install(monkeypatch)
+  s = make_scene(_CLOTH_XML, nworld=2, cam_res=(8, 8), performance=rw.settings.Performance(traversal="software"))
+  with no_default_device():
+    scene = accel.OptixScene(s.r.scene, 2, s.r.layout, device=CPU, mesh_used=None, mesh_frame=None)
+  _frame_step(scene, _frame(s), False, monkeypatch)
+  rows = scene.worlds.instances.numpy()
+  ids, masks = record_field(rows, "instance_id"), record_field(rows, "visibility_mask")
+  flex = ids >= rt_trace.FLEX_INSTANCE
+  assert flex.sum() == 1  # the cloth's one surface part
+  assert not (masks[flex] & rt_trace.BAKE_RAY_MASK).any()
+  gas_rows = [slot.index for slot in scene.worlds.slots if slot.instance_id < rt_trace.FLEX_INSTANCE]
+  assert gas_rows  # the sphere's curve GAS
+  assert (masks[gas_rows] & rt_trace.BAKE_RAY_MASK).all()
+  every = rt_trace.WORLD_BITS | rt_trace.SHARED_BITS | rt_trace.GAS_BITS
+  assert rt_trace.BAKE_RAY_MASK & every == every

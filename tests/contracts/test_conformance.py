@@ -221,8 +221,8 @@ def _isaac_sim() -> fk.Simulation:
 
 
 def test_isaaclab_renders_the_same_scene(mujoco_scene: tuple[rw.GpuScene[mjw.Data], mjw.Data]) -> None:
-  """Isaac Lab's renderer calls (pose in its world convention, its K, its NHWC outputs) render the
-  MJCF scene (through Newton) like the MuJoCo adapter (geometry: the W41 color gap as above)."""
+  """Isaac Lab's calls (pose in its world convention, its K, its NHWC outputs) give the MuJoCo
+  adapter's image (geometry only: the colour gap as above)."""
   cams = Cameras(fk.Config(settings=UNLIT_FAST_CHANGES))
   cams.initialize(_isaac_sim())
   _, data = _isaac_frame(cams, ["depth", "albedo"])

@@ -36,6 +36,7 @@ from raywarp.core.kernels.abi.structs import (
 )
 from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.abi.toggles import out_half, out_on
+from raywarp.core.post.display.helpers import camera_launches, unit_camera
 from raywarp.core.post.display.helpers import read_hdr as _read_hdr
 from raywarp.core.post.display.helpers import unit_world as _unit_world
 from raywarp.core.post.exposure.source import pack_rgb9e5_sqrt, unpack_rgb9e5_sqrt
@@ -48,9 +49,13 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False, "
 
 # Samples averaged at most: about two jitter cycles at rest; few in motion, where each frame
 # resamples the last one and blurs it a little more (a robot's thin legs faded into the ground).
+# Between the two, those of `_TRAVEL`: a resampled detail of a pixel or two moves too slowly, and
+# falls behind by more than a third of the way. Less than `_TRAVEL` is sharper but flickers: at 0.4
+# six times as many pixels of a room jump as with 31 samples (0.07 pixels a frame).
 _REST_SAMPLES: Final = 31.0
 _MOVING_SAMPLES: Final = 4.0
 _MOVING: Final = 0.1  # output pixels per frame
+_TRAVEL: Final = 0.6  # output pixels
 _CREEPS: Final = 0.005  # less: at rest
 # A pixel's surroundings (`nearby`): samples up to 1.5 output pixels away count in full (the 3x3
 # pixels at `aa.scale = 1`), those from `_NEAR_END` on not at all. Its nearest and farthest surface
@@ -404,6 +409,18 @@ def exposed_color(
 
 
 @wp.func(inline=True)
+def most_samples(
+  # In:
+  changes: bool,
+  mv: wp.vec2,
+) -> float:
+  """The longest average of a pixel that moves by `mv`."""
+  if changes:
+    return wp.static(_MOVING_SAMPLES)
+  return wp.static(_TRAVEL) / wp.max(wp.length(mv), wp.static(_TRAVEL / _REST_SAMPLES))
+
+
+@wp.func(inline=True)
 def kept_samples(
   # In:
   samples: float,
@@ -644,11 +661,8 @@ def view_of(
 ) -> View:
   """The `View` of launch row `row` (`cam < 0`: all `-cam` cameras, of one size, at once)."""
   v = View()
-  unit = row
-  v.cam = cam
-  if cam < 0:
-    unit = row // -cam
-    v.cam = row + unit * cam
+  unit, camera = unit_camera(row, cam)
+  v.cam = camera
   v.world = _unit_world(worlds, unit)
   if v.world < 0 or skipped(traced, v.world) or (lens[v.cam].wants & wp.static(WANT_RGB)) == 0:
     v.world = -1
@@ -746,13 +760,15 @@ def resolve_from_neighborhood(
     deviation = wp.max(deviation, spread[0])  # no past yet: as over space
   moves = wp.length_sq(mv) > wp.static(_MOVING * _MOVING)
   sigma = wp.where(moves, wp.static(_MOVING_SIGMA), wp.static(_SPACE_SIGMA))
-  size = spread * sigma + wp.vec3(deviation + wp.static(_ROUNDING))
+  # The edge of a moving shadow raises the deviation. While the pixel moves it widens the box only
+  # as far as the surroundings vary now, or the shadow drags copies of its edge behind it.
+  size = spread * sigma + wp.vec3(wp.where(moves, wp.min(deviation, spread[0]), deviation) + wp.static(_ROUNDING))
   past_ycc = rgb_to_ycocg(_sample_catmull_rom_5tap(history, w, prev_slot, im.adr, im.width, im.height, p_prev, exp_s))
   change = cur_ycc[0] - past_ycc[0]
   offset = past_ycc - mean
   outside = wp.max(1.0, wp.max(wp.abs(wp.cw_div(offset, size))))
   changes = changes or moves
-  most = wp.where(changes, wp.static(_MOVING_SAMPLES), wp.static(_REST_SAMPLES))
+  most = most_samples(changes, mv)
   # What this frame adds. Settled: the samples on the pixel itself. Else its interpolation, on
   # every pixel alike: a pattern of pixels with and without a sample of their own would show. It
   # counts for less than a sample, the farther the samples are apart.
@@ -862,11 +878,7 @@ def taa_write_back(
   """Copies `history`, slot `frame % 2`, into the "hdr" output of `out`: `hdr`, or as float16
   `hdr16`, the other one empty (`cam < 0`: see `view_of`)."""
   row, i = wp.tid()
-  unit = row
-  c = cam
-  if cam < 0:
-    unit = row // -cam
-    c = row + unit * cam
+  unit, c = unit_camera(row, cam)
   w = _unit_world(worlds, unit)
   if w < 0 or skipped(out, w) or (lens[c].wants & wp.static(WANT_RGB)) == 0:
     return
@@ -934,12 +946,13 @@ class Taa[NWorld: IntVar]:
     (cameras `shown_lens`), into `history`."""
     scale = self._ones if auto_scale is None else auto_scale
     w_arr = self._no_worlds if worlds is None else worlds
-    for cam, rows in self._launches(w_arr):
-      size = wp.vec2i(*self.sizes[max(cam, 0)])
-      traced_size = wp.vec2i(*self.traced_sizes[max(cam, 0)])
+    nunit = w_arr.shape[0] or self.nworld
+    for cam, first, rows in camera_launches(self.sizes):
+      size = wp.vec2i(*self.sizes[first])
+      traced_size = wp.vec2i(*self.traced_sizes[first])
       wp.launch(
         taa_resolve,
-        dim=(rows, size[0] * size[1]),
+        dim=(nunit * rows, size[0] * size[1]),
         inputs=[traced, tmp, exposure, scale, lens, shown_lens, cam, traced_size, size, w_arr],
         outputs=[self.history, self.record, self.left],
         device=self.device,
@@ -956,20 +969,13 @@ class Taa[NWorld: IntVar]:
     """Copies the frame's average into `hdr`, the "hdr" buffer of `out` (cameras `lens`)."""
     half = wp.types.types_equal(hdr.dtype, wp.vec3h)
     buffers = [self._no_hdr, hdr] if half else [hdr, self._no_hdr16]
-    for cam, rows in self._launches(worlds):
-      width, height = self.sizes[max(cam, 0)]
+    nunit = worlds.shape[0] or self.nworld
+    for cam, first, rows in camera_launches(self.sizes):
+      width, height = self.sizes[first]
       wp.launch(
         taa_write_back,
-        dim=(rows, width * height),
+        dim=(nunit * rows, width * height),
         inputs=[tmp, self.history, lens, cam, worlds, out],
         outputs=buffers,
         device=self.device,
       )
-
-  def _launches(self, worlds: wp.array[int, [int]]) -> list[tuple[int, int]]:
-    """(camera, rows) of each launch over `worlds` (empty: all): cameras of one size together, as
-    camera `-ncam`."""
-    nunit, ncam = worlds.shape[0] or self.nworld, len(self.sizes)
-    if ncam >= 2 and len(set(self.sizes)) == 1:
-      return [(-ncam, nunit * ncam)]
-    return [(cam, nunit) for cam in range(ncam)]

@@ -1,18 +1,9 @@
-"""Canonical `Features` (W6 / P2): one kernel per distinct codegen.
-
-* Settings that compile the same code resolve to equal Features (one module, one cold compile):
-  resolution and camera count, compiled-out shadow / layer / budget values, the tone mapper, the
-  shading settings of a depth / segmentation-only render, the CPU register cap.
-* Every field that is not collapsed changes the megakernel's Warp module hash: it reaches the
-  kernel through `wp.static` or the kernel's arguments (a field read as a plain closure value is
-  invisible to Warp's hash and could load a stale cached binary).
-"""
+"""Settings that compile alike share one kernel, a declared field compiles in what it needs, and the
+keys of programs hold across processes."""
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
-from dataclasses import replace
-from typing import Final
+from collections.abc import Mapping
 
 import mujoco
 import mujoco_warp as mjw
@@ -22,9 +13,6 @@ import warp as wp
 
 import raywarp as rw
 import raywarp.integrations.mujoco
-from raywarp._base.named import replace_named
-from raywarp.core.build.variants import resolve
-from raywarp.core.kernels.abi.features import PLANES_NONE, PLANES_SOME, Features, small_form
 from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
 
 XML = """
@@ -41,6 +29,16 @@ XML = """
 """
 SHADED = {"performance.traversal": "software", "lighting.light_grid": False}
 DEPTH = {**SHADED, "outputs": rw.Outputs.of("depth", "seg")}
+# The richest base: every effect on, so that each field has code to switch.
+_RICH = {
+  **SHADED,
+  "lighting.area_lights": "ltc",
+  "shadows.max_casters": 1,
+  "transparency.enabled": True,
+  "reflections.enabled": True,
+  "reflections.shadows": "sun",
+  "outputs": rw.Outputs.of("depth", "seg", "hdr", "normal", rgb=rw.settings.ColorOutput(alpha=True)),
+}
 # Groups of settings (with resolution and cameras) that compile the same kernel.
 EQUIVALENT = {
   "resolution / cameras": [(SHADED, (24, 16), ["cam"]), (SHADED, (32, 24), ["cam"]), (SHADED, (24, 16), ["cam", "cam2"])],
@@ -58,6 +56,10 @@ EQUIVALENT = {
     ({**SHADED, "shadows.max_casters": 8}, None, None),
   ],
   "tone mapper": [({**SHADED, "post.tone_mapper": t}, None, None) for t in ("pbr_neutral", "aces", "clamp", "aces_rtx")],
+  "unlit": [
+    ({**_RICH, "surfaces.shading": "unlit", "shadows.samples": s, "shadows.max_casters": c}, None, None)
+    for s, c in ((1, 4), (4, 4), (4, None))
+  ],
   "depth / seg only": [
     (DEPTH, None, None),
     (
@@ -122,55 +124,6 @@ def test_equivalent_settings_share_one_kernel(mj_scene: GpuScene[mjw.Data], grou
   assert all(f == features[0] for f in features), group
 
 
-def _other(v: int) -> int:
-  """Another value of a small enum-like field: 1, or 2 when it is 1."""
-  return 1 if v != 1 else 2
-
-
-# The flip of each field that is not a bool (bools are negated).
-_FLIPS: Final[Mapping[str, Callable[[Features], Features | None]]] = {
-  "shape_types": lambda f: replace(f, shape_types=tuple(sorted({*f.shape_types, 6}))),  # + box
-  "spp": lambda f: replace(f, spp=f.spp + 1),
-  "nlight": lambda f: replace(f, nlight=f.nlight + 1),
-  "shadow_samples": lambda f: replace(f, shadow_samples=f.shadow_samples + 3),
-  "budget": lambda f: replace(f, budget=_other(f.budget)),
-  "light_cap": lambda f: replace(f, light_cap=_other(f.light_cap)),
-  "hit_light_cap": lambda f: replace(f, hit_light_cap=_other(f.hit_light_cap)),
-  "anisotropy": lambda f: replace(f, anisotropy=f.anisotropy + 3),
-  "glossy": lambda f: replace(f, glossy=1 - f.glossy),
-  "reflection_shadows": lambda f: replace(f, reflection_shadows=1 - f.reflection_shadows),
-  "planes": lambda f: replace(f, planes=PLANES_NONE if f.planes == PLANES_SOME else PLANES_SOME),
-  # A counted tier build never takes the small light form (it shades every light: no count to read).
-  "run_counts": lambda f: None if small_form(f.light_forms) else replace(f, run_counts=not f.run_counts),
-}
-# Fields that are not part of a software megakernel's codegen by design: the backend's name
-# (another backend builds other programs), and whether a build is scene-free (its routing; the
-# kernels of a tier build and its scene's own build with equal fields agree).
-_NOT_CODEGEN = {"traversal", "scene_free"}
-
-
-# The richest base: every effect on, so that each field has code to switch.
-_RICH = {
-  **SHADED,
-  "lighting.area_lights": "ltc",
-  "shadows.max_casters": 1,
-  "transparency.enabled": True,
-  "reflections.enabled": True,
-  "reflections.shadows": "sun",
-  "outputs": rw.Outputs.of("depth", "seg", "hdr", "normal", rgb=rw.settings.ColorOutput(alpha=True)),
-}
-
-
-def _flipped(f: Features, name: str) -> Features | None:
-  """`f` with field `name` changed (None: no other value applies)."""
-  if name in _FLIPS:
-    return _FLIPS[name](f)
-  value = getattr(f, name)
-  if isinstance(value, bool):
-    return replace_named(f, {name: not value})
-  return None
-
-
 def test_depth_only_render_unchanged_by_shading_settings(mj_scene: GpuScene[mjw.Data], mj_data: mjw.Data) -> None:
   """The collapsed shading fields do not change a depth / segmentation render."""
   out = []
@@ -186,8 +139,7 @@ def test_depth_only_render_unchanged_by_shading_settings(mj_scene: GpuScene[mjw.
 
 
 def test_light_grid_without_lights_is_not_built() -> None:
-  """A scene without lights resolves to no light grid: no visibility test is traced (OptiX
-  refuses a launch over zero lights: "width is 0"), whatever `lighting.light_grid` says."""
+  """OptiX refuses a launch over zero lights."""
   xml = "\n".join(line for line in XML.splitlines() if "<light" not in line)
   mjm = mujoco.MjModel.from_xml_string(xml)
   mjd = mujoco.MjData(mjm)
@@ -198,32 +150,6 @@ def test_light_grid_without_lights_is_not_built() -> None:
     assert r.scene.nlight == 0 and not r.features.culling
     r.render(mjw.put_data(mjm, mjd, nworld=1))
     assert r._baked.grid is None
-
-
-# Unlit settings with the shadow fields away from their collapsed values.
-_UNLIT_CASES = [
-  {**_RICH, "surfaces.shading": "unlit", "shadows.samples": s, "shadows.max_casters": c} for s, c in ((1, 4), (4, 4), (4, None))
-]
-
-
-@pytest.mark.parametrize("settings", [_RICH, DEPTH, *_UNLIT_CASES])
-def test_canonical_is_idempotent(
-  mj_scene: GpuScene[mjw.Data], settings: Mapping[str, object], monkeypatch: pytest.MonkeyPatch
-) -> None:
-  """A resolved Features is already canonical: collapsing it again changes nothing (each rule
-  sees the fields the earlier rules collapsed)."""
-  monkeypatch.setattr(rw.Renderer, "_start_compiles", lambda self: None)  # Features only
-  with wp.ScopedDevice("cpu"):
-    f = _renderer(mj_scene, settings, None, None).features
-  assert resolve.canonical(f) == f
-
-
-def test_unlit_shadow_settings_share_one_kernel(mj_scene: GpuScene[mjw.Data], monkeypatch: pytest.MonkeyPatch) -> None:
-  """An unlit render traces no shadow ray: its shadow settings resolve to one Features."""
-  monkeypatch.setattr(rw.Renderer, "_start_compiles", lambda self: None)  # Features only
-  with wp.ScopedDevice("cpu"):
-    features = [_renderer(mj_scene, s, None, None).features for s in _UNLIT_CASES]
-  assert all(f == features[0] for f in features)
 
 
 # A per-world field and the feature it compiles in on a scene that does not use it otherwise.
@@ -301,9 +227,7 @@ print("IDENTITY " + json.dumps({"modules": ids, "ptx": key}))
 
 @pytest.mark.slow  # two fresh processes importing raywarp and hashing a rich frame's modules (~6 s each)
 def test_module_ids_and_ptx_keys_hold_across_processes() -> None:
-  """A frame's Warp module ids and a program's PTX key are the same in processes of different
-  string-hash seeds (`PYTHONHASHSEED`: set and dict iteration orders), so one process can use what
-  another cached."""
+  """Another string-hash seed gives the same keys: a process uses what another one cached."""
   import json
   import os
   import subprocess

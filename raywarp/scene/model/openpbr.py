@@ -56,8 +56,8 @@ class Coverage:
 # Every input: how the core renders it. The documentation shows this table; it drives the upload's
 # `gpu.material.<input>` reports (`core.pipeline.derive.materials`).
 COVERAGE: Final = {
-  "base_weight": Coverage(Status.SUPPORTED, "multiplies the base color"),
-  "base_color": Coverage(Status.SUPPORTED, "the Lambert base color"),
+  "base_weight": Coverage(Status.SUPPORTED, "multiplies the base colour"),
+  "base_color": Coverage(Status.SUPPORTED, "the Lambert base colour"),
   "base_diffuse_roughness": Coverage(
     Status.APPROXIMATED,
     "constant/textured EON with sampled area/environment; existing specular/coat coupling and probe GI; "
@@ -85,7 +85,7 @@ COVERAGE: Final = {
   "transmission_color": Coverage(
     Status.APPROXIMATED,
     "a closed solid's Beer-Lambert extinction (reached at `transmission_depth`, else at its instances' median mean "
-    "chord), else blended into the base color (the tint at each surface crossed)",
+    "chord), else blended into the base colour (the tint at each surface crossed)",
   ),
   "transmission_depth": Coverage(
     Status.SUPPORTED, "the depth at which a solid's absorption reaches `transmission_color`", ("transmission_weight",)

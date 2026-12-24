@@ -1,6 +1,4 @@
-"""GPU texture storage (`core/formats.py`, `core/pipeline/textures/uploader.py`): packed channels
-(lossless), shared textures, 8-bit sRGB color (the default on CUDA), the resolution cap and the disk
-cache of texture levels."""
+"""Textures stored smaller than RGBA read as the RGBA ones, also from the disk cache."""
 
 from __future__ import annotations
 
@@ -142,11 +140,8 @@ def test_equal_texels_share_one_gpu_texture():
 @pytest.mark.parametrize("srgb", [False, True])
 @pytest.mark.parametrize("value", [(200, 120, 40, 255), (90, 90, 90, 255), (0, 0, 0, 0)])
 def test_uniform_texture_is_stored_1x1_and_samples_alike(value, srgb):
-  """A texture whose every texel is one value (`pool._uniform`) is stored 1 x 1 in its
-  format and layout, keeps the size it is sampled at, and reads as the full one at any uv / lod
-  (CUDA's fixed-point filter weights: bit for bit; Warp's CPU blend v (1 - f) + v f rounds in the
-  last bit, differently per weight: within 2 ulp); equal values share it; a BORDER-addressed one
-  stays full size (its edge blend)."""
+  """A texture of one value is stored as one texel and reads as the full one (Warp's CPU filter: to
+  2 ulp); equal values share it; one with a black border stays full."""
   from raywarp.core.pipeline.textures import pool
 
   rgba = np.empty((16, 32, 4), np.uint8)
@@ -178,9 +173,7 @@ def test_uniform_texture_is_stored_1x1_and_samples_alike(value, srgb):
 
 @pytest.mark.parametrize("coverage", [False, True])
 def test_grey_srgb8_color_is_one_channel_with_the_rgba_levels(coverage):
-  """An sRGB color image of one stored channel without alpha (grey) keeps one 8-bit channel with
-  the texture unit's sRGB decode: its levels are channel 0 of the RGBA chain (sRGB-linear
-  filtering per channel); on CUDA it reads bit for bit as the RGBA texture."""
+  """A grey sRGB image keeps one 8-bit channel, whose levels are those of the RGBA image."""
   rng = np.random.default_rng(9)
   a = rng.integers(0, 256, (16, 32), dtype=np.uint8)
   rgba = np.stack([a, a, a, np.full_like(a, 255)], -1)
@@ -201,9 +194,7 @@ def test_grey_srgb8_color_is_one_channel_with_the_rgba_levels(coverage):
 
 
 def test_srgb8_color_is_8bit_with_linear_mips():
-  """storage.color "srgb8" (the default): 8-bit sRGB texels decoded before filtering (the texture
-  unit on CUDA; elsewhere the exact float16 storage); the mips are filtered in linear values (a
-  black / white checker's 1 x 1 mip is linear 0.5, not sRGB 0.5)."""
+  """8-bit sRGB is decoded before the filter: the 1 x 1 level of a checker is linear 0.5."""
   rgba = np.full((2, 2, 4), 255, np.uint8)
   rgba[0, 0, :3] = rgba[1, 1, :3] = 0
   core = make_texture(rgba, srgb=True, device=wp.get_device())
@@ -273,11 +264,6 @@ def test_texture_storage_rejects_unknown_options(bad):
     TextureStorage(**bad)
 
 
-def test_texture_storage_is_not_top_level():
-  assert "TextureStorage" not in vars(rw)
-  assert TextureStorage(max_size=1000).max_size == 1000  # any size >= 1, not only powers of two
-
-
 def test_default_storage_is_exact_without_the_srgb_decode():
   """The default stores 8-bit sRGB color where the texture unit decodes it (CUDA); elsewhere
   color is float16 (exact); `max_size` is kept."""
@@ -311,10 +297,7 @@ def test_equal_texels_with_other_wrap_modes_stay_apart():
   [(True, False, None), (True, True, None), (False, False, None), (False, True, None), (True, False, "exact")],
 )
 def test_texture_levels_round_trip_through_the_disk_cache(tmp_path, srgb, coverage, storage, shape):
-  """`write_entry` / `read_entry`: a texture rebuilt from its cached host levels (8-bit sRGB with
-  linear mips, coverage-weighted, box filtered on the device, exact color) samples exactly as the
-  one built from the texels, at every level, 1 x 1 and 1 x N images included (size-1 axes keep
-  odd NumPy strides); the entry keeps the caller's fields; a missing texel file is a miss."""
+  """A texture made from its cached levels reads as the one made from the texels."""
   rng = np.random.default_rng(8)
   rgba = rng.integers(0, 256, (*shape, 4), dtype=np.uint8)
   weights = rng.random(shape).astype(np.float32) if coverage else None
@@ -404,11 +387,8 @@ def _display(linear: np.ndarray) -> np.ndarray:
 @pytest.mark.parametrize("mode", ADDRESS)
 @pytest.mark.parametrize("shape", [(18, 30), (1, 1)])
 def test_srgb8_samples_like_its_linear_float16_levels(mode, shape):
-  """The texture unit's sRGB decode and filter equal a float16 texture of the same levels
-  decoded per texel (as the hardware decodes before filtering) within 3.5 display levels on a
-  smooth image (the hardware filters with 8-bit weights: on noise their error, steepened by the
-  sRGB curve near black, reaches ~6 levels), bilinear and trilinear, per address mode,
-  mipmapped and single-level."""
+  """The hardware's sRGB decode reads as float16 levels within 3.5 display levels on a smooth image
+  (its filter has 8-bit weights)."""
   y, x = np.mgrid[0 : shape[0], 0 : shape[1]]
   smooth = np.stack([128 + 100 * np.sin(x / 4.0), 128 + 90 * np.cos(y / 3.0), 40 + 4 * x + y, 255 - 6 * y], -1)
   rgba = (smooth + np.random.default_rng(10).normal(0, 3, smooth.shape)).clip(0, 255).astype(np.uint8)

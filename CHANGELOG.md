@@ -4,6 +4,8 @@
 
 ### Added
 
+- `performance.scene_compile`: compile the OptiX programs for one scene, for the highest speed
+  ([performance](docs/performance.md#compile-for-one-scene)).
 - `raywarp profile` and `Renderer.profile`: the time of each step and the memory by owner.
 - `raywarp profile --features`: what each effect costs in your scene and the setting that turns it off
   ([performance](docs/performance.md#turn-off-what-you-do-not-need)).
@@ -13,9 +15,9 @@
 
 ### Changed
 
-- `raywarp warmup` compiles raywarp's programs once, for every scene ([setup](docs/install.md#the-one-time-setup)). On
-  OptiX, the first frame of a new combination of scene and settings can still take about 3 to 12 seconds.
-- A release brings its OptiX programs compiled, so `raywarp warmup` takes about 1 minute with 23 CPU cores.
+- `raywarp warmup` compiles raywarp's programs once, for every scene ([setup](docs/install.md#the-one-time-setup)). A new
+  scene or setting then compiles nothing.
+- A release brings its OptiX programs compiled, so `raywarp warmup` takes about 1 min 45 s with 16 CPU cores.
 - raywarp runs on warp-lang 1.18.0, 1.20.0 and 1.20.1 only. Another version raises on import; before, 1.19 could be installed.
 - Loading a scene for the first time is faster: a small C++ file does the slow image work. The disk caches are made
   again once.
@@ -46,7 +48,7 @@
 - The caches keep themselves under 20 GB, of which at most 5 GB of bakes. They never delete the programs that `raywarp warmup` compiled.
 - A rope (a MuJoCo flex of dimension 1) raises on a GPU with OptiX, which cannot trace it. It moved the whole scene to
   the slower software tracer with only a warning. To accept that, set `performance.traversal="software"` and run
-  `raywarp warmup` once.
+  `raywarp warmup --software` once.
 - An image that cannot be read raises and names the file; it was grey. A Newton shape that raywarp does not draw (a
   Gaussian splat) raises and names the shape; it was left out with a warning. `rw.SceneOptions(missing_files="report")`
   loads the scene without them and lists them in the load report.
@@ -98,6 +100,9 @@
 - With more than 1,024 moving shapes, contact AO gave another image each time for the same seed. It is the same now, and it
   uses all of its 1,024 shapes.
 - Contact AO leaves no light line where an object meets the ground, and no longer darkens the object's own foot.
+- Depth of field (`post.dof_aperture`) blurs with fisheye, f-theta and double-sphere cameras too. They stayed sharp, without
+  a message.
+- With `aa.scale` below 1, a camera with lens distortion no longer blurs textures more than one without.
 
 ### Removed
 

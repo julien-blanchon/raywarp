@@ -1,8 +1,13 @@
 # Randomisation
 
-Each world can have its own colours, lights, textures, objects and camera. You declare what varies
-when you create the renderer, then write tables on the device between frames. Writing a table
-compiles nothing, and captured graphs keep working.
+Give each world its own colours, lights, textures, objects and camera:
+
+1. **Declare** what varies when you create the renderer.
+2. **Write** the tables, on the device, between frames. Row `w` belongs to world `w`.
+3. **Render** as usual. Nothing compiles, and captured graphs keep working.
+
+If you use [MuJoCo Warp](#mujoco-warp) or [mjlab](#mjlab), you often need no declaration: raywarp reads the per-world
+arrays of the model.
 
 <p align="center"><img src="figures/randomisation.svg" alt="Declare the fields that vary, write the tables, render: world w reads row w of every table" width="100%"></p>
 
@@ -56,84 +61,44 @@ In a training loop, write from the device and avoid the copy: `table.assign(warp
 
 ## What can vary
 
-| declare | names |
+| in `rw.PerWorld` | names |
 | --- | --- |
-| `material=[...]` | `base_color`, `base_metalness`, `specular_roughness`, `specular_weight`, `specular_ior`, `coat_weight`, `coat_roughness`, `emission_luminance` |
-| textures, also in `material=` | `texture` (which one), `tex_variation` (offset, rotation, hue), `tex_affine` (contrast), `tex_repeat` |
-| objects, also in `material=` | `color` (a tint per object), `instance.material` (which material) |
+| `material=[...]`, values | `base_color`, `base_metalness`, `base_diffuse_roughness`, `specular_roughness`, `specular_weight`, `specular_ior`, `coat_weight`, `coat_roughness`, `coat_ior`, `emission_luminance`, `alpha_cutoff` |
+| `material=[...]`, textures | `texture` (which one), `tex_variation` (offset, rotation, hue), `tex_affine` (contrast), `tex_repeat` |
+| `material=[...]`, per object | `color` (a tint), `instance.material` (which material) |
 | `light=[...]` | `active`, `strength`, `color`, `pos`, `dir`, `radius`, `cast_shadow`, `type` |
-| `env=[...]` | `id` (which sky), `yaw`, `intensity`, `exposure`, `fog.color`, `fog.range`, `grading.*`, `sensor.noise`, `sensor.vignette`, `sensor.response`, `sensor.aberration` |
+| `env=[...]` | `id` (which sky), `yaw`, `intensity`, `exposure`, `ambient`, `fog.color`, `fog.range`, `grading.*`, `sensor.noise`, `sensor.vignette`, `sensor.response`, `sensor.aberration` |
 | `camera=[...]` | `fovy`, `intrinsics`, `distortion` |
-| `visible=[patterns]` | whether an object is shown: `instance.visible` |
-| `pose=`, `size=`, `mesh=` `[patterns]` | where a fixed object is, how big, and which mesh it has |
+| `visible=[patterns]` | whether an object is shown |
+| `pose=`, `size=`, `mesh=` `[patterns]` | where a fixed object is, how big it is, which mesh it has |
 
-Patterns such as `"distractor_*"` match geom names, shape labels or prim paths. A pattern that matches nothing
-is an error.
+A pattern such as `"distractor_*"` matches geom names, shape labels or prim paths. One that matches nothing is an
+error. `print(r.per_world)` lists the tables with their names and shapes.
 
-Not declared, because they are always per world: the state of the simulator, the poses of free
-cameras (`r.camera_pose`), decals (`r.set_decals`) and colour tables (`r.set_lut`).
+These are always per world, without a declaration: the state of the simulator, the poses of free cameras
+(`r.camera_pose`), decals (`r.set_decals`) and colour tables (`r.set_lut`).
 
-## Rules
+## How to vary common things
 
-- **Declare only what varies.** A value that is not declared is shared, and changing it changes every world.
-- **Number of lights or objects:** put all of them in the scene, then switch them with `light=["active"]` and `visible=`.
-  To hide an object, use `visible`, not a transparent colour.
-- **Colours change RGB only.** With `PerWorld(alpha=True)` the opacity varies too, but shadows
-  keep the opacity of the scene.
-- **Glass is the same in every world.** You cannot give one world a see-through material where the others have a
-  solid one. Place both objects and switch with `visible`.
-- **`pose`, `size` and `mesh` cost memory:** each world gets its own copy of those objects. The other fields share the
-  geometry.
-- **On a reset,** call `r.reset_worlds(ids)` for the worlds you changed.
-
-Texture changes have helpers that draw random values: `rw.randomize.jitter` and `rw.randomize.contrast`. For different skies, load several
-(`rw.Lighting(envmap=[a, b, c])`) and write `env.id`; `rw.scene.sun_sky(elevation, azimuth)` makes a
-clear sky. `env.intensity` scales the sky of the scene. If the scene's sky has intensity 0, it is the intensity itself.
-
-## Indirect light
-
-The indirect light of each world follows its own lights and materials.
-
-| change | work |
+| you want | do this |
 | --- | --- |
-| a light's colour, strength or on/off; the brightness of the sky | no rays: recombined from what was baked |
-| materials, another sky or its rotation, a light that moved | rays are traced again for the worlds that changed |
-| robots, moved objects, cameras, exposure | none: only fixed scenery is baked |
-| a value shared by every world | everything is baked again; declare it per world instead |
+| another number of lights or objects per world | Put all of them in the scene. Switch lights with `light=["active"]` and objects with `visible=`. |
+| to hide an object | Use `visible`, not a transparent colour. |
+| glass in some worlds, a solid in others | Place both objects and switch with `visible`. A material is glass in every world or in none. |
+| another opacity | `PerWorld(alpha=True)` lets the alpha of a declared colour vary. Shadows keep the opacity of the scene. |
+| random texture offsets, rotations, hues, contrast | `rw.randomize.jitter` and `rw.randomize.contrast` draw the values for `tex_variation` and `tex_affine`. |
+| another sky | Load several, `rw.Lighting(envmap=[a, b, c])`, and write `env.id`. `rw.scene.sun_sky(elevation, azimuth)` makes a clear sky. |
+| another brightness of the sky | Write `env.intensity`. It scales the sky of the scene; if that has intensity 0, it is the intensity itself. |
 
-Three rules cover most cases:
+- Declare only what varies. A value that is not declared is shared by every world.
+- `pose`, `size` and `mesh` cost memory: each world gets its own copy of those objects. The other fields do not copy
+  geometry.
+- Call `r.reset_worlds(ids)` for the worlds you changed, so that no trace of the old look stays in the image.
 
-- To update once per episode rather than on every change, set `gi.relight="on_request"` and call
-  `r.request_gi_relight(mask)` at the reset.
-- Declare lights that move all the time, such as a lamp on a robot:
-  `PerWorld(dynamic_lights=[0])`. They then give direct light only.
-- Call `r.reset_worlds()` when worlds that were all equal get their first own materials. Without it, one frame can
-  still show the earlier indirect light.
+## MuJoCo Warp
 
-<details><summary>Many lights, lamps that start switched off, lamps that a simulator moves</summary>
-
-- From 17 lights on, raywarp stores which lights each place can see. `light=["pos"]` turns this off, with a
-  warning: far lamps then shine through walls, and a hall gets 3 to 7 % brighter. To keep it, list the lamps that move in
-  `dynamic_lights=[...]` instead; those give no indirect light.
-- If a lamp is off in the scene file, give it its usual intensity there and turn it off per world. A lamp turned on
-  from 0 also works, but its light bounces only twice, and a closed room gets a quarter to a half less indirect light.
-- When you move a simulator's lamp that stood still until then in some worlds, its indirect light can keep the old shadows
-  for that one frame.
-- The first bake of a scene is stored on disk and used again.
-
-</details>
-
-A world gives the same image alone, at any place in a batch, and after a reset. There are two exceptions:
-
-- When at most half of the worlds are distinct, each distinct one gets an exact bake. Such a batch can differ
-  slightly from its worlds rendered alone: in a small room by 2 % for light colours, and by 4 % for moved lights
-  and wall colours.
-- When a simulator fills a per-world table from the start, the scene has no value of its own, and the
-  first bake uses world 0's.
-
-## MuJoCo Warp and mjlab
-
-raywarp reads the model's arrays, so batching an array is enough. No declaration is needed:
+raywarp reads the arrays of the model on every render. Give an array one row per world, and each world shows its own
+values. No declaration is needed:
 
 ```python
 import mujoco
@@ -160,21 +125,57 @@ m.geom_rgba.assign(rgba)
 rgb = mj.render(d).rgb
 ```
 
-This works for `geom_rgba`, `geom_matid`, `geom_size`, `geom_dataid`, `mat_rgba`, `mat_emission`,
-`mat_specular`, `mat_texid`, `mat_texrepeat`, `light_active`, `light_diffuse`, `light_type`,
-`light_castshadow`, `light_cutoff`, `cam_fovy` and `cam_intrinsic`. Move lights and
-cameras through `light_pos`, `light_dir`, `cam_pos` and `cam_quat`, then `mjw.forward`.
+| arrays of `m` | how to use them |
+| --- | --- |
+| `geom_rgba`, `geom_matid`, `geom_size`, `geom_dataid`, `mat_rgba`, `mat_emission`, `mat_specular`, `mat_texid`, `mat_texrepeat`, `light_active`, `light_diffuse`, `light_type`, `light_castshadow`, `light_cutoff`, `cam_fovy`, `cam_intrinsic` | write them; the next frame shows the change |
+| `light_pos`, `light_dir`, `cam_pos`, `cam_quat` | write them, then call `mjw.forward` |
 
-**mjlab.** Its randomisation events write these same arrays and need no change. Automatic exposure is
-measured per environment, so it evens out a random light intensity. To keep the difference, pass
-`settings=rw.RenderSettings().replace({"exposure.mode": "manual"})` to the camera sensor. For anything else, give the sensor a
-`per_world=` and write `env.scene["front"].renderer.per_world[...]`. The renderer exists once `data` has been read.
+For anything else, declare the field in `PerWorld`. If a field is in both, the declared table wins.
 
-If you declare a field in `PerWorld` as well, the declared table wins.
+## mjlab
+
+mjlab's randomisation events write the same arrays, so they work without a change.
+
+- **Random light intensity:** automatic exposure is measured per environment and evens it out. To see the difference,
+  pass `settings=rw.RenderSettings().replace({"exposure.mode": "manual"})` to the camera sensor.
+- **Anything else:** give the sensor a `per_world=` and write `env.scene["front"].renderer.per_world[...]`. The renderer
+  exists once `data` has been read.
 
 ## Newton and Isaac Lab
 
-- **Newton:** shapes whose `model.shape_color` differs between worlds show their own colour. For the rest, declare
-  `material=["color"]` and write `r.per_world["instance.color"]`. A `shape_color`
-  written later for such a shape is not read. Move shapes through the model, not with `pose=`.
-- **Isaac Lab:** see what its events can change in [robotics](robotics.md#isaac-lab).
+- **Newton:** shapes whose `model.shape_color` differs between worlds when the scene is made show their own colour. To
+  change colours later, declare `material=["color"]` and write `r.per_world["instance.color"]`. Move shapes through
+  the model, not with `pose=`.
+- **Isaac Lab:** what its events can change is listed in [robotics](robotics.md#isaac-lab).
+
+## Indirect light
+
+Indirect light is the light that bounces off walls and objects. raywarp computes ("bakes") it once from the fixed
+scenery and stores it. It follows the lights and materials of each world:
+
+| you change | work for raywarp |
+| --- | --- |
+| robots, moved objects, cameras, exposure | none: only fixed scenery gives indirect light |
+| the colour or strength of a light, a light on or off, the brightness of the sky | very little: stored light is recombined |
+| materials, another sky or its rotation, a light that moved | rays are traced again for the worlds that changed |
+| a value that all worlds share | everything is baked again. Declare it per world instead. |
+
+To keep this cheap:
+
+- **Update once per episode:** set `gi.relight="on_request"` and call `r.request_gi_relight(mask)` at the reset.
+- **Lights that move all the time,** such as one on a robot: list them in `PerWorld(dynamic_lights=[0])`. They then give
+  direct light only.
+
+<details><summary>Special cases: many lights, lights that start switched off, comparing worlds exactly</summary>
+
+| case | what happens | what to do |
+| --- | --- | --- |
+| more than 16 lights and `light=["pos"]`, `"dir"` or `"type"` | raywarp no longer stores which lights each place can see, and warns. Far lights can shine through walls. | List the lights that move in `dynamic_lights` too. |
+| a light with intensity 0 in the scene file, turned on per world | Its light bounces only twice, so a closed room gets too little indirect light. | Give it its usual intensity in the file and turn it off per world. |
+| a simulator moves a light that stood still until then | Its indirect light can keep the old shadows for one frame. | |
+| worlds that were all equal get their first own materials | One frame can still show the earlier indirect light. | Call `r.reset_worlds()`. |
+| at most half of the worlds look different from each other | Each distinct look gets its own exact bake. With more, all share one bake that is adjusted per world. So a world can differ slightly between such batches, or from its image rendered alone. | |
+| worlds with different cut-outs (`alpha_cutoff`, an opacity map), when more than half of the worlds look different | The shared bake holds the holes of the scene file. A world whose leaves are nearly empty then keeps the light the full leaves reflect: up to 1.6 times too much on such leaves. | Vary the cut-out in few distinct steps, so that each look gets its own bake, or put the typical cut-out in the file. |
+| a simulator fills a per-world array from the start | The scene has no value of its own, so the first bake uses the values of world 0. | |
+
+</details>

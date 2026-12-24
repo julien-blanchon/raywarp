@@ -122,9 +122,10 @@ class Post:
       "agx" (Blender 4.0+ AgX: clean highlight desaturation without blue-to-purple skew),
       "aces_rtx" (Omniverse RTX's ACES approximation: `omniverse`'s, close to RTX renders),
       "aces" or "clamp" (R: a uniform branch per pixel; changing it never recompiles).
-    bloom_strength: additive HDR bloom intensity before tone mapping (0: off, zero cost) (R).
-    bloom_threshold: exposed linear HDR luminance threshold for bloom extraction (R).
-    bloom_knee: soft-knee transition width as a fraction of `bloom_threshold`, in [0, 1] (R).
+    bloom_strength: strength of the glow around bright spots, added before tone mapping (0: off,
+      zero cost) (R).
+    bloom_threshold: brightness from which a spot glows, in linear light after exposure (R).
+    bloom_knee: how gradually the glow sets in, as a fraction of `bloom_threshold`, in [0, 1] (R).
     dof_aperture: thin-lens aperture radius [m] of the ray-traced depth of field (0: a pinhole,
       zero cost) (R).
     dof_focus_distance: focal plane distance [m] of the depth of field (R).

@@ -119,8 +119,7 @@ def test_bad_active_arrays_raise(scene):
 
 def test_a_world_rendered_again_restarts_its_history(scene):
   """The motion output's history: a skipped world keeps its history length while skipped, and
-  restarts at 1 when it is listed again (its next frame renders as a first frame); the others go
-  on."""
+  restarts at 1 when it is listed again; the others go on."""
   s = scene(XML, nworld=2, cam_res=RES, outputs=rw.Outputs.of("rgb", "motion"))
   for _ in range(3):
     s.render()

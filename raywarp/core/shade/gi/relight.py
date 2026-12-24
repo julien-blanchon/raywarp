@@ -838,22 +838,20 @@ class Relight:
     bake: not counted as re-lights; the open gate computes every world), after the slots' shares
     (`slots`), dispatched via Wavefront `tracer` / `inputs.relight_tracer`."""
     self.changed.zero_()
-    self._bake_slots(inputs, tracer=tracer)
+    self._bake_slots(inputs, self.always, tracer=tracer)
     self.step(inputs, self.always, tracer=tracer)
 
   def _bake_slots(
     self,
     inputs: ProbeInputs,
+    gate: wp.array[int, [1]],
     *,
     tracer: RelightTracer | None = None,
-    gate: wp.array[int, [1]] | None = None,
   ) -> None:
     """The slots' shares (PASSES passes of the fixed rays per slot, world 0's authored inputs, each
-    slot's bounce read through its own share field) and the authored slot powers. When `gate` is
-    provided, updates are predicated on `gate[0] != 0` on device without host syncs."""
+    slot's bounce read through its own share field) and the authored slot powers, when `gate` is
+    open (read on the device: no host sync unless it is `always`)."""
     dev = self.device
-    active_gate = self.always if gate is None else gate
-    gated = gate is not None and gate is not self.always
     env, mats = inputs.env, inputs.mats
     zero_env = wp.zeros_like(env.env_intensity)
     zero_amb = wp.zeros_like(env.ambient_radiance)
@@ -872,46 +870,26 @@ class Relight:
         e = sky_env if is_sky else (const_env if is_const else dark_env)
         e = _copy(e, gi=_copy(env.gi, relight=self.slot_fields[k]))
         slot_inputs = inputs._replace(env=e, mats=mats if is_const else dark_mats)
-        self._trace(slot_inputs, lit, active_gate, rows=1, fixed_world=0, out=self.slot_sums[k : k + 1], tracer=tracer)
-      if gated:
-        wp.launch(
-          _gated_shares_of,
-          dim=(self.nslot, entries),
-          inputs=[active_gate, self.slot_sums],
-          outputs=[self.shares],
-          device=dev,
-        )
-        for k, (field, texels) in enumerate(zip(self.slot_fields, self.slot_texels, strict=True)):
-          wp.launch(
-            _gated_store_shares,
-            dim=entries,
-            inputs=[active_gate, field, self.shares, k],
-            outputs=[texels],
-            device=dev,
-          )
-          field.texture.copy_from(texels)
-      else:
-        wp.launch(slots_lib.shares_of, dim=(self.nslot, entries), inputs=[self.slot_sums], outputs=[self.shares], device=dev)
-        for k, (field, texels) in enumerate(zip(self.slot_fields, self.slot_texels, strict=True)):
-          wp.launch(slots_lib.store_shares, dim=entries, inputs=[field, self.shares, k], outputs=[texels], device=dev)
-          field.texture.copy_from(texels)
-    lit = inputs.lights()
-    if gated:
+        self._trace(slot_inputs, lit, gate, rows=1, fixed_world=0, out=self.slot_sums[k : k + 1], tracer=tracer)
       wp.launch(
-        _gated_slot_power,
-        dim=1,
-        inputs=[active_gate, lit.lights, self.slot_of, env.env_intensity],
-        outputs=[self.authored_power],
+        slots_lib.shares_of,
+        dim=(self.nslot, entries),
+        inputs=[self.slot_sums, gate],
+        outputs=[self.shares],
         device=dev,
       )
-      return
+      for k, (field, texels) in enumerate(zip(self.slot_fields, self.slot_texels, strict=True)):
+        wp.launch(slots_lib.store_shares, dim=entries, inputs=[field, self.shares, k, gate], outputs=[texels], device=dev)
+        field.texture.copy_from(texels)
     wp.launch(
       slots_lib.slot_power,
       dim=1,
-      inputs=[lit.lights, self.slot_of, env.env_intensity, 1],
+      inputs=[inputs.lights().lights, self.slot_of, env.env_intensity, gate],
       outputs=[self.authored_power],
       device=dev,
     )
+    if gate is not self.always:
+      return
     ap = host_copy(self.authored_power)[0]
     n_light_slots = self.nslot - 2
     color_var = "light_color" in self._linear_names
@@ -940,15 +918,15 @@ class Relight:
     vol = self._vol()
     gate_is_always = (gate is self.always) or (vol is not None and gate is vol.always)
     if gate_is_always:
-      self._bake_slots(inputs, tracer=tracer)
+      self._bake_slots(inputs, self.always, tracer=tracer)
       return
     capturing = device_caps(self.device).capturing()
     if _host_skip_allowed(self.device, capturing=capturing):
       if int(host_copy(gate)[0]) == 0:
         return
-      self._bake_slots(inputs, tracer=tracer)
+      self._bake_slots(inputs, self.always, tracer=tracer)
       return
-    self._bake_slots(inputs, tracer=tracer, gate=gate)
+    self._bake_slots(inputs, gate, tracer=tracer)
 
   def _slot_lights(self, lit: Lights, slot: int) -> Lights:
     """`lit` (a fresh struct, modified) with only slot `slot`'s lights on (REST: none)."""
@@ -1127,7 +1105,7 @@ class Relight:
     wp.launch(
       slots_lib.slot_power,
       dim=n,
-      inputs=[lit.lights, self.slot_of, worlds.env.env_intensity, n],
+      inputs=[lit.lights, self.slot_of, worlds.env.env_intensity, self.always],
       outputs=[self.power],
       device=dev,
     )
@@ -1203,85 +1181,6 @@ def _host_skip_allowed(device: wp.Device, *, capturing: bool) -> bool:
   """Whether `Relight.step()` may read `_step_flags` on the host to skip unchanged frames: False on
   CUDA (always zero D2H syncs on eager and captured frames), True on CPU eager frames."""
   return (not capturing) and (not device.is_cuda)
-
-
-@wp.kernel
-def _gated_shares_of(
-  gate: wp.array1d[int],
-  sums: wp.array3d[wp.vec3],
-  shares: wp.array2d[wp.vec3],
-):
-  """Device-gated `slots.shares_of`: leaves `shares` untouched when `gate[0] == 0`."""
-  if gate[0] == 0:
-    return
-  k, i = wp.tid()
-  nslot = sums.shape[0]
-  c = i // 6
-  f = i % 6
-  mine = wp.vec3(0.0)
-  total = wp.vec3(0.0)
-  for s in range(sums.shape[2] // 6):
-    mine += sums[k, c, s * 6 + f]
-    for j in range(nslot):
-      total += sums[j, c, s * 6 + f]
-  out = wp.vec3(0.0)
-  for ch in range(3):
-    if total[ch] > 0.0:
-      out[ch] = wp.max(mine[ch], 0.0) / total[ch]
-    elif k == nslot - 1:
-      out[ch] = 1.0
-  shares[k, i] = out
-
-
-@wp.kernel
-def _gated_store_shares(
-  gate: wp.array1d[int],
-  field: RelightField,
-  shares: wp.array2d[wp.vec3],
-  slot: int,
-  texels: wp.array4d[wp.float16],
-):
-  """Device-gated `slots.store_shares`: leaves `texels` untouched when `gate[0] == 0`."""
-  if gate[0] == 0:
-    return
-  i = wp.tid()
-  c = i // 6
-  n = field.counts
-  x = c % n[0]
-  y = (c // n[0]) % n[1]
-  z = c // (n[0] * n[1])
-  at = relight_texel(field, i % 6)
-  v = shares[slot, i]
-  for ch in range(3):
-    texels[at[1] + z, at[0] + y, x, ch] = wp.float16(v[ch] - 1.0)
-
-
-@wp.kernel
-def _gated_slot_power(
-  gate: wp.array1d[int],
-  packed: wp.array2d[Light],
-  slot_of: wp.array1d[wp.int32],
-  env_intensity: wp.array1d[float],
-  power: wp.array2d[wp.vec3],
-):
-  """Device-gated row-0 `slots.slot_power`: leaves `power` untouched when `gate[0] == 0`."""
-  if gate[0] == 0:
-    return
-  w = wp.tid()
-  nslot = power.shape[1] - 2
-  for k in range(nslot):
-    power[w, k] = wp.vec3(0.0)
-  if packed.shape[0] > 0:
-    row = w % packed.shape[0]
-    for li in range(slot_of.shape[0]):
-      k = slot_of[li]
-      if k >= 0 and li < packed.shape[1]:
-        light = packed[row, li]
-        if light.active:
-          power[w, k] = power[w, k] + light.color * light.intensity
-  e = env_intensity[w % env_intensity.shape[0]] if env_intensity.shape[0] > 0 else float(0.0)
-  power[w, nslot] = wp.vec3(e)
-  power[w, nslot + 1] = wp.vec3(1.0)
 
 
 def _copy[S](s: S, **changes: object) -> S:

@@ -137,19 +137,6 @@ def _relit_tex(
   return wp.vec3(v[0], v[1], v[2])
 
 
-@wp.func(inline=True)
-def _relit_face(
-  # Model:
-  field: RelightField,
-  # In:
-  q: wp.vec3,
-  slab: int,
-) -> wp.vec3:
-  """Trilinear ratio - 1 of slab `slab` at cell coordinates q (`cube.fetch`'s snapping: the
-  filter weights do not depend on where the slab lies)."""
-  return _relit_tex(field.texture, field, q, slab)
-
-
 @wp.struct
 class GiExtras:
   """Auxiliary GI device tables stored behind a 1-element device array (`Volume.extras`) to keep
@@ -497,7 +484,7 @@ def irradiance(
 ) -> wp.vec4:
   """(E / pi, sky visibility) at `point` of world `worldid` for the hemisphere around unit
   `normal` (the shading normal; `outward`: the geometric normal the lookup is offset along), from
-  the ambient-cube texture, times the world's tint (`relit`).
+  the ambient-cube texture, times the world's tint (`relit_pair`).
 
   E / pi multiplies a Lambertian albedo directly (the split-sum diffuse ambient's units).
   """
@@ -524,28 +511,6 @@ def beyond[V: VolumeFields](
   y = wp.abs(point[1] - vol.centre[1]) - vol.half[1]
   near = 1.0 - wp.clamp(wp.max(x, y) * inv_fade, 0.0, 1.0)
   return 1.0 - near * near
-
-
-@wp.func
-def relit(
-  # Model:
-  field: RelightField,
-  # In:
-  worldid: int,
-  point: wp.vec3,
-  normal: wp.vec3,
-) -> wp.vec3:
-  """World `worldid`'s tint of the shared irradiance at `point` around unit `normal` (the three
-  faces the normal faces, trilinear, blended by the squared normal; three texture fetches);
-  exactly 1 without per-world tint or where the world's ratios are 1."""
-  if field.rows == 0:
-    return wp.vec3(1.0)
-  first = (worldid % field.rows) * 6
-  q = wp.cw_mul(point - field.origin, field.inv_cell)
-  dx = _relit_face(field, q, first + wp.where(normal[0] >= 0.0, 0, 1))
-  dy = _relit_face(field, q, first + wp.where(normal[1] >= 0.0, 2, 3))
-  dz = _relit_face(field, q, first + wp.where(normal[2] >= 0.0, 4, 5))
-  return wp.vec3(1.0) + dx * (normal[0] * normal[0]) + dy * (normal[1] * normal[1]) + dz * (normal[2] * normal[2])
 
 
 @wp.func(inline=True)

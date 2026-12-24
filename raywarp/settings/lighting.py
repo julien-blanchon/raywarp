@@ -72,24 +72,23 @@ class Lights:
     light_grid_cell: cell size of the light visibility grid [m], a minimum: a large scene's cell
       grows to bound the grid's cells and its bake's cost (lattice points x lights,
       `light_grid.MAX_TESTS`) (R; rebuilds the grid).
-    camera_light: camera-attached directional light, unshadowed; "auto" = as the scene authored it
-      (its headlight), True: on (its color the scene's `Lighting.headlight` / MuJoCo
+    camera_light: a light that shines from the camera, without shadows; "auto" = as the scene
+      authored it (its headlight), True: on (its color the scene's `Lighting.headlight` / MuJoCo
       `visual/headlight` diffuse, 0.4 grey without one) (C). Its intensity is display-relative to
       the reference exposure (`exposure.render_ev100`), which MuJoCo scenes and `Lighting` are
       calibrated for: in a scene in physical units (USD, Bitterli, a real interior) it is either
       negligible or blows the image out; use `fill` there.
-    fill: a constant fill added to every lit surface, display-relative: a white diffuse
-      surface (ambient occlusion 1) shows `fill` x `fill_color` of display white at the
-      exposure its world is displayed at (under automatic exposure camera 0's metered one, from
-      the frame after the world's first metering: the first frame after a reset has no fill and
-      is metered without it), whatever the scene's light units. Diffuse only: base color x
-      (1 - metalness) x ambient occlusion x fill (HyperLux's ambient), on top of GI, the
-      environment and the lights (it replaces none of them, and the GI probes do not see it: a
-      change re-bakes nothing). Not the scene's `Lighting.ambient` (an authored ambient light). 0
-      (the default): none. A fill against black shadows, not light (GI brings the bounce light):
-      at most 0.1, since a fill near middle grey (0.18) is what the automatic exposure would
-      expose for (R).
-    fill_color: linear RGB tint of `fill` (R).
+    fill: a little constant light on every surface, as a share of display white: a white diffuse
+      surface (ambient occlusion 1) shows `fill` x `fill_color` of display white at the exposure
+      its world is displayed at (under automatic exposure camera 0's metered one, from the frame
+      after the world's first metering: the first frame after a reset has no fill and is metered
+      without it), whatever the scene's light units. Diffuse only: base color x (1 - metalness) x
+      ambient occlusion x fill (HyperLux's ambient), on top of GI, the environment and the lights
+      (it replaces none of them, and the GI probes do not see it: a change re-bakes nothing). Not
+      the scene's `Lighting.ambient` (an authored ambient light). 0 (the default): none. A fill
+      against black shadows, not light (GI brings the bounce light): at most 0.1, since a fill
+      near middle grey (0.18) is what the automatic exposure would expose for (R).
+    fill_color: colour of `fill`, linear RGB (R).
     emissive_lights: emissive surfaces are also lights: the lights that `upload` made of
       glowing panels, tubes, balls and round primitives (`GpuScene.light_instance`,
       `raywarp.scene.lighting.emissive`) are active; off, the panels only glow where they are
@@ -100,11 +99,11 @@ class Lights:
       unshadowed, through the diffuse lobe and the specular lobe's albedo spread evenly (no
       highlight); None: every light of the point's cell exactly (`shade/lights/sources.py`) (C).
       With 4 lights or fewer every light is exact, whatever the value.
-    visible_lights: camera rays see the emitting surface of the area lights flagged
-      `Light.visible_in_primary_ray` (rect, disk, sphere and cylinder lights without geometry of
-      their own; USD: Omniverse's `visibleInPrimaryRay`, false by default;
-      `shade/lights/visible.py`); off: no light is seen (R).
-    contact_ao: strength of the contact ambient occlusion of the dynamic objects (0: off; 1: all
+    visible_lights: the camera sees the shape of lights with `Light.visible_in_primary_ray=True`
+      (rect, disk, sphere and cylinder lights without geometry of their own; USD: Omniverse's
+      `visibleInPrimaryRay`, false by default; `shade/lights/visible.py`); off: no light is seen
+      (R).
+    contact_ao: how much moving objects darken the indirect light close to them (0: off; 1: all
       the light they block; 0.5: less, for the light that lit objects send back, which is not added;
       about nearest to path tracing over six scenes with moving objects): an analytic,
       deterministic occlusion of each pixel's indirect light (GI, environment, ambient; never the
@@ -149,10 +148,10 @@ class Environment:
   """Image-based lighting and what rays that hit nothing show.
 
   Attributes:
-    enabled: image-based lighting from the scene's environment maps; "auto" = when the scene has
+    enabled: light from the scene's environment maps; "auto" = when the scene has
       maps that light it (C).
     background: rays that hit nothing show the environment map (C).
-    background_color: display (sRGB) color of rays that hit nothing without a background map (R).
+    background_color: display (sRGB) colour of rays that hit nothing without a background map (R).
   """
 
   enabled: Tri = "auto"

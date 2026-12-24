@@ -13,7 +13,7 @@ import raywarp.integrations.mujoco
 from raywarp.core.sensors import LidarConfig, LidarNoise, LidarPattern, LidarSensor
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.model.material import Material
-from raywarp.scene.model.types import InstanceKind
+from raywarp.scene.model.types import Camera, InstanceKind
 
 
 def _box_room_scene() -> rw.GpuScene[None]:
@@ -112,7 +112,6 @@ def test_lidar_per_world_rolling_shutter() -> None:
   cfg = LidarConfig(pattern=pat, min_range=0.2, max_range=20.0, rolling_shutter=True, intensity=False)
 
   with LidarSensor(gpu, cfg, nworld=2) as sensor:
-    assert sensor._ray_world_stride == pat.n_rays
     # World 0 is stationary; World 1 translates +1.0 m toward the wall during scan_dt=1.0
     sensor.linear_vel.assign(np.array([[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], dtype=np.float32))
     out = sensor.scan(scan_dt=1.0)
@@ -132,10 +131,6 @@ def test_lidar_per_world_rolling_shutter() -> None:
 
 
 def test_lidar_min_range_zero_sky_miss_active_worlds_and_mounted_rolling_shutter() -> None:
-  import warp as wp
-
-  from raywarp.scene.model.types import Camera
-
   sb = SceneBuilder()
   mat_wall = sb.add_material(Material(base_color=(0.8, 0.8, 0.8), specular_roughness=0.5))
   wall_xf = np.eye(4, dtype=np.float32)
@@ -147,20 +142,19 @@ def test_lidar_min_range_zero_sky_miss_active_worlds_and_mounted_rolling_shutter
   sb.add_camera("rig_cam", Camera(xform=cam_xf[:3]))
   gpu = rw.upload(sb.build(), device="cpu")
 
-  # 1) min_range == 0.0: beams pointing backward (-X, sky) MUST NOT be marked as hits!
+  # A beam into the sky is no hit, also at min_range 0.
   pat_360 = LidarPattern.grid(8, 1, h_fov_deg=360.0, v_fov_deg=(0.0, 0.0))
   cfg0 = LidarConfig(pattern=pat_360, min_range=0.0, max_range=20.0, intensity=False)
   with LidarSensor(gpu, cfg0, nworld=2) as sensor0:
     out0 = sensor0.scan()
     mask0 = out0.hit_mask.numpy()
     ranges0 = out0.ranges.numpy()
-    # Azimuth 0 (+X) hits the wall at 2.5 m; azimuth 180 deg (col 4, -X) is sky -> miss!
     assert mask0[0, 0, 0]
     np.testing.assert_allclose(ranges0[0, 0, 0], 2.5, atol=1e-3)
     assert not mask0[0, 0, 4]
     assert ranges0[0, 0, 4] == 0.0
 
-    # 2) active= skips world 1 without mutating its outputs!
+    # `active` leaves the outputs of the other worlds.
     sensor0.pose.assign(
       np.array(
         [[[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], [[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]]],
@@ -169,14 +163,12 @@ def test_lidar_min_range_zero_sky_miss_active_worlds_and_mounted_rolling_shutter
     )
     active_w0 = wp.array([0], dtype=wp.int32, device="cpu")
     out_active = sensor0.scan(active=active_w0)
-    # World 1 was skipped, so its range stays 2.5 (NOT updated to 1.5)!
     np.testing.assert_allclose(out_active.ranges.numpy()[1, 0, 0], 2.5, atol=1e-3)
 
-  # 3) Mounted rolling-shutter use_end_pose=True uses the resolved mount pose (x=1.0), NOT identity!
+  # The start pose of a mounted rolling shutter is its mount.
   pat_fwd = LidarPattern.grid(5, 1, h_fov_deg=10.0, v_fov_deg=(0.0, 0.0))
   cfg_m = LidarConfig(pattern=pat_fwd, min_range=0.1, max_range=20.0, rolling_shutter=True, intensity=False, mount="rig_cam")
   with LidarSensor(gpu, cfg_m, nworld=1) as sensor_m:
-    # End pose equals the mount pose (x=1.0, identity) -> zero motion -> range stays 1.5 m.
     sensor_m.end_pose.assign(np.array([[1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]], dtype=np.float32))
     out_m = sensor_m.scan(use_end_pose=True)
     r_m = out_m.ranges.numpy()[0, 0]

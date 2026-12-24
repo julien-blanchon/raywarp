@@ -165,13 +165,11 @@ def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field g
   wants: Sequence[int],
   *,
   device: wp.Device,
-  scale: int = 1,
   footprint: float = 1.0,
   optics: tuple[float, float, float] = (0.0, 1.0, 0.0),
 ) -> wp.array[kernel_structs.Lens, [NCam]]:
   """The (ncam,) `kernel_structs.Lens` table of the cameras of image `sizes` on `device` (`wants`:
-  each camera's `Lens.wants`; `scale`: the rendered image's scale over `sizes`, `Lens.scale`;
-  `footprint`: `Lens.footprint`;
+  each camera's `Lens.wants`; `footprint`: `Lens.footprint`;
   `optics`: (aperture_radius, focus_distance, rolling_shutter))."""
   aperture_radius, focus_distance, rolling_shutter = optics
   lenses = []
@@ -183,7 +181,6 @@ def _lens_table[NCam: IntVar](  # noqa: PLR0913  # one sequence per Lens field g
     lens.exposure = float(2.0 ** float(spec.exposure))
     lens.adr = a
     lens.wants = want
-    lens.scale = scale
     lens.footprint = footprint
     lens.aperture_radius = float(aperture_radius)
     lens.focus_distance = float(focus_distance)
@@ -299,7 +296,6 @@ class CameraRig[NWorld: IntVar]:
     self.lens: wp.array[kernel_structs.Lens, [int]] = _lens_table(
       specs, self.sizes, self.clips, self.adr, self.wants, device=device, optics=self._optics
     )
-    self._scaled: dict[int, wp.array[kernel_structs.Lens, [int]]] = {}
     self._tables(scene, specs)
     self._locals(specs)
     self.free_pose: wp.array[wp.transformf, [NWorld, int]] = wp.zeros((nworld, self.ncam), dtype=wp.transformf, device=device)
@@ -398,25 +394,18 @@ class CameraRig[NWorld: IntVar]:
     return True
 
   def _write_lens(self) -> None:
-    """Rewrites the lens table and the supersampled ones in place (captured graphs keep reading
-    the same arrays)."""
-    self.lens.assign(self._table(1))
-    for n, table in self._scaled.items():
-      table.assign(self._table(n))
-
-  def _table(self, n: int) -> wp.array[kernel_structs.Lens, [int]]:
-    """The lens table of the cameras rendered at n x their resolution (buffer addresses x n²)."""
-    adr = [a * n * n for a in self.adr]
-    return _lens_table(
-      self.specs,
-      self.sizes,
-      self.clips,
-      adr,
-      self.wants,
-      device=self.device,
-      scale=n,
-      footprint=self._footprint,
-      optics=self._optics,
+    """Rewrites the lens table in place (captured graphs keep reading the same array)."""
+    self.lens.assign(
+      _lens_table(
+        self.specs,
+        self.sizes,
+        self.clips,
+        self.adr,
+        self.wants,
+        device=self.device,
+        footprint=self._footprint,
+        optics=self._optics,
+      )
     )
 
   def set_lens_optics(self, *, aperture_radius: float, focus_distance: float, rolling_shutter: float) -> None:
@@ -440,20 +429,6 @@ class CameraRig[NWorld: IntVar]:
     if wants != self.wants:
       self.wants = wants
       self._write_lens()
-
-  def scaled_lens(self, n: int) -> wp.array[kernel_structs.Lens, [int]]:
-    """The lens table of the cameras rendered at n x their resolution (buffer addresses x n²).
-
-    Raises:
-      ValueError: for a factor below 1.
-    """
-    if n < 1:
-      raise ValueError(f"scaled_lens: the supersampling factor must be >= 1, got {n}")
-    if n not in self._scaled:
-      self._scaled[n] = self._table(n)
-      if self.rays is not None:
-        _BUNDLE_LENS_RIGS[self._scaled[n]] = self
-    return self._scaled[n]
 
   def _locals(self, specs: list[CameraSpec]) -> None:
     """The mounted cameras' offsets from their scene cameras (identity without one)."""
