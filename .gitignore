@@ -5,13 +5,13 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .ruff_cache/
-# Local run outputs (reports, renders, timings). Durable evidence goes to the HF bucket; the
-# formerly tracked tree is archived at hf://buckets/blanchon/mujoco-warp-pbr/archive/repo-results-2026-11-02/.
+# Local run outputs (reports, renders, timings).
 /results/
 /benchmarks/results/
 /internal/
 .claude/worktrees/
 MUJOCO_LOG.TXT
+/build/
 /dist/
 # The pinned native archives and build cache CI keeps inside the checkout (ci.yml / release.yml).
 /.native-archives/
@@ -22,6 +22,7 @@ MUJOCO_LOG.TXT
 !/raywarp/_native/mdl/
 /raywarp/_native/mdl/*
 !/raywarp/_native/mdl/__init__.py
+/raywarp/scene/images/loops/loops.bin
 
 # Read-only reference repos
 context/

@@ -12,7 +12,6 @@ perspective and orthographic cameras directly into Raywarp's format-neutral `Sce
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import io
 import math
@@ -27,6 +26,7 @@ from PIL import Image
 if TYPE_CHECKING:
   from shape_extensions import IntVar
 
+from raywarp._base.threads import parallel_map
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
 from raywarp.formats.gltf import schema
 from raywarp.formats.gltf.reader import (
@@ -390,11 +390,9 @@ class _SceneReader:
           except (OSError, ValueError):
             pass
     if len(sg_jobs) >= 2:
-      workers = min(32, os.cpu_count() or 4, len(sg_jobs))
-      with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gltf-sg") as pool:
-        for res in pool.map(self._bake_spec_gloss_job, sg_jobs):
-          if res is not None:
-            self._spec_gloss_baked[res[0]] = (res[1], res[2])
+      for res in parallel_map(self._bake_spec_gloss_job, sg_jobs):
+        if res is not None:
+          self._spec_gloss_baked[res[0]] = (res[1], res[2])
 
   # Images & textures -------------------------------------------------------------------------
 
@@ -417,8 +415,8 @@ class _SceneReader:
         try:
           with Image.open(path) as img:
             arr = decode_pil_array(img)
-        except (OSError, ValueError):
-          self.report.drop("gltf.image.decode_failed", f"texture{texture_index}")
+        except (OSError, ValueError) as error:
+          self.report.unreadable_file(str(path), str(error), name="gltf.image.decode_failed")
           return None
         self._decoded_images[source] = arr
         return arr
@@ -428,8 +426,8 @@ class _SceneReader:
     try:
       with Image.open(io.BytesIO(self.gltf.image_bytes(source))) as img:
         arr = decode_pil_array(img)
-    except (OSError, ValueError):
-      self.report.drop("gltf.image.decode_failed", f"texture{texture_index}")
+    except (OSError, ValueError) as error:
+      self.report.unreadable_file(f"{self.gltf.path} (image {source})", str(error), name="gltf.image.decode_failed")
       return None
     self._decoded_images[source] = arr
     return arr

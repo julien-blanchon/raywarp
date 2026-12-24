@@ -664,7 +664,7 @@ class LidarSensor[S]:
       w_arr = self._no_worlds if active is None else active
       nunit = self.nworld if active is None else active.shape[0]
       if use_end_pose:
-        if self.config.mount is not None and getattr(self.scene.binding, "_ncam_usd", 0) > 0:
+        if self.config.mount is not None:
           self.scene.binding.write_tables(sim)
         slots = self.renderer._scene_slots(sim)  # noqa: SLF001
         self.renderer._rig.resolve_poses(slots.get("camera.pos"), slots.get("camera.rot"))  # noqa: SLF001

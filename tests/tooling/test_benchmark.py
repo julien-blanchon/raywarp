@@ -5,14 +5,16 @@ from __future__ import annotations
 
 import json
 import shutil
+from collections.abc import Mapping
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 import raywarp as rw
-from benchmarks import costs, matrix, measure, renderer, scene, sequence, temporal
+from benchmarks import costs, matrix, measure, renderer, robots, scene, sequence, temporal
 from benchmarks.__main__ import scene_files
+from benchmarks.renderers import raywarp as ours
 from examples.demos import _scenes
 from raywarp.viewer.scenes import demo
 from tools.release import benchmark_scenes
@@ -31,10 +33,26 @@ def test_renderer_lists_its_modes(name: str) -> None:
   assert renderer.modes(name)
 
 
-def test_cost_variants_change_the_balanced_settings() -> None:
-  balanced = rw.RenderSettings().replace({**rw.BALANCED, "gi.enabled": True})  # the test session turns it off
-  for changes, _ in costs.VARIANTS.values():
-    assert balanced.replace(changes) != balanced
+def test_costs_turns_off_what_the_scene_uses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+  """Both parts, on a CPU scene in place of the benchmark's."""
+  b = rw.SceneBuilder()
+  b.add_instance("box", size=(1.0, 1.0, 0.1), color=(0.8, 0.2, 0.1, 1.0))
+  b.add_light(rw.Light.point((0.5, 0.0, 1.5), intensity=20.0))
+  b.add_camera("cam", rw.scene.Camera(xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]]))
+  source = ours.Source(rw.upload(b.build(), "cpu"), None, None, None)
+  settings = rw.RenderSettings().replace({**rw.FAST, "gi.enabled": False, "performance.traversal": "software"})
+
+  def small(job: measure.Job, source: ours.Source, changes: Mapping[str, object]) -> rw.Renderer:
+    return rw.Renderer(source.gpu, nworld=job.worlds, resolution=(job.width, job.height), settings=settings.replace(changes))
+
+  monkeypatch.setattr(ours, "upload", lambda _: source)
+  monkeypatch.setattr(ours, "renderer", small)
+  monkeypatch.setattr(measure, "frame_times", lambda *_: [2.0])
+  job = measure.Job(scene.load("atelier"), costs.BASE, 2, 24, 16, tmp_path)
+  for part in ("images", "times"):
+    balanced, shadows = costs.rows(job, part)  # nothing else in this scene
+    assert (balanced["variant"], shadows["variant"]) == ("balanced", "shadows")
+    assert shadows["changes"] == {"shadows.enabled": False}
 
 
 def test_image_change_reports_the_worst_view() -> None:
@@ -55,6 +73,17 @@ def test_matrix_reports_what_grows_too_fast_and_what_got_slower(tmp_path: Path, 
   slower = matrix.report(tmp_path, "new", "old")
   assert slower == ["atelier 64 512x512: 64.0 ms -> 128.0"]
   assert "2.00x  atelier, 512x512: 1 to 64 worlds" in capsys.readouterr().out
+
+
+def test_robots_report_shows_the_newest_rows_and_the_peak(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+  row = {"scene": "franka", "gpu": "g", "commit": "new", "mode": "fast", "size": [128, 128], "work": "direct light"}
+  timed = [{"worlds": n, "ms": ms, "step_ms": 2 * ms, "memory_mb": 1024} for n, ms in ((64, 9.0), (64, 1.0), (512, 4.0))]
+  lines = [json.dumps(row | cell) for cell in (*timed, {"worlds": 4096, "error": "failed to allocate"})]
+  (tmp_path / "robots.jsonl").write_text("\n".join(lines))
+  robots.report(tmp_path / "robots.jsonl", "new")
+  out = capsys.readouterr().out
+  assert "| franka | fast | 128x128 | 64 | 64,000 | 32,000 | 1.00 | 2.00 | 1.0 GB |" in out
+  assert "| 512 | 128,000 (peak) | 64,000 |" in out and "failed to allocate" in out and "- fast: direct light" in out
 
 
 def test_change_error_ignores_motion_and_sees_a_spark() -> None:

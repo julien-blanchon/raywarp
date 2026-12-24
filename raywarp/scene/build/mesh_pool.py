@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import math
 from typing import Final, TypedDict, final
 
 import numpy as np
 import numpy.typing as npt
 
+from raywarp.scene.images.loops import content
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.tables import Meshes
 from raywarp.scene.model.types import NO_MESH, Array, Column, MeshId, Rows
@@ -65,7 +67,7 @@ def _all_finite(values: Array) -> bool:
   """Whether every element of `values` is finite, without allocating a full boolean temporary."""
   if values.size == 0:
     return True
-  return bool(np.isfinite(values.min()) and np.isfinite(values.max()))
+  return math.isfinite(values.min()) and math.isfinite(values.max())
 
 
 def finite_attributes(attributes: MeshAttributes, report: LoadReport, where: object, *, source: str = "Mesh") -> MeshAttributes:
@@ -132,7 +134,7 @@ class _Mesh:
         h.update(b"-")
       else:
         h.update(np.asarray(a.shape, np.int64).tobytes())
-        h.update(a)  # validated pools are C-contiguous: hash their buffer without a payload copy
+        h.update(content(a))  # (validated pools are C-contiguous)
     return h.digest()
 
 
@@ -266,8 +268,9 @@ class MeshPool:
     u10 = u0 + (0 if u is None else len(u))  # the second UV set follows the first in the uvs pool
     chunks["points"].append(mesh.points)
     chunks["tris"].append(mesh.tris)
+    absent = np.broadcast_to(np.array(-1, np.int32), mesh.tris.shape)
     for name, idx in (("normal_idx", ni), ("uv_idx", ui), ("uv1_idx", u1i), ("color_idx", ci)):
-      chunks[name].append(idx if idx is not None else np.full_like(mesh.tris, -1))
+      chunks[name].append(absent if idx is None else idx)
     for name, values in (("normals", n), ("uvs", u), ("uvs", u1), ("colors", c)):
       if values is not None:
         chunks[name].append(values)
@@ -275,7 +278,8 @@ class MeshPool:
     sizes["points"] += len(mesh.points)
     sizes["tris"] += len(mesh.tris)
     p = mesh.points
-    aabb = np.stack([p.min(axis=0), p.max(axis=0)]) if len(p) else np.zeros((2, 3), np.float32)
+    # Column by column: numpy's reductions over the short last axis are 7 times slower.
+    aabb = np.array([[x.min() for x in p.T], [x.max() for x in p.T]], np.float32) if len(p) else np.zeros((2, 3), np.float32)
 
     def num(a: Array | None) -> int:
       """Rows of an optional pool (0: absent)."""
@@ -308,6 +312,10 @@ class MeshPool:
       self._aabb.append(aabb)
       start += count
     return ids
+
+  def digest(self) -> str:
+    """A digest of the meshes added, in order: two pools with the same one have the same `table`."""
+    return hashlib.blake2b(b"".join(self._keys), digest_size=20).hexdigest()
 
   def table(self) -> Meshes:
     """The `Meshes` table of every mesh added.

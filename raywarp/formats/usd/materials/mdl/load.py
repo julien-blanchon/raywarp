@@ -62,7 +62,8 @@ class Session:
     # DB name (one per module root's scope: a texture is visible in its own scope only).
     self.textures: dict[sdk.DbName, tuple[str, ColorSpace | None]] = {}
     self.unit_normals: dict[str, bool] = {}  # whether an image stores unit normals, by file (`Dag`)
-    self.undecodable: set[sdk.DbName] = set()  # the input textures that do not decode (tried once)
+    # The files of the input textures that do not decode (tried once).
+    self.undecodable: dict[sdk.DbName, str] = {}
     self._no_default: dict[tuple[str, str], tuple[str, ...]] = {}  # parameters without defaults per (root, def)
 
   def transaction(self, root: str, lane: int = 0) -> st.ITransaction:
@@ -146,7 +147,7 @@ class Session:
     b = self.api.bindings
     image = tr.create_as(b.IImage, "Image")
     if image.reset_file(path) != 0 and not self._decoded(image, path):
-      self.undecodable.add(name)
+      self.undecodable[name] = path
       return None
     tr.store(image, f"{name}::image")
     texture = tr.create_as(b.ITexture, "Texture")

@@ -101,7 +101,7 @@ class Cameras:
       lighting = Lighting(default_lights(int(newton.Axis.from_any(model.up_axis)))) if c.lighting is None else c.lighting
       # Isaac's own per-world material tables color the shapes (not `world_colors`).
       adapter = Options(load_textures=c.load_textures, particle_meshes=False, world_colors=False)
-      host = newton_load(model, adapter=adapter, lighting=lighting)
+      host = newton_load(model, options=SceneOptions(missing_files=c.missing_files), adapter=adapter, lighting=lighting)
       binding = newton_binding(host, model, adapter=adapter)
     else:
       host, binding = self._ingest_usd(model, source)

@@ -98,6 +98,7 @@ def test_shared_scenery_renders_on_another_device_than_the_model():
   tf[cylinder, 0] -= 0.5
   model.shape_transform.assign(tf)
   r.render(state)
+  wp.synchronize_device("cuda:0")  # the check reads what the GPU has found so far
   with pytest.raises(ValueError, match=r"shared scenery .* moved or changed after the first frame"):
     r.render(state)
 

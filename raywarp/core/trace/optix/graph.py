@@ -73,13 +73,14 @@ class Segments:
       with contextlib.suppress(Exception):
         wp.capture_end(stream=self.stream)
 
-  def cut(self, work: Callable[[wp.Stream], None], check: Callable[[], str | None] | None = None) -> None:
-    """Ends the current segment; `work(stream)` runs between it and the next one at launch, and
-    `check()` (why the replay is refused, or None) before the first segment."""
+  def cut(self, make_work: Callable[[], Callable[[wp.Stream], None]], check: Callable[[], str | None] | None = None) -> None:
+    """Ends the current segment and begins the next one. `make_work()` runs now, between the two
+    captures, and returns `work`: `work(stream)` runs there at each launch, and `check()` (why the
+    replay is refused, or None) before the first segment."""
     if check is not None:
       self.checks.append(check)
     self.parts.append(wp.capture_end(stream=self.stream))
-    self.parts.append(work)
+    self.parts.append(make_work())
     wp.capture_begin(stream=self.stream)
 
   @property

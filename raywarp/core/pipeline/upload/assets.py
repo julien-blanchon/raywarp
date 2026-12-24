@@ -9,7 +9,9 @@ import numpy as np
 from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuEnvironment, Meshes
 from raywarp.core.pipeline.platform.kept import Kept
 from raywarp.core.pipeline.textures.pool import PoolTexture
+from raywarp.core.pipeline.upload.meshes import table_digests
 from raywarp.scene.model.report import LoadReport
+from raywarp.scene.model.tables import Meshes as HostMeshes
 
 
 @final
@@ -38,6 +40,16 @@ class AssetCache:
     self.meshes: Kept[Meshes] = Kept()
     self.tangents: Kept[np.ndarray[[int], np.dtype[np.uint32]]] = Kept()
     self.environments: Kept[tuple[GpuEnvironment, LoadReport]] = Kept()
+    self._digests: tuple[HostMeshes, dict[str, str]] | None = None
+
+  def mesh_digests(self, meshes: HostMeshes) -> dict[str, str]:
+    """`table_digests` of `meshes`, kept for the next upload when nobody can write to them."""
+    if self._digests is None or self._digests[0] is not meshes:
+      digests = table_digests(meshes)
+      if any(column.flags["WRITEABLE"] for column in meshes.arrays().values()):
+        return digests
+      self._digests = meshes, digests
+    return self._digests[1]
 
   def drop_unused(self) -> None:
     """Forgets the assets the upload that ends did not use."""

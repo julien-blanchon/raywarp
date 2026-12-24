@@ -4,9 +4,7 @@ transforms, and the files it references (`Gltf`)."""
 from __future__ import annotations
 
 import base64
-import concurrent.futures
 import io
-import os
 import urllib.parse
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, cast, final
@@ -14,6 +12,7 @@ from typing import TYPE_CHECKING, Final, cast, final
 import numpy as np
 from PIL import Image
 
+from raywarp._base.threads import parallel_map
 from raywarp.formats.gltf import schema
 from raywarp.scene.model.types import itemsize
 from raywarp.scene.model.xform import quat_to_matrix
@@ -144,6 +143,8 @@ class Gltf:
     self.path = path
     self.doc = schema.load_gltf_document(path)
     self._buffers: dict[int, bytes] = {}
+    self._root = path.parent.resolve()
+    self._paths: dict[str, Path] = {}  # by URI (`uri_path`): resolving one asks the disk for every folder above it
     self._check_extensions()
 
   def _check_extensions(self) -> None:
@@ -162,6 +163,8 @@ class Gltf:
     """
     if not uri or uri.startswith("data:"):
       return None
+    if uri in self._paths:
+      return self._paths[uri]
     parsed = urllib.parse.urlsplit(uri)
     if parsed.scheme or parsed.netloc:
       raise ValueError(f"{self.path}: external URI {uri!r} with a scheme or host is not allowed")
@@ -169,12 +172,13 @@ class Gltf:
     if "\x00" in decoded:
       raise ValueError(f"{self.path}: external URI {uri!r} contains a null byte")
     rel = Path(decoded)
-    root = self.path.parent.resolve()
+    root = self._root
     if rel.is_absolute():
       raise ValueError(f"{self.path}: external URI {uri!r} escapes asset root {root}")
     target = (root / rel).resolve()
     if not target.is_relative_to(root):
       raise ValueError(f"{self.path}: external URI {uri!r} escapes asset root {root}")
+    self._paths[uri] = target
     return target
 
   def files(self) -> list[Path]:
@@ -200,8 +204,9 @@ class Gltf:
         self._buffers[index] = external.read_bytes()
     return self._buffers[index]
 
-  def view_bytes(self, view_index: int) -> bytes:
-    """The bytes of buffer view `view_index`."""
+  def view_bytes(self, view_index: int) -> memoryview:
+    """The bytes of buffer view `view_index`, not copied: one view can hold a whole scene, and every
+    accessor reads its own."""
     view = self.doc.bufferViews[view_index]
     data = self._buffer(view.buffer)
     offset = view.byteOffset or 0
@@ -211,7 +216,7 @@ class Gltf:
         f"{self.path}: bufferView {view_index} range [{offset}, {offset + (length or 0)})"
         f" out of bounds for buffer {view.buffer} ({len(data)} B)"
       )
-    return data[offset : offset + length]
+    return memoryview(data)[offset : offset + length]
 
   def accessor(self, index: int) -> Accessor:
     """Accessor `index` as (count,) or (count, n) values (normalised integers as floats: unsigned
@@ -280,7 +285,7 @@ class Gltf:
     """The encoded bytes of image `source` (buffer view, data URI or file)."""
     image = self.doc.images[source]
     if image.bufferView is not None:
-      return self.view_bytes(image.bufferView)
+      return bytes(self.view_bytes(image.bufferView))
     if image.uri is None:
       raise ValueError(f"{self.path}: image {source} has neither bufferView nor URI")
     if image.uri.startswith("data:"):
@@ -361,10 +366,8 @@ class Gltf:
   def decode_images(
     self,
     sources: Iterable[int],
-    *,
-    max_workers: int | None = None,
   ) -> dict[int, np.ndarray[[int, int, int], np.dtype[np.uint8 | np.float32]]]:
-    """Decodes multiple glTF image indices in parallel using a thread pool (Pillow C codecs
+    """Decodes multiple glTF image indices in parallel (Pillow C codecs
     release the GIL, cutting multi-hundred-texture scenes like Bistro from minutes to seconds)."""
     unique = sorted(set(sources))
     if not unique:
@@ -381,12 +384,7 @@ class Gltf:
         if not 0 <= buf_idx < len(self.doc.buffers):
           raise ValueError(f"{self.path}: bufferView {bv} buffer {buf_idx} out of range ({len(self.doc.buffers)} buffers)")
         self._buffer(buf_idx)
-    if len(unique) == 1 or max_workers == 1:
-      return {src: self.decode_image(src) for src in unique}
-    workers = min(32, os.cpu_count() or 4, len(unique)) if max_workers is None else max(1, min(max_workers, len(unique)))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=workers, thread_name_prefix="gltf-img") as pool:
-      decoded = list(pool.map(self.decode_image, unique))
-    return dict(zip(unique, decoded, strict=True))
+    return dict(zip(unique, parallel_map(self.decode_image, unique), strict=True))
 
   def image(self, texture_index: int | None) -> Image.Image:
     """The decoded image of texture `texture_index`.

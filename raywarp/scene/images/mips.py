@@ -13,6 +13,7 @@ from typing import Final, Literal
 
 import numpy as np
 
+from raywarp.scene.images import loops
 from raywarp.scene.model.types import Array, Texels
 
 # sRGB transfer function (IEC 61966-2-1): the encoded and the linear value where its linear segment
@@ -23,8 +24,6 @@ _LINEAR_KNEE: Final = 0.0031308
 _NO_ALPHA: Final = (1, 3)
 # The alpha channel of RGBA.
 _ALPHA: Final = 3
-# Source texels per row strip of `reduce_u8` (a few MB of float32 at a time).
-_REDUCE_STRIP_TEXELS: Final = 1 << 20
 
 # How 8-bit color channels encode linear values: as they are, the sRGB curve, or a pure gamma
 # (its exponent). Mips filter in linear (`downsample`); alpha is always linear.
@@ -148,16 +147,20 @@ def linear_to_srgb_u8(x: Array) -> Array:
   arr = np.asarray(x)
   if arr.dtype == np.float16:
     arr = arr.astype(np.float32)
-  clean = np.nan_to_num(arr, nan=0.0, posinf=1.0, neginf=0.0)
-  idx = np.rint(np.clip(clean, 0.0, 1.0) * float(_SRGB_LUT_SIZE - 1)).astype(np.int32)
-  return LINEAR_TO_SRGB_LUT[idx]
+  codes = np.rint(unit_clip(arr) * float(_SRGB_LUT_SIZE - 1)).astype(np.uint16)
+  return np.take(LINEAR_TO_SRGB_LUT, codes, mode="clip")  # (`mode`: no bounds check first)
+
+
+def unit_clip(values: Array) -> Array:
+  """Float `values` clipped to [0, 1], NaN to 0 (`fmax` of a number and a NaN is the number)."""
+  return np.fmin(np.fmax(values, 0.0), 1.0)
 
 
 def _encode_color(values: Array, transfer: Transfer) -> Array:
   """8-bit codes of linear color values (clipped to [0, 1]) in `transfer`."""
   if transfer == "srgb":
     return linear_to_srgb_u8(values)
-  clipped = np.clip(np.nan_to_num(values, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
+  clipped = unit_clip(values)
   encoded = clipped if transfer == "linear" else clipped ** (1.0 / float(transfer))
   return (encoded * 255.0 + 0.5).astype(np.uint8)
 
@@ -176,41 +179,23 @@ def encode_u8(values: Array, *, transfer: Transfer) -> Texels:
 _CODES_LINEAR: Final = read_only((np.arange(256) / 255.0).astype(np.float32))
 
 
-def reduce_u8_work(width: int, height: int, channels: int) -> int:
-  """Bytes `reduce_u8` holds besides its input: the edge pad copy and one strip's float32 copies
-  (the decode, the row sums, the cell sums)."""
-  return width * height * channels + 4 * _REDUCE_STRIP_TEXELS * channels * 3
-
-
 def reduce_u8(pixels: Texels, factor: int, *, transfer: Transfer) -> Texels:
   """8-bit (h, w, c) texels box-filtered by `factor` in linear light: the color channels decoded
   with `transfer`, averaged, encoded again (a last alpha channel of 2 or 4 averaged as is);
   edges padded by replication (`box_reduce`)."""
   if factor == 1:
     return pixels
-  h, w, c = pixels.shape
-  color = c if c in _NO_ALPHA else c - 1
+  color = pixels.shape[2] if pixels.shape[2] in _NO_ALPHA else pixels.shape[2] - 1
   lut = decode_lut(transfer)
-  ph, pw = ceil_div(h, factor) * factor, ceil_div(w, factor) * factor
-  if (ph, pw) != (h, w):
-    pixels = np.pad(pixels, ((0, ph - h), (0, pw - w), (0, 0)), mode="edge")
-  out = np.empty((ph // factor, pw // factor, c), np.float32)
-  # Row strips of whole output rows (a few MB of float32 at a time), summed by strided adds.
-  step = max(1, _REDUCE_STRIP_TEXELS // (pw * factor)) * factor
-  for y in range(0, ph, step):
-    block = pixels[y : y + step]
-    linear = np.empty(block.shape, np.float32)
-    linear[..., :color] = (_CODES_LINEAR if lut is None else lut)[block[..., :color]]
-    linear[..., color:] = _CODES_LINEAR[block[..., color:]]
-    rows = linear[0::factor].copy()
-    for k in range(1, factor):
-      rows += linear[k::factor]
-    cells = rows[:, 0::factor].copy()
-    for k in range(1, factor):
-      cells += rows[:, k::factor]
-    out[y // factor : (y + step) // factor] = cells
-  out *= 1.0 / (factor * factor)
-  return encode_u8(out, transfer=transfer)
+  channels = [_CODES_LINEAR if lut is None or k >= color else lut for k in range(pixels.shape[2])]
+  return loops.reduce_u8(
+    pixels,
+    factor,
+    decode=np.stack(channels),
+    color=color,
+    encode=LINEAR_TO_SRGB_LUT if transfer == "srgb" else None,
+    power=1.0 if isinstance(transfer, str) else 1.0 / float(transfer),
+  )
 
 
 def downsample(image: Texels, *, transfer: Transfer) -> Texels:

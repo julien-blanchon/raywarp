@@ -186,7 +186,6 @@ def test_uploader_forwards_device_to_bc_encode_chain_gpu(monkeypatch: pytest.Mon
     pinned=True,
     device_textures=True,
     parallel_launch=True,
-    blackwell_rtx=False,
   )
   monkeypatch.setattr(tex_uploader, "device_caps", lambda _dev: fake_cuda_caps)
   seen_devices: list[object] = []

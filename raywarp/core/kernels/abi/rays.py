@@ -1,12 +1,10 @@
-"""Ray-query types: the `Ray`, `Hit` and geometry structs and the `Tracer` contract.
+"""Ray-query types: the `Ray`, `Hit` and geometry structs.
 
 The geometry structs gather every array a ray query reads: the common part (`GeometryFields`)
-plus the software traversal's (`SoftwareGeometry`) or the OptiX backend's (`OptixGeometry`). A
-`Tracer` is the set of ray queries a kernel body calls (`pixel.make_render_pixel`), built by a trace
-backend (`core/trace/backend.py`) for some `TraceFeatures`: the software backend's come from
-`query.make_trace` (MuJoCo Warp's scene BVH + per-instance intersection, `cast.py` / `ordered.py`,
-specialised on the instance types present); the OptiX backend's (`trace/optix/device/trace.py`) have
-the same signatures.
+plus the software traversal's (`SoftwareGeometry`) or the OptiX backend's (`OptixGeometry`). The
+software ray queries come from `query.make_trace` (MuJoCo Warp's scene BVH + per-instance
+intersection, `cast.py` / `ordered.py`, specialised on the instance types present); the OptiX
+backend's (`trace/optix/device/trace.py`) have the same signatures.
 
 Mesh BVH frames: MuJoCo stores mesh vertices in the mesh's principal inertia frame, which for
 CAD-style assets is an arbitrary rotation of the authored, axis-aligned frame. Long axis-aligned
@@ -25,11 +23,10 @@ the rotated frame in world units and scales what it reads from mesh vertices (`f
 
 from __future__ import annotations
 
-import dataclasses
 import functools
 import inspect
 from collections.abc import Callable
-from typing import Final, NamedTuple, Protocol, cast, final
+from typing import Final, NamedTuple, Protocol, cast
 
 import numpy as np
 import warp as wp
@@ -546,25 +543,6 @@ type Trees = tuple[bool, bool, bool, bool, int]
 # A ray query over a backend's geometry G: query(geo, worldid, origin, direction, max_dist) -> R
 # (`query.make_trace`: G = SoftwareFields; `trace.optix.device.trace.make_trace`: G = OptixFields).
 type RayQuery[G: GeometryFields, R] = Callable[[G, int, wp.vec3, wp.vec3, float], R]
-# A `Tracer`'s closest-hit query (the closest hit before max_dist, instance -1: none): the software
-# traversal's or the OptiX backend's (a kernel body is built for one backend's geometry).
-type ClosestQuery = RayQuery[SoftwareFields, Hit] | RayQuery[OptixFields, Hit]
-# A `Tracer`'s any-hit query: whether anything is hit before max_dist.
-type AnyQuery = RayQuery[SoftwareFields, bool] | RayQuery[OptixFields, bool]
-# The queries as the device functions that call them see them: generic over the geometry G
-# (`device_generic`, `[G: GeometryFields]`: render bodies, cut-out / counter wrappers, reflection,
-# temporal and probe rays). A kernel is built for one backend, whose `Tracer` queries take that
-# backend's geometry (`ClosestQuery` / `AnyQuery`); `widen` gives their generic view.
-type BodyClosest = RayQuery[GeometryFields, Hit]
-type BodyAny = RayQuery[GeometryFields, bool]
-# A shadow ray's RGB transmittance through translucent casters (0: blocked).
-type ShadowQuery = RayQuery[SoftwareFields, wp.vec3] | RayQuery[OptixFields, wp.vec3]
-type BodyShadow = RayQuery[GeometryFields, wp.vec3]
-# leave(geo, worldid, instance, origin, direction, hit) -> Hit: `hit`, the closest hit of a ray from
-# `origin` inside `instance`, or the face the ray leaves that instance through where it is nearer
-# (`Tracer.leave`).
-type LeaveQuery = Callable[[OptixFields, int, int, wp.vec3, wp.vec3, Hit], Hit]
-type BodyLeave = Callable[[GeometryFields, int, int, wp.vec3, wp.vec3, Hit], Hit]
 
 
 @wp.func(inline=True)
@@ -627,7 +605,7 @@ def instance_pose(*, compact: bool, bound: int = 0) -> Callable[[GeometryFields,
 
 
 def widen[R](query: RayQuery[SoftwareFields, R] | RayQuery[OptixFields, R]) -> RayQuery[GeometryFields, R]:
-  """A backend's ray query as the generic device functions call it (`BodyClosest` / `BodyAny`).
+  """A backend's ray query as the generic device functions call it.
 
   The one cast between the backends' geometry types and the generic view: a kernel is built for
   one backend (its geometry struct and queries travel together), which the type checker cannot see
@@ -640,115 +618,12 @@ def widen[R](query: RayQuery[SoftwareFields, R] | RayQuery[OptixFields, R]) -> R
 type CastRay = Callable[[SoftwareFields, int, Ray], Hit]
 
 
-class Tracer(NamedTuple):
-  """The ray queries of one kernel body (`TraceBackend.tracer`), all with the `make_trace`
-  signatures.
-
-  Attributes:
-    closest: closest hit, back faces culled as the build asks.
-    any_hit: whether anything is hit before max_dist.
-    shadow: a shadow ray's RGB transmittance through translucent casters, one terminating walk
-      (`Features.translucent_shadows`; None: none, the shadow rays are `any_hit` queries).
-    leave: the exit face of a primitive a camera ray travels inside, where `closest` does not
-      report it as the software traversal does (`optix.trace.make_leave`; None: `closest` does).
-  """
-
-  closest: ClosestQuery
-  any_hit: AnyQuery
-  shadow: ShadowQuery | None = None
-  leave: LeaveQuery | None = None
-
-
 class AlphaTest(NamedTuple):
   """How the software queries alpha-test their candidates (`Features.alpha_cutout`): the texture
   coordinates the opacity maps read (`cutout.make_cut_away`)."""
 
   live_uv: bool  # Features.live_material_uv
   world_uv: bool  # Features.world_uv
-
-
-class TraceFeatures(Protocol):
-  """What a `Tracer` is specialised on: `Features` satisfies it, `ProbeFeatures` names a few
-  fields."""
-
-  @property
-  def shape_types(self) -> tuple[int, ...]:
-    """Instance types the queries intersect."""
-    ...
-
-  @property
-  def trees(self) -> Trees:
-    """`Features.trees`."""
-    ...
-
-  @property
-  def ordered_traversal(self) -> bool:
-    """Nearest-first traversal (`ordered.py`) instead of MuJoCo Warp's."""
-    ...
-
-  @property
-  def two_sided(self) -> bool:
-    """Culling skips the instances flagged in `GeometryFields.instance_twosided`."""
-    ...
-
-  @property
-  def translucent_shadows(self) -> bool:
-    """Shadow rays pass translucent casters (`Tracer.shadow`)."""
-    ...
-
-  @property
-  def glass_shapes(self) -> bool:
-    """Camera rays leave solid glass spheres and boxes through their analytic exit
-    (`Tracer.leave`, OptiX)."""
-    ...
-
-  @property
-  def alpha_cutout(self) -> bool:
-    """Cut-out materials: the software queries alpha-test their candidates."""
-    ...
-
-  @property
-  def live_material_uv(self) -> bool:
-    """The alpha test reads live material UV mappings (`cutout.make_cut_away`)."""
-    ...
-
-  @property
-  def world_uv(self) -> bool:
-    """The alpha test reads world-projected opacity maps (`cutout.make_cut_away`)."""
-    ...
-
-  @property
-  def bound(self) -> int:
-    """The bound bits read from the build word (`Features.bound`; an OptiX build's)."""
-    ...
-
-  @property
-  def switches(self) -> int:
-    """The run-time switches (`Features.switches`; a tier build's): back-face culling compiled in
-    is read from `Toggles.flags` (`toggles.BACKFACE_CULLING`)."""
-    ...
-
-
-@final
-@dataclasses.dataclass(slots=True, frozen=True)
-class ProbeFeatures:
-  """`TraceFeatures` of the unordered, plain queries of the probe and light-grid rays.
-
-  Their kernels are cached on a few fields rather than on a whole `Features` (`light_grid`,
-  `gi`) and apply the alpha test themselves.
-  """
-
-  shape_types: tuple[int, ...]
-  trees: Trees
-  ordered_traversal: bool = False
-  two_sided: bool = False
-  translucent_shadows: bool = False
-  glass_shapes: bool = False
-  alpha_cutout: bool = False
-  live_material_uv: bool = False
-  world_uv: bool = False
-  bound: int = 0
-  switches: int = 0
 
 
 @wp.kernel

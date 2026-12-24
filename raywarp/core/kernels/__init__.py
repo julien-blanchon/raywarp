@@ -12,10 +12,8 @@
   layer          one camera-ray layer shaded, its mirror reflection blended in
   first_hit      the first-hit outputs beyond depth / seg (hit and surface outputs)
   display        the display color's writes (packed RGBA, channels-first layouts)
-  wf_common      shared Wavefront structs, queues, visibility encoding, and direct-light helpers
-  wf_primary     Stage 2 Wavefront primary shading and geometry-only kernels
-  wf_secondary   Stage 3 Wavefront reflection, translucent layer, and soft area-shadow kernels
-  wf_finalize    Stage 4 Wavefront tone-map / fog / motion finalize kernels
+  wf_common      the ray batches of the bake, the light grid and the ray queries: structs,
+                 packed hits, shadow rays
   wf_gi          kernels around the rays of the indirect light's bake
 
 Modules are imported by path, like the other core packages.

@@ -453,24 +453,6 @@ def headlight(
 HEADLIGHT: Final = -1
 
 
-@wp.func(inline=True)
-@device_generic
-def light_at[L: LightCore](
-  # Model:
-  lit: L,
-  # In:
-  worldid: wp.int32,
-  li: wp.int32,
-  head_dir: wp.vec3,
-  head: wp.vec3,
-) -> Light:
-  """Light `li` of world `worldid`, or the camera headlight (`li` == HEADLIGHT): a directional
-  light along `head_dir` of radiance scale `head` (color x illuminance), casting no shadow."""
-  if li == wp.static(HEADLIGHT):
-    return headlight(head, 1.0, head_dir)
-  return fetch(lit, worldid, li)
-
-
 @wp.func
 def cone_factor(
   # In:

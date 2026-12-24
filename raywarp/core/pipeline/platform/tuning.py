@@ -1,7 +1,7 @@
 """Backend tuning that never changes pixels: measured defaults, not user settings.
 
-The values are read where they are used (the kernel launch shape and register cap by `resolve`,
-micromaps by the OptiX launch, per-frame validation cadence). Benchmarks and tests that study
+The values are read where they are used (micromaps by the OptiX launch, the per-frame validation
+cadence by the Renderer). Benchmarks and tests that study
 them swap them with `override` (process-global, for the duration of the `with` block: Renderers
 built and rendered inside it use the override). The mesh BVH builder is one constant (`MESH_BVH`,
 read by the trace backends).
@@ -16,22 +16,13 @@ from typing import Final, Literal, final
 
 from raywarp._base.named import replace_named
 
-# CUDA's per-thread register limit: the largest register cap a module can take.
-MAX_REGISTERS: Final = 255
-
 
 @final
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Tuning:
-  """The tuning values (None: the measured default of the architecture and scene).
+  """The tuning values.
 
   Attributes:
-    block_dim: threads per block of the render kernel (None: 256 for primitive-only scenes
-      except on Blackwell RTX GPUs, else 64).
-    max_registers: register cap per thread of the Warp render kernel (None: 96; 0: the
-      compiler's default).
-    ordered_traversal: nearest-first scene-BVH traversal (None: on for shaded outputs except
-      primitive-only scenes on Blackwell RTX; never with flex).
     opacity_micromaps: OptiX resolves alpha cut-outs ahead of time with micromaps where their
       alpha test is the same in every world (any-hit calls left on cut-out edges only).
     validate_every: run the per-frame validation (`core/pipeline/worlds/validator.py`) every this
@@ -40,31 +31,16 @@ class Tuning:
     small_workload_software_max_pixels: when > 0 and `performance.traversal="auto"`, routes tiny
       workloads (`nworld * total_pixels <= threshold`) to the single-graph software backend instead
       of OptiX to avoid multi-segment launch overhead (0 disables).
-    wavefront_chunk_pixels: target sample batch size per wavefront chunk (bounds scratch VRAM to
-      O(1) regardless of world count or supersampling factor).
   """
 
-  block_dim: int | None = None
-  max_registers: int | None = None
-  ordered_traversal: bool | None = None
   opacity_micromaps: bool = True
   validate_every: int = 1
   small_workload_software_max_pixels: int = 0
-  wavefront_chunk_pixels: int = 1 << 20
 
   def __post_init__(self) -> None:
-    """Checks the counts (ValueError): a block size, cadence and wavefront chunk size >= 1, and a
-    register cap in [0, 255] (0: the compiler's default; 255: CUDA's per-thread limit)."""
-    counts = {
-      "block_dim": self.block_dim,
-      "validate_every": self.validate_every,
-      "wavefront_chunk_pixels": self.wavefront_chunk_pixels,
-    }
-    for name, value in counts.items():
-      if value is not None and value < 1:
-        raise ValueError(f"tuning {name} must be >= 1, got {value}")
-    if self.max_registers is not None and not 0 <= self.max_registers <= MAX_REGISTERS:
-      raise ValueError(f"tuning max_registers must be in [0, {MAX_REGISTERS}], got {self.max_registers}")
+    """Checks the counts (ValueError)."""
+    if self.validate_every < 1:
+      raise ValueError(f"tuning validate_every must be >= 1, got {self.validate_every}")
     if self.small_workload_software_max_pixels < 0:
       raise ValueError(f"tuning small_workload_software_max_pixels must be >= 0, got {self.small_workload_software_max_pixels}")
 

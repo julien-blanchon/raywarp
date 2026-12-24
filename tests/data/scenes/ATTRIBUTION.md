@@ -21,8 +21,7 @@ files. Downloads are untrusted data: they are read with `python -I` on HF jobs a
 | `blender_classroom` | classroom interior, sunlit through venetian blinds | Blender demo files, [blender.org/download/demo-files](https://www.blender.org/download/demo-files/), *Classroom* ([download.blender.org/demo/test/classroom.zip](https://download.blender.org/demo/test/classroom.zip), zip sha256 `0f0ecc58d45f12b2…`) | CC0-1.0 (the demo-files page: "Classroom, by Christophe Seux. (CC0, 72 MB)", checked 2026-11-18) | none required; credit: "Classroom" by Christophe Seux (Blender demo files) |
 
 The Blender demo stages (`blender/<name>/<name>.usda`) are ours: a development-repository script
-(`internal/benchmarks/scenes/blender_demos.py`) exports the demo with Blender's USD exporter (Blender
-4.5 LTS, `--factory-startup --disable-autoexec`: nothing of the file runs), bakes its Cycles node
+exports the demo with Blender's USD exporter (Blender 4.5 LTS, `--factory-startup --disable-autoexec`: nothing of the file runs), bakes its Cycles node
 materials into OpenPBR inputs and textures, and converts its lights to UsdLux units.
 
 The Intel samples' stages (`intel/*.usda`) are ours: a development-repository script composes the

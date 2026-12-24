@@ -163,8 +163,5 @@ def allowed(ctx: FrameContext) -> bool:
   ):
     return False
   binding = ctx.scene.binding
-  live = set(binding.slots(None))
-  static_slots = getattr(binding, "omm_static_slots", None)
-  if callable(static_slots):
-    live -= set(static_slots())
+  live = set(binding.slots(None)) - binding.omm_static_slots()
   return not TABLES & (ctx.per_world_fields | live)

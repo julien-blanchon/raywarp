@@ -1,5 +1,5 @@
 """Trace backend choice by device capability (`backend.select`): OptiX on RT-core GPUs,
-the software traversal elsewhere and for the geometry OptiX does not trace; no fallback."""
+the software traversal elsewhere; a rope, which OptiX does not trace, raises."""
 
 from __future__ import annotations
 
@@ -28,7 +28,6 @@ def _caps(arch: int, *, optix: bool) -> DeviceCaps:
     pinned=cuda,
     device_textures=cuda,
     parallel_launch=cuda,
-    blackwell_rtx=arch >= 120,
   )
   caps.__dict__["optix"] = OptixSupport(available=optix, reason=None if optix else "driver OptiX is not available (test)")
   return caps
@@ -40,7 +39,7 @@ def _scene(*shape_types: ShapeType, flex: tuple[int, ...] = ()) -> GpuScene:
     "GpuScene",
     types.SimpleNamespace(
       capabilities=types.SimpleNamespace(shape_types=[int(t) for t in shape_types]),
-      deformables=types.SimpleNamespace(count=len(flex), dim=list(flex)),
+      deformables=types.SimpleNamespace(ropes=tuple(f"rope{i}" for i, dim in enumerate(flex) if dim == 1)),
     ),
   )
 
@@ -90,15 +89,20 @@ def test_auto_is_software_without_rt_cores(arch: int) -> None:
   assert backend.select("auto", _scene(ShapeType.MESH), _caps(arch, optix=arch > 0)).name == "software"
 
 
-def test_auto_takes_software_for_geometry_optix_cannot_trace() -> None:
-  """Dim-1 deformables (segments) are traced by the software backend only, and a warning says so."""
-  with pytest.warns(UserWarning, match=r"dim-1 flex geometry, which optix cannot trace"):
-    assert backend.select("auto", _scene(ShapeType.MESH, flex=(2, 1)), _caps(120, optix=True)).name == "software"
+def test_auto_raises_for_a_rope_where_optix_runs() -> None:
+  """One rope never moves the whole scene to the software tracer: the error names it and the
+  setting that renders the scene."""
+  scene, caps = _scene(ShapeType.MESH, flex=(2, 1)), _caps(120, optix=True)
+  with pytest.raises(ValueError, match=r"ropes .*'rope1', which it cannot trace.*performance\.traversal=\"software\".*warmup"):
+    backend.select("auto", scene, caps)
+  assert backend.select("software", scene, caps).name == "software"
+  with pytest.raises(ValueError, match=r"'rope4' and 3 more,"):
+    backend.select("auto", _scene(flex=(1,) * 8), caps)
 
 
 def test_auto_without_optix_still_renders_what_optix_would_not_trace() -> None:
   """The device prerequisite only matters for scenes the pick would trace."""
-  with pytest.warns(UserWarning, match="dim-1 flex geometry"):
+  with pytest.warns(UserWarning, match="'rope0', which optix cannot trace"):
     assert backend.select("auto", _scene(flex=(1,)), _caps(89, optix=False)).name == "software"
 
 
@@ -112,7 +116,7 @@ def test_auto_on_an_rt_core_gpu_without_optix_raises() -> None:
   ("scene", "arch", "optix", "match"),
   [
     (_scene(ShapeType.MESH), 0, False, "driver OptiX"),
-    (_scene(ShapeType.MESH, flex=(1,)), 89, True, "dim-1 flex"),
+    (_scene(ShapeType.MESH, flex=(1,)), 89, True, "rope0"),
   ],
 )
 def test_named_optix_that_cannot_render_raises(scene: GpuScene, arch: int, optix: bool, match: str) -> None:

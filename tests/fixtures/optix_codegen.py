@@ -41,7 +41,7 @@ def preset_features(settings: rw.RenderSettings, xml: str = PARITY_XML) -> Featu
     scene = rw.integrations.mujoco.scene(mjm, mjw.put_model(mjm))
   r = rw.Renderer(scene, nworld=1, resolution=(8, 8), settings=settings.replace(**{"performance.traversal": "software"}))
   try:
-    return dataclasses.replace(r.features, traversal="optix", ordered_traversal=False, mesh_frames=False, out_word=0)
+    return dataclasses.replace(r.features, traversal="optix", mesh_frames=False, out_word=0)
   finally:
     r.close()
 

@@ -10,7 +10,6 @@ the bundled SDK's modules (`::nvidia::core_definitions`).
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import os
 import re
@@ -19,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Final, final
 
 from raywarp import _native as native
+from raywarp._base.threads import waiting_map
 from raywarp.formats.usd.options import MDL_LIBRARY, MDL_PATH_VARIABLES
 from raywarp.scene.images import files
 
@@ -185,8 +185,7 @@ class Modules:
     parallel."""
     new = [p for p in dict.fromkeys(paths) if p not in self._ids]
     if new:
-      with concurrent.futures.ThreadPoolExecutor(min(_STAT_THREADS, len(new))) as pool:
-        self._ids.update(zip(new, pool.map(_file_id, new), strict=True))
+      self._ids.update(zip(new, waiting_map(_file_id, new, _STAT_THREADS), strict=True))
     return [self._ids[p] for p in paths]
 
 

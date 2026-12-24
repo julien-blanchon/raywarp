@@ -27,8 +27,9 @@ class RaywarpRendererCfg(RendererCfg):
       model-only source uses a default key/fill when no lighting is supplied.
     load_textures: load model mesh textures. The USD path always prepares authored textures;
       False on that path is reported as an unsupported override.
-    missing_files: what a file the stage names but that cannot be found does: "raise" (the default)
-      one error listing them all, "report" an entry of the load report.
+    missing_files: what a file the stage names but that cannot be found or read, or a shape that is
+      not drawn, does: "raise" (the default) one error listing them all, "report" an entry of the
+      load report (`SceneOptions.missing_files`).
     depth_clipping_behavior: depth of rays that hit nothing or beyond the far clip: "none" inf
       (Isaac RTX's), "zero" 0, "max" the far clip.
     semantic_filter: which UsdSemantics labels the segmentation outputs keep (Isaac's grammar,

@@ -99,16 +99,16 @@ class SensorCamera:
     the first world showing the shape).
   * Height fields render as Newton's watertight mesh of them; the model's triangles over particles
     (cloth, soft-body skins) render as deformable surfaces read from ``state.particle_q`` at every
-    update (cloth thickened by the particle radius); loose particles, Gaussians and Newton's
-    deformable visual meshes are not rendered (``deformable_surface_mode``: ``BOTH`` or
-    ``SIMULATION_ONLY``, the simulation triangles).
+    update (cloth thickened by the particle radius); a visible Gaussian raises;
+    loose particles and Newton's deformable visual meshes are not rendered
+    (``deformable_surface_mode``: ``BOTH`` or ``SIMULATION_ONLY``, the simulation triangles).
   * ``RenderConfig``: ``enable_textures``, ``enable_shadows``, ``enable_ambient_lighting``,
     ``enable_backface_culling``, ``output_color_space``, ``anti_aliasing`` and
     ``max_distance`` map to raywarp settings (fast math is always on: ``enable_fast_math`` is
     ignored; ``max_distance`` must be > 0, ``inf`` unbounded, where Newton renders nothing at 0;
     geometry nearer than the camera's near plane is clipped, Newton has no near clip);
-    ``block_dim`` and ``render_order`` are accepted but not used (raywarp tunes its launch
-    shape; its ``performance.render_order`` setting chooses the order, default tiled);
+    ``block_dim`` and ``render_order`` are accepted but not used (raywarp chooses its launch
+    shape);
     ``enable_global_world=False`` and ``TextureProjectionMode.TRIPLANAR`` are not supported
     (warned once); tile sizes, particle and Gaussian settings are ignored.
   * Multisample bundles (``sample_count > 1``, SSAA or MSAA): each pixel's ray is the mean of
@@ -199,9 +199,6 @@ class SensorCamera:
     self._settings_cache: dict[SettingsKey, RenderSettings] = {}
     self._warned: set[str] = set()
     self._renderer: Renderer[NewtonState] | None = None
-    gaussians = model.gaussians_data
-    if gaussians is not None and len(gaussians) > 0:
-      warnings.warn("raywarp.integrations.newton.sensor.SensorCamera does not render Gaussians", stacklevel=2)
     if deformable_surface_mode == DeformableSurfaceMode.BOTH and model.deformable_visual_mesh_count > 0:
       warnings.warn(
         "raywarp.integrations.newton.sensor.SensorCamera renders the simulation triangles, not the deformable visual meshes",

@@ -2,6 +2,9 @@
 # (workflow_dispatch, e.g. to finish a partly failed release). `pip install raywarp` never builds:
 #
 #   sdist      the source (its native build hook runs only for a source install)
+#   optix      the OptiX programs compiled to PTX, one job per Warp release raywarp supports
+#              (raywarp/_warp_versions.py). PTX depends on neither the CPU nor the GPU: every Linux
+#              wheel gets all of them
 #   wheels     one cp312-abi3 wheel per platform with the native components prebuilt (the MDL SDK and
 #              its SWIG binding, the OptiX headers: tools/native/hook.py): manylinux_2_28 x86_64 and
 #              manylinux_2_31 aarch64 (NVIDIA's aarch64 MDL SDK links GLIBC_2.29 libm symbols; both
@@ -9,12 +12,12 @@
 #              the driver's, never bundled; the MDL SDK's own stub covers machines without one) and
 #              macOS arm64
 #   smoke      each Linux wheel installed into a fresh environment with no compiler and no source
-#              build allowed, then the MDL fixtures converted and checked against the golden digests
+#              build allowed, then the MDL fixtures converted and checked against the golden digests, and
+#              every OptiX program found in the wheel for each supported Warp release
 #   publish    PyPI trusted publishing (no token: the project trusts this workflow and the GitHub
 #              environment `pypi`, https://docs.pypi.org/trusted-publishers/)
 #
-# GPU kernels are pure-Python Warp / split-PTX programs compiled and cached locally per architecture
-# and driver (no prebuilt kernel bundle or `warp-lang` pin override).
+# The Warp kernels are not in the wheel: `raywarp warmup` compiles them for the user's GPU.
 name: Release
 
 on:
@@ -27,12 +30,14 @@ on:
         required: true
 
 env:
-  # The pinned NVIDIA artifacts of the native build hook, fetched once per hook revision.
+  # The pinned artifacts of the native build hook, fetched once per hook revision.
   RAYWARP_NATIVE_ARCHIVES: ${{ github.workspace }}/.native-archives
 
 jobs:
   check-version:
     runs-on: ubuntu-latest
+    outputs:
+      warp: ${{ steps.warp.outputs.versions }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,6 +47,34 @@ jobs:
           tag="${{ inputs.tag || github.ref_name }}"
           tag="${tag#v}"
           grep -q "^version = \"$tag\"$" pyproject.toml || { echo "pyproject.toml does not have version $tag"; exit 1; }
+      - name: List the supported Warp releases
+        id: warp
+        run: python3 -c 'import json, runpy; print("versions=" + json.dumps(runpy.run_path("raywarp/_warp_versions.py")["WARP_VERSIONS"]))' >> "$GITHUB_OUTPUT"
+
+  optix:
+    needs: check-version
+    strategy:
+      matrix:
+        warp: ${{ fromJSON(needs.check-version.outputs.warp) }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+      - uses: astral-sh/setup-uv@v6
+      - name: Compile the OptiX programs (no GPU needed)
+        env:
+          RAYWARP_NATIVE_ARCHIVES: ""  # nothing is fetched beforehand here: the hook downloads what it needs
+        run: |
+          uv venv --python 3.12 /tmp/optix
+          uv pip install --python /tmp/optix/bin/python setuptools numpy pillow "warp-lang==${{ matrix.warp }}"
+          /tmp/optix/bin/python -c 'from pathlib import Path; from tools.native import hook; hook.stage_optix(Path("raywarp/_native")); hook.build_loops(Path("raywarp"))'
+          /tmp/optix/bin/python -m tools.release.optix_programs -j 4
+      - uses: actions/upload-artifact@v4
+        with:
+          name: optix-${{ matrix.warp }}
+          path: raywarp/data/optix/
+          if-no-files-found: error
 
   sdist:
     needs: check-version
@@ -58,7 +91,7 @@ jobs:
           path: dist/
 
   linux:
-    needs: check-version
+    needs: [check-version, optix]
     strategy:
       matrix:
         include:
@@ -84,6 +117,12 @@ jobs:
         run: |
           python3.12 -m pip install --root-user-action ignore "setuptools>=77"
           python3.12 tools/native/hook.py fetch "$RAYWARP_NATIVE_ARCHIVES" --platform ${{ matrix.platform }}
+      - name: Fetch the compiled OptiX programs
+        uses: actions/download-artifact@v4
+        with:
+          pattern: optix-*
+          merge-multiple: true
+          path: raywarp/data/optix/
       - name: Build the wheel
         run: |
           python3.12 -m pip install --root-user-action ignore uv
@@ -122,7 +161,7 @@ jobs:
           path: dist/
 
   smoke:
-    needs: linux
+    needs: [check-version, linux]
     strategy:
       matrix:
         include:
@@ -156,6 +195,12 @@ jobs:
             --index-strategy unsafe-best-match --extra-index-url https://pypi.nvidia.com "raywarp[usd]"
       - name: Convert the MDL fixtures (the bundled MDL SDK, no CUDA driver)
         run: cd /tmp && /tmp/smoke/bin/python -I "$GITHUB_WORKSPACE/tools/release/mdl_smoke.py" "$GITHUB_WORKSPACE"
+      - name: Find every OptiX program in the wheel, with each supported Warp release
+        run: |
+          for warp in ${{ join(fromJSON(needs.check-version.outputs.warp), ' ') }}; do
+            uv pip install --python /tmp/smoke/bin/python --only-binary warp-lang "warp-lang==$warp"
+            (cd /tmp && /tmp/smoke/bin/python -I "$GITHUB_WORKSPACE/tools/release/optix_smoke.py")
+          done
 
   publish:
     needs: [sdist, linux, macos, smoke]

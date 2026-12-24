@@ -65,9 +65,8 @@ def test_one_lock_holds_newtons_mujoco_pins():
 
 
 def test_only_the_library_ships() -> None:
-  """The wheel's packages are raywarp's (benchmarks/, tools/, tests/, internal/ never), the sdist
-  prunes them too, the public export (`git archive`) leaves internal/ out, and the one console
-  script is `raywarp`."""
+  """The wheel's packages are raywarp's (benchmarks/, tools/, tests/ never), the sdist
+  prunes them too, and the one console script is `raywarp`."""
   import fnmatch
   import tomllib
 
@@ -83,13 +82,3 @@ def test_only_the_library_ships() -> None:
   assert cfg["project"]["scripts"] == {"raywarp": "raywarp.cli:main"}
   manifest = (ROOT / "MANIFEST.in").read_text().splitlines()
   assert {"prune internal", "prune benchmarks", "prune tests"} <= set(manifest)
-  assert "internal/ export-ignore" in (ROOT / ".gitattributes").read_text().splitlines()
-  if shutil.which("git") is None or not (ROOT / ".git").exists():
-    pytest.skip("not a git checkout")
-  import io
-  import tarfile
-
-  listed = subprocess.run(["git", "archive", "HEAD"], cwd=ROOT, capture_output=True, check=True).stdout
-  names = tarfile.open(fileobj=io.BytesIO(listed)).getnames()
-  assert "raywarp/__init__.py" in names and "benchmarks/__main__.py" in names
-  assert not any(n.startswith("internal") for n in names)

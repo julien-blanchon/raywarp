@@ -1,4 +1,4 @@
-"""Targeted unit tests for Wave-3 H2 (SW inline fast BALANCED/QUALITY unlock), H4 (TAA HDR_SQRT16
+"""Targeted unit tests for Wave-3 H4 (TAA HDR_SQRT16
 + write-back skip + branched rational compression), M1 (uniform multi-cam batching across Bloom,
 Sensor, DoF, Decals), and H3 (unchanged-frame GI relight skip)."""
 
@@ -11,8 +11,6 @@ import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp import CameraSpec
-from raywarp.core.trace.optix import wavefront as wf_mod
 from raywarp.scene import (
   Camera,
   ColorSpace,
@@ -105,75 +103,6 @@ def _test_scene(*, ncam: int = 1, glass: bool = False, textured: bool = True) ->
     eye = (2.2 * math.sin(angle), -2.4 * math.cos(angle), 1.3 + 0.15 * c)
     b.add_camera(f"cam{c}", Camera(xform=_look_xform(eye, (0.0, 0.0, 0.35)), focal_length=24.0))
   return b.build()
-
-
-def _render_sw_vs_wf(
-  scene: rw.Scene,
-  settings: RenderSettings,
-  monkeypatch: pytest.MonkeyPatch,
-  *,
-  cameras: list[CameraSpec] | None = None,
-  res: tuple[int, int] = (48, 36),
-  nframes: int = 2,
-) -> tuple[np.ndarray, np.ndarray]:
-  gpu = rw.upload(scene, device="cpu")
-  orig_gate = wf_mod.inline_fast_tier
-  with rw.Renderer(gpu, nworld=1, cameras=cameras, resolution=res, settings=settings) as r_fast:
-    ctx = r_fast.context()
-    assert orig_gate(ctx, out_bits=ctx.buffers.layout.bits) != "none"
-    out_fast: rw.RenderOutputs | None = None
-    for _ in range(nframes):
-      out_fast = r_fast.render()
-    assert out_fast is not None and out_fast.rgb is not None
-    fast_rgb = out_fast.rgb.numpy().copy()
-
-  monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
-  try:
-    with rw.Renderer(gpu, nworld=1, cameras=cameras, resolution=res, settings=settings) as r_wf:
-      out_wf: rw.RenderOutputs | None = None
-      for _ in range(nframes):
-        out_wf = r_wf.render()
-      assert out_wf is not None and out_wf.rgb is not None
-      wf_rgb = out_wf.rgb.numpy().copy()
-  finally:
-    monkeypatch.setattr(wf_mod, "inline_fast_tier", orig_gate)
-  return fast_rgb, wf_rgb
-
-
-@pytest.mark.slow  # compiles the software pixel programs on CPU and runs full BALANCED/QUALITY parity vs Wavefront
-def test_h2_software_programs_balanced_quality_taa_visible_lights_and_glass(monkeypatch: pytest.MonkeyPatch) -> None:
-  """H2: the software pixel programs do TAA (BALANCED/QUALITY), aniso=8, visible_lights, and
-  glass+distortion+AOVs with < 0.002 mean sRGB parity vs Wavefront."""
-  sc = _test_scene(ncam=1, glass=False, textured=True)
-  cfg_bal = (
-    rw.RenderSettings()
-    .replace(rw.BALANCED)
-    .replace(
-      gi=GI(enabled=False),
-      aa=AA(mode="taa"),
-      outputs=Outputs.of("rgb", "depth"),
-    )
-    .replace({"shadows.filter": "off", "lighting.visible_lights": True, "surfaces.anisotropy": 8})
-  )
-  fast_rgb, wf_rgb = _render_sw_vs_wf(sc, cfg_bal, monkeypatch, nframes=2)
-  mean_delta = float(np.mean(np.abs(fast_rgb.astype(np.float32) - wf_rgb.astype(np.float32))) / 255.0)
-  assert mean_delta < 0.002, f"H2 BALANCED+TAA+visible_lights mean sRGB delta={mean_delta:.6f}"
-
-  sc_glass = _test_scene(ncam=1, glass=True, textured=True)
-  cfg_glass = (
-    rw.RenderSettings()
-    .replace(rw.QUALITY)
-    .replace(
-      gi=GI(enabled=False),
-      aa=AA(mode="taa"),
-      outputs=Outputs.of("rgb", "depth", "normal"),
-    )
-    .replace({"shadows.filter": "off", "surfaces.anisotropy": 8, "lighting.visible_lights": True})
-  )
-  cam_dist = [CameraSpec(mount="cam0", distortion=(-0.18, 0.06, 0.002, -0.001))]
-  fast_g, wf_g = _render_sw_vs_wf(sc_glass, cfg_glass, monkeypatch, cameras=cam_dist, nframes=2)
-  mean_delta_g = float(np.mean(np.abs(fast_g.astype(np.float32) - wf_g.astype(np.float32))) / 255.0)
-  assert mean_delta_g < 0.002, f"H2 glass+distortion+AOVs+TAA mean sRGB delta={mean_delta_g:.6f}"
 
 
 def test_h4_taa_sqrt16_writeback_skip_and_sensor_safety(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -26,7 +26,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import TYPE_CHECKING, Final, final
 
-from raywarp.core.pipeline.platform.device import process_cores
+from raywarp._base.threads import process_cores
 from raywarp.formats.usd.materials.context import MaterialXError, ShadeContext, Where
 from raywarp.formats.usd.materials.mdl import keys, load, memo, modules, sdk
 from raywarp.formats.usd.materials.mdl.bake import Bakes, Request, prefetch
@@ -234,6 +234,10 @@ def _load(ctx: ShadeContext, session: load.Session, m: _Material, generated: Pat
   skipped, zeroed = load.prepare_inputs(session, ref, fn, m.shading.inputs)
   for input_name in skipped:
     m.report.drop(f"mdl.input:{input_name}", m.where)
+  for path in {getattr(i.value, "resolvedPath", "") for i in m.shading.inputs if i.name in skipped}:
+    if path in session.undecodable.values():
+      m.deps.add(path)  # read again once the file is repaired
+      m.report.unreadable_file(path, f"does not decode (a texture of {m.where})")
   for parameter in zeroed:
     m.report.approx(f"mdl.parameter_without_default:{parameter}(default-constructed)", m.where)
   m.ref, m.definition = ref, definition

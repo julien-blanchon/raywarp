@@ -14,6 +14,7 @@ from conftest import required, whole_table
 import raywarp as rw
 from raywarp._base.dims import AnyHostArray
 from raywarp.core.pipeline.platform import bake_cache
+from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.gi import relight as relight_lib
 from raywarp.core.shade.gi.probes import RelightField, Volume
@@ -331,8 +332,8 @@ def test_the_first_reset_shows_the_indirect_light_of_derived_fields(field: str) 
   np.testing.assert_allclose(images[0], images[2], rtol=1e-4, atol=1e-4 * float(images[2].mean()))
 
 
-def _cutout_light(cutoffs: tuple[float, ...]) -> AnyHostArray:
-  """The indirect light of a room corner under a leaf whose cutoff is each world's own."""
+def _cutout_corner(cutoffs: tuple[float, ...]) -> rw.Renderer:
+  """A room corner under a leaf whose cutoff is each world's own, rendered once."""
   b = rw.SceneBuilder()
   alpha = np.full((32, 32, 4), 200, np.uint8)
   alpha[..., 3] = np.linspace(0, 255, 32)[None]
@@ -361,15 +362,53 @@ def _cutout_light(cutoffs: tuple[float, ...]) -> AnyHostArray:
   values = table.numpy().copy()
   table.assign(np.where(values > 0.0, np.array(cutoffs, np.float32)[:, None], values).astype(np.float32))
   r.render()
-  image = required(r.outputs.indirect).numpy().copy()
-  r.close()
-  return image
+  return r
+
+
+def _cutout_light(cutoffs: tuple[float, ...]) -> AnyHostArray:
+  """The indirect light of `_cutout_corner`."""
+  with _cutout_corner(cutoffs) as r:
+    return required(r.outputs.indirect).numpy().copy()
+
+
+@wp.kernel
+def _texels(cube: gi_cube.Cube, slab: int, out: wp.array3d[wp.vec4]) -> None:
+  k, j, i = wp.tid()
+  out[k, j, i] = gi_cube.fetch(cube, wp.vec3(float(i) + 0.5, float(j) + 0.5, float(k) + 0.5), slab)
+
+
+def _cutout_volume(cutoffs: tuple[float, ...], world: int) -> tuple[AnyHostArray, AnyHostArray]:
+  """(active probes, the six faces' light texels of `world`) of `_cutout_corner`'s light volume."""
+  with _cutout_corner(cutoffs) as r:
+    vol = required(r.debug.gi_volume)
+    nx, ny, nz = vol.struct.cube.counts
+    first = int(vol.struct.world_group.numpy()[world]) * gi_cube.FACES
+    faces = []
+    for face in range(gi_cube.FACES):
+      out = wp.empty((nz, ny, nx), dtype=wp.vec4, device="cpu")
+      wp.launch(_texels, dim=out.shape, inputs=[vol.struct.cube, first + face], outputs=[out], device="cpu")
+      faces.append(out.numpy())
+    return vol.struct.active.numpy().copy(), np.stack(faces)
+
+
+def test_the_light_volume_does_not_depend_on_the_order_of_the_worlds() -> None:
+  """Baked in groups, the probes' places and walls are shared: they do not follow the cut-outs of
+  whichever world comes first, so a world's light volume is the same in any order."""
+  low, high = 0.05, 0.95
+  for cutoff, other in ((low, high), (high, low)):
+    active_first, light_first = _cutout_volume((cutoff, cutoff, other, other), 0)
+    active_last, light_last = _cutout_volume((other, other, cutoff, cutoff), 2)
+    np.testing.assert_array_equal(active_first, active_last)
+    light, sky = light_first[..., :3], light_first[..., 3]
+    assert light.max() > 0.0
+    np.testing.assert_allclose(light, light_last[..., :3], rtol=1e-3, atol=1e-3 * float(light.mean()))
+    np.testing.assert_allclose(sky, light_last[..., 3], atol=1e-3)  # a share of 1
 
 
 def test_each_world_lights_its_own_cutouts() -> None:
   """The indirect light of a world follows its own cut-outs, not world 0's: relit (every world its
-  own values) it is the light of that world alone. Baked in groups, where the probes stand still
-  follows world 0's cut-outs: up to 3 % of the mean between two orders of the worlds."""
+  own values) it is the light of that world alone; baked in groups, that of the same world in
+  another order (`test_the_light_volume_does_not_depend_on_the_order_of_the_worlds`)."""
   cutoffs = (0.05, 0.5, 0.95)
   batch = _cutout_light(cutoffs)
   tolerance = 1e-3 * float(batch.mean())

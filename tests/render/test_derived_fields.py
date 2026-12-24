@@ -87,8 +87,8 @@ def test_declared_tables_start_at_the_scene_values():
   assert plain.debug.frame().material_reflectance is scene.tables["material.reflectance"]
   assert not plain._per_world.derived._launches and not plain._per_world.derived.slots
   derive = fields.kernels(("material.specular_weight", "material.emission_luminance"))
-  assert all(k in warmup.first_frame(r.context(), r._backend).default for k in derive)
-  assert not any(k in warmup.first_frame(plain.context(), plain._backend).default for k in derive)
+  assert all(k.module in warmup.first_frame(r.context(), r._backend) for k in derive)
+  assert not any(k.module in warmup.first_frame(plain.context(), plain._backend) for k in derive)
 
 
 def test_float64_weights_derive_within_one_ulp():
@@ -324,7 +324,7 @@ _INVALID = {
 def test_invalid_per_world_inputs_derive_from_the_scene_and_raise():
   """A per-world IOR of -1 made eta + 1 = 0 (inf / NaN reflectance), a NaN coat IOR or roughness
   passed through, a negative weight took sqrt(< 0): such entries now derive from the scene's
-  value, and the next frame's validation raises naming the ranges."""
+  value, and the frame's validation raises naming the ranges."""
   scene = rw.upload(_coated(-1), device="cpu")
   r = _renderer(scene, 2, _ALL_FIELDS)
   for name, bad in _INVALID.items():
@@ -332,14 +332,13 @@ def test_invalid_per_world_inputs_derive_from_the_scene_and_raise():
     values = table.numpy().copy()
     values[1] = bad
     table.assign(values)
-  r.render()
+  with pytest.raises(ValueError, match="per-world values must be numbers in range"):
+    r.render()
   frame = r.debug.frame()
   for field in ("material_reflectance", "material_specular_roughness", "material_emission", "instance_shading"):
     got = getattr(frame, field).numpy()
     assert np.isfinite(got).all(), field
     np.testing.assert_array_equal(got[1], got[0], err_msg=field)  # world 0 holds the scene's values
-  with pytest.raises(ValueError, match="per-world values must be numbers in range"):
-    r.render()
 
 
 def test_mujoco_coat_weight_is_declarable():

@@ -34,7 +34,6 @@ import tempfile
 import threading
 from collections.abc import Callable, Generator, Mapping
 from pathlib import Path
-from types import ModuleType
 from typing import TYPE_CHECKING, Final, Literal, Protocol, final
 
 import numpy as np
@@ -89,8 +88,7 @@ with contextlib.suppress(ImportError):
   hypothesis.settings.register_profile("raywarp", deadline=None)
   hypothesis.settings.load_profile("raywarp")
 
-# The repository root (this conftest sits at the root: it serves tests/ and internal/tests/) and the
-# test data directory.
+# The repository root and the test data directory.
 REPO: Final = Path(__file__).resolve().parent
 DATA: Final = REPO / "tests" / "data"
 
@@ -488,13 +486,6 @@ def no_default_device() -> Generator[None]:
     yield
   finally:
     runtime.default_device = saved
-
-
-def internal_module(name: str) -> ModuleType:
-  """Module `name` of internal/ (the development repository's benchmarks and tools, on the pytest
-  pythonpath: `feature_scenes`, `datagen.sinks`, ...), else a skip: the public export has no
-  internal/."""
-  return pytest.importorskip(name, reason=f"{name}: internal/, the development repository only")
 
 
 @pytest.fixture

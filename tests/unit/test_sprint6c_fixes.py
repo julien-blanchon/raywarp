@@ -348,7 +348,8 @@ def test_upload_preserves_usd_camera_lens_distortion(tmp_path: Path) -> None:
 
 
 def test_viewer_server_ipv6_bind_and_no_query_token_on_stream() -> None:
-  from raywarp.viewer import websocket as ws_proto
+  from fixtures.viewer_client import new_key
+
   from raywarp.viewer.scenes import catalogue
   from raywarp.viewer.server import RenderThread, ViewerServer
   from raywarp.viewer.session import Options, Session
@@ -373,7 +374,7 @@ def test_viewer_server_ipv6_bind_and_no_query_token_on_stream() -> None:
         f"GET /api/stream?token={token} HTTP/1.1\r\n"
         f"Host: [{host}]:{port}\r\n"
         "Upgrade: websocket\r\nConnection: Upgrade\r\n"
-        f"Sec-WebSocket-Key: {ws_proto.new_key()}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        f"Sec-WebSocket-Key: {new_key()}\r\nSec-WebSocket-Version: 13\r\n\r\n"
       )
       sock.sendall(req.encode())
       status = sock.makefile("rb", buffering=0).readline().decode()

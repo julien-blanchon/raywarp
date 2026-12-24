@@ -19,13 +19,13 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import os
 from typing import Final, NewType, final
 
 import mujoco
 import numpy as np
 import warp as wp
 
+from raywarp._base.threads import process_cores
 from raywarp._base.types import COLOR_ROLES, NTEXROLE, TEX_LAYOUT_IDENTITY, TexRole
 from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import cache_dir
@@ -41,6 +41,7 @@ from raywarp.core.pipeline.textures.uploader import (
   host_texture,
   placeholder_texture,
 )
+from raywarp.scene.images.loops import content
 
 type TexIds = np.ndarray[[int, int], np.dtype[np.int32]]
 
@@ -51,7 +52,7 @@ NO_MJ_TEXTURE: Final = MjTextureId(-1)
 # An opaque 8-bit alpha.
 OPAQUE_U8: Final = 255
 # Threads decoding / preparing the texels (`upload_textures`; uploaded as each completes).
-PREPARE_THREADS: Final = min(8, os.cpu_count() or 1)
+PREPARE_THREADS: Final = min(8, process_cores())
 
 _DATA_ROLES: Final = tuple(r for r in range(NTEXROLE) if r not in COLOR_ROLES)
 # The address mode of MuJoCo textures (they wrap).
@@ -150,7 +151,7 @@ class _Request:
 def _entry_key(texels: Level[np.uint8], request: _Request, storage: TextureStorage) -> str:
   """The digest of a texture's every input: its texels (content and shape), how they are stored
   and the code making them (padding and coverage here, the rest in `CODE`)."""
-  digest = hashlib.blake2b(np.ascontiguousarray(texels).data, digest_size=20)
+  digest = hashlib.blake2b(content(np.ascontiguousarray(texels)), digest_size=20)
   code = code_version(*CODE, "raywarp.integrations.mujoco")
   head = (code, texels.shape, repr(storage), request.srgb, request.weighted, request.normal)
   digest.update(repr(head).encode())

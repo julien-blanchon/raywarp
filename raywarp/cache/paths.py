@@ -10,6 +10,7 @@ $RAYWARP_CACHE_DIR, else ~/.cache/raywarp (`cache_dir`; an empty value turns cac
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import functools
 import glob
 import hashlib
@@ -32,6 +33,9 @@ _TMP_PARTS: Final = 3
 _WIN_PROCESS_QUERY_LIMITED_INFORMATION: Final = 0x1000
 _WIN_STILL_ACTIVE: Final = 259
 _WIN_ERROR_ACCESS_DENIED: Final = 5
+# Linux `renameat2`: paths from the working directory; swap the two names.
+_AT_FDCWD: Final = -100
+_RENAME_EXCHANGE: Final = 2
 # Directories already swept for stale temporary files in this process (`write_atomic`).
 _CLEANED_DIRS: set[Path] = set()
 
@@ -144,6 +148,19 @@ def remove_stale(path: str | os.PathLike[str]) -> list[Path]:
   except OSError:
     return []
   return _remove_stale_candidates(candidates, prefix_len=len(path.name) + len(".tmp-"))
+
+
+def place(tmp: Path, path: Path) -> None:
+  """Gives finished file `tmp` the name `path` in one step: whoever opens `path` finds the old file
+  or the new one, never none. ext4 writes a file renamed over another one to the disk first (10 s
+  for 1 GB), so on Linux the two files change names, then the old one is deleted. Without a file to
+  change with, or on a system that cannot, it is a plain rename."""
+  if sys.platform == "linux" and path.is_file():
+    at = os.fsencode(tmp), os.fsencode(path)
+    if ctypes.CDLL(None).renameat2(_AT_FDCWD, at[0], _AT_FDCWD, at[1], _RENAME_EXCHANGE) == 0:
+      tmp.unlink(missing_ok=True)  # `remove_stale` of another process may take the old file first
+      return
+  tmp.replace(path)
 
 
 def write_atomic(path: Path, write: Callable[[BinaryIO], object], what: str) -> None:

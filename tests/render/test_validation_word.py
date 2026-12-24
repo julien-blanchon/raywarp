@@ -60,6 +60,38 @@ def _renderer(mjm: mujoco.MjModel, m: mjw.Model, per_world: rw.PerWorld | None =
   )
 
 
+def test_the_first_render_raises_for_its_own_inputs():
+  """A script that renders once gets the error too, also without a color output or for `active`."""
+  mjm, m, d = _mj()
+  r = _renderer(mjm, m, rw.PerWorld(light=["strength"]))
+  strength = r.per_world["light.strength"]
+  strength.assign(np.full((NWORLD, 1), np.nan, np.float32))
+  with pytest.raises(ValueError, match=r"light\.strength in \[0, inf\]: world 0 has nan"):
+    r.render(d)
+  strength.assign(np.ones((NWORLD, 1), np.float32))
+  r.render(d)
+  r.close()
+  r = _renderer(mjm, m)
+  with pytest.raises(ValueError, match=r"active=\.\.\."):
+    r.render(d, active=wp.array([0, NWORLD], dtype=wp.int32))
+
+
+def test_close_raises_for_the_last_frame_once_released():
+  mjm, m, d = _mj()
+  for body_fails in (False, True):
+    r = _renderer(mjm, m, rw.PerWorld(env=["id"]))
+    with pytest.raises(KeyError if body_fails else ValueError) as raised, r:
+      r.render(d)
+      r.per_world["env.id"].assign(np.array([0, 7], np.int32))
+      r.render(d)
+      if body_fails:
+        raise KeyError("the caller's own")
+    message = raised.value.__notes__[0] if body_fails else str(raised.value)
+    assert "env.id must be in" in message
+    assert r._closed and not hasattr(r, "_buffers")
+    r.close()  # reported once
+
+
 def test_a_late_copy_of_a_reported_error_does_not_raise_again():
   """An error word whose pinned copy lands after the error was reported and the data fixed (a
   late copy on CUDA) is not reported again: `poll` zeroed the host word, and the late copy then

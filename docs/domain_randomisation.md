@@ -101,20 +101,27 @@ The indirect light of each world follows its own lights and materials.
 | robots, moved objects, cameras, exposure | none: only fixed scenery is baked |
 | a value shared by every world | everything is baked again; declare it per world instead |
 
+Three rules cover most cases:
+
 - To update once per episode rather than on every change, set `gi.relight="on_request"` and call
   `r.request_gi_relight(mask)` at the reset.
 - Declare lights that move all the time, such as a lamp on a robot:
   `PerWorld(dynamic_lights=[0])`. They then give direct light only.
+- Call `r.reset_worlds()` when worlds that were all equal get their first own materials. Without it, one frame can
+  still show the earlier indirect light.
+
+<details><summary>Many lights, lamps that start switched off, lamps that a simulator moves</summary>
+
 - From 17 lights on, raywarp stores which lights each place can see. `light=["pos"]` turns this off, with a
   warning: far lamps then shine through walls, and a hall gets 3 to 7 % brighter. To keep it, list the lamps that move in
   `dynamic_lights=[...]` instead; those give no indirect light.
 - If a lamp is off in the scene file, give it its usual intensity there and turn it off per world. A lamp turned on
   from 0 also works, but its light bounces only twice, and a closed room gets a quarter to a half less indirect light.
-- When worlds that were all equal get their first own materials, one frame can still show the earlier indirect light.
-  With TAA it fades over the next frames. Call `r.reset_worlds()` with that first change to avoid it.
 - When you move a simulator's lamp that stood still until then in some worlds, its indirect light can keep the old shadows
-  for that one frame. A lamp that you move often is better declared: `PerWorld(dynamic_lights=[...])`, direct light only.
+  for that one frame.
 - The first bake of a scene is stored on disk and used again.
+
+</details>
 
 A world gives the same image alone, at any place in a batch, and after a reset. There are two exceptions:
 

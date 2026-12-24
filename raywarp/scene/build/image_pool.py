@@ -13,6 +13,7 @@ from typing import final
 
 import numpy as np
 
+from raywarp._base.threads import parallel_map
 from raywarp.scene.images import blob, files
 from raywarp.scene.images import decode as imaging
 from raywarp.scene.images.mips import Transfer
@@ -75,7 +76,8 @@ class ImagePool:
       self.report.missing_file(path, "a texture")
       return False
     if not imaging.supported(path):
-      self.report.drop(f"texture.unsupported_format{files.suffix(path)}", path)
+      suffix = files.suffix(path)
+      self.report.unreadable_file(path, f"not a supported image format ({suffix})", name=f"texture.unsupported_format{suffix}")
       return False
     return True
 
@@ -131,7 +133,7 @@ class ImagePool:
   def probe(self, threads: int | None) -> list[imaging.ImageInfo]:
     """Every image's layout from its header; counts and downscales reported."""
     with self.report.timer("build.image_probe"):
-      infos = blob.parallel_map(imaging.probe, self.sources, threads)
+      infos = parallel_map(imaging.probe, self.sources, threads)
     self.report.count("images", len(infos))
     self.report.count("texels", sum(i.width * i.height for i in infos))
     for info, source in zip(infos, self.sources, strict=True):
@@ -193,5 +195,5 @@ class ImagePool:
       image = next(decoded)
       if image.error:
         digests[i] = ""
-        self.report.drop(imaging.report_key(image.error), f"{self.sources[i].name}: {image.error}")
+        self.report.unreadable_file(self.sources[i].name, image.error, name=imaging.report_key(image.error))
       yield image

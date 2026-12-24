@@ -40,7 +40,7 @@ import bisect
 import dataclasses
 import functools
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
@@ -470,6 +470,17 @@ def _flood_lights(
   return host_copy(visible) != 0
 
 
+def _in_range(
+  light: np.ndarray, *, extent: float, lo: Corner, cell: float, dims: list[int]
+) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(ncell,) whether a cell of the grid (`lo`, `cell`, `dims`) is in range of packed `light`, an
+  emitter of `extent` [m]."""
+  z, y, x = np.indices(dims[::-1]).reshape(3, -1)
+  centre = np.asarray(lo) + (np.stack([x, y, z], axis=1) + 0.5) * cell
+  reach = float(record_field(light, "range")) or math.inf  # 0: a classic light, without one
+  return np.linalg.norm(centre - record_field(light, "pos"), axis=1) <= reach + extent + cell
+
+
 def build[NInstance: IntVar](
   *,
   lit: Lights,
@@ -480,9 +491,12 @@ def build[NInstance: IntVar](
   dynamic_lights: tuple[int, ...] = (),
   flood_dark: bool = False,
   allow_far: bool = True,
+  unblocked: Sequence[int] = (),
 ) -> Grid:
   """The light visibility grid (`Grid`, module doc) of world 0, with cells of at least `cell` [m],
-  traced through Wavefront `GridTracer` `tracer`."""
+  traced through Wavefront `GridTracer` `tracer`. `unblocked`: the lights that some instances cast
+  no shadow of (`linking.leaving_out`): the rays know no links, so every cell in range lists
+  them."""
   nlight = lit.nlight
   world0 = host_copy(lit.lights[:1])[0][:nlight]
   boxes = _boxes(lit, flood_dark=flood_dark, world0=world0)
@@ -494,12 +508,16 @@ def build[NInstance: IntVar](
   # so bake time does not trace millions of wasted shadow rays for suns/directional lobes.
   active_all = boxes.active.copy()
   boxes.active[boxes.directional] = False
+  boxes.active[list(unblocked)] = False
   nflood = int(boxes.active.sum())
   cell = _cell_size(extent, float(cell), nflood)
   dims = [max(int(math.ceil(e / cell)), 1) for e in extent]
   visible = _flood_lights(functools.partial(tracer, lit), boxes, lo=lo, cell=cell, dims=dims, device=lit.lights.device)
   mask = _fill_blind(visible, dims)
   mask[:, boxes.directional & active_all] = True
+  for light in unblocked:
+    if active_all[light] and not boxes.directional[light]:
+      mask[:, light] = _in_range(world0[light], extent=float(boxes.extent[light]), lo=lo, cell=cell, dims=dims)
   # Movable lights (directional ones too) are evaluated once, from the movable list only.
   mask[:, list(dynamic_lights)] = False
   ncell = mask.shape[0]

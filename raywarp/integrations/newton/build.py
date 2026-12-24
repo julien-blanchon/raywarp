@@ -25,7 +25,6 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import os
-import warnings
 from collections.abc import Collection
 from typing import TYPE_CHECKING, Final, cast, final
 
@@ -41,10 +40,11 @@ from raywarp.integrations.newton import xform32 as xf
 from raywarp.integrations.newton.binding import BindingTables, IntTable
 from raywarp.integrations.newton.deformables import report_particles
 from raywarp.integrations.newton.types import DEFAULT_OPTIONS, Checkerboard, Options
-from raywarp.scene.build.builder import SceneBuilder
+from raywarp.scene.build.builder import MissingFiles, SceneBuilder
 from raywarp.scene.build.mesh_pool import MeshAttributes, finite_attributes
 from raywarp.scene.images import files
 from raywarp.scene.images.colorspace import auto_colorspace
+from raywarp.scene.images.loops import content
 from raywarp.scene.lighting.rig import Lighting, add_lighting
 from raywarp.scene.model import geometry
 from raywarp.scene.model.material import Material, RaywarpExt
@@ -81,6 +81,8 @@ _PRIMITIVES: Final = {
 _MESHES: Final = {int(GeoType.MESH), int(GeoType.CONVEX_MESH), int(GeoType.CONE), int(GeoType.HFIELD)}
 # Every rendered shape type.
 _RENDERED_TYPES: Final = (*_PRIMITIVES, *_MESHES)
+# The shapes an error names.
+_NAMED: Final = 5
 # Shapes whose source (`model.shape_source`) is their geometry.
 _SOURCED: Final = (int(GeoType.MESH), int(GeoType.CONVEX_MESH), int(GeoType.HFIELD))
 # Newton shape colors are display (sRGB) values.
@@ -124,7 +126,7 @@ def _digest(*arrays: object) -> bytes:
       continue
     data = np.ascontiguousarray(a)
     h.update(f"{data.dtype}{data.shape}".encode())
-    h.update(data.tobytes())
+    h.update(content(data))
   return h.digest()
 
 
@@ -185,18 +187,43 @@ def _shape_keys(model: newton.Model, ids: ShapeIds) -> np.ndarray[[int], np.dtyp
 
 
 def _renderable(model: newton.Model, shapes: Collection[int] | None, *, non_usd: bool) -> Mask[int]:
-  """(shape_count,) mask of the rendered shapes: `shapes` (default visible, non-site) drawn; warns
-  about the selected shapes of a type not rendered.
+  """(shape_count,) mask of the rendered shapes: `shapes` (default visible, non-site) of a type that
+  is drawn (`check_drawn` names the others).
 
   `non_usd` keeps only the shapes not imported from a stage (labels not starting with "/").
   Shapes of opacity 0 neither show nor block rays (Newton's sensor rule).
   """
   shape_type = host_copy(_required(model.shape_type, "shape_type"))
-  visible = _selected(model, shapes, non_usd=non_usd)
-  skipped = sorted({GeoType(t).name for t in shape_type[visible] if t not in _RENDERED_TYPES})
-  if skipped:
-    warnings.warn(f"raywarp.integrations.newton: shape types {skipped} are not rendered", stacklevel=4)
-  return visible & np.isin(shape_type, _RENDERED_TYPES)
+  return _selected(model, shapes, non_usd=non_usd) & np.isin(shape_type, _RENDERED_TYPES)
+
+
+def check_drawn(
+  model: newton.Model, shapes: Collection[int] | None, report: LoadReport, *, missing_files: MissingFiles, non_usd: bool = False
+) -> None:
+  """Reports the selected shapes (as `_renderable`) of a type that is not drawn.
+
+  Raises:
+    ValueError: naming the visible ones, when `missing_files` is "raise".
+  """
+  shape_type = host_copy(_required(model.shape_type, "shape_type"))
+  shown = _selected(model, None, non_usd=non_usd)
+  names: list[str] = []
+  for i in np.flatnonzero(_selected(model, shapes, non_usd=non_usd) & ~np.isin(shape_type, _RENDERED_TYPES)).tolist():
+    kind, label = GeoType(shape_type[i]).name, _label(model, i)
+    if shown[i]:
+      names.append(f"{label} ({kind})")
+    report.drop(f"newton.shape_type:{kind}", label)
+  if names and missing_files == "raise":
+    more = f" and {len(names) - _NAMED} more" if len(names) > _NAMED else ""
+    raise ValueError(
+      f"raywarp does not draw {len(names)} shape(s) of this Newton model: {', '.join(names[:_NAMED])}{more}. "
+      'Hide them, or load the scene without them: options=rw.SceneOptions(missing_files="report")'
+    )
+
+
+def _label(model: newton.Model, shape: int) -> str:
+  """The label of shape `shape` ("shape<i>" without one)."""
+  return (model.shape_label[shape] if model.shape_label is not None else "") or f"shape{shape}"
 
 
 def _selected(model: newton.Model, shapes: Collection[int] | None, *, non_usd: bool) -> Mask[int]:
@@ -480,7 +507,7 @@ class _ShapeReader:
     if tint:
       material = dataclasses.replace(material, base_color=(1.0, 1.0, 1.0))
     mat = self.builder.add_material(self.checker(shape, material))
-    label = (self.model.shape_label[shape] if self.model.shape_label is not None else "") or f"shape{shape}"
+    label = _label(self.model, shape)
     self.builder.add_instance(kind, mesh=mesh, material=mat, size=size, xform=xform, path=label, source=shape)
     return tint
 
@@ -635,6 +662,10 @@ def load(
       at decode).
     adapter: the Newton options (`raywarp.integrations.newton.Options`).
     lighting: lights, ambient, environment and headlight added (Newton models carry none).
+
+  Raises:
+    ValueError: for shapes that are not drawn (Gaussian splats), unless `options.missing_files` is
+      "report".
   """
   rows = shape_rows(model, adapter.shapes, merge_worlds=adapter.merge_worlds)
   return ingest(model, rows, options=options, adapter=adapter, lighting=lighting)
@@ -643,6 +674,7 @@ def load(
 def ingest(model: newton.Model, rows: IntTable, *, options: SceneOptions, adapter: Options, lighting: Lighting | None) -> Scene:
   """`load` of the shapes `rows` (`shape_rows`; `api.scene` computes them once for both)."""
   builder = SceneBuilder(missing_files=options.missing_files)
+  check_drawn(model, adapter.shapes, builder.report, missing_files=options.missing_files)
   # Ingest; the binding is rebuilt from the instances' shapes (`api.binding`).
   tint = varying_colors(model, rows) if adapter.world_colors else None
   tinted = model_shapes(model, rows, builder, adapter=adapter, max_texture_size=options.max_texture_size, tint=tint)

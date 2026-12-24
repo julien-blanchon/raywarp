@@ -42,8 +42,11 @@ class SceneOptions:
       prefiltered map and the GI, shadowed only by their occlusion), the upload-time switch (a
       run-time one would keep a second copy of every map, its prefiltered stack and SH).
     missing_files: what a load does about files its source names but that cannot be found (textures,
-      skies, references, payloads, sublayers, MDL modules): "raise" (the default) lists them all in
-      one `FileNotFoundError`; "report" loads the scene without them (`LoadReport.missing`).
+      skies, references, payloads, sublayers, MDL modules), images that do not decode and Newton
+      shapes that are not drawn (Gaussian splats): "raise" (the default) lists them all in one
+      error (`FileNotFoundError` for files not found, else `ValueError`); "report" loads the scene
+      without them, an image that does not decode mid-grey, and lists them in its report
+      (`LoadReport.missing`, `unreadable`, `dropped`).
     env_lobes: number of dominant HDRI sun/light lobes extracted per environment map in `[1, 4]`.
 
   Raises:

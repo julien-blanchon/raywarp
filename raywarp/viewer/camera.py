@@ -115,17 +115,6 @@ def view_camera(view: View) -> Camera:
   return Camera((x, y, z), math.atan2(forward[0], forward[1]), pitch, float(fovy))
 
 
-def primitive_half(kind: int, size: np.ndarray[tuple[int], np.dtype[np.float32]]) -> Vec3:
-  """Half extents of a public primitive (MuJoCo size convention)."""
-  if kind in (rw.scene.InstanceKind.BOX, rw.scene.InstanceKind.ELLIPSOID):
-    return np.asarray(size, float)
-  if kind == rw.scene.InstanceKind.CYLINDER:
-    return np.array([size[0], size[0], size[1]], float)
-  if kind == rw.scene.InstanceKind.CAPSULE:
-    return np.array([size[0], size[0], size[0] + size[1]], float)
-  return np.full(3, max(float(size[0]), 0.01))
-
-
 def bounds(host: rw.Scene) -> tuple[Vec3, Vec3] | None:
   """(low, high) corners of the transformed primitive / mesh bounds, infinite planes excluded
   (None: nothing bounded), vectorised across all instances."""

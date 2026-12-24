@@ -23,10 +23,12 @@ pytest.importorskip("PIL", reason="the viewer extra (Pillow) encodes the frames"
 
 from conftest import recipe
 from fixtures.delay_proxy import DelayProxy
-from fixtures.viewer_client import Json, StreamClient
+from fixtures.viewer_client import Json, StreamClient, new_key
 from PIL import Image
 
 import raywarp as rw
+from raywarp import cli
+from raywarp.viewer import command
 from raywarp.viewer import display as dsp
 from raywarp.viewer import websocket as ws_proto
 from raywarp.viewer.camera import Camera, resolution, view_camera
@@ -500,7 +502,7 @@ def _raw_ws_handshake(
   """Opens a raw TCP socket to `base` and performs a WebSocket upgrade handshake."""
   host, port_s = base.removeprefix("http://").split(":")
   sock = socket.create_connection((host, int(port_s)), timeout=10)
-  key = ws_proto.new_key()
+  key = new_key()
   lines = [
     f"GET {path} HTTP/1.1",
     f"Host: {host}:{port_s}",
@@ -678,6 +680,13 @@ def test_websocket_rfc6455_control_frames_and_client_limit(server):
   finally:
     sock.close()
   assert call(server, "/api/state")[0] == 200
+
+
+def test_a_port_in_use_is_named() -> None:
+  with socket.create_server(("127.0.0.1", 0)) as taken:
+    port = taken.getsockname()[1]
+    with pytest.raises(SystemExit, match=rf"cannot listen on 127\.0\.0\.1:{port}: Address already in use \(try --port 0\)"):
+      command.run(cli.parser().parse_args(["view", "--device", "cpu", "--port", str(port)]))
 
 
 def test_server_connection_limit_and_clean_shutdown():

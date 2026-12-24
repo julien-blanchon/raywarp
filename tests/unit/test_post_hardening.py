@@ -211,7 +211,8 @@ def test_taa_sanitizes_inf_ignores_sky_depth_and_respects_active_and_wants() -> 
   hdr.assign(hdr_np)
 
   # Frame 0: warm up both worlds.
-  taa.run(out, out, tmp, exposure, lens, lens)
+  taa.run(out, tmp, exposure, lens, lens)
+  taa.write_hdr(out, hdr, tmp, lens, wp.zeros(0, dtype=int, device=dev))
   assert np.isfinite(hdr.numpy()[:, :npix]).all()
   assert np.isfinite(taa.history.numpy()[:, 0, :npix]).all()
   # Cam 1 (WANT_RGB == 0) must stay untouched.
@@ -236,7 +237,8 @@ def test_taa_sanitizes_inf_ignores_sky_depth_and_respects_active_and_wants() -> 
   tmp.motion.assign(mot_np)
 
   active_worlds = wp.array([0], dtype=wp.int32, device=dev)
-  taa.run(out, out, tmp, exposure, lens, lens, worlds=active_worlds)
+  taa.run(out, tmp, exposure, lens, lens, worlds=active_worlds)
+  taa.write_hdr(out, hdr, tmp, lens, active_worlds)
   res = hdr.numpy()
   assert np.isfinite(res[0, :npix]).all()
   # Center pixel (3, 3) accumulated history (2 frames), proving sky neighbor's OOB motion
@@ -334,7 +336,7 @@ def test_deferred_runs_taa_before_bloom() -> None:
     hdr.zero_()
     return src
 
-  im2.run(src, env, out, None, pre_display=taa)
+  im2.run(src, env, out, None, traced=out, pre_display=taa)
   assert im2._bloom is not None
   assert float(im2._bloom[0].mips[0].numpy().max()) == 0.0
 
@@ -602,7 +604,8 @@ def test_multicam_taa_uniform_batching(monkeypatch: pytest.MonkeyPatch) -> None:
     tmp_r.count.assign(np.full((2, ncam), f_idx, dtype=np.int32))
     taa_launches.clear()
     monkeypatch.setattr(wp, "launch", _rec_t)
-    taa_b.run(out_b, out_b, tmp_b, exp_b, lens_b, lens_b)
+    taa_b.run(out_b, tmp_b, exp_b, lens_b, lens_b)
+    taa_b.write_hdr(out_b, hdr_b, tmp_b, lens_b, taa_b._no_worlds)
     monkeypatch.setattr(wp, "launch", orig_launch)
     assert len(taa_launches) == 2
     assert taa_launches[0][1] == (2 * ncam, npix)
@@ -619,8 +622,8 @@ def test_multicam_taa_uniform_batching(monkeypatch: pytest.MonkeyPatch) -> None:
       wp.launch(
         taa_lib.taa_write_back,
         dim=(2, npix),
-        inputs=[tmp_r, taa_r.history, lens_r, ci, taa_r._no_worlds],
-        outputs=[out_r],
+        inputs=[tmp_r, taa_r.history, lens_r, ci, taa_r._no_worlds, out_r],
+        outputs=[hdr_r, taa_r._no_hdr16],
         device=dev,
       )
     np.testing.assert_array_equal(hdr_b.numpy(), hdr_r.numpy())

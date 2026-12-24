@@ -54,6 +54,7 @@ class Golden:
   frames: int = 1
   pan: Vec3 = (0.0, 0.0, 0.0)  # camera translation per frame [m]
   aovs: tuple[Aov, ...] = ()  # compared instead of the color image, side by side
+  moving: tuple[str, ...] = ()  # the instances with a pose per world
 
 
 CORNELL: Final[View] = ((0, -3.85, 1.0), (0, 0, 1.0), 38.0)
@@ -65,7 +66,10 @@ AREA: Final[View] = ((0, -3.2, 1.6), (0, 0, 0.4), 55.0)
 HALL_VIEW: Final[View] = ((-5.2, -5.2, 1.7), (2.0, 2.0, 0.6), 70.0)
 FIXTURES: Final[View] = ((0, -7.5, 1.6), (0, 0.5, 1.0), 62.0)
 BRUSHED: Final[View] = ((0, -4.2, 1.8), (0, 0, 0.35), 45.0)
+FOOT: Final[View] = ((0, -2.6, 1.5), (0.05, 0, 0.12), 38.0)
 GEOMS: Final[View] = ((0, -3.2, 1.5), (0, 0.4, 0.2), 50.0)
+BODIES: Final = ("/World/Box", "/World/Cylinder", "/World/Ball", "/World/Floating")
+CONTACT: Final = {"lighting.contact_ao": 1.0}
 
 GOLDEN: Final[dict[str, Golden]] = {
   # Lights and shadows
@@ -85,7 +89,8 @@ GOLDEN: Final[dict[str, Golden]] = {
   "sky_tilted": Golden("environment_tilted.usda", OUTDOOR),
   "gi_window": Golden("gi_window.usda", ((1.8, -1.8, 1.6), (-1.0, 0.3, 0.6), 75.0), ROOM),
   "gi_emissive": Golden("gi_emissive.usda", ((1.8, -1.8, 1.7), (-0.6, 0.4, 0.4), 75.0), ROOM),
-  "contact_ao": Golden("environment.usda", OUTDOOR, {"lighting.contact_ao": 0.5}),
+  "contact_ao": Golden("contact_ao.usda", FOOT, CONTACT, moving=BODIES),
+  "contact_ao_taa": Golden("contact_ao.usda", FOOT, CONTACT, preset="balanced", frames=16, moving=BODIES),
   "fog": Golden("environment.usda", OUTDOOR, {"atmosphere.haze": 0.15, "atmosphere.height_falloff": 0.5}),
   # Materials
   "metal_rough": Golden("materials_hdri.usda", GRID),
@@ -150,7 +155,10 @@ def _frames[S](golden: Golden, scene: rw.GpuScene[S], state: S, traversal: str) 
   """Renders the frames of a golden scene and returns the last one's image."""
   eye, target, fovy = golden.view
   camera = rw.CameraSpec(fovy=fovy)
-  renderer = rw.Renderer(scene, nworld=1, cameras=[camera], resolution=RESOLUTION, settings=settings(golden, traversal))
+  per_world = rw.PerWorld(pose=list(golden.moving)) if golden.moving else None
+  renderer = rw.Renderer(
+    scene, nworld=1, cameras=[camera], resolution=RESOLUTION, settings=settings(golden, traversal), per_world=per_world
+  )
   try:
     quat = _look_at(eye, target)
     for k in range(golden.frames):

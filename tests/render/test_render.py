@@ -8,7 +8,6 @@ from fixtures.display_helpers import apply_display_transform
 
 import raywarp as rw
 from raywarp._base.types import ToneMapper
-from raywarp.core.pipeline.platform import tuning
 from raywarp.core.post.grading import color
 from raywarp.settings.fields import OutputKind, exposure_from_ev100
 
@@ -149,8 +148,7 @@ def test_shadow_blocks_direct_light(scene):
 
 
 @pytest.mark.parametrize("render_rgb", [True, False])
-@pytest.mark.parametrize("ordered_traversal", [True, False])
-def test_depth_and_segmentation_match_mujoco_warp(scene, render_rgb, ordered_traversal):
+def test_depth_and_segmentation_match_mujoco_warp(scene, render_rgb):
   xml = """
     <mujoco>
       <worldbody>
@@ -170,9 +168,8 @@ def test_depth_and_segmentation_match_mujoco_warp(scene, render_rgb, ordered_tra
     </mujoco>
   """
   outputs: set[OutputKind] = {"rgb", "depth", "seg"} if render_rgb else {"depth", "seg"}
-  with tuning.override(ordered_traversal=ordered_traversal):
-    s = scene(xml, cam_res=(48, 40), outputs=rw.Outputs.of(*outputs))
-    s.render()
+  s = scene(xml, cam_res=(48, 40), outputs=rw.Outputs.of(*outputs))
+  s.render()
   ref = mjw.create_render_context(s.mjm, nworld=1, cam_res=(48, 40), render_rgb=True, render_depth=True, render_seg=True)
   mjw.refit_bvh(s.m, s.d, ref)
   mjw.render(s.m, s.d, ref)
@@ -255,29 +252,6 @@ def test_exposure_from_ev100():
   assert exposure_from_ev100(ev100) == pytest.approx(2.0**-ev100)
 
 
-@pytest.mark.parametrize("order", ["tiled", "world", "mixed"])
-def test_render_orders_produce_identical_images(scene, order):
-  xml = """
-    <mujoco>
-      <worldbody>
-        <light pos="0 0 3" dir="0 0 -1"/>
-        <geom type="plane" size="3 3 0.1"/>
-        <geom type="sphere" pos="0 0 0.4" size="0.3" rgba="0.8 0.2 0.2 1"/>
-        <camera name="a" pos="0 -2.5 1.2" xyaxes="1 0 0 0 0.45 0.9"/>
-        <camera name="b" pos="2 0 1" xyaxes="0 1 0 -0.4 0 0.9"/>
-      </worldbody>
-    </mujoco>
-  """
-  # Sizes that are not multiples of the 4-row tile band exercise the last, shorter band; 5 worlds
-  # the last, smaller world group of the mixed order.
-  kwargs = {"nworld": 5, "cam_res": (37, 21), "outputs": rw.Outputs.of("rgb", "depth", "seg")}
-  with tuning.override(block_dim=64):
-    row = scene(xml, **kwargs).render()
-  other = scene(xml, performance=rw.settings.Performance(render_order=order), **kwargs).render()
-  np.testing.assert_array_equal(other.out.rgb.numpy(), row.out.rgb.numpy())
-  np.testing.assert_array_equal(other.out.seg.numpy(), row.out.seg.numpy())
-
-
 def _l_shape_mesh() -> str:
   """An axis-aligned L-shaped prism, inertia frame is rotated from the authored one."""
 
@@ -294,8 +268,7 @@ def _l_shape_mesh() -> str:
   return f'<mesh name="l" inertia="shell" scale="0.5 0.5 0.5" vertex="{vertex}" face="{face}"/>'
 
 
-@pytest.mark.parametrize("ordered_traversal", [True, False])
-def test_reframed_mesh_bvh_matches_mujoco_warp(scene, ordered_traversal):
+def test_reframed_mesh_bvh_matches_mujoco_warp(scene):
   """A mesh BLAS rebuilt in the authored frame gives MuJoCo Warp's hits (seg exact, depth close)."""
   xml = f"""
     <mujoco>
@@ -309,15 +282,14 @@ def test_reframed_mesh_bvh_matches_mujoco_warp(scene, ordered_traversal):
     </mujoco>
   """
   # The software BVH (OptiX mesh GASes: test_optix.py::test_reframed_mesh_gas_matches_software).
-  with tuning.override(ordered_traversal=ordered_traversal):
-    s = scene(
-      xml,
-      cam_res=(48, 40),
-      outputs=rw.Outputs.of("rgb", "depth", "seg"),
-      performance=rw.settings.Performance(traversal="software"),
-    )
-    assert s.scene.capabilities.mesh_frames and s.r.features.mesh_frames
-    s.render()
+  s = scene(
+    xml,
+    cam_res=(48, 40),
+    outputs=rw.Outputs.of("rgb", "depth", "seg"),
+    performance=rw.settings.Performance(traversal="software"),
+  )
+  assert s.scene.capabilities.mesh_frames and s.r.features.mesh_frames
+  s.render()
   ref = mjw.create_render_context(s.mjm, nworld=1, cam_res=(48, 40), render_rgb=True, render_depth=True, render_seg=True)
   mjw.refit_bvh(s.m, s.d, ref)
   mjw.render(s.m, s.d, ref)

@@ -323,7 +323,6 @@ def test_mocap_body_posed_per_world_at_build_is_per_world():
   # Without the data the room is posed by m (the same in every world): shared, then raises.
   shared = _renderer(rw.integrations.mujoco.scene(mjm, m))
   assert shared.layout.nshared == len(_ROOM)
-  _out(shared, d)
   with pytest.raises(ValueError, match=r"moved or changed after the first frame"):
     _out(shared, d)
 

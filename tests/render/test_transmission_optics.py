@@ -309,6 +309,34 @@ def test_past_the_layer_budget_solid_glass_still_shows_what_lies_behind():
   assert 0.8 * traced < budget < 1.05 * traced, (budget, traced)
 
 
+def _tube(outer: float, inner: float, half: float, sides: int) -> tuple[np.ndarray, np.ndarray]:
+  """Vertices and triangles of an open tube along y with thick walls."""
+  angle = np.linspace(0.0, 2.0 * np.pi, sides, endpoint=False)
+  corners = ((outer, -half), (outer, half), (inner, half), (inner, -half))
+  points = np.concatenate([np.c_[r * np.cos(angle), np.full(sides, y), r * np.sin(angle)] for r, y in corners])
+  i, k = np.meshgrid(np.arange(sides), np.arange(4))
+  j, n = (i + 1) % sides, (k + 1) % 4
+  a, b, c, d = (np.ravel(m) for m in (k * sides + i, n * sides + i, n * sides + j, k * sides + j))
+  return points.astype(np.float32), np.concatenate([np.c_[a, b, c], np.c_[a, c, d]]).astype(np.int32)
+
+
+def test_a_ray_kept_inside_glass_ends_on_what_is_around_it():
+  """A thick glass tube in a closed, evenly glowing room: its walls reflect some rays inside again
+  and again. They too end on the walls of the room: no pixel shows the dark outside."""
+  b = rw.SceneBuilder()
+  wall = b.add_material(rw.Material(base_color=(0.0, 0.0, 0.0), specular_weight=0.0, emission_luminance=100.0))
+  for axis in range(3):
+    size = np.where(np.arange(3) == axis, 0.01, 4.0)
+    for side in (-4.0, 4.0):
+      b.add_instance("box", size=tuple(size.tolist()), material=wall, xform=np.c_[np.eye(3), side * np.eye(3)[axis]])
+  tilt = math.radians(30.0)
+  turn = np.array([(1.0, 0.0, 0.0), (0.0, math.cos(tilt), -math.sin(tilt)), (0.0, math.sin(tilt), math.cos(tilt))])
+  tube = b.add_mesh(*_tube(0.35, 0.2, 0.3, 16))
+  b.add_instance("mesh", mesh=tube, material=b.add_material(_glass_material(thin=False)), xform=np.c_[turn, np.zeros(3)])
+  image = _render(b.build()).mean(axis=2)
+  assert image.min() > 0.6 * image[0, 0], (image.min(), image[0, 0])
+
+
 def _textured_slab(*, texture: bool, flags: int = 0) -> rw.Scene:
   """`_slab_scene`'s thin-surface slab (no depth), its transmission color white and its base
   color white, optionally textured by a uniform (1, 0.5, 0.25) base-color map; `flags`: its

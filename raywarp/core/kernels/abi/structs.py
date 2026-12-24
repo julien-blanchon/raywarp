@@ -14,14 +14,11 @@ from typing import Final, Literal, Protocol, TypedDict
 import warp as wp
 
 from raywarp._base.warp_types import lens_coefficients
-from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.tables import batched1d, in_table
 from raywarp.core.kernels.abi.toggles import Toggles
 from raywarp.core.kernels.generic import concrete, device_generic, specialize
 from raywarp.core.post.grading.look import Look
 from raywarp.core.shade.gi.probes import Volume, VolumeFields
-from raywarp.core.trace.accel import query
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -153,9 +150,6 @@ class Cameras:
   # The render launch's world per unit (`active.ActiveWorlds.units`: the listed worlds, then -1);
   # empty: unit u renders world u (`camera.launch_world`).
   worlds: wp.array1d[int]
-  # The frame's thread-to-pixel order (one entry: RenderOrder, TILED's band height; written by
-  # `cameras.CameraRig`).
-  order: wp.array1d[wp.vec2i]
   camera_res: wp.array1d[wp.vec2i]
   # Ray bundle (unused by pinhole cameras, see rays.make_camera_rays):
   ray_origin: wp.array1d[wp.vec3]
@@ -165,6 +159,29 @@ class Cameras:
   # (angle, distance) to the next bundle ray of the row (trace/rays/bundle.py update_cones).
   ray_cone: wp.array1d[wp.vec2]
   # Per-world ray-bundle stride: 0 = shared across all worlds, > 0 = world w starts at w * stride.
+  ray_world_stride: int
+
+
+class BundleFields(Protocol):
+  """The ray bundle's arrays (`Cameras` / `RayBundle`)."""
+
+  ray_origin: wp.array1d[wp.vec3]
+  ray_direction: wp.array1d[wp.vec3]
+  ray_adr: wp.array1d[int]
+  ray_res: wp.array1d[wp.vec2i]
+  ray_cone: wp.array1d[wp.vec2]
+  ray_world_stride: int
+
+
+@wp.struct
+class RayBundle:
+  """The ray bundle of `Cameras`, on its own."""
+
+  ray_origin: wp.array1d[wp.vec3]
+  ray_direction: wp.array1d[wp.vec3]
+  ray_adr: wp.array1d[int]
+  ray_res: wp.array1d[wp.vec2i]
+  ray_cone: wp.array1d[wp.vec2]
   ray_world_stride: int
 
 
@@ -261,6 +278,9 @@ class OutputTable:
   frame: wp.uint64
   before_pos: wp.uint64
   before_rot: wp.uint64
+  # The luminance of each pixel's ambient light (float16; 0 without contact AO, its only reader:
+  # `shade/ao/contact.py`), written by `kernels/display.store_ambient`.
+  ambient: wp.uint64
   # The display color: packed RGBA (uint32, its alpha byte the coverage), RGB bytes (vec3ub),
   # channels-first uint8 / float16 planes at 3 x the camera address (kernels/display.py).
   rgb: wp.uint64
@@ -364,7 +384,6 @@ class CameraFields(Protocol):
   nray: int
   nworld: int
   worlds: wp.array1d[int]
-  order: wp.array1d[wp.vec2i]
   camera_res: wp.array1d[wp.vec2i]
 
 
@@ -423,6 +442,7 @@ class OutputTableCore(Protocol):
   seg: wp.uint64
   hdr: wp.uint64
   luminance: wp.uint64
+  ambient: wp.uint64
 
 
 class OutputTableRich(OutputTableCore, Protocol):
@@ -520,6 +540,7 @@ f32s: Final = buffer_view(float)
 i32s: Final = buffer_view(int)  # seg, semantic, material
 vec3s: Final = buffer_view(wp.vec3)
 vec3hs: Final = buffer_view(wp.vec3h)
+vec3h_steps: Final = planes_view(wp.vec3h)
 vec2s: Final = buffer_view(wp.vec2)
 vec2hs: Final = buffer_view(wp.vec2h)
 
@@ -558,20 +579,6 @@ def env_lookup[E: EnvFields](
 
 # Warp module options (`wp.set_module_options` / `wp.kernel(module_options=...)`).
 type ModuleOptions = dict[str, bool | int | wp.ModuleBuildOptions]
-
-
-def module_options(f: Features, *, outputs: bool = False) -> ModuleOptions:
-  """Warp module options of the render kernels: with a software build's words as preamble
-  literals (`toggles.preamble`: the build word, and with `outputs`, the output word; in the module
-  hash, not the kernels', so each word is a module of its own with the same kernel symbols)."""
-  options: ModuleOptions = {"fast_math": True, "max_unroll": MAX_UNROLL}
-  options.update(query.module_options(f.trees, ordered=f.ordered_traversal))
-  words = toggles.preamble(f, outputs=outputs)
-  if words:
-    defined = wp.ModuleBuildOptions(extra_cuda_preamble=words, extra_cpu_preamble=words)
-    base = options.get("extra_build_options")
-    options["extra_build_options"] = base.merged(defined) if isinstance(base, wp.ModuleBuildOptions) else defined
-  return options
 
 
 class KernelOptions(TypedDict, total=False):

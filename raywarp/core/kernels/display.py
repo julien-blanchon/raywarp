@@ -7,7 +7,7 @@ deferred display carry), RGB
 bytes, or channels-first planes, uint8 or float16 in [0, 1], at 3 x the camera's buffer address
 (camera c's planes are (3, H_c, W_c) at `3 * Lens.adr`: a policy reads the buffer as its
 observation tensor with no conversion pass). Every pass that finalises a pixel's color (the
-render kernels, the Wavefront finalizer, the deferred display) writes through
+render kernels, the deferred display) writes through
 `write_display`, so the luminance output (Rec. 709 luminance of the display color,
 sRGB-encoded) follows every one of them. The stores read the output word (`toggles.out_on`):
 folded in the render kernels, at run time in the passes after them.
@@ -25,11 +25,23 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_CHW16,
   OUT_HDR,
   OUT_HDR_SQRT,
+  OUT_HDR_WIDE,
   OUT_LUMINANCE,
   OUT_RGB8,
   OUT_RGBA,
 )
-from raywarp.core.kernels.abi.structs import CameraFields, EnvFields, OutputCore, f16s, rgb8s, u8s, u32s, vec3hs, vec3s
+from raywarp.core.kernels.abi.structs import (
+  CameraFields,
+  EnvFields,
+  OutputCore,
+  f16s,
+  rgb8s,
+  u8s,
+  u32s,
+  vec3h_steps,
+  vec3hs,
+  vec3s,
+)
 from raywarp.core.kernels.abi.tables import exposure_at
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.generic import device_generic, specialize
@@ -133,7 +145,8 @@ def store_hdr[O: OutputCore](
   float16, or float16 sqrt: the deferred display's internal image)."""
   if out_on(out.bits, wp.static(OUT_HDR)):
     if out_on(out.bits, wp.static(OUT_HDR_SQRT)):
-      vec3hs(out, out.table.hdr)[worldid, adr] = sqrt16(hdr)
+      step = 1 + int(out_on(out.bits, wp.static(OUT_HDR_WIDE)))
+      vec3h_steps(out, out.table.hdr, step)[worldid, adr * step] = sqrt16(hdr)
     elif out_half(out.half, wp.static(OUT_HDR)):
       vec3hs(out, out.table.hdr)[worldid, adr] = wp.vec3h(
         wp.vec3(
@@ -144,6 +157,23 @@ def store_hdr[O: OutputCore](
       )
     else:
       vec3s(out, out.table.hdr)[worldid, adr] = hdr
+
+
+@wp.func(inline=True)
+@device_generic
+def store_ambient[O: OutputCore](
+  # Out:
+  out: O,
+  # In:
+  worldid: int,
+  adr: int,
+  light: wp.vec3,
+):
+  """Writes the luminance of pixel `adr`'s ambient `light` (what the surface in its depth reflects
+  of the probes, the sky and the constant fill, as much of it as the pixel shows) for the contact
+  AO, which darkens nothing else. Off (address 0): nothing."""
+  if out.table.ambient != wp.uint64(0):
+    f16s(out, out.table.ambient, 1)[worldid, adr] = wp.float16(wp.clamp(color.luminance(light), 0.0, 65504.0))
 
 
 @wp.func

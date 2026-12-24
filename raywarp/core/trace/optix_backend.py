@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import types
 import warnings
-from typing import TYPE_CHECKING, ClassVar, final
+from typing import TYPE_CHECKING, ClassVar, Final, final
 
 import numpy as np
 import warp as wp
@@ -34,6 +34,9 @@ if TYPE_CHECKING:
   from raywarp.core.trace.optix.launch import OptixRenderer
   from raywarp.core.trace.optix.wavefront import WavefrontRenderer
   from raywarp.core.trace.rays.primary import CameraModel
+
+# The ropes an error names.
+_NAMED: Final = 5
 
 
 @final
@@ -80,7 +83,7 @@ class OptixBackend:
     return caps.rt_cores
 
   @staticmethod
-  def first_frame_kernels(f: Features, model: CameraModel, caps: DeviceCaps) -> warmup.FirstFrame:  # noqa: ARG004 (TraceBackend)
+  def first_frame_kernels(f: Features, model: CameraModel, caps: DeviceCaps) -> list[wp.Kernel]:  # noqa: ARG004 (TraceBackend)
     """The Warp kernels beside the fixed thin OptiX module: instance/curve/primitive writers,
     dynamic bodies, micromaps, and launch-parameter store (active Wavefront kernels are added by
     `warmup.first_frame`)."""
@@ -108,13 +111,7 @@ class OptixBackend:
       mods.append(omm_kernels)
     default += [k for m in mods for k in warmup.module_kernels(m)]
     default.append(warmup.kernel(params.store_words))
-    return warmup.FirstFrame(default=tuple(default))
-
-  @staticmethod
-  def hardware_probes(f: Features) -> bool:
-    """`OptixThinTracer` serves all GI placement, probe, and Relight rays without per-scene
-    kernel compiles."""
-    return f.gi
+    return default
 
   def configure(self, ctx: FrameContext) -> None:
     """No software mesh BLASes until a software ray kernel needs them (`software_meshes`)."""
@@ -196,6 +193,12 @@ class OptixBackend:
     self.optix.refresh(ctx, frame)
     return self.optix._open_wavefront()  # noqa: SLF001
 
+  def world_references(self, ctx: FrameContext) -> wp.array[wp.vec3, [int]]:  # noqa: ARG002 (TraceBackend)
+    """The references in the worlds' cells (`TraceBackend.world_references`)."""
+    if self.optix is None or self.optix.scene is None:
+      raise RuntimeError("OptixBackend.world_references needs a build (`prepare`)")
+    return self.optix.scene.references
+
   def join_background(self) -> None:
     """Waits for the first frame's Warp modules (`TraceBackend.join_background`)."""
     if self.warm is not None:
@@ -212,8 +215,10 @@ class OptixBackend:
 
 
 def _unsupported(scene: GpuScene) -> str | None:
-  """None if the OptiX backend can trace the scene's rendered geometry, else what it cannot: dim-1
-  deformables (segments; surfaces are triangle GASes, `dynamic.py`)."""
-  if any(int(d) == 1 for d in scene.deformables.dim):
-    return "dim-1 flex geometry"
-  return None
+  """None if the OptiX backend can trace the scene's rendered geometry, else what it cannot: ropes,
+  the dim-1 deformables with segments (surfaces are triangle GASes, `dynamic.py`)."""
+  ropes = scene.deformables.ropes
+  if not ropes:
+    return None
+  more = f" and {len(ropes) - _NAMED} more" if len(ropes) > _NAMED else ""
+  return f"ropes (dim-1 deformables): {', '.join(map(repr, ropes[:_NAMED]))}{more}"

@@ -9,6 +9,7 @@ import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
+from conftest import required
 
 pxr = pytest.importorskip("pxr")
 from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
@@ -16,6 +17,7 @@ from pxr import Gf, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdShade
 import raywarp as rw
 import raywarp.integrations.mujoco as mjr
 from raywarp._base.types import NO_SHADOW, TWO_SIDED
+from raywarp.core.pipeline.gpu_scene.binding import PoseBuffers
 
 
 def _make_usd_stage(path: Path) -> Path:
@@ -178,3 +180,36 @@ def test_mujoco_usd_bridge_matching_t_import_lights_cameras_and_batched_render(t
     assert isinstance(gpu_nc.binding, mjr.MjwUsdBinding)
     gpu_nc.binding.write_tables(d_nc)
     assert gpu_nc.binding.slots(d_nc)["camera.pos"].shape == (2, len(gpu_nc.camera_names))
+
+
+def test_a_renderers_buffers_never_take_the_columns_of_freed_ones(tmp_path: Path) -> None:
+  """Python gives a freed object's `id()` to the next one: buffers allocated in the place of freed
+  ones whose position array is still held keep their own columns when that array goes too."""
+  usd_path = _make_usd_stage(tmp_path / "scene.usda")
+  mjm = mujoco.MjModel.from_xml_string(MJCF)
+  with wp.ScopedDevice("cpu"):
+    m = mjw.put_model(mjm)
+    d = mjw.make_data(mjm, nworld=1)
+    mjw.forward(m, d)
+  gpu = mjr.scene(mjm, m, d, usd_stage=usd_path)
+  arm = next(i for i, name in enumerate(gpu.instance_names) if "arm_link" in name)
+  columns = np.array([arm], np.int32)
+
+  def allocate() -> PoseBuffers[int, int]:
+    return required(gpu.binding.allocate(1, columns, device=gpu.device))
+
+  made: list[PoseBuffers[int, int]] = []
+  held: list[wp.array[wp.vec3, [int, int]]] = []
+  freed: set[int] = set()
+  while not freed & {id(p) for p in made}:  # until new buffers have the id of freed ones
+    old = allocate()
+    held.append(old.pos)
+    freed.add(id(old))
+    del old
+    made.append(allocate())
+    assert len(made) < 1000
+  held.clear()
+  for poses in made:
+    poses.pos.fill_(wp.vec3(9.0))
+    gpu.binding.write(poses, d)
+    assert np.abs(poses.pos.numpy()).max() < 9.0

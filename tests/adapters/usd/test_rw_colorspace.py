@@ -392,9 +392,7 @@ def test_copied_channels_never_alias_the_source():
   img = np.full((1, 4, 4), 200, np.uint8)
   t = TextureId(0)
   recipe = (Channel(t, 0, invert=True), Channel(t, 1), Channel(t, 2), ONE)
-  copied = _copied_channels(recipe, img, ColorSpace.LIN_REC709, color=False)
-  assert copied is not None
-  out, _ = copied
+  out = _copied_channels(recipe, {t: img}, 1, 4)
   assert (out[..., 0] == 55).all()
   assert (img == 200).all()
 

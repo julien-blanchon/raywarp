@@ -1,5 +1,5 @@
-"""The software ray queries: `make_trace` builds the `trace_closest` / `trace_any` pair of a
-`Tracer`.
+"""The software ray queries: `make_trace` builds the `trace_closest` / `trace_any` pair of the
+software kernels.
 
 A query intersects the analytic planes kept out of the BVHs (`GeometryFields.plane_ids`, run-time
 data; `Features.planes` none: no plane code; with shared scenery the worlds' trees stay small),
@@ -20,21 +20,15 @@ from raywarp.core.kernels.abi.features import PLANES_NONE
 from raywarp.core.kernels.abi.rays import (
   EVERY_GROUP,
   AlphaTest,
-  BodyAny,
-  BodyClosest,
   CastRay,
   GeometryFields,
   Hit,
-  ProbeFeatures,
   SoftwareFields,
-  TraceFeatures,
-  Tracer,
   Trees,
   blocks_light,
   instance_pose,
   new_ray,
   no_hit,
-  widen,
 )
 from raywarp.core.kernels.abi.tables import batched, instance_rgba, instance_visible
 from raywarp.core.kernels.generic import compiled_out, device_generic, specialize
@@ -326,7 +320,6 @@ def module_options(trees: Trees, *, ordered: bool = False) -> dict[str, wp.Modul
   `ordered.make_ordered_cast`).
   """
   if ordered or trees[0] or trees[1]:
-    nodes.require_compatible()
     return {"extra_build_options": nodes.BUILD_OPTIONS}
   return {}
 
@@ -607,47 +600,3 @@ def make_light_ray(
     return wp.cw_mul(t, passed), blocker
 
   return light_ray
-
-
-def software_tracer(f: TraceFeatures, *, cull: bool) -> Tracer:
-  """The software traversal's `Tracer` of `f` (`SoftwareBackend.tracer`).
-
-  `cull`: the closest / any queries cull back faces (skipping `f.two_sided` instances); with
-  `f.translucent_shadows`, the shadow query through translucent casters (`make_shadow`). With
-  `f.alpha_cutout` the queries alpha-test their candidates (`make_trace`).
-  """
-  alpha = AlphaTest(f.live_material_uv, f.world_uv) if f.alpha_cutout else None
-  # The structure bits of the word (a build compiling every structure, `toggles.GEO_ALL`); the
-  # others are the shading's.
-  traced = {
-    "types": f.shape_types,
-    "ordered": f.ordered_traversal,
-    "trees": f.trees,
-    "alpha": alpha,
-    "bound": f.bound & toggles.GEO_ALL,
-  }
-  closest, any_hit = make_trace(**traced, cull_backfaces=cull, two_sided=f.two_sided and cull, switches=f.switches)
-  shadow = None
-  if f.translucent_shadows:
-    shadow = make_shadow(
-      types=f.shape_types,
-      trees=f.trees,
-      cull_backfaces=cull,
-      two_sided=f.two_sided,
-      alpha=alpha,
-      switches=f.switches,
-      bound=f.bound & toggles.GEO_ALL,
-    )
-  return Tracer(closest, any_hit, shadow=shadow)
-
-
-def unculled_queries(
-  shape_types: tuple[int, ...], *, trees: Trees, alpha_cutout: bool, live_uv: bool = False, world_uv: bool = False
-) -> tuple[BodyClosest, BodyAny]:
-  """(closest, any) software queries without back-face culling of the probe / grid kernels
-  (GI relocation, light-grid visibility): `ProbeFeatures(shape_types, trees)`'s,
-  alpha-tested with `alpha_cutout` (Features.alpha_cutout).
-  """
-  features = ProbeFeatures(shape_types, trees, alpha_cutout=alpha_cutout, live_material_uv=live_uv, world_uv=world_uv)
-  tracer = software_tracer(features, cull=False)
-  return widen(tracer.closest), widen(tracer.any_hit)

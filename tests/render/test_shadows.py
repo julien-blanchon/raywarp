@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping
-from typing import Literal
+from typing import Final, Literal
 
 import numpy as np
 import pytest
@@ -102,8 +102,7 @@ ZERO_RADIUS_XML = """
 
 def test_zero_radius_light_matches_single_shadow_sample(scene):
   """P6: a point light without a bulb radius produces the same hard shadow whatever
-  `shadow_samples` (its rays would all be the same). Exposed for the lamp: a shadow too dark to be
-  seen may be left out (`shadow_budget.imperceptible`)."""
+  `shadow_samples` (its rays would all be the same)."""
 
   def render(n: int) -> np.ndarray:
     s = scene(
@@ -111,7 +110,6 @@ def test_zero_radius_light_matches_single_shadow_sample(scene):
       cam_res=(32, 32),
       shadows=rw.settings.Shadows(samples=n),
       outputs=rw.Outputs.of("hdr"),
-      **{"exposure.ev100": 0.0},
     ).render()
     return s.hdr().copy()
 
@@ -436,6 +434,10 @@ def test_tinted_glass_casts_colored_soft_and_area_shadows(area_lights: str):
   assert rgb[0] > 3.0 * rgb[1] and rgb[0] > 3.0 * rgb[2], (area_lights, rgb)
 
 
+# An exposure at which every lamp shows: the filter leaves the others.
+_LAMPS_SHOW: Final[dict[str, object]] = {"exposure.mode": "manual", "exposure.ev100": 0.0}
+
+
 def _lamp_ring(n: int) -> rw.Scene:
   """A floor and a box above it, under a ring of `n` large rect lights of unequal strength."""
   b = rw.SceneBuilder()
@@ -458,10 +460,35 @@ def test_penumbra_filter_softens_the_shadow_of_every_traced_light(samples: int, 
   scene = _lamp_ring(6)
 
   def image(shadows: rw.settings.Shadows) -> np.ndarray:
-    r = render_host(scene, (0.0, 0.0, 2.4), fovy=80.0, res=192, settings={"shadows": shadows})
+    r = render_host(scene, (0.0, 0.0, 2.4), fovy=80.0, res=192, settings={"shadows": shadows, **_LAMPS_SHOW})
     return required(r.outputs.hdr).numpy()[0, 0, ..., :3].copy()
 
   many = image(rw.settings.Shadows(max_casters=casters, samples=8))
   hard = np.abs(image(rw.settings.Shadows(max_casters=casters, samples=1)) - many).mean()
   filtered = np.abs(image(rw.settings.Shadows(max_casters=casters, samples=samples, filter="penumbra")) - many).mean()
   assert filtered < 0.75 * hard, (filtered, hard)
+
+
+@pytest.mark.parametrize("casters", [5, 8])
+@pytest.mark.parametrize("samples", [1, 2])
+def test_penumbra_filter_smooths_a_budget_above_four(samples: int, casters: int):
+  """Forty lamps, 5 or 8 of them traced: the filter brings the image closer to
+  that of 64 rays per lamp and adds no grain. It smoothed only the traced lamps' own light, not the
+  share of the others' that their shadows stand for: more grain than the hard shadows had."""
+  scene = _lamp_ring(40)
+
+  def image(shadows: rw.settings.Shadows) -> np.ndarray:
+    settings = {"shadows": shadows, "lighting.max_exact": None, **_LAMPS_SHOW}
+    r = render_host(scene, (0.0, 0.0, 2.4), fovy=80.0, res=160, settings=settings)
+    assert r.features.budget == casters
+    return required(r.outputs.hdr).numpy()[0, 0, ..., :3].copy()
+
+  def grain(error: np.ndarray) -> float:
+    around = sum(np.roll(error, step, axis) for step in (1, -1) for axis in (0, 1)) / 4.0
+    return float(np.abs(error - around)[2:-2, 2:-2].mean())
+
+  many = image(rw.settings.Shadows(max_casters=casters, samples=64))
+  hard = image(rw.settings.Shadows(max_casters=casters, samples=1)) - many
+  filtered = image(rw.settings.Shadows(max_casters=casters, samples=samples, filter="penumbra")) - many
+  assert np.abs(filtered).mean() < 0.75 * np.abs(hard).mean()
+  assert grain(filtered) < grain(hard)

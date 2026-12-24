@@ -21,7 +21,7 @@ import numpy.typing as npt
 
 from raywarp.scene.build import displacement
 from raywarp.scene.build.image_pool import ImagePool
-from raywarp.scene.build.instance_pool import InstanceChunk, InstancePool
+from raywarp.scene.build.instance_pool import InstancePool, InstanceShape
 from raywarp.scene.build.mesh_pool import MeshAttributes, MeshPool
 from raywarp.scene.images import blob, mips
 from raywarp.scene.images import decode as imaging
@@ -43,6 +43,7 @@ from raywarp.scene.model.types import (
   Array,
   Camera,
   CameraId,
+  Column,
   EnvironmentId,
   ImageId,
   InstanceFlags,
@@ -62,22 +63,27 @@ from raywarp.scene.model.xform import XformLike, as_xform
 
 # `Scene.meta` entry of a scene built to a file: each image's `ImagePool.source_digests`.
 _SOURCES: Final = "image_sources"
-# The missing files an error lists.
+# Its key of the digest of the meshes as they were added (`MeshPool.digest`).
+_MESHES: Final = "mesh_digest"
+# The fourth row of an affine transform.
+_AFFINE_ROW: Final = np.array([0.0, 0.0, 0.0, 1.0])
+# The files an error lists.
 _NAMED: Final = 20
-# A file the source names but that is not there: an error, or an entry of the load report.
+# What the source names but the scene cannot have (a file that is not there or does not decode, a
+# shape that is not drawn): an error, or an entry of the load report.
 type MissingFiles = Literal["raise", "report"]
 
 
-def _missing_message(report: LoadReport) -> str:
-  """The error of a scene whose files are not all there: each with what names it."""
-  files = [f"  {where}: {path}" for path, where in report.missing.items()]
+def _files_message(report: LoadReport, files: list[str], what: str) -> str:
+  """The error of a scene that names `files` (a line each) that `what`."""
+  count = len(files)
   if len(files) > _NAMED:
     files[_NAMED:] = [f"  ... and {len(files) - _NAMED} more"]
   return "\n".join(
     [
-      f"{report.source or 'the scene'} names {len(report.missing)} file(s) that cannot be found:",
+      f"{report.source or 'the scene'} names {count} file(s) that {what}:",
       *files,
-      'Fix the paths, or load it without them: options=rw.SceneOptions(missing_files="report")',
+      'Fix them, or load it without them: options=rw.SceneOptions(missing_files="report")',
     ]
   )
 
@@ -92,7 +98,8 @@ class SceneBuilder:
     dependencies: the files the scene is read from (missing ones included); an adapter adds its
       own (layers, modules), the builder the image files.
     displacement_options: the limits of the displacement preparation at `build`.
-    missing_files: whether `build` raises for a file the scene names but that is not there.
+    missing_files: whether `build` raises for a file the scene names but that is not there or does
+      not decode.
   """
 
   def __init__(
@@ -341,22 +348,59 @@ class SceneBuilder:
         a negative or non-finite size or color, a `segment` / `source` below -1, or
         `paths` / `labels` not holding one entry per instance.
     """
+    shape = self._instance_shape(kind, mesh, material, size, color, flags, segment, source)
+    stored = self._stored_xforms(xforms, shape)
+    return self._instances.add([shape], [len(stored)], stored, paths=paths, bodies=[body], labels=labels)
+
+  def add_shapes(
+    self,
+    shapes: Sequence[tuple[InstanceKind, MeshId, MaterialId, tuple[float, float, float], int]],
+    counts: Sequence[int],
+    xforms: Array,
+    *,
+    paths: Sequence[str],
+    bodies: Sequence[str | None],
+    labels: Sequence[str] | None,
+  ) -> range:
+    """Adds many shapes at once, checked together: `counts[i]` instances of `shapes[i]` (kind, mesh,
+    material, size, flags) on body `bodies[i]`; `xforms`, `paths` and `labels` list the instances of
+    every shape in turn. The same instances as one `add_instances` per shape.
+
+    Raises:
+      ValueError: as `add_instances`.
+    """
+    checked = {
+      shape: self._instance_shape(kind, mesh, material, size, (1.0, 1.0, 1.0, 1.0), flags, None, -1)
+      for shape in dict.fromkeys(shapes)
+      for kind, mesh, material, size, flags in (shape,)
+    }
+    rows = [checked[shape] for shape in shapes]
+    try:
+      stored = self._stored_xforms(xforms, rows[0])
+    except ValueError:  # named by the first shape it is wrong for
+      for row, first, count in zip(rows, np.cumsum([0, *counts]).tolist(), counts, strict=False):
+        self._stored_xforms(xforms[first : first + count], row)
+      raise
+    return self._instances.add(rows, counts, stored, paths=paths, bodies=bodies, labels=labels)
+
+  def _instance_shape(  # noqa: PLR0913, PLR0917  # the columns
+    self,
+    kind: int | str,
+    mesh: MeshId,
+    material: MaterialId,
+    size: Sequence[float],
+    color: Sequence[float],
+    flags: int,
+    segment: int | None,
+    source: int,
+  ) -> InstanceShape:
+    """The validated values instances share (`add_instances`)."""
     k = self._instance_kind(kind, mesh, material)
     where = f"add_instances {k.name.lower()}"
     for name, value in (("segment", -1 if segment is None else segment), ("source", source)):
       checks.in_range(name, value, where, low=-1)
-    transforms = checks.finite_array("xforms", xforms, where)
-    if transforms.ndim != 3 or transforms.shape[1:] not in ((3, 4), (4, 4)):
-      raise ValueError(f"{where}: xforms must have shape (N, 3, 4) or (N, 4, 4), got {transforms.shape}")
-    if transforms.shape[1] == 4 and not np.allclose(transforms[:, 3, :], (0.0, 0.0, 0.0, 1.0), atol=1e-5, rtol=0.0):
-      raise ValueError(f"{where}: xforms must have affine last rows (0, 0, 0, 1)")
-    with np.errstate(over="ignore"):
-      stored = transforms[:, :3, :].astype(np.float32)
-    if not np.all(np.isfinite(stored)):
-      raise ValueError(f"{where}: xforms must contain finite float32 values")
-    chunk = InstanceChunk(
+    return InstanceShape(
       kind=k,
-      xforms=stored,
       mesh=mesh,
       material=material,
       size=checks.color("size", size, where),
@@ -365,7 +409,21 @@ class SceneBuilder:
       segment=segment,
       source=source,
     )
-    return self._instances.add(chunk, paths=paths, body=body, labels=labels)
+
+  @staticmethod
+  def _stored_xforms(xforms: npt.ArrayLike, shape: InstanceShape) -> np.ndarray[[int, 3, 4], np.dtype[np.float32]]:
+    """The validated (N, 3, 4) float32 transforms of instances of `shape` (`add_instances`)."""
+    where = f"add_instances {shape.kind.name.lower()}"
+    transforms = checks.finite_array("xforms", xforms, where)
+    if transforms.ndim != 3 or transforms.shape[1:] not in ((3, 4), (4, 4)):
+      raise ValueError(f"{where}: xforms must have shape (N, 3, 4) or (N, 4, 4), got {transforms.shape}")
+    if transforms.shape[1] == 4 and (np.abs(transforms[:, 3] - _AFFINE_ROW) > 1e-5).any():
+      raise ValueError(f"{where}: xforms must have affine last rows (0, 0, 0, 1)")
+    with np.errstate(over="ignore"):
+      stored = transforms[:, :3, :].astype(np.float32)
+    if not np.isfinite(stored).all():
+      raise ValueError(f"{where}: xforms must contain finite float32 values")
+    return stored
 
   def add_light(self, light: lights.Light) -> LightId:
     """Adds a canonical UsdLux light; ValueError for an invalid one (`light_checks.check_light`)."""
@@ -433,8 +491,9 @@ class SceneBuilder:
     if data:
       self.meta["light_linking"] = data
 
-  def _scene(self, images: Images) -> Scene:
-    """The scene of every table (`images`: the image rows; its texel blob comes later)."""
+  def _scene(self, images: Images, previous: Scene | None) -> Scene:
+    """The scene of every table (`images`: the image rows; its texel blob comes later); its meshes
+    are `previous`' own when the same ones were added."""
     tex = np.asarray(self._textures, dtype=np.int64).reshape(-1, 4)
     cameras = [c for _, c in self._cameras]
     instances = self._instances.table()
@@ -448,10 +507,17 @@ class SceneBuilder:
         self.displacement_options,
         self.report,
       )
-    with self.report.timer("build.morton_reorder"):
-      meshes, reordered = geometry.morton_reorder_table(self._meshes.table())
-    if reordered:
-      self.report.count("build.meshes_morton_reordered", reordered)
+    digest = self._meshes.digest()
+    if previous is not None and previous.meta.get(_MESHES) == digest:
+      meshes = previous.meshes
+    else:
+      with self.report.timer("build.morton_reorder"):
+        meshes, reordered = geometry.morton_reorder_table(self._meshes.table())
+      if reordered:
+        self.report.count("build.meshes_morton_reordered", reordered)
+      for column in meshes.arrays().values():  # as a loaded scene's
+        column.setflags(write=False)
+    self.meta[_MESHES] = digest
     return Scene(
       meshes=meshes,
       instances=instances,
@@ -500,23 +566,27 @@ class SceneBuilder:
       mips: store full mip chains (box filter; sRGB filtered in linear space).
       threads: image decode threads, at least 1 (None: the CPU count, at most 32).
       previous: an earlier build of the same source with the same options and code: its images
-        whose files did not change are copied, not decoded.
+        whose files did not change are not decoded again, and its meshes are taken when none
+        changed.
 
     Raises:
-      ValueError: for `threads` below 1.
+      ValueError: for `threads` below 1, and for image files that do not decode (all listed), unless
+        `missing_files` is "report" (they are grey).
       FileNotFoundError: for files the scene names but that are not there (all listed), unless
         `missing_files` is "report".
     """
     blob.worker_count(threads)  # validated before any work
     if self.report.missing and self.missing_files == "raise":
-      raise FileNotFoundError(_missing_message(self.report))
+      files = [f"  {where}: {path}" for path, where in self.report.missing.items()]
+      raise FileNotFoundError(_files_message(self.report, files, "cannot be found"))
     infos = self._images.probe(threads)
     with self.report.timer("build.tables"):
-      scene = self._scene(self._images.table(infos))
+      scene = self._scene(self._images.table(infos), previous)
     self.meta["mips"] = mips
     if path is None:
-      texels = _TexelBlob(sum(rayw.align(imaging.image_nbytes(info, blob.level_count(info, mips=mips))) for info in infos))
-      self._decode(scene, infos, texels.extend, mips=mips, threads=threads, previous=previous)
+      size = sum(rayw.align(imaging.image_nbytes(info, blob.level_count(info, mips=mips))) for info in infos)
+      texels = _TexelBlob(size, None if previous is None else previous.images.data)
+      self.meta[_SOURCES] = [*self._decode(scene, infos, texels.extend, mips=mips, threads=threads, previous=previous)]
       scene.images.data = texels.data[: texels.end]
       for column in (scene.images.data, scene.images.digest):  # as a loaded scene's
         column.setflags(write=False)
@@ -541,7 +611,11 @@ class SceneBuilder:
     """Decodes the images in order, each content stored once by `store` (levels -> byte offset),
     into `scene`'s image rows; decides the alpha mode of `AlphaMode.AUTO` materials.
 
-    Returns the images' source digests (`ImagePool.source_digests`)."""
+    Returns the images' source digests (`ImagePool.source_digests`).
+
+    Raises:
+      ValueError: for files that do not decode, as `build`.
+    """
     images, undecided = scene.images, self._undecided_opacity()
     offsets: dict[bytes, int] = {}  # by content digest
     fold = self._foldable()
@@ -559,6 +633,9 @@ class SceneBuilder:
           # The first component of the slot is the opacity (CHANNEL_RGB: red).
           cutout = is_cutout(image.levels[0], max(ref.channel, 0), ref.scale[0] * factor, ref.bias[0] * factor)
           scene.materials.ext_alpha_mode[material] = AlphaMode.MASK if cutout else AlphaMode.BLEND
+    if self.report.unreadable and self.missing_files == "raise":
+      files = [f"  {path}: {error}" for path, error in self.report.unreadable.items()]
+      raise ValueError(_files_message(self.report, files, "cannot be read"))
     if len(images) > len(offsets):
       self.report.count("images.shared_content", len(images) - len(offsets))
     return sources
@@ -579,16 +656,25 @@ def _images_by_source(scene: Scene | None) -> dict[str, blob.Decoded]:
 
 @final
 class _TexelBlob:
-  """The texel blob of a scene in memory (untouched pages of its upper bound take no memory)."""
+  """The texel blob of a scene in memory (untouched pages of its upper bound take no memory): the
+  blob of the previous build itself while the same images come in the same order."""
 
-  def __init__(self, capacity: int) -> None:
+  def __init__(self, capacity: int, previous: Column[np.uint8] | None) -> None:
     """A blob of at most `capacity` bytes, zero where nothing is stored."""
-    self.data = np.zeros(capacity, np.uint8)
+    self.capacity = capacity
+    self.shared = previous is not None
+    self.data = np.zeros(capacity, np.uint8) if previous is None else previous
     self.end = 0
 
   def extend(self, levels: Sequence[Texels]) -> int:
     """Appends an image's levels (`rayw.Writer.extend`); their byte offset."""
     start = end = self.end
+    if self.shared:
+      if levels[0].ctypes.data == self.data.ctypes.data + start:  # the previous build's, at its place
+        self.end = rayw.align(start + sum(level.nbytes for level in levels))
+        return start
+      kept, self.data, self.shared = self.data[:start], np.zeros(self.capacity, np.uint8), False
+      self.data[:start] = kept
     for level in levels:
       self.data[end : end + level.nbytes] = level.reshape(-1).view(np.uint8)
       end += level.nbytes

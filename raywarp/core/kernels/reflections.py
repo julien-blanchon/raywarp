@@ -49,17 +49,12 @@ from typing import Final
 
 import warp as wp
 
-from raywarp.core.kernels import lighting
-from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.abi.structs import ReflectParamsFields
-from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.kernels.generic import device_generic
 from raywarp.core.post.grading import color
-from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Lights
-from raywarp.core.shade.materials import brdf, material
+from raywarp.core.shade.materials import brdf
 from raywarp.core.shade.materials.material import Lobes, MaterialTables
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -186,41 +181,6 @@ def prepare_coat_ray[P: ReflectParamsFields](
   return w, d, spread + 2.0 * alpha
 
 
-@specialize
-def make_prepare_dominant_ray(*, anisotropy: bool, bound: int):
-  """prepare_dominant_ray(p, lobes, outward, normal, view, spread) -> (weight, direction, widened
-  cone spread) for a base glossy reflection ray (weight 0: skip)."""
-  gate = toggles.bound_on(bound)
-  field = toggles.bound_on(bound, high=True)
-
-  @wp.func(inline=True)
-  @device_generic
-  def prepare_dominant_ray[P: ReflectParamsFields](
-    # In:
-    p: P,
-    lobes: Lobes,
-    outward: wp.vec3,
-    normal: wp.vec3,
-    view: wp.vec3,
-    spread: float,
-  ) -> tuple[float, wp.vec3, float]:
-    """(weight, ray direction, widened cone spread) for a base glossy reflection ray."""
-    alpha = lobes.alpha
-    w = shown_weight(p, lobes, core_share(alpha))
-    if w <= 0.0:
-      return 0.0, wp.vec3(0.0), spread
-    spec_normal = normal
-    if wp.static(anisotropy):
-      if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)) and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)):
-        spec_normal = material.bent_normal(lobes, normal, view)
-    d = brdf.dominant_direction(view, spec_normal, alpha)
-    if wp.dot(d, normal) <= wp.static(_MIN_NOL) or wp.dot(d, outward) <= 0.0:
-      return 0.0, wp.vec3(0.0), spread
-    return w, d, spread + 2.0 * alpha
-
-  return prepare_dominant_ray
-
-
 @wp.func(inline=True)
 def sun_visibility(
   # In:
@@ -279,44 +239,3 @@ def _blend_translucent_hit(
     )
     return radiance + wp.cw_mul(behind, tint) * ((1.0 - opacity) * (1.0 - reflected))
   return radiance * opacity + behind * (1.0 - opacity)
-
-
-@specialize
-def _make_panel_emissive(f: Features):
-  """panel_emissive(geo, mats, lit, worldid, instance_id, origin, normal, emissive) -> emissive
-  zeroed when `instance_id` is an active panel light already integrated by the camera ray's LTC
-  term."""
-  light_panels = f.light_panels
-  on = toggles.on(f)
-  area = toggles.bound_on(f.bound)
-  exact_light = lighting.make_exact_test(f)
-
-  @wp.func(inline=True)
-  @device_generic
-  def panel_emissive[G: GeometryFields, M: MaterialTables](
-    # Model:
-    geo: G,
-    mats: M,
-    lit: Lights,
-    # In:
-    worldid: int,
-    instance_id: int,
-    origin: wp.vec3,
-    normal: wp.vec3,
-    emissive: wp.vec3,
-  ) -> wp.vec3:
-    """Zeroes `emissive` if `instance_id` is an active area panel light exact at `origin`."""
-    if wp.static(light_panels):
-      if area(lit.bits, wp.static(toggles.CLASS_AREA)):
-        if emissive[0] + emissive[1] + emissive[2] > 0.0 and instance_id >= 0:
-          if on(geo.rt.flags, wp.static(toggles.LIGHT_PANELS)):
-            li = mats.instance_emitter_light[instance_id]
-            if li >= 0:
-              panel = punctual.fetch(lit, worldid, li)
-              planar = panel.shape == wp.static(area_lights.SHAPE_RECT) or panel.shape == wp.static(area_lights.SHAPE_DISK)
-              if panel.active and ((not planar) or wp.dot(origin - panel.pos, panel.dir) > 0.0):
-                if exact_light(geo, lit, worldid, li, origin, normal):
-                  return wp.vec3(0.0)
-    return emissive
-
-  return panel_emissive

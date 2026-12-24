@@ -1,9 +1,10 @@
 """What the `raywarp` subcommands share: the subparsers type, a WIDTHxHEIGHT option, the
-settings."""
+settings, the import of the renderer."""
 
 from __future__ import annotations
 
 import argparse
+import gc
 
 from raywarp.settings import PRESETS, RenderSettings
 
@@ -28,3 +29,31 @@ def size(text: str) -> tuple[int, int]:
 def settings(name: str) -> RenderSettings:
   """The settings of the preset `name` (`--settings`)."""
   return RenderSettings().replace(PRESETS[name])
+
+
+def check_device(device: str) -> None:
+  """Checks that `device` (`--device`) can be used, before anything is loaded onto it.
+
+  Raises:
+    SystemExit: for a CUDA device on a machine without one.
+  """
+  import warp as wp  # noqa: PLC0415  # after the command line (fast --help)
+
+  if device.startswith("cuda") and not wp.get_cuda_device_count():
+    raise SystemExit(f"device {device!r} requested, but no CUDA GPU is available (use --device cpu)")
+
+
+def import_renderer() -> None:
+  """Imports the renderer and the USD reader; for programs that own their process."""
+  import raywarp as rw  # noqa: PLC0415
+
+  # The import makes 500,000 objects that stay (Warp parses each kernel). Python's garbage collector
+  # would scan them again and again: 0.3 s of 2.6. Frozen, it leaves them out for good.
+  gc.disable()
+  try:
+    import raywarp.formats.usd  # noqa: PLC0415
+
+    _ = rw.Renderer
+    gc.freeze()
+  finally:
+    gc.enable()

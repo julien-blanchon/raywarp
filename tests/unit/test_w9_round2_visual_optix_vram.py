@@ -13,13 +13,11 @@ Covers all 5 Round-2 P0 fixes plus Deferred Memory-Safety P1-6:
    - `Relight.step()` with 1/8 dirty worlds compacts `dirty_count == 1` and only traces `rows == 1`
      dirty world on CPU while updating that world's indirect color accurately.
 4. `21x` VRAM toggle-leak + Deferred P1-6:
-   - `WavefrontScratch.ensure()` shrinks outside capture (no monotonic ratchet), `WavefrontRenderer`
-     releases `WavefrontScratch` on inline tier and clears `_gi_buf` when GI turns off.
+   - `WavefrontRenderer` clears `_gi_buf` when GI turns off.
    - `OptixThinTracer.trim()` releases unused companion buffers on downgrade (no-op in capture).
    - `Baked.grid_for()` clears `self.grid` when culling turns off.
    - `OptixThinPipeline.launch` calls `wp.synchronize_stream` before evicting `_params_buf`.
-5. Inline `coat_normal_map`:
-     Wavefront fallback).
+5. Inline `coat_normal_map`.
 """
 
 from __future__ import annotations
@@ -316,7 +314,8 @@ def test_p0_franka_tracking_light_cell_crossing_no_rebake_and_dirty_world_religh
       for w in range(8):
         qpos[w, 0] = step_x + 0.35 * w
       d.qpos.assign(qpos)
-      mjw.forward(m, d)
+      with wp.ScopedDevice(CPU):
+        mjw.forward(m, d)
       r.render(d)
 
     assert bake_calls == 1, f"Tracking-light cell crossing triggered {bake_calls - 1} redundant GI re-bakes!"
@@ -393,13 +392,13 @@ def test_p0_franka_tracking_light_cell_crossing_no_rebake_and_dirty_world_religh
 
 
 # -------------------------------------------------------------------------------------------------
-# 5. P0 SCALING: Inline coat_normal_map stays on inline_rich (never Wavefront fallback)
+# 5. P0 SCALING: Inline coat_normal_map stays on inline_rich
 # -------------------------------------------------------------------------------------------------
 
 
 def test_p0_coat_normal_map_routes_to_inline_rich() -> None:
   """A coated material with `geometry_coat_normal` (on-screen or 0% off-screen) stays on OptiX
-  `inline_rich` with zero Wavefront fallback reasons."""
+  `inline_rich`."""
   b = SceneBuilder()
   nmap = np.zeros((4, 4, 3), dtype=np.uint8)
   nmap[..., 0] = 140

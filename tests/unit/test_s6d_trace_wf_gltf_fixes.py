@@ -6,6 +6,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -486,8 +487,8 @@ def test_gltf_p0_5_sheen_roughness_texture_is_squared(tmp_path: Path) -> None:
   assert 60 <= val <= 68, f"expected squared sheen roughness ~64, got {val}"
 
 
-def test_gltf_p0_6_corrupt_image_reports_decode_failed(tmp_path: Path) -> None:
-  """Corrupt embedded image bytes report `gltf.image.decode_failed` instead of raising."""
+def test_gltf_p0_6_corrupt_image_raises_or_is_reported(tmp_path: Path) -> None:
+  """Corrupt embedded image bytes raise, naming the image, or are reported when asked to."""
   bad_b64 = base64.b64encode(b"not-a-valid-image").decode("ascii")
   doc_path = _minimal_gltf(
     tmp_path,
@@ -497,8 +498,10 @@ def test_gltf_p0_6_corrupt_image_reports_decode_failed(tmp_path: Path) -> None:
       "materials": [{"pbrMetallicRoughness": {"baseColorTexture": {"index": 0}}}],
     },
   )
-  scene = load_gltf(doc_path)
-  assert "gltf.image.decode_failed" in scene.report.dropped
+  with pytest.raises(ValueError, match=rf"{re.escape(str(doc_path))} \(image 0\)"):
+    load_gltf(doc_path)
+  scene = load_gltf(doc_path, options=rw.SceneOptions(missing_files="report"))
+  assert "gltf.image.decode_failed" in scene.report.dropped and len(scene.report.unreadable) == 1
 
 
 def test_gltf_p0_8_mesh_validates_indices_and_attribute_lengths(tmp_path: Path) -> None:

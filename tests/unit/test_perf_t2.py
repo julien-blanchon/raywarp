@@ -32,7 +32,6 @@ from raywarp._base.dims import AnyDeviceArray
 from raywarp._base.types import TEX_LAYOUT_BC5_NORMAL, ShapeType
 from raywarp._base.warp_structs import warp_struct
 from raywarp.core.build.variants.resolve import RenderCaps, resolve_features
-from raywarp.core.kernels.abi.toggles import OPTIX_SER
 from raywarp.core.pipeline import graph
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import DeviceCaps, OptixSupport, host_copy
@@ -48,7 +47,6 @@ from raywarp.core.trace.optix import instances as ops
 from raywarp.core.trace.optix.context import DeviceContext
 from raywarp.core.trace.optix.device import intrinsics, thin_programs
 from raywarp.core.trace.optix.device import trace as rt_trace
-from raywarp.core.trace.optix.thin_optix import OptixThinPipeline
 from raywarp.scene.model.material import OpenPbrExtras
 from raywarp.settings import ColorOutput, Exposure, FloatOutput, Outputs, RenderSettings
 
@@ -509,7 +507,6 @@ def test_ser_coherence_hint_and_device_property(monkeypatch: pytest.MonkeyPatch)
   assert vals[2] == (1 << 9) | (2 << 7) | 12
   assert vals[3] == (1 << 9) | (3 << 7) | (260 & 0x7F)
   assert all(v < (1 << intrinsics.SER_HINT_BITS) for v in vals)
-  assert OPTIX_SER == (1 << 12)
 
   # Mock DeviceContext.ser_supported() for STANDARD, NONE, and unsupported error.
   for flag, expected in (
@@ -650,7 +647,6 @@ def test_bc_alignment_guard_chunked_bc7_and_cuda_resource_view_abi(monkeypatch: 
     pinned=True,
     device_textures=True,
     parallel_launch=True,
-    blackwell_rtx=False,
   )
   monkeypatch.setattr(tex_uploader, "device_caps", lambda _dev: fake_cuda_caps)
   dev = wp.get_device("cpu")
@@ -798,49 +794,6 @@ def test_optix_scene_static_pose_skip() -> None:
   assert (writes, builds) == (3, 3)
 
 
-def test_pipeline_store_skips_unchanged_launch_params(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`OptixThinPipeline.launch` skips `store_words` when eager `ThinLaunchParams` bytes match."""
-  from fixtures import optix_fake
-
-  from raywarp.core.trace.optix import api
-
-  optix_fake.install(monkeypatch)
-  prog = thin_programs.THIN_PRIMARY
-  p = thin_programs.ThinLaunchParams()
-  pipe = object.__new__(OptixThinPipeline)
-  pipe.device = wp.get_device("cpu")
-  pipe._params_size = thin_programs.thin_params_size()
-  pipe._params_buf = {}
-  pipe._stored = {}
-  pipe._eager_slot = None
-  pipe.pipelines = {prog: optix_fake.pipeline_object()}
-  pipe.sbts = {prog: api.ShaderBindingTable()}
-
-  launches = 0
-  orig_launch = wp.launch
-
-  def _count_launch(
-    kernel: object,
-    dim: tuple[int, ...] | int,
-    inputs: list[object] | None = None,
-    outputs: list[object] | None = None,
-    device: wp.DeviceLike = None,
-  ) -> None:
-    nonlocal launches
-    launches += 1
-    orig_launch(kernel, dim=dim, inputs=inputs or [], outputs=outputs or [], device=device)  # type: ignore[arg-type]
-
-  monkeypatch.setattr(wp, "launch", _count_launch)
-
-  pipe.launch(prog, p, 16)
-  assert launches == 1
-  pipe.launch(prog, p, 16)
-  assert launches == 1  # unchanged ThinLaunchParams bytes skipped!
-  p.nworld = 2
-  pipe.launch(prog, p, 16)
-  assert launches == 2  # changed bytes re-uploaded
-
-
 def test_locked_auto_exposure_locks_on_device_and_resets_cleanly() -> None:
   """Locked auto-exposure meters on frame 1 (`AutoExposure.valid == 1`), holds locked EV across
   subsequent frames with matching pixels, and clears `valid` cleanly on `reset_worlds()`."""
@@ -979,7 +932,6 @@ def test_small_workload_software_auto_routing() -> None:
     pinned=True,
     device_textures=True,
     parallel_launch=True,
-    blackwell_rtx=False,
   )
   fake_rtx.__dict__["optix"] = OptixSupport(available=True, reason=None)
   small_caps = RenderCaps(scene=gpu, layout=layout, ncam=1, bundle=False, distortion=False, nworld=1, npix=128 * 128)

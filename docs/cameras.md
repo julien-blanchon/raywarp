@@ -98,6 +98,9 @@ assert rw.Outputs.of("rgb", "seg") == rw.Outputs.parse("rgb,seg")  # by name, wi
 - Every float output takes `dtype="float16"`, which halves its memory.
 - Outputs other than `rgb`, `hdr` and `luminance` describe the first surface under the centre of the
   pixel. They are never blended, so an edge pixel holds one id, not a mix.
+- Exception: beside a colour output with `aa.mode="taa"`, `direct`, `indirect` and `shadow` follow the image's ray, which
+  moves every frame. They are not averaged, and lie up to half a pixel off `depth`, `seg` and `albedo`. For aligned
+  ones, request them without a colour output or set `aa.mode="none"`.
 - If only depth, ids, positions, geometric normals or motion are requested, raywarp traces one ray per
   pixel and shades nothing. This is much cheaper than colour.
 
@@ -155,7 +158,7 @@ lidar.close()
 
 A scan has `ranges`, `hit_mask`, `points` and `intensity`; `LidarConfig(world_points=True,
 segmentation=True)` adds more. Patterns: `ouster_os0`, `ouster_os1`, `velodyne_vlp16`, `hesai_xt32`,
-`livox_mid360`, `grid`. `rolling_shutter=True` distorts the scan by the motion of the sensor, and `LidarNoise`
+`livox_mid360`, `grid`. `rolling_shutter=True` distorts the scan by the motion of the sensor, and `rw.LidarNoise`
 adds range noise and missing returns.
 
 ## Camera and depth noise

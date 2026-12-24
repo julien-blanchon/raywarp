@@ -9,7 +9,6 @@ import warp as wp
 
 import raywarp as rw
 from raywarp._base.types import ProjectionType
-from raywarp.core.build.variants import resolve
 from raywarp.core.kernels.abi.output_layout import (
   OUT_DEPTH,
   OUT_HDR,
@@ -250,7 +249,8 @@ def test_p0_3_taa_sqrt_fp16_dynamic_range_and_no_ringing_halo() -> None:
     hdr.assign(hdr_init)
     tmp.frame.fill_(f)
     tmp.count.fill_(f)
-    taa.run(out, out, tmp, exp, lenses, lenses)
+    taa.run(out, tmp, exp, lenses, lenses)
+  taa.write_hdr(out, hdr, tmp, lenses, wp.zeros(0, dtype=int, device=dev))
 
   res = hdr.numpy().reshape(h, w, 3)
   assert res[1, 1, 0] == pytest.approx(200000.0, rel=5e-3)
@@ -452,8 +452,6 @@ def test_p1_6_p1_7_p1_8_p1_9_p2_checks() -> None:
   lp.set(None)
   assert lp.world_indices.shape == (1,) and int(lp.world_indices.numpy()[0]) == -1
 
-  # P2: BALANCED / QUALITY exported in rw.settings; dead block-dim constants removed from resolve.
+  # P2: BALANCED / QUALITY exported in rw.settings.
   assert rw.settings.BALANCED is rw.BALANCED
   assert rw.settings.QUALITY is rw.QUALITY
-  assert not hasattr(resolve, "PRIMITIVE_BLOCK_DIM")
-  assert not hasattr(resolve, "DEFAULT_BLOCK_DIM")

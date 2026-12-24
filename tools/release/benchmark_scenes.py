@@ -7,10 +7,9 @@ release (`benchmarks/<release>/`, `SCENES_RELEASE`).
   python -m tools.release.benchmark_scenes publish OUT [--bucket OWNER/NAME] [--prefix P]
                                                              # user-approved
 
-`layout`: SRC's scene files and their cameras (built by the development repository's
-public-scenes script) become `OUT/benchmarks/<release>/`: each xz-compressed and
-`files.json` (their sha256 and size decompressed), the layout the asset store reads
-(`raywarp/cache/store.py`). `publish`: uploads it, files.json last, and refuses
+`layout`: SRC's scene files and their cameras become `OUT/benchmarks/<release>/`: each
+xz-compressed and `files.json` (their sha256 and size decompressed), the layout the asset store
+reads (`raywarp/cache/store.py`). `publish`: uploads it, files.json last, and refuses
 a release the bucket already holds (a published version is never written again: new scene content
 needs a new converter or format version). Never run `publish` without the user's go.
 """
@@ -62,7 +61,7 @@ def layout(src: Path, out: Path) -> Path:
   files = {rel: src / rel for rel in (*FILES.values(), CAMERAS)}
   missing = [str(p) for p in files.values() if not p.is_file()]
   if missing:
-    raise SystemExit(f"missing scene files: {missing} (internal/benchmarks/public_scenes.py builds them)")
+    raise SystemExit(f"missing scene files: {missing}")
   dest = out / "benchmarks" / SCENES_RELEASE
   for rel, path in files.items():
     _compress(path, dest / store.remote_name(rel))

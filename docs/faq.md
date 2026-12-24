@@ -37,12 +37,19 @@ raywarp checks the first image of each camera and warns when it is black or larg
 | a changed MuJoCo light intensity, metalness or texture | MuJoCo Warp does not hold these, so they are read once. Make the scene again, or declare the field in `rw.PerWorld`. |
 | a wall or lamp that you moved | Scenery is treated as fixed and its indirect light is baked. Declare what moves ([randomisation](domain_randomisation.md)). |
 
+## Glass is gone
+
+With `transparency.enabled=False` clear glass is not drawn at all ([what else
+changes](performance.md#turn-off-what-you-do-not-need)). A label printed on a glass is an object of its own, so it stays
+and floats.
+
 ## Errors and speed
 
 | symptom | what to do |
 | --- | --- |
 | the first frame is slow | Run `raywarp warmup` once. With OptiX, a new combination of scene and settings still compiles on its first image ([setup](install.md#the-one-time-setup)). Make sure `RAYWARP_CACHE_DIR` is not empty and that the cache folders survive container restarts. |
 | loading a USD scene from a network drive is slow | Copy it to a local disk, or convert it once with `raywarp prepare`. |
+| a scene with many lamps or much glass is slow | `raywarp profile SCENE --features` shows what each effect costs and which setting turns it off. All of them are listed in [turn off what you do not need](performance.md#turn-off-what-you-do-not-need). |
 | `StaleBinding` | A captured graph no longer matches the arrays or the settings. Capture it again. |
 | OptiX is not available | `raywarp info` says why. Usually the driver is older than R580, or a container lacks the graphics capability (`NVIDIA_DRIVER_CAPABILITIES=all`). `performance.traversal="software"` works without OptiX. |
 | out of memory | See [using less memory](performance.md#use-less-memory). |

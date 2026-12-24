@@ -3,6 +3,7 @@ from the resolved Features."""
 
 from __future__ import annotations
 
+import numpy as np
 import pytest
 from conftest import MakeScene, recipe
 
@@ -143,6 +144,30 @@ def test_settings_of_an_effect_that_is_off_are_listed_as_unused(scene: MakeScene
   ]
 
 
+def test_an_occlusion_or_background_setting_without_effect_is_listed(scene: MakeScene) -> None:
+  """`multi_bounce_ao` works on the materials' occlusion maps, `background_color` where no map is
+  the background."""
+  changed = rw.RenderSettings().replace(
+    {"gi.enabled": False, "lighting.multi_bounce_ao": False, "environment.background_color": (0.5, 0.0, 0.0)}
+  )
+
+  def unused(e: Explanation) -> list[tuple[str, str]]:
+    return [(r.setting, r.why) for r in e.rows if r.feature == "unused"]
+
+  assert unused(_explain(scene, changed)) == [("lighting.multi_bounce_ao=False", "no material has an occlusion map")]
+  b = rw.scene.SceneBuilder()
+  orm = b.add_texture(np.full((4, 4, 3), 128, np.uint8), colorspace="raw")
+  material = rw.scene.Material().with_texture(rw.scene.Slot.OCCLUSION, rw.scene.TextureRef(orm))
+  b.add_instance(rw.scene.InstanceKind.SPHERE, size=(0.5, 0.5, 0.5), material=b.add_material(material))
+  b.add_environment(
+    rw.scene.EnvironmentLight(texture=b.add_texture(np.ones((4, 8, 3), np.float32), colorspace="lin_rec709_scene"))
+  )
+  gpu = rw.upload(b.build(), device="cpu")
+  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=50.0)], resolution=(8, 8), settings=changed) as r:
+    rows = unused(r.explain())
+  assert rows == [("environment.background_color=(0.5, 0.0, 0.0)", "the environment map is the background")]
+
+
 def test_image_effects_have_rows(scene: MakeScene) -> None:
   """TAA, the filters, the lens, the display transform and the sensor had no row: a frame without
   them looked the same in the table."""
@@ -162,6 +187,15 @@ def test_image_effects_have_rows(scene: MakeScene) -> None:
   assert full.row("sensor").setting == "sensor.bits=8"
   unlit = _explain(scene, rw.RenderSettings().replace(rw.QUALITY).replace({"gi.enabled": False, "surfaces.shading": "unlit"}))
   assert unlit.row("contact ao").why == unlit.row("shadow filter").why == 'surfaces.shading="unlit"'
+
+
+def test_lit_outputs_beside_a_taa_image_are_named(scene: MakeScene) -> None:
+  settings = rw.RenderSettings().replace(rw.BALANCED, outputs=rw.Outputs.of("rgb", "depth", "direct", "shadow"))
+  row = _explain(scene, settings).row("taa")
+  assert row.resolved == "on" and row.why.startswith("moves the ray of direct, shadow too: up to half a pixel off")
+  for outputs in (rw.Outputs.of("rgb", "depth"), rw.Outputs.of("direct", "shadow")):
+    assert "moves the ray" not in _explain(scene, settings.replace(outputs=outputs)).row("taa").why
+  assert not _explain(scene, settings.replace({"aa.mode": "none"})).row("taa").why
 
 
 def test_a_table_or_a_live_lut_turns_its_row_on(scene: MakeScene) -> None:

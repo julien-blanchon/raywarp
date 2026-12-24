@@ -116,3 +116,68 @@ def test_every_kind_of_see_through_surface_has_room_in_the_queue(kind: str) -> N
     queue = required(wavefront.pixels._refl_queue)
     assert int(queue.count.numpy()[0]) == 4 * 32 * 32
     assert queue.capacity >= 4 * 32 * 32
+
+
+def test_a_frame_in_parts_drops_no_shadow_ray(monkeypatch: pytest.MonkeyPatch) -> None:
+  """Twelve lamps, all shaded: with the memory for all pixels at once or for a few, the image is
+  the same, and lamps past the usual eight still cast their shadows."""
+  b = rw.SceneBuilder()
+  corners = np.array([[-4, -4, 0], [4, -4, 0], [4, 4, 0], [-4, 4, 0]], float)
+  quad = b.add_mesh(corners, [[0, 1, 2], [0, 2, 3]])
+  grey = b.add_material(rw.Material(base_color=(0.6, 0.6, 0.6), specular_roughness=0.6))
+  b.add_instance("mesh", mesh=quad, material=grey, xform=np.c_[np.eye(3), (0, 0, 0)])
+  b.add_instance("mesh", mesh=quad, material=grey, xform=np.c_[0.1 * np.eye(3), (0, 0, 0.5)])
+  for k in range(12):
+    a = 2 * np.pi * k / 12
+    b.add_light(rw.Light.sun((0.6 * np.cos(a), 0.6 * np.sin(a), -0.8), illuminance=2e3))
+  scene = rw.upload(b.build())
+  settings = rw.RenderSettings().replace(rw.BALANCED)
+  settings = settings.replace(
+    {"outputs": rw.Outputs.of("rgb", "hdr"), "aa.mode": "none", "gi.enabled": False, "performance.traversal": "software"}
+  )
+  settings = settings.replace({"lighting.max_exact": None, "shadows.max_casters": None})
+  images = {}
+  few = 200 * thin_optix._shadow_point_bytes(12, surface=False, rest=False, head=False)
+  for shadows, memory in ((True, 1 << 30), (True, few), (False, 1 << 30)):
+    monkeypatch.setattr(thin_optix, "SHADOW_BYTES", memory)
+    config = settings.replace({"shadows.enabled": shadows})
+    with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=30.0)], resolution=(32, 32), settings=config) as r:
+      r.camera_pose.assign(np.array([[[0, 0, 5, 0, 0, 0, 1]]], np.float32))
+      images[shadows, memory] = required(r.render().hdr).numpy().copy()
+      wavefront = getattr(r._backend, "_wavefront", None)
+      assert isinstance(wavefront, WavefrontRenderer)
+      queue = wavefront.pixels._refl_queue
+      assert (queue is not None) == shadows  # a frame without shadows or reflections has no queue
+      if queue is not None:
+        assert queue.shadow_rays == 12
+        assert queue.res_cap == (32 * 32 if memory == 1 << 30 else 200)
+  whole, parts, lit = images.values()
+  np.testing.assert_array_equal(whole, parts)
+  assert (whole < 0.95 * lit).any()
+
+
+def test_a_dim_lamp_is_still_a_lamp() -> None:
+  """Lamps from 1e-6 to 1 of the brightest, more than are shaded one by one, and a board that shades
+  the floor: the light is the same at any exposure. A listed lamp whose light became black let the
+  lamps left out shine through."""
+  b = rw.SceneBuilder()
+  corners = np.array([[-4, -4, 0], [4, -4, 0], [4, 4, 0], [-4, 4, 0]], float)
+  quad = b.add_mesh(corners, [[0, 1, 2], [0, 2, 3]])
+  grey = b.add_material(rw.Material(base_color=(0.6, 0.6, 0.6), specular_roughness=0.6))
+  b.add_instance("mesh", mesh=quad, material=grey, xform=np.c_[np.eye(3), (0, 0, 0)])
+  b.add_instance("mesh", mesh=quad, material=grey, xform=np.c_[0.15 * np.eye(3), (0, -1, 1.5)])
+  for k in range(14):
+    b.add_light(rw.Light.point((-1.3 + 0.2 * k, -2, 3), power=1e3 * 10.0 ** (-6 * k / 13)))
+  scene = rw.upload(b.build())
+  settings = rw.RenderSettings().replace(rw.BALANCED)
+  settings = settings.replace(
+    {"outputs": rw.Outputs.of("rgb", "hdr"), "aa.mode": "none", "gi.enabled": False, "performance.traversal": "software"}
+  )
+  images = []
+  for ev in (5.0, 35.0):
+    config = settings.replace({"exposure.mode": "manual", "exposure.ev100": ev})
+    with rw.Renderer(scene, nworld=1, cameras=[rw.CameraSpec(fovy=30.0)], resolution=(32, 32), settings=config) as r:
+      r.camera_pose.assign(np.array([[[0, 0, 5, 0, 0, 0, 1]]], np.float32))
+      images.append(required(r.render().hdr).numpy().copy())
+  np.testing.assert_allclose(images[0], images[1], rtol=2e-3)
+  assert images[0].min() < 1e-2 * images[0].max()  # the board's shadow is in view

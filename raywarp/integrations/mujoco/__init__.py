@@ -8,6 +8,8 @@ from __future__ import annotations
 import importlib as _importlib
 from typing import TYPE_CHECKING as _TYPE_CHECKING
 
+from raywarp._base.extras import require_extra as _require_extra
+
 if _TYPE_CHECKING:
   from raywarp.integrations.mujoco.binding import MjwBinding as MjwBinding
   from raywarp.integrations.mujoco.build import Options as Options
@@ -59,6 +61,8 @@ def __getattr__(name: str) -> object:
   found = _LAZY.get(name)
   if found is None:
     raise AttributeError(f"module 'raywarp.integrations.mujoco' has no attribute {name!r}")
+  _require_extra("mujoco", extra="mujoco")
+  _require_extra("mujoco_warp", extra="mujoco")
   module = _importlib.import_module(found[0])
   value = getattr(module, found[1])
   globals()[name] = value

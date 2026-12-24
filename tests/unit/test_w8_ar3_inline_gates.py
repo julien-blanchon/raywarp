@@ -1,8 +1,8 @@
-"""AR-3 Phase 1 + Phase 3 Regression Tests: Inline Wavefront-Fallback Eliminator.
+"""Which programs draw a frame (`dispatch.inline_fast_tier`), and what they draw.
 
-Covers all 5 inline gates lifted from Wavefront fallback into `inline_fast` / `inline_rich`:
+Five features and their programs:
 1. Gate 1 (`FAST shadow_budget <= 4`): `N=8` casters with `max_casters=2` / `max_casters=4` stay
-   on `inline_fast` (or `inline_rich` with glass), while `budget > 4` falls back cleanly.
+   on `inline_fast` (or `inline_rich` with glass).
 2. Gate 2 (`surfaces.shading="unlit"`): opaque pinhole unlit stays on `inline_fast`, unlit with
    extra AOVs / glass / multi-SPP stays on `inline_rich`, and unlit rendering matches
    `surface.shade_unlit` regardless of scene lights/shadows.
@@ -10,8 +10,7 @@ Covers all 5 inline gates lifted from Wavefront fallback into `inline_fast` / `i
    and coated materials without base normal maps do not falsely set `capabilities.has_coat_normal`.
 4. Gate 3b (`light_linking` / `shadow_linking`): stays on `inline_rich` with hardware OptiX
    any-hit `p0` payload semantics (`_AH_R | _IS_R`), `__anyhit__triangle_shadow` wired on all 6
-   split rich kinds, Wavefront single-pass OptiX `trace_shadow_batch(..., light_linking=True)`,
-   and exact CPU light/shadow linking masks.
+   split rich kinds, and exact CPU light/shadow linking masks.
 5. Gate 4 (`IES`, 4 and 290 lights): stays on `inline_rich`; `LaunchParams` sizes
    (`Thin <= 4256`, `Fast <= 5500`, `Rich <= 6400`) and the CUDA codegen audit hold.
 """
@@ -23,10 +22,8 @@ from pathlib import Path
 
 import numpy as np
 import warp as wp
-from fixtures.optix_codegen import cuda_source
 
 import raywarp as rw
-from raywarp.core.kernels.wf_common import THIN_LIGHT_LINKING
 from raywarp.core.trace.optix import dispatch
 from raywarp.core.trace.optix.device import (
   intrinsics,
@@ -292,7 +289,7 @@ def test_gate2_unlit_inline_fast_rich_and_exact_albedo() -> None:
     finally:
       r.close()
 
-    # Unlit + extra AOV (normal) -> inline_rich, still zero Wavefront fallback!
+    # Unlit + extra AOV (normal) -> inline_rich
     s_unlit_aov = s_unlit.replace(outputs=rw.Outputs.of("hdr", "normal"))
     r2 = rw.Renderer(gpu, nworld=1, resolution=(24, 16), settings=s_unlit_aov)
     try:
@@ -308,7 +305,7 @@ def test_gate2_unlit_inline_fast_rich_and_exact_albedo() -> None:
 
 
 def test_gate3a_coat_normal_capability_and_inline_dispatch() -> None:
-  """Normal-mapped coated materials stay on `inline_fast` / `inline_rich` (no Wavefront fallback),
+  """Normal-mapped coated materials stay on `inline_fast` / `inline_rich`,
   and coated materials without base normal maps do not falsely set `has_coat_normal`."""
   with wp.ScopedDevice(CPU):
     # Coated WITHOUT base normal map -> layers.coat_own_normal must be False!
@@ -383,14 +380,12 @@ def test_gate3b_light_linking_inline_rich_and_hardware_anyhit_contracts() -> Non
   sem = intrinsics.shadow_payload_semantics()
   assert (sem[0] & (intrinsics._AH_R | intrinsics._IS_R)) == (intrinsics._AH_R | intrinsics._IS_R)
   pre = intrinsics.PREAMBLE
-  assert "trace_shadow_linked(" in pre
   assert "trace_shadow_linked_t(" in pre
   assert "payload_shadow_light(" in pre
   assert "OPTIX_RAY_FLAG_ENFORCE_ANYHIT" in pre
 
   assert "__anyhit__triangle_shadow" in thin_fast_rich_programs.build_rich(HIT_PROGRAMS).kernels
-  assert THIN_LIGHT_LINKING != 0
-  assert thin_fast_rich_programs.RICH_F_LIGHT_LINKING != 0
+  assert thin_fast_rich_programs.RICH_LIGHT_LINKING != 0
 
 
 # ---------------------------------------------------------------------------------------------
@@ -399,8 +394,8 @@ def test_gate3b_light_linking_inline_rich_and_hardware_anyhit_contracts() -> Non
 
 
 def test_gate4_ies_and_290_lights_stay_on_the_rich_program() -> None:
-  """Few-light and 290-light IES scenes stay on `inline_rich` (zero Wavefront fallback), and the
-  `LaunchParams` + CUDA codegen budgets hold."""
+  """Few-light and 290-light IES scenes stay on `inline_rich`, and the
+  `LaunchParams` budgets hold."""
   with wp.ScopedDevice(CPU):
     # 1. Small IES scene (4 lights): stays on inline_rich!
     gpu_small = rw.upload(_ies_hall_scene(2, 2), device=CPU)
@@ -426,14 +421,7 @@ def test_gate4_ies_and_290_lights_stay_on_the_rich_program() -> None:
     finally:
       r_290.close()
 
-  # Strict LaunchParams sizes & CUDA codegen checks:
+  # The launch parameters stay small.
   assert thin_programs.thin_params_size() <= 4256
   assert thin_fast_programs.fast_params_size() <= 5500
   assert thin_fast_rich_programs.rich_params_size() <= 6400
-
-  thin_src = cuda_source(thin_programs.build_thin(thin_programs.THIN_SHADOW_BATCH))
-  assert "trace_shadow_linked" in thin_src
-  assert "payload_shadow_light" in cuda_source(thin_programs.build_thin(HIT_PROGRAMS))
-
-  full = cuda_source(thin_fast_rich_programs.build_rich(thin_fast_rich_programs.RICH_REFL))
-  assert "trace_shadow_linked" in full

@@ -2101,7 +2101,7 @@ requires-dist = [
     { name = "pyrefly-warp-stubs", marker = "extra == 'typing'", specifier = ">=0.1.3" },
     { name = "raywarp", extras = ["mujoco", "newton", "usd", "video"], marker = "extra == 'all'" },
     { name = "usd-core", marker = "extra == 'usd'" },
-    { name = "warp-lang", specifier = ">=1.18,<1.21", index = "https://pypi.nvidia.com/" },
+    { name = "warp-lang", specifier = ">=1.18.0,!=1.19.*,<=1.20.1", index = "https://pypi.nvidia.com/" },
 ]
 provides-extras = ["typing", "mujoco", "newton", "usd", "video", "all"]
 

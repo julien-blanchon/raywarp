@@ -1,5 +1,5 @@
-"""python -m benchmarks run | costs | matrix | matrix-report | temporal | reference | report |
-export."""
+"""python -m benchmarks run | costs | matrix | matrix-report | robots | robots-report | temporal |
+reference | report | export."""
 
 from __future__ import annotations
 
@@ -97,6 +97,13 @@ def main() -> None:
   matrix_report = commands.add_parser("matrix-report", help="the matrix as tables, and the cells that scale badly")
   matrix_report.add_argument("--commit", help="default: this checkout's")
   matrix_report.add_argument("--baseline", help="a commit to compare with; exit code 1 when a cell got slower")
+  robots = commands.add_parser("robots", help="a moving robot in many small images: each preset, with and without physics")
+  robots.add_argument("--scene", nargs="+", choices=scenes.names(), default=("atelier", "franka"), help="scenes with a robot")
+  robots.add_argument("--mode", nargs="+", default=("fast", "balanced"), help="a preset, or <preset>-no-shadows")
+  robots.add_argument("--worlds", nargs="+", type=int, default=(64, 512, 4096, 8192, 16384))
+  robots.add_argument("--res", type=measure.size, default=(128, 128))
+  robots_report = commands.add_parser("robots-report", help="the robots' rows as a table")
+  robots_report.add_argument("--commit", help="default: this checkout's")
   temporal = commands.add_parser("temporal", help="does raywarp's image stay calm? short films against the truth")
   temporal.add_argument("--scene", nargs="+", choices=scenes.names(), help="default: all")
   temporal.add_argument("--worlds", nargs="+", type=int, default=(1,))
@@ -108,7 +115,7 @@ def main() -> None:
   reference.add_argument("--scene", choices=scenes.names(), required=True)
   reference.add_argument("--res", type=measure.size, default=(512, 512))
   report = commands.add_parser("report", help="tables, charts and image comparison of the measured rows")
-  for command in (run, costs, matrix, matrix_report, temporal, reference, report):
+  for command in (run, costs, matrix, matrix_report, robots, robots_report, temporal, reference, report):
     command.add_argument("--out", type=Path, default=RESULTS)
   export = commands.add_parser("export", help="write a scene's other formats from its original")
   export.add_argument("--scene", choices=scenes.names(), required=True)
@@ -145,6 +152,16 @@ def main() -> None:
 
     if cells.report(a.out, a.commit or commit(), a.baseline):
       raise SystemExit(1)
+  elif a.command == "robots":
+    for scene in a.scene:
+      options = {"scene": scene, "res": f"{a.res[0]}x{a.res[1]}", "out": a.out, "gpu": gpu(), "commit": commit()}
+      command = renderers.start(HERE / "robots.py") + [f"--{key}={value}" for key, value in options.items()]
+      command += ["--mode", *a.mode, "--worlds", *map(str, a.worlds)]
+      subprocess.run(command, check=True, env=ENVIRONMENT)
+  elif a.command == "robots-report":
+    from benchmarks import robots as robot_rows  # needs raywarp
+
+    robot_rows.report(a.out / "robots.jsonl", a.commit or commit())
   elif a.command == "temporal":
     failed = []
     for scene in a.scene or scenes.names():

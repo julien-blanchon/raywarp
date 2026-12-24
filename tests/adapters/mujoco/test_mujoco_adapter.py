@@ -761,3 +761,19 @@ def test_a_model_without_lights_shows_mujocos_fallback_ambient(head: str, seen: 
   mjm = mujoco.MjModel.from_xml_string(_NO_LIGHT.format(head=head))
   np.testing.assert_allclose(lights.ambient(mjm, 0.5), (seen / 0.5,) * 3, rtol=1e-6)
   np.testing.assert_allclose(lights.ambient(mjm, 0.5, with_headlight=False), (0.0,) * 3)
+
+
+def test_mujocos_own_model_and_data_are_refused_with_the_cure() -> None:
+  mjm = mujoco.MjModel.from_xml_string("<mujoco><worldbody><geom size='1'/></worldbody></mujoco>")
+  mjd = mujoco.MjData(mjm)
+  with wp.ScopedDevice("cpu"):
+    m = mjw.put_model(mjm)
+    for swapped in ((m, mjm), (mjm, mjm), (m, m)):
+      with pytest.raises(TypeError, match=r"m = mujoco_warp\.put_model\(mjm\), then scene\(mjm, m\)"):
+        rw.integrations.mujoco.scene(*swapped)  # pyrefly: ignore[bad-argument-type]
+    with pytest.raises(TypeError, match=r"scene\(mjm, m, d\) needs .* d = mujoco_warp\.put_data\(mjm, mjd\)"):
+      rw.integrations.mujoco.scene(mjm, m, mjd)  # pyrefly: ignore[bad-argument-type]
+    camera = rw.CameraSpec(fovy=45.0)
+    with rw.Renderer(rw.integrations.mujoco.scene(mjm, m), nworld=1, cameras=[camera], resolution=(8, 8)) as r:
+      with pytest.raises(TypeError, match=r"render\(d\) needs .* d = mujoco_warp\.put_data\(mjm, mjd\)"):
+        r.render(mjd)  # pyrefly: ignore[bad-argument-type]

@@ -106,8 +106,8 @@ def _crossings[V: IntVar](
 
 
 def enters[V: IntVar](
-  points: np.ndarray[[V, 3], np.dtype[np.float64]],
-  tris: Rows[np.int64, 3],
+  points: np.ndarray[[V, 3], np.dtype[np.float32]],
+  tris: Rows[np.int32, 3],
   origins: Rows[np.float64, 3],
   *,
   step: Vec3,
@@ -115,9 +115,17 @@ def enters[V: IntVar](
   """(n,) whether each segment origin -> origin + `step` crosses a triangle from its front side."""
   ends = np.concatenate([origins, origins + step])
   lo, hi = ends.min(0), ends.max(0)
-  corners = points[tris]
-  near = np.all((corners.max(1) >= lo) & (corners.min(1) <= hi), axis=1)
-  distance, front = _crossings(points, tris[near], origins, step)
+  # Triangles whose corners are all beyond one side of the segments' box are not near. This compares
+  # points instead of copying every triangle's corners: a mesh can have a million triangles.
+  near = tris
+  for axis in range(3):
+    for beyond in (points[:, axis] < lo[axis], points[:, axis] > hi[axis]):
+      near = near[~(beyond[near[:, 0]] & beyond[near[:, 1]] & beyond[near[:, 2]])]
+  if not len(near):
+    return np.zeros(len(origins), np.bool_)
+  corners = points[near.reshape(-1)].astype(np.float64)
+  rows = np.arange(len(corners)).astype(np.int64).reshape(-1, 3)
+  distance, front = _crossings(corners, rows, origins, step)
   return np.any((distance <= 1.0) & front, axis=1)
 
 

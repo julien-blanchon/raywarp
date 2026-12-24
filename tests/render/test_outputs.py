@@ -6,21 +6,23 @@ from __future__ import annotations
 
 import dataclasses
 import math
+from collections.abc import Collection, Mapping
 from typing import TYPE_CHECKING, assert_type
 
 import numpy as np
 import pytest
 import warp as wp
-from conftest import DOWN, MakeScene, MjScene, render_host, required
+from conftest import DOWN, MakeScene, MjScene, make_scene, render_host, required
 from fixtures.conformance import module_loads
 
 import raywarp as rw
-from raywarp._base.named import replace_named
+from raywarp._base.named import construct_named, replace_named
 from raywarp.core.kernels.abi import output_layout as ol
 from raywarp.core.kernels.abi.output_layout import OutputLayout, layout_of
 from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs
 from raywarp.scene.model.types import AlphaMode, Slot, TextureRef
 from raywarp.settings.fields import OutputKind
+from raywarp.settings.outputs import KINDS, SPECS
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
@@ -37,6 +39,7 @@ _DEVICES = ["cpu"] + (["cuda:0"] if wp.is_cuda_available() else [])
 
 
 RES = (32, 24)
+LIT: tuple[OutputKind, ...] = ("direct", "indirect", "shadow")
 
 
 # A textured floor, a box shadowing it from a directional sun, an emissive sphere, a metal one.
@@ -301,6 +304,96 @@ def test_new_outputs_leave_the_others_unchanged(scene, device):
         np.testing.assert_array_equal(got, want, err_msg=k)
       else:
         np.testing.assert_allclose(got, want, rtol=1e-5, atol=1e-6, err_msg=k)
+
+
+_HORIZON = XML.replace('xyaxes="1 0 0 0 .6 .8"', 'xyaxes="1 0 0 0 .3 .95"')  # some pixels hit nothing
+_PLAIN_FLOOR = _HORIZON.replace('size="3 3 .1" material="floor"', 'size="3 3 .1" rgba=".45 .5 .55 1"')
+_PRESETS: dict[str, Mapping[str, object]] = {
+  "fast": rw.FAST,
+  "balanced": rw.BALANCED,
+  "balanced without taa": {**rw.BALANCED, "aa.mode": "none"},
+}
+
+
+def _moved_frame(kinds: Collection[OutputKind], preset: str) -> dict[str, np.ndarray]:
+  """The second frame of `kinds` (`motion` with its status), the camera moved between the two."""
+  specs: dict[str, object] = {k: rw.settings.MotionOutput(status=True) if k == "motion" else SPECS[k]() for k in kinds}
+  outputs = construct_named(rw.Outputs, specs)
+  s = make_scene(_HORIZON, cam_res=RES, outputs=outputs, **_PRESETS[preset]).render()  # pyrefly: ignore[bad-argument-type]
+  s.d.cam_xpos += wp.vec3(0.05, 0.0, 0.02)
+  images = {k: a.numpy() for k, a in s.render().out.arrays().items()}
+  s.r.close()
+  return images
+
+
+@pytest.fixture(scope="module", params=_PRESETS)
+def every_output(request) -> tuple[str, dict[str, np.ndarray]]:
+  """A preset, and every output beside the others. Two requests change the last bits of the color:
+  `hdr` gives the display its image in float32, `motion` gives TAA its vectors so, both half floats
+  otherwise. The color is taken without them."""
+  every = frozenset(KINDS)
+  return request.param, (
+    _moved_frame(every, request.param)
+    | _moved_frame(every - {"motion"}, request.param)
+    | _moved_frame(every - {"motion", "hdr"}, request.param)
+  )
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_each_output_alone_equals_the_same_beside_the_others(every_output, kind):
+  """No output needs another one to be written. A new output has to show in the scene.
+
+  Equal to the last bit, but for two on the GPU. FAST draws the color alone with OptiX's short
+  program; beside other outputs the full one stores a lamp's light until its shadow ray is traced
+  (`pack_lamp_light`, then `pack_light`): at most 1 in 4,096 and 1 in 131,072 of the largest channel
+  darker, never brighter. Motion beside `depth` takes the hit's distance from it: one more
+  float32 step."""
+  preset, beside = every_output
+  if preset == "balanced" and kind in LIT:
+    pytest.skip("beside a TAA image: test_lit_outputs_beside_taa_are_those_of_its_moved_ray")
+  alone = _moved_frame([kind], preset)
+  assert set(alone) == ({"motion", "flow_status"} if kind == "motion" else {kind})
+  for name, got in alone.items():
+    assert np.ptp(got) > 0, f"{name} is constant: the scene does not show it"
+    cuda = wp.get_device().is_cuda
+    stored = cuda and preset == "fast"
+    if name == "motion":  # the difference of two pixel positions, one float32 step apart at 32
+      np.testing.assert_allclose(got, beside[name], rtol=0, atol=2**-17 if cuda else 2**-18)
+    elif stored and name == "hdr":
+      darker = (got - beside[name]) / np.maximum(got.max(axis=-1, keepdims=True), 1e-9)
+      assert darker.max() <= 1 / 4096 + 1 / 131072
+      assert darker.min() >= -1e-6
+    elif stored and name in {"rgb", "luminance"}:
+      assert np.abs(got.astype(int) - beside[name].astype(int)).max() <= 1, name
+    else:
+      np.testing.assert_array_equal(got, beside[name], err_msg=name)
+
+
+@pytest.mark.parametrize(("frame", "moved"), [(1, (1 / 2, 1 / 3)), (2, (1 / 4, 2 / 3)), (3, (3 / 4, 1 / 9))])
+def test_lit_outputs_beside_taa_are_those_of_its_moved_ray(frame, moved):
+  """Beside a TAA image, `direct`, `indirect` and `shadow` are this frame's alone, at the image's
+  ray: the Halton (2, 3) point `moved` of the pixel, not its centre. A camera whose principal point
+  is off by as much sees them without TAA. It adds that offset at another place, so the shading
+  rounds differently (up to 4e-4 in a highlight); another point of the pixel is off by 10 times
+  and more at edges. On the GPU a pixel on the checker's edge at the horizon is up to 1 % apart, so
+  there the floor has no texture; the limit is the same."""
+
+  xml = _PLAIN_FLOOR if wp.get_device().is_cuda else _HORIZON
+
+  def render(outputs: rw.Outputs, offset: tuple[float, float], frames: int, mode: str) -> dict[str, np.ndarray]:
+    camera = rw.CameraSpec(mount="cam", intrinsics=(30.0, 30.0, *offset), sensor_size=RES)
+    s = make_scene(xml, cam_res=RES, cameras=[camera], outputs=outputs, **{**rw.BALANCED, "aa.mode": mode})  # pyrefly: ignore[bad-argument-type]
+    for _ in range(frames):
+      s.render()
+    images = {k: a.numpy() for k, a in s.out.arrays().items()}
+    s.r.close()
+    return images
+
+  beside = render(rw.Outputs.of("rgb", *LIT), (0.0, 0.0), frame, "taa")
+  alone = render(rw.Outputs.of(*LIT), (moved[0] - 0.5, moved[1] - 0.5), 1, "none")
+  for k in LIT:
+    assert np.ptp(alone[k]) > 0, k
+    np.testing.assert_allclose(beside[k], alone[k], rtol=0 if k == "shadow" else 1e-3, err_msg=k)
 
 
 def test_shadow_light_resolution(scene):

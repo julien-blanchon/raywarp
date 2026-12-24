@@ -24,7 +24,7 @@ from typing import Final
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp._base.types import ProjectionType, RenderOrder
+from raywarp._base.types import ProjectionType
 from raywarp.core.kernels.abi.structs import (
   WANT_DEPTH,
   WANT_RGB,
@@ -40,15 +40,8 @@ from raywarp.core.trace.rays.projection import camera_window, compute_ray
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
-# Heights of the pixel bands of RenderOrder.TILED (`Cameras.order`, `tile_rows`): 4 x 8 warps
-# keep shaded rays coherent; 8 x 4 warps fill 32-byte sectors of 4-byte outputs, faster where the
-# stores dominate (unshaded, unlit).
+# Height of the pixel bands of `thread_pixel`: 4 x 8 pixels a warp keep its rays coherent.
 TILE_ROWS: Final = 8
-STORE_TILE_ROWS: Final = 4
-# Worlds sharing a warp in RenderOrder.MIXED (with 32 / MIXED_WORLDS pixels of a row each) and in
-# RenderOrder.WORLD (one pixel each).
-MIXED_WORLDS: Final = 4
-WORLD_WORLDS: Final = 32
 # Floor of -z of camera-frame ray directions when converting the planar far plane to a distance.
 _MIN_FORWARD: Final = 1.0e-6
 # Fixed-point iterations of `undistort` (OpenCV's undistortPoints default is 5; 10 converge to
@@ -235,82 +228,6 @@ def _sample_offset(
 
 
 @wp.func
-def order_worlds(
-  # In:
-  order: wp.int32,
-) -> wp.int32:
-  """Worlds interleaved in a warp by RenderOrder `order` (1: one world per warp)."""
-  if order == wp.static(int(RenderOrder.WORLD)):
-    return wp.static(WORLD_WORLDS)
-  if order == wp.static(int(RenderOrder.MIXED)):
-    return wp.static(MIXED_WORLDS)
-  return 1
-
-
-@wp.func
-def order_rows(
-  # In:
-  order: wp.vec2i,
-) -> wp.int32:
-  """Height of the pixel bands of the frame's order (`Cameras.order`: RenderOrder, TILED's band
-  height); 1: row-major pixels."""
-  if order[0] == wp.static(int(RenderOrder.TILED)):
-    return order[1]
-  return 1
-
-
-def tile_rows(*, store_bound: bool) -> int:
-  """TILED's band height: `STORE_TILE_ROWS` for builds whose output stores dominate (no shading or
-  unlit shading: measured 6 % faster on a large interior, unlit, at 1024²), else `TILE_ROWS` (1-2 %
-  faster shaded)."""
-  return STORE_TILE_ROWS if store_bound else TILE_ROWS
-
-
-@wp.func
-def thread_ids(
-  # In:
-  order: wp.int32,
-  nworld: wp.int32,
-  nray: wp.int32,
-  i: wp.int32,
-  j: wp.int32,
-) -> tuple[wp.int32, wp.int32]:
-  """(worldid, rayid) of thread (i, j) = wp.tid() of an (nworld, nray) launch (flat thread
-  i * nray + j), the bijection of RenderOrder `order`.
-
-  Worlds are taken in groups of `order_worlds` (the last one smaller); inside a group consecutive
-  threads take the group's worlds for one ray, then the next ray. One world per group is the
-  identity.
-  """
-  group = order_worlds(order)
-  if group == 1:
-    return i, j
-  first = (i // group) * group
-  size = wp.min(group, nworld - first)
-  # The thread's index within its group's threads (int64 avoids overflow when group * nray >= 2^31).
-  r = wp.int64(i - first) * wp.int64(nray) + wp.int64(j)
-  size64 = wp.int64(size)
-  ray64 = r // size64
-  return first + int(r - ray64 * size64), int(ray64)
-
-
-@wp.func
-@device_generic
-def launch_ids[C: CameraFields](
-  # Model:
-  cams: C,
-  # In:
-  nworld: wp.int32,
-  i: wp.int32,
-  j: wp.int32,
-) -> tuple[wp.int32, wp.int32]:
-  """(worldid, rayid) of thread (i, j) of an (nworld units, cams.nray) render launch in the
-  frame's order (`Cameras.order`); worldid -1: a hole of the active list (nothing to render)."""
-  unit, ray = thread_ids(cams.order[0][0], nworld, cams.nray, i, j)
-  return launch_world(cams, unit), ray
-
-
-@wp.func
 @device_generic
 def launch_world[C: CameraFields](
   # Model:
@@ -328,19 +245,17 @@ def launch_world[C: CameraFields](
 @wp.func
 def thread_pixel(
   # In:
-  rows: wp.int32,
   index: wp.int32,
   width: wp.int32,
   height: wp.int32,
 ) -> wp.vec2i:
-  """Thread index within a camera image -> (px, py): bands of `rows` rows (`order_rows`) traversed
-  column by column (rows 1: row-major)."""
-  if rows > 1:
-    band = index // (width * rows)
-    n = wp.min(rows, height - band * rows)
-    i = index - band * width * rows
-    return wp.vec2i(i // n, band * rows + i % n)
-  return wp.vec2i(index % width, index // width)
+  """Thread index within a camera image -> (px, py): bands of `TILE_ROWS` rows traversed
+  column by column."""
+  rows = wp.static(TILE_ROWS)
+  band = index // (width * rows)
+  n = wp.min(rows, height - band * rows)
+  i = index - band * width * rows
+  return wp.vec2i(i // n, band * rows + i % n)
 
 
 @wp.struct
@@ -516,27 +431,6 @@ def slerp_camera_pose(
 
 
 @wp.func
-def rolling_shutter_pixel(
-  # In:
-  pix: Pixel,
-  prev_pos: wp.vec3,
-  prev_rot: wp.mat33,
-  has_prev: bool,
-) -> Pixel:
-  """Returns `pix` with its camera pose `(pos, rot)` SLERP-interpolated for scanline `pix.py`
-  when ray-traced rolling shutter (`pix.lens.rolling_shutter > 0`) and a previous frame pose
-  are available; unchanged otherwise."""
-  if not has_prev or pix.lens.rolling_shutter <= 0.0:
-    return pix
-  t = scanline_time(pix.py, pix.height, pix.lens.rolling_shutter)
-  out = pix
-  pos, rot = slerp_camera_pose(prev_pos, prev_rot, pix.pos, pix.rot, t)
-  out.pos = pos
-  out.rot = rot
-  return out
-
-
-@wp.func
 def buffer_index(
   # In:
   pix: Pixel,
@@ -563,7 +457,7 @@ def setup_pixel[C: CameraFields, O: OutputCore](
   """
   pix = Pixel()
   pix.camid = -1
-  loc = locate_ray(cams, order_rows(cams.order[0]), rayid)
+  loc = locate_ray(cams, rayid)
   if loc[0] == -1:
     return pix
   pix = pixel_at(cams, out, any_rgb, worldid, loc[0], loc[1], loc[2])
@@ -607,8 +501,7 @@ def pixel_at[C: CameraFields, O: OutputCore](
   pix.pixelid = py * pix.width + px
   pix.fovy = batched(cams.camera_fovy, worldid, camid)
   pix.intrinsics = batched(cams.camera_intrinsics, worldid, camid)
-  # Read only by the lens models (`primary.CameraModel.distortion`) and the reprojection
-  # (`project`): the load is dead code elsewhere.
+  # Read only by the lens models (`primary.CameraModel.distortion`): dead code elsewhere.
   pix.distortion = batched(cams.camera_distortion, worldid, camid)
   pix.rot = cams.camera_rot[worldid, camid]
   pix.pos = cams.camera_pos[worldid, camid]
@@ -622,62 +515,16 @@ def locate_ray[C: CameraFields](
   # Model:
   cams: C,
   # In:
-  rows: wp.int32,
   rayid: wp.int32,
 ) -> wp.vec3i:
-  """(camid, px, py) of global ray `rayid` (camid -1 past the last camera) with bands of `rows`
-  rows (`thread_pixel`): the one camera search."""
+  """(camid, px, py) of global ray `rayid` (camid -1 past the last camera), in the order
+  of `thread_pixel`: the one camera search."""
   offset = wp.int32(0)
   for i in range(cams.nrender):
     npix = cams.camera_res[i][0] * cams.camera_res[i][1]
     if rayid < offset + npix:
-      p = thread_pixel(rows, rayid - offset, cams.camera_res[i][0], cams.camera_res[i][1])
+      p = thread_pixel(rayid - offset, cams.camera_res[i][0], cams.camera_res[i][1])
       return wp.vec3i(i, p[0], p[1])
-    offset += npix
-  return wp.vec3i(-1, 0, 0)
-
-
-# Threads of one SIMT warp (the CUDA warp size): `locate_sample` gives a warp one sample index.
-WARP_THREADS: Final = 32
-
-
-@wp.func
-@device_generic
-def locate_sample[C: CameraFields](
-  # Model:
-  cams: C,
-  # In:
-  rows: wp.int32,
-  rayid: wp.int32,
-) -> wp.vec3i:
-  """(camid, px, py) of global ray `rayid` of a supersampled image (n x n samples per output
-  pixel, n the lens's `scale`): each run of `WARP_THREADS` threads takes one sample index s of
-  `WARP_THREADS` output pixels (in `thread_pixel` order of the output image), so the samples a
-  shading-sharing build skips (`pixel.make_pixel_body`) leave whole warps idle."""
-  offset = wp.int32(0)
-  for i in range(cams.nrender):
-    npix = cams.camera_res[i][0] * cams.camera_res[i][1]
-    if rayid < offset + npix:
-      n = cams.lens[i].scale
-      w = cams.camera_res[i][0] // n
-      h = cams.camera_res[i][1] // n
-      k = n * n
-      local = rayid - offset
-      full = (w * h) // wp.static(WARP_THREADS) * wp.static(WARP_THREADS)
-      s = wp.int32(0)
-      low = wp.int32(0)
-      if local < full * k:
-        block = local // (wp.static(WARP_THREADS) * k)
-        within = local - block * wp.static(WARP_THREADS) * k
-        s = within // wp.static(WARP_THREADS)
-        low = block * wp.static(WARP_THREADS) + within - s * wp.static(WARP_THREADS)
-      else:
-        rest = w * h - full
-        t = local - full * k
-        s = t // rest
-        low = full + t - s * rest
-      p = thread_pixel(rows, low, w, h)
-      return wp.vec3i(i, p[0] * n + s % n, p[1] * n + s // n)
     offset += npix
   return wp.vec3i(-1, 0, 0)
 
@@ -1356,10 +1203,10 @@ def window_pixel(
 
 
 @specialize
-def make_project(*, fisheye: bool):
-  """project_point(pix, p_cam): `project` through the camera's own window (`frustum`), with
-  the fisheye models compiled in only with `fisheye` (`primary.CameraModel.distortion`): the
-  programs of other camera models (motion) carry no fisheye code."""
+def make_project(*, distortion: bool):
+  """project_point(pix, p_cam): `project` through the camera's own window (`frustum`), with the
+  lens models compiled in only with `distortion` (`primary.CameraModel.distortion`): the programs
+  of other camera models (motion) carry no lens code and read no coefficients."""
 
   @wp.func
   def project_point(
@@ -1368,12 +1215,14 @@ def make_project(*, fisheye: bool):
     p_cam: wp.vec3,
   ) -> tuple[wp.vec2, bool]:
     """Image position of camera-frame point `p_cam` and whether the camera images it."""
-    if wp.static(fisheye):
+    if wp.static(distortion):
       return project(pix, frustum(pix), p_cam)
     window = camera_window(
       pix.lens.projection, pix.fovy, pix.lens.sensorsize, pix.intrinsics, pix.width, pix.height, image_plane(pix.lens)
     )
-    return pinhole_project(pix, window, p_cam)
+    pinhole = pix
+    pinhole.distortion = lens_coefficients()
+    return pinhole_project(pinhole, window, p_cam)
 
   return project_point
 

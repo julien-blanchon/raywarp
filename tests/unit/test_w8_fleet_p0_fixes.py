@@ -13,8 +13,6 @@ Covers the fixes from the RTX PRO 6000 W8 Fleet-Wide & 9-Axis Scaling-Law sweep:
 
 from __future__ import annotations
 
-import math
-
 import mujoco
 import mujoco_warp as mjw
 import numpy as np
@@ -201,7 +199,8 @@ def test_p0_gi_tracking_light_step_and_post_step_static_zero_rebake_runaway() ->
     for w in range(8):
       qpos[w, 0] = 0.01 * w  # 0..7 cm spread across worlds
     d.qpos.assign(qpos)
-    mjw.step(m, d)
+    with wp.ScopedDevice("cpu"):
+      mjw.step(m, d)
     r_bal.render(d)
     r_bal.render(d)
     assert r_bal.debug.gi_volume is vol0, "sub-quantum tracking-light step must not drop/rebake GI!"
@@ -289,7 +288,6 @@ def test_p0_contact_ao_10k_dynamic_instances_bounded_and_preserves_foreground_ao
     assert r_ao._display.proxies.raw_count == 10_000  # noqa: SLF001
     assert any(name.startswith("gpu.contact_ao(under the 1024") for name in r_ao.scene.report.approximated)
     assert r_ao._display.proxies.count == contact_lib.MAX_PROXIES  # noqa: SLF001
-    assert r_ao._display.proxies.proxies.ngroup == math.ceil(contact_lib.MAX_PROXIES / contact_lib.GROUP)  # noqa: SLF001
 
     out_ao = r_ao.render()
     assert out_ao.rgb is not None

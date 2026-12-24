@@ -15,16 +15,15 @@
 
 from __future__ import annotations
 
-import inspect
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp.core.kernels import wf_primary, wf_secondary
 from raywarp.core.shade.gi import kernels as gi_kernels
-from raywarp.core.trace.optix import thin_optix
+from raywarp.core.trace.optix import ptx, thin_optix
 from raywarp.core.trace.optix.device import params as optix_params
 from raywarp.core.trace.optix.device import thin_fast_programs, thin_fast_rich_programs
 from raywarp.scene import Camera, InstanceKind, Light, Material, SceneBuilder
@@ -100,17 +99,23 @@ def test_store_words_preserves_nonzero_base_offset_for_worlds_64_to_128() -> Non
 # ---------------------------------------------------------------------------
 
 
-def test_params_abi_ceilings_and_lazy_compiles() -> None:
-  """`FastLaunchParams <= 7680 B`, `RichLaunchParams <= 7550 B <= 7680 B`,
-  `OptixThinTracer.__init__` does NOT eagerly compile wavefront PTX,
-  and duplicate `shade_*_budgeted` factories are removed."""
+def test_params_abi_ceilings() -> None:
+  """`FastLaunchParams <= 7680 B`, `RichLaunchParams <= 7550 B <= 7680 B`."""
   assert thin_fast_programs.fast_params_size() <= 7680
   assert thin_fast_rich_programs.rich_params_size() <= 7550 <= 7680
-  assert not hasattr(wf_primary, "make_shade_primary_budgeted")
-  assert not hasattr(wf_secondary, "make_shade_layer_budgeted")
 
-  init_src = inspect.getsource(thin_optix.OptixThinTracer.__init__)
-  assert "ptx." not in init_src
+
+def test_a_new_optix_tracer_compiles_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+  """The programs compile when a frame needs them, not in the constructor."""
+  compiled: list[wp.Module] = []
+
+  def record(module: wp.Module) -> bytes:
+    compiled.append(module)
+    return b""
+
+  monkeypatch.setattr(ptx, "compile_ptx", record)
+  thin_optix.OptixThinTracer(SimpleNamespace(), wp.get_device(CPU))  # type: ignore[arg-type]
+  assert compiled == []
 
 
 # ---------------------------------------------------------------------------

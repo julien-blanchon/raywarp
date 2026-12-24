@@ -178,25 +178,24 @@ def costs(results: Path, folder: Path) -> list[str]:
     cell[row["variant"]] = cell.get(row["variant"], {}) | row  # its image and its time are two rows
   text = [
     "## What each feature costs",
-    "raywarp balanced with one setting changed at a time. The savings overlap: they do not add up. A pixel counts as"
+    "raywarp balanced with one feature turned off at a time; what the scene does not use is left out. The savings"
+    " overlap: they do not add up. A pixel counts as"
     " changed when a channel differs by more than 8 of 255 from balanced; the worst view is the one of up to 8 worlds"
     " with the most changed pixels. The sheets show world 0, and right of it 4 times its difference from balanced.",
   ]
   for (scene, size, worlds), variants in sorted(merged.items()):
-    base, lines, skipped = variants["balanced"], [], {}
+    base, lines = variants["balanced"], []
     for name, row in variants.items():
-      if "skipped" in row:
-        skipped.setdefault(row["skipped"], []).append(name)
-        continue
       saved = base["ms"] - row["ms"]
       change = (f"{row['mean_difference']:.2f}", f"{row['changed']:.1%}", f"{row['worst_view']:.1%}")
-      lines.append((name, f"{row['ms']:.2f}", f"{saved:.2f} ({saved / base['ms']:.0%})", *change))
+      setting = ", ".join(f"{key}={value!r}" for key, value in row["changes"].items())
+      lines.append((name, setting, f"{row['ms']:.2f}", f"{saved:.2f} ({saved / base['ms']:.0%})", *change))
     text += [
       f"### {scene}, {size}, worlds: {worlds}",
-      table(("Variant", "ms per frame", "Saved [ms]", "Mean difference [of 255]", "Pixels changed", "Worst view"), lines),
+      table(
+        ("Feature", "Setting", "ms per frame", "Saved [ms]", "Mean difference [of 255]", "Pixels changed", "Worst view"), lines
+      ),
     ]
-    if skipped:
-      text.append("Skipped: " + "; ".join(f"{', '.join(names)} ({why})" for why, names in skipped.items()) + ".")
     if worlds == max(w for s, z, w in merged if (s, z) == (scene, size)):
       reference = np.asarray(Image.open(results / base["image"]).convert("RGB"), np.int16)
       images = {}

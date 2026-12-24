@@ -5,7 +5,7 @@ fields; `RenderSettings()` equals `BALANCED`).
 Rule: a setting that decides which code a kernel holds is compile-time (C): it is resolved into
 `Features` (`core/build/variants/resolve.py`), the key of the process-global kernel cache, and code
 it switches off is not emitted. A value the kernels read (the numbers, and the switches and choices
-a uniform branch selects: the tone mapper, the render order, the sensor effects, ...) is runtime
+a uniform branch selects: the tone mapper, the sensor effects, ...) is runtime
 (R): it reaches them through the small `Params` struct (or per-world arrays) and changing it
 recompiles no kernel (what the OptiX driver may still do: `runtime_field`). Which is which is field
 metadata: `runtime_field` marks R, `setting` / `rebuild_field` and a plain default mark C (with the

@@ -510,6 +510,12 @@ _GRAPH_MJCF = """
 """
 
 
+def _step(m: mjw.Model, d: mjw.Data) -> None:
+  """`mjw.step` on the CPU: it runs on Warp's current device, wherever its arrays are."""
+  with wp.ScopedDevice("cpu"):
+    mjw.step(m, d)
+
+
 def _mock_cpu_capture(monkeypatch: pytest.MonkeyPatch, *, replay_work: bool = False) -> None:
   """Replaces `graph.capture` with a host-only stand-in executing warmup -> before_record -> record.
   On CUDA, `Segments.launch()` replays recorded GPU work without re-entering `Renderer.render`
@@ -573,7 +579,7 @@ def test_bug_p1_3_and_p1_6_capture_fast_locked_auto_reset_worlds_zero_sync(monke
     assert r._hold.left_out == "display"  # noqa: SLF001
 
     actions = _TensorLike(np.zeros((2, 1), dtype=np.float32))
-    g = r.capture(lambda: mjw.step(m, d), sim=d, arrays=lambda: {"actions": actions})
+    g = r.capture(lambda: _step(m, d), sim=d, arrays=lambda: {"actions": actions})
     assert r._hold.left_out != "display"  # noqa: SLF001
 
     # Simulate W7-2 Block 3 sequence: reset_worlds -> eager render -> reset_worlds -> launch!
@@ -625,7 +631,7 @@ def test_bug_p1_4_capture_inplace_per_world_material_light_gi_on_no_stale_bindin
   )
 
   with rw.Renderer(scene, nworld=nworld, cameras=["main"], resolution=(24, 18), settings=cfg, per_world=pw) as r:
-    g = r.capture(lambda: mjw.step(m, d), sim=d)
+    g = r.capture(lambda: _step(m, d), sim=d)
     vol = r.debug.gi_volume
     assert vol is not None
     assert vol.relight is not None

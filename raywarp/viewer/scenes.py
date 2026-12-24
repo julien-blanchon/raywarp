@@ -20,6 +20,7 @@ import numpy as np
 import warp as wp
 
 import raywarp as rw
+from raywarp._base.extras import require_extra
 from raywarp.viewer.camera import FOV_RANGE, View, as_view, authored_view, bounds, fit, home_view, norm
 
 if TYPE_CHECKING:
@@ -175,7 +176,7 @@ def _host(entry: Entry) -> rw.Scene:
     import raywarp.formats.usd  # noqa: PLC0415  # the usd extra, on use
 
     return raywarp.formats.usd.load(path, cache=True)
-  import raywarp.formats.gltf  # noqa: PLC0415  # the gltf extra, on use
+  import raywarp.formats.gltf  # noqa: PLC0415  # on use
 
   # A glTF asset is usually unlit: the studio rig lights it (as the adapter's documented example).
   return raywarp.formats.gltf.load(path, cache=True, lighting=rw.Lighting.studio())
@@ -204,6 +205,8 @@ def mjcf_views(mjm: mujoco.MjModel, data: mujoco.MjData) -> tuple[View, ...]:
 
 def _load_mjcf(entry: Entry, device: wp.Device, *, nworld: int = 1) -> Loaded:
   """An MJCF model on `device` at its initial state (MuJoCo Warp, the mujoco extra)."""
+  require_extra("mujoco", extra="mujoco")
+  require_extra("mujoco_warp", extra="mujoco")
   import mujoco  # noqa: PLC0415  # the mujoco extra, on use
   import mujoco_warp as mjw  # noqa: PLC0415
 

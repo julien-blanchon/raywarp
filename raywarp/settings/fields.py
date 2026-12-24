@@ -23,7 +23,7 @@ from typing import Final, Literal, TypedDict, TypeGuard, Unpack, final
 import numpy as np
 
 from raywarp._base.named import DataclassInstance, field_value
-from raywarp._base.types import RenderOrder, ToneMapper
+from raywarp._base.types import ToneMapper
 
 # Default daylight camera: f/16, 1/125 s, ISO 100.
 DEFAULT_EV100: Final = 14.96578428466209
@@ -61,7 +61,6 @@ type OutputKind = Literal[
 ]
 type ToneMapperName = Literal["pbr_neutral", "aces", "clamp", "aces_rtx", "agx"]
 type AAMode = Literal["none", "taa"]
-type RenderOrderName = Literal["auto", "tiled", "world", "mixed"]
 type ReflectionShadowMode = Literal["off", "sun"]
 type MissDepth = Literal["zero", "inf", "far"]
 type ColorLayout = Literal["rgba8", "rgb8", "rgb8_planar", "rgb16f_planar"]
@@ -87,7 +86,6 @@ def _enum_codes(alias: typing.TypeAliasType, ids: type[enum.IntEnum]) -> dict[st
 
 # The ids of the discrete settings in `Features` / `Params` (`core/build/variants/resolve.py`).
 TONE_MAPPERS: Final = _enum_codes(ToneMapperName, ToneMapper)
-RENDER_ORDERS: Final = _enum_codes(RenderOrderName, RenderOrder)
 REFLECTION_SHADOWS: Final = _ids(ReflectionShadowMode)
 MISS_DEPTHS: Final = _ids(MissDepth)
 LAYOUTS: Final = _ids(ColorLayout)

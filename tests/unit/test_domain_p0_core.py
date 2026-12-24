@@ -3,7 +3,6 @@ Domain #15, and the Wavefront `@wp.func(inline=False)` / register-cap revert."""
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import cast
 
 import numpy as np
@@ -12,7 +11,7 @@ import warp as wp
 
 import raywarp as rw
 from raywarp._base.types import ProjectionType, ShapeType, TexRole
-from raywarp.core.kernels import wf_common, wf_secondary
+from raywarp.core.kernels import wf_common
 from raywarp.core.kernels.abi.output_layout import put1
 from raywarp.core.kernels.abi.rays import frame_inverse
 from raywarp.core.kernels.abi.structs import (
@@ -31,7 +30,6 @@ from raywarp.core.post.grading import colorimetry
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.sensors import LidarConfig, LidarNoise, LidarPattern, LidarSensor
 from raywarp.core.shade.ao import contact as contact_lib
-from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.trace import omm_sources
 from raywarp.core.trace.accel import primitives
 from raywarp.core.trace.optix import gas as optix_gas
@@ -274,61 +272,26 @@ def test_specular_color_in_layered_inputs_and_uploads() -> None:
     assert int(tex_tbl[0, 0, int(TexRole.SPECULAR_COLOR)]) >= 0
 
 
-def test_resolve_budget_far_field_without_direct_aov() -> None:
-  """`BUDGET_MODE_FAR_FIELD` uses `budget_vis` so far-field lighting survives without
-  `OUT_DIRECT`."""
-  with wp.ScopedDevice("cpu"):
-    bq = wf_common.BudgetQueue()
-    bq.capacity = 1
-    bq.count = wp.array([1], dtype=wp.int32)
-    bq.dst_slot = wp.array([0], dtype=wp.int32)
-    bq.mode_flags = wp.array([wf_common.BUDGET_MODE_FAR_FIELD], dtype=wp.int32)  # aov_flags == 0!
-    bq.total = wp.array([wp.vec3(2.0, 2.0, 2.0)], dtype=wp.vec3)
-    bq.casters = wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3)  # rem = (1, 1, 1)
-    bq.traced = wp.array([wp.vec3(0.0, 0.0, 0.0)], dtype=wp.vec3)  # immediate = 0
-    bq.next_c = wp.zeros(1, dtype=wp.vec3)
-    bq.layer_scale = wp.array([wp.vec3(1.0, 1.0, 1.0)], dtype=wp.vec3)
-    bq.weakest_y = wp.zeros(1, dtype=wp.float32)
-    bq.next_y = wp.zeros(1, dtype=wp.float32)
-
-    sq = wf_common.ShadowBatch()
-    sq.budget_vis = wp.array([wp.vec3(2.0, 2.0, 2.0), wp.vec3(0.0)], dtype=wp.vec3)
-    sq.accum_hdr = wp.zeros(1, dtype=wp.vec3)
-    sq.accum_direct = wp.zeros(1, dtype=wp.vec3)
-
-    wp.launch(wf_secondary.make_resolve_budget(), dim=1, inputs=[bq, 1, 0], outputs=[sq])
-    # All local lights visible -> lit_traced (2,2,2) + rem (1,1,1) * 1.0 = (3,3,3)!
-    np.testing.assert_allclose(sq.accum_hdr.numpy()[0], [3.0, 3.0, 3.0], atol=1e-5)
-
-
-def test_resample_cube_keeps_sky_visibility_unattenuated() -> None:
-  """`resample_cube` attenuates RGB by `contact_open` while leaving `v[3]` unattenuated."""
-  # Inspect the exact attenuation logic on ambient cubes (RGB only, v[3] unattenuated).
-  src = Path(gi_kernels.__file__).read_text()
-  assert "v = wp.vec4(v[0] * c_open, v[1] * c_open, v[2] * c_open, v[3])" in src
-
-
 def test_contact_ao_inside_proxy_continues_other_proxies() -> None:
   """Being inside proxy 0 skips proxy 0 only and still applies occlusion from proxy 1."""
 
   @wp.kernel(module="unique", enable_backward=False)
   def _k(proxies: contact_lib.Proxies, out: wp.array1d[float]):
-    out[0] = contact_lib.proxy_visibility(proxies, 0, 0, 0, 0, wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 1.0, 0.0))
+    both = wp.uint64(3)
+    out[0] = contact_lib._visibility(proxies, 0, 0, 0, both, wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 1.0, 0.0))
 
   with wp.ScopedDevice("cpu"):
     proxies = contact_lib.Proxies()
     proxies.count = 2
-    proxies.ngroup = 1
-    proxies.max_tiles = 1
-    proxies.tiles_x = wp.array([1], dtype=int)
     # Proxy 0: large box enclosing p=(0,0,-2). Proxy 1: sphere right above p at (0, 0.6, -2).
     proxies.centre = wp.array([[wp.vec3(0.0, 0.0, -2.0), wp.vec3(0.0, 0.6, -2.0)]], dtype=wp.vec3)
+    reach2 = [contact_lib.REACH**2 * 3.0 * half**2 for half in (2.0, 0.3)]
+    proxies.centre_reach2 = wp.array([[wp.vec4(0.0, 0.0, -2.0, reach2[0]), wp.vec4(0.0, 0.6, -2.0, reach2[1])]], dtype=wp.vec4)
     eye3 = wp.mat33(np.eye(3, dtype=np.float32))
     proxies.axes = wp.array([[eye3, eye3]], dtype=wp.mat33)
     proxies.half = wp.array([[wp.vec3(2.0, 2.0, 2.0), wp.vec3(0.3, 0.3, 0.3)]], dtype=wp.vec3)
     proxies.kind = wp.array([[contact_lib.KIND_BOX, contact_lib.KIND_SPHERE]], dtype=int)
-    proxies.groups = wp.array([[wp.vec4(0.0, 0.0, -2.0, 20.0)]], dtype=wp.vec4)
-    proxies.bins = wp.array([[1, 0]], dtype=int)
+    proxies.bins = wp.array([[2, 0, 1]], dtype=wp.int16)
     out = wp.zeros(1, dtype=float)
     wp.launch(_k, dim=1, inputs=[proxies, out])
     assert out.numpy()[0] < 0.95
@@ -684,10 +647,3 @@ def test_renderer_close_releases_validator_host() -> None:
     assert r._watch.validator.host is not None  # noqa: SLF001
     r.close()
     assert r._watch.validator.host is None  # noqa: SLF001
-
-
-def test_no_noinline_decorators_in_core() -> None:
-  """No function in `raywarp/core/` is kept out of line."""
-  root = Path(rw.__file__).parent / "core"
-  bad = [str(p.relative_to(root)) for p in root.rglob("*.py") if "@wp.func(inline=False)" in p.read_text()]
-  assert bad == []

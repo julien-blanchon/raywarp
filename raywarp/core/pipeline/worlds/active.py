@@ -17,8 +17,7 @@ between frames):
 The render launch iterates `units` (k units: thread -> unit -> world, `camera.launch_world`), so a
 short list launches fewer threads and the listed worlds share warps whatever the holes. The
 deferred display, its metering and exposure solve launch over the same units
-(`exposure.source.Source.worlds`), and RenderOrder.AUTO compares the cameras of the listed worlds
-only (`cameras._camera_order`); the other per-world passes read the skip mask
+(`exposure.source.Source.worlds`); the other per-world passes read the skip mask
 (`structs.skipped`). Without an active array nothing of this runs: the launch maps units to
 worlds one to one (an empty `units`) and nothing is skipped.
 """

@@ -115,7 +115,7 @@ class SceneBvh:
     self._shared_group = wp.zeros(max(self.nshared, 1), dtype=int, device=device)
     self._shared_slots = wp.array(_shared_slots(layout), dtype=int, device=device)
     self._visible_slot = _ids_array(np.asarray(layout.visible_slot, np.int32), device)
-    self._reference = wp.zeros(nworld, dtype=wp.vec3, device=device)  # per world, `_hide`
+    self.reference = wp.zeros(nworld, dtype=wp.vec3, device=device)  # per world, `_refit_bounds`
     self._reach_limits = reach.scene_limits(scene.bound_radius, scene.init_pose.pos, host_copy(scene.instance_type))
 
   @staticmethod
@@ -295,7 +295,7 @@ class SceneBvh:
           self.enabled_cols,
           self._reach_limits,
         ],
-        outputs=[self._reference],
+        outputs=[self.reference],
         block_dim=lbvh.REDUCE_BLOCK,
         device=device,
       )
@@ -321,7 +321,7 @@ class SceneBvh:
           self._mesh_half,
           self._hfield_half,
           self.enabled_cols,
-          self._reference,
+          self.reference,
           self._reach_limits,
         ],
         outputs=[self.lower, self.upper],

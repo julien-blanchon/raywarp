@@ -77,5 +77,6 @@ raywarp builds on NVIDIA Warp, OptiX and the MDL SDK, [MuJoCo](https://github.co
 and [MuJoCo Warp](https://github.com/google-deepmind/mujoco_warp), [Newton](https://github.com/newton-physics/newton),
 [OpenUSD](https://openusd.org) and [MaterialX](https://materialx.org). Its shading follows the
 [OpenPBR](https://academysoftwarefoundation.github.io/OpenPBR/) specification and
-[Filament](https://google.github.io/filament/Filament.html). The scenes and models in the images are
+[Filament](https://google.github.io/filament/Filament.html). Five fixes come from
+[YanzuoLu's fork](https://github.com/YanzuoLu/raywarp). The scenes and models in the images are
 credited in the [gallery](docs/gallery.md#credits).

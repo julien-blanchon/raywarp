@@ -17,7 +17,8 @@ from typing import TYPE_CHECKING, Literal, final
 
 import warp as wp
 
-from raywarp import _warp_compat
+from raywarp import _warp_private
+from raywarp.core.pipeline.feature_costs import FeatureCosts
 from raywarp.core.pipeline.textures.mip_texture import MipTexture2D
 
 if TYPE_CHECKING:
@@ -59,6 +60,7 @@ class Profile:
     resolutions: (width, height) of each camera.
     stages: the time of every stage that ran, in order.
     memory: device bytes by owner; every buffer is counted once.
+    features: what each feature costs (None: not asked for).
   """
 
   device: str
@@ -67,6 +69,7 @@ class Profile:
   resolutions: tuple[tuple[int, int], ...]
   stages: Mapping[str, StageTime]
   memory: Mapping[str, int]
+  features: FeatureCosts | None = None
 
   @property
   def frame_ms(self) -> float:
@@ -87,6 +90,8 @@ class Profile:
     lines += ["", f"{'memory':<24}{'MiB':>10}"]
     lines += [f"{owner:<24}{size / 2**20:>10.1f}" for owner, size in self.memory.items()]
     lines.append(f"{'total':<24}{sum(self.memory.values()) / 2**20:>10.1f}")
+    if self.features is not None:
+      lines += ["", str(self.features)]
     return "\n".join(lines)
 
 
@@ -132,7 +137,7 @@ def memory[S](renderer: Renderer[S]) -> dict[str, int]:
     "textures": (scene.textures, scene.texture_array, scene.environment, scene.ies, tables.dfg, display.lut),
     "light grid and GI": (r._baked, tables.no_gi),
     "temporal history": (r._history, display.taa, r._upscale),
-    "image processing": (display.imaging, display.proxies, display.sensor, r._decals),
+    "image processing": (display.imaging, display.proxies, display.ambient, display.sensor, r._decals),
     "geometry": (scene.meshes, scene.mesh_instances, scene.deformables, scene.material_uv),
     "acceleration and queues": (r._software, r._backend),
     "per-world tables": (scene.tables, r._per_world, tables),
@@ -171,7 +176,7 @@ def _device_objects(roots: Iterable[object], device: wp.Device, seen: set[int]) 
     elif isinstance(obj, wp.Mesh):
       stack += [obj.points, obj.indices]
     elif wp.types.is_struct(obj):
-      stack += [getattr(obj, name) for name in _warp_compat.struct_vars(obj)]
+      stack += [getattr(obj, name) for name in _warp_private.struct_vars(obj)]
     elif dataclasses.is_dataclass(obj):
       stack += [getattr(obj, f.name) for f in dataclasses.fields(obj)]
     elif type(obj).__module__.startswith("raywarp."):

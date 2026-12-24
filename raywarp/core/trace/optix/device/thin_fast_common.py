@@ -181,7 +181,7 @@ class InlineParams:
 
 @wp.struct
 class InlineCameras:
-  """Slim cameras for inline OptiX fast/rich (`-284 B` vs `Cameras`: omits RayBundle fields)."""
+  """Slim cameras for inline OptiX fast/rich (`Cameras` without its RayBundle fields)."""
 
   lens: wp.array1d[Lens]
   camera_fovy: wp.array2d[float]
@@ -192,7 +192,6 @@ class InlineCameras:
   nrender: int
   nray: int
   worlds: wp.array1d[int]
-  order: wp.array1d[wp.vec2i]
   camera_res: wp.array1d[wp.vec2i]
 
 
@@ -296,6 +295,7 @@ class FastOutputTable:
   seg: wp.uint64
   hdr: wp.uint64
   luminance: wp.uint64
+  ambient: wp.uint64
 
 
 @wp.struct
@@ -344,6 +344,7 @@ class RichOutputTable:
   frame: wp.uint64
   before_pos: wp.uint64
   before_rot: wp.uint64
+  ambient: wp.uint64
 
 
 @wp.struct
@@ -367,7 +368,6 @@ _INLINE_CAM_FIELDS: Final[tuple[str, ...]] = (
   "nrender",
   "nray",
   "worlds",
-  "order",
   "camera_res",
 )
 _FAST_LIGHT_FIELDS: Final[tuple[str, ...]] = ("lights", "nlight", "bits", "bits2", "falloff_floor")
@@ -437,6 +437,7 @@ _FAST_OUT_TABLE_FIELDS: Final[tuple[str, ...]] = (
   "seg",
   "hdr",
   "luminance",
+  "ambient",
 )
 _RICH_OUT_TABLE_FIELDS: Final[tuple[str, ...]] = (
   *_FAST_OUT_TABLE_FIELDS,
@@ -729,6 +730,8 @@ def diffuse_ambient[E: EnvFields](
     probes = wp.vec4(g[0] * inv_s * k[0] + d[0], g[1] * inv_s * k[1] + d[1], g[2] * inv_s * k[2] + d[2], g[3])
     if env_on:
       probes = ambient.open_sky(env, worldid, point, normal, probes)
+    else:
+      probes = ambient.open_ground(env, point, normal, probes, fill)
     return fill, wp.vec3(probes[0], probes[1], probes[2]) * ao + user, probes, probes[3], q_gi
   if env_on:
     e, yaw, scale = kernel_structs.env_lookup(env, worldid)

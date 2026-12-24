@@ -17,7 +17,9 @@ from __future__ import annotations
 import argparse
 from collections.abc import Sequence
 
+from raywarp._base.extras import MissingExtraError
 from raywarp.cli import cache, convert, info, prepare, profile, record, view, warmup
+from raywarp.cli.common import check_device, import_renderer
 
 # The subcommands in `--help` order; each module's `register` adds its parser.
 _COMMANDS = (view, record, convert, prepare, warmup, profile, cache, info)
@@ -35,4 +37,10 @@ def parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
   """Runs the command line `argv` (default: the process's); its exit status."""
   args = parser().parse_args(argv)
-  return int(args.run(args))
+  if args.command in ("view", "record", "profile"):
+    check_device(args.device)
+    import_renderer()
+  try:
+    return int(args.run(args))
+  except MissingExtraError as error:
+    raise SystemExit(f"raywarp {args.command}: {error}") from None

@@ -45,8 +45,9 @@ def run(args: argparse.Namespace) -> int:
   """Compiles every program, printing each one's time."""
   import warp as wp  # noqa: PLC0415
 
+  from raywarp._base.threads import process_cores  # noqa: PLC0415
   from raywarp.core.build import programs  # noqa: PLC0415
-  from raywarp.core.pipeline.platform.device import device_caps, process_cores  # noqa: PLC0415
+  from raywarp.core.pipeline.platform.device import device_caps  # noqa: PLC0415
   from raywarp.core.trace.optix import ptx  # noqa: PLC0415
 
   if args.device.startswith("cuda") and not wp.get_cuda_device_count():

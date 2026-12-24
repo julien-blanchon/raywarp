@@ -13,9 +13,9 @@ Each probe stores:
   test of the lookup.
 
 Lookup of the probes (`lookup`: the resample of the ambient cube):
-trilinear weights over the 8 probes of the cell around the point offset by the normal / view
-biases, times the wrap-shading backface weight and the Chebyshev visibility weight (RTXGI's
-`DDGIGetVolumeIrradiance`; distance moments bilinear: nearest distance texels made
+trilinear weights over the 8 probes of the cell around the texel centre, one texel
+in front of the surface, times the wrap-shading backface weight and the Chebyshev visibility weight
+(RTXGI's `DDGIGetVolumeIrradiance`; distance moments bilinear: nearest distance texels made
 the visibility weight a step function of the direction, sharp leak patches at coarse spacing).
 The resample also drops the probes its static sight test found hidden from the texel and reports
 the visible weight (the cube's validity). Camera, reflection and probe-ray hits read `irradiance`:
@@ -52,9 +52,8 @@ DIST_TEXELS: Final = 12
 DISTANCE_EXPONENT: Final = 50.0
 # Ray-result distance of a miss.
 MISS_DISTANCE: Final = 1.0e27
-# Lookup weights: backface wrap floor, Chebyshev floor, and the RTXGI weight crush below which
+# Lookup weights: Chebyshev floor, and the RTXGI weight crush below which
 # tiny weights are cubed (less light leaking through thin occluders).
-_WRAP_FLOOR: Final = 0.2
 _CHEBYSHEV_FLOOR: Final = 0.05
 _CRUSH: Final = 0.2
 # Floor of a corner's trilinear factor (a probe at the far corner still counts a little).
@@ -151,27 +150,6 @@ def _relit_face(
   return _relit_tex(field.texture, field, q, slab)
 
 
-@wp.func
-def _relit_wall_coords(
-  # Model:
-  field: RelightField,
-  cube: cube_lib.Cube,
-  # In:
-  point: wp.vec3,
-  outward: wp.vec3,
-) -> wp.vec3:
-  """Wall-clamped `RelightField` cell coordinates for `point` using SVOPP plane clamping (smooth,
-  zero hard-snapping discontinuity)."""
-  cq, _q_surf = cube_lib.svopp_bias_point(cube, point, outward)
-  p = cube.origin + wp.cw_div(cq, cube.inv_cell)
-  q = wp.cw_mul(p - field.origin, field.inv_cell)
-  return wp.vec3(
-    wp.clamp(q[0], 0.5, float(field.counts[0]) - 0.5),
-    wp.clamp(q[1], 0.5, float(field.counts[1]) - 0.5),
-    wp.clamp(q[2], 0.5, float(field.counts[2]) - 0.5),
-  )
-
-
 @wp.struct
 class GiExtras:
   """Auxiliary GI device tables stored behind a 1-element device array (`Volume.extras`) to keep
@@ -180,18 +158,15 @@ class GiExtras:
   Attributes:
     ao: (nz, ny, nx, 8) uint8 directional contact occlusion per cube face (`cube.ao`), sampled
       along reflection vector `R` for macro specular occlusion.
-    has_ao: 1 when `ao` holds valid directional occlusion data.
   """
 
   ao: wp.array4d[wp.uint8]
-  has_ao: int
 
 
 def no_extras(device: wp.Device) -> wp.array[GiExtras, [int]]:
   """Placeholder 1-element `GiExtras` array on `device` (no macro AO)."""
   ex = GiExtras()
   ex.ao = wp.full((1, 1, 1, 8), 255, dtype=wp.uint8, device=device)
-  ex.has_ao = 0
   return wp.array([ex], dtype=GiExtras, device=device)
 
 
@@ -203,7 +178,6 @@ class Volume:
     origin: position of probe (0, 0, 0) before relocation.
     spacing: probe spacing per axis.
     counts: probes per axis.
-    normal_bias: lookup offset along the surface normal [m].
     max_distance: distances are clamped to this in the distance maps [m].
     scale: map units per radiance unit of the irradiance maps' rgb (keeps them in float16 range).
     nprobe: probes of the grid (one group's rows of `irradiance`).
@@ -219,12 +193,14 @@ class Volume:
     cube: the groups' irradiance resampled into ambient cubes (`cube.Cube`: what camera and
       reflection hits read).
     relight: the per-world tint of a relit volume (`RelightField`; `rows` 0: none).
+    centre, half: the box.
+    inv_fade: 1 / the distance past the box over which a ground loses the light of what is in it.
+    open_fade: `inv_fade` of a box derived from the scene (past it lies open ground), else 0.
   """
 
   origin: wp.vec3
   spacing: wp.vec3
   counts: wp.vec3i
-  normal_bias: float
   max_distance: float
   scale: float
   nprobe: int
@@ -237,17 +213,24 @@ class Volume:
   distance_tiles: int
   cube: cube_lib.Cube
   relight: RelightField
+  centre: wp.vec3
+  half: wp.vec3
+  inv_fade: float
+  open_fade: float
   extras: wp.array1d[GiExtras]
 
 
 class VolumeFields(Protocol):
   """Minimal runtime GI volume fields read by shading (`Volume` / `RenderVolume`)."""
 
-  spacing: wp.vec3
   scale: float
   world_group: wp.array1d[wp.int32]
   cube: cube_lib.Cube
   relight: RelightField
+  centre: wp.vec3
+  half: wp.vec3
+  inv_fade: float
+  open_fade: float
 
 
 @wp.struct
@@ -255,21 +238,27 @@ class RenderVolume:
   """Slim render-only GI volume embedded in inline OptiX launch params (`-376 B` vs `Volume`:
   omits bake-only probe grid atlases, probe arrays, and `extras`)."""
 
-  spacing: wp.vec3
   scale: float
   world_group: wp.array1d[wp.int32]
   cube: cube_lib.Cube
   relight: RelightField
+  centre: wp.vec3
+  half: wp.vec3
+  inv_fade: float
+  open_fade: float
 
 
 def render_volume_from(vol: Volume) -> RenderVolume:
   """Extracts the render-only ambient-cube & relight fields from `vol`."""
   rv = RenderVolume()
-  rv.spacing = vol.spacing
   rv.scale = vol.scale
   rv.world_group = vol.world_group
   rv.cube = vol.cube
   rv.relight = vol.relight
+  rv.centre = vol.centre
+  rv.half = vol.half
+  rv.inv_fade = vol.inv_fade
+  rv.open_fade = vol.open_fade
   return rv
 
 
@@ -285,7 +274,6 @@ def empty_volume(device: wp.Device) -> Volume:
   vol.origin = wp.vec3(0.0)
   vol.spacing = wp.vec3(1.0)
   vol.counts = wp.vec3i(1, 1, 1)
-  vol.normal_bias = 0.0
   vol.max_distance = 1.0
   vol.scale = 1.0
   vol.nprobe = 1
@@ -297,6 +285,10 @@ def empty_volume(device: wp.Device) -> Volume:
   attach(vol, Atlas(1, 1, device))
   vol.cube = cube_lib.CubeTexture((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (1, 1, 1), 1, device).struct
   vol.relight = no_relight(device)
+  vol.centre = wp.vec3(0.0)
+  vol.half = wp.vec3(1.0)
+  vol.inv_fade = 1.0
+  vol.open_fade = 0.0
   vol.extras = no_extras(device)
   return vol
 
@@ -494,17 +486,6 @@ def _weight(
 
 
 @wp.func
-def group_row(
-  # Model:
-  vol: Volume,
-  # In:
-  worldid: int,
-) -> int:
-  """First irradiance map row of world `worldid`'s group."""
-  return vol.world_group[table_row(worldid, vol.world_group.shape[0])] * vol.nprobe
-
-
-@wp.func
 def irradiance(
   # Model:
   vol: Volume,
@@ -533,18 +514,16 @@ def beyond[V: VolumeFields](
   vol: V,
   # In:
   point: wp.vec3,
+  inv_fade: float,
 ) -> float:
-  """How far `point` lies outside the probe box, in probe spacings along the farthest axis (0
-  inside). Every bounded instance lies inside the box (planes and unbounded scenery do not
-  bound it): a point beyond it sees the environment past them, where the box's boundary texels
-  (what the lookup clamps to) hold the light next to them."""
-  cube = vol.cube
-  q = wp.cw_mul(point - cube.origin, cube.inv_cell)
-  out = float(0.0)
-  for a in range(3):
-    over = wp.max(wp.max(-q[a], q[a] - float(cube.counts[a])), 0.0)
-    out = wp.max(out, over / (cube.inv_cell[a] * vol.spacing[a]))
-  return out
+  """How far the light of the things in the probe box has faded at a ground's `point`: 0 above and
+  below the box, 1 from 1 / `inv_fade` [m] beside it on. Every bounded instance lies inside the box
+  (planes and unbounded scenery do not bound it): a point beyond it sees the environment past them,
+  where the box's boundary texels (what the lookup clamps to) hold the light next to them."""
+  x = wp.abs(point[0] - vol.centre[0]) - vol.half[0]
+  y = wp.abs(point[1] - vol.centre[1]) - vol.half[1]
+  near = 1.0 - wp.clamp(wp.max(x, y) * inv_fade, 0.0, 1.0)
+  return 1.0 - near * near
 
 
 @wp.func
@@ -624,7 +603,7 @@ def relit_pair(
   outward: wp.vec3,
 ) -> tuple[wp.vec3, wp.vec3]:
   """(multiplicative ratio, additive E / pi delta) for world `worldid` at `point` around unit
-  `normal`, using wall-aware cell coordinates (`_relit_wall_coords`). Returns `(1, 0)` with zero
+  `normal`, using wall-aware cell coordinates. Returns `(1, 0)` with zero
   texture fetches when `vol.relight.rows == 0`."""
   field = vol.relight
   if field.rows == 0:

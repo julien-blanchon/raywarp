@@ -260,29 +260,6 @@ class ToneMapper(enum.IntEnum):
   AGX = 4
 
 
-class RenderOrder(enum.IntEnum):
-  """Assignment of pixels to threads (outputs are always stored row-major; pixels are the same in
-  every order: `trace/rays/camera.thread_ids`).
-
-  Attributes:
-    AUTO: chosen every frame on the device (`cameras.CameraRig.pose`): MIXED when every world
-      sees through the same cameras (equal poses and lenses) and there are at least 4 worlds,
-      else TILED.
-    TILED: bands of rows traversed column by column, one world per warp: 8-row bands (4 x 8 warps)
-      for shaded builds, 4-row bands (8 x 4 warps, full 32-byte sectors of 4-byte outputs) where
-      the stores dominate (`trace/rays/camera.tile_rows`).
-    WORLD: a warp renders one pixel in 32 consecutive worlds. Fast on the software traversal
-      when worlds render identical images, slow otherwise (and on OptiX).
-    MIXED: a warp renders 8 pixels of a row in 4 consecutive worlds: faster than TILED when the
-      cameras are the same in every world, slower when they differ.
-  """
-
-  AUTO = 0
-  TILED = 1
-  WORLD = 2
-  MIXED = 3
-
-
 class ColorRule(enum.IntEnum):
   """How an instance with a material combines its color with the material's base color (the
   source's convention, `GpuScene.color_rule`; `kernels.abi.tables.instance_rgba`).

@@ -1,34 +1,30 @@
-"""Regression tests for W7-Fix-B (OptiX, SW BVH, Wavefront, Deformables, Penumbra, Presets):
+"""Regression tests for W7-Fix-B (OptiX, SW BVH, Deformables, Penumbra, Presets):
 
 - W7-2 BUG-P0-1: multi-world deformables (`nworld >= 2`) refitting a 1-world GI helper `SceneBvh` /
   `DeformableBvhs` without `Invalid indexing in slice: 0:2:1`.
-- W7-2 BUG-P1-1: `shadows.filter="penumbra"` active on BOTH Software BVH Inline and Wavefront
-  (`samples=1` and `samples=2`), softening shadows vs `filter="off"` and matching bit-for-bit.
+- W7-2 BUG-P1-1: `shadows.filter="penumbra"` with
+  `samples` 1 and 2, softening shadows vs `filter="off"`.
 - W7-2 BUG-P1-2: OptiX Inline Rich Pass-2 reflection bounce always evaluates exact LTC area lights
   (no rough/spread fallback), `LaunchParams <= 7,680 B`, and CUDA codegen passes for all 9 modules.
 - W7-1 P0-1: `RendererTables.transmittance(..., "transmittance")` promotes emissive translucent
   luminaire diffusers to `(1, 1, 1)` while preserving physical RGB transmittance on regular glass.
 - W7-1 P0-2 & W7-2 BUG-P2-2: capped light remainder uses pure `visible_share` (zero 0.5 floor
-  ghost-light bleed through opaque walls), matching between SW Inline Rich and Wavefront.
-- W7-4 P1-4 & W7-2 BUG-P2-1: `aa.spp=2` renders all 4 sub-pixel samples symmetrically on SW Inline
-  and Wavefront (zero 0.5-px shift / aliasing on coplanar textured interiors).
+  ghost-light bleed through opaque walls).
+- W7-4 P1-4 & W7-2 BUG-P2-1: `aa.spp=2` renders all 4 sub-pixel samples symmetrically.
 - W7-4 P1-8: `tests/optix_backend/test_optix.py` imports cleanly against `thin_programs`.
 """
 
 from __future__ import annotations
 
-import inspect
 import math
 
 import numpy as np
-import pytest
 import warp as wp
 
 import raywarp as rw
 from raywarp.core.pipeline.gpu_scene.deformables import CLOSED_SURFACE, THICK_SURFACE, Deformables, Part
 from raywarp.core.trace.accel.deformable_bvh import DeformableBvhs
 from raywarp.core.trace.context import RendererTables
-from raywarp.core.trace.optix import wavefront as wf_mod
 from raywarp.core.trace.optix.device import (
   thin_fast_programs,
   thin_fast_rich_programs,
@@ -37,14 +33,11 @@ from raywarp.core.trace.optix.device import (
 from raywarp.scene import (
   AlphaMode,
   Camera,
-  ColorSpace,
   InstanceKind,
   Light,
   Material,
   RaywarpExt,
   SceneBuilder,
-  Slot,
-  TextureRef,
 )
 
 
@@ -71,35 +64,18 @@ def _look_xform(eye: tuple[float, float, float], target: tuple[float, float, flo
   return m
 
 
-def _render_pair_cpu(
-  scene: rw.Scene,
-  settings: rw.RenderSettings,
-  monkeypatch: pytest.MonkeyPatch,
-  *,
-  res: tuple[int, int] = (48, 36),
-  nworld: int = 1,
-) -> tuple[np.ndarray, np.ndarray]:
-  """Renders `scene` with both the pixel programs and `WavefrontRenderer` on CPU."""
+def _render_cpu(scene: rw.Scene, settings: rw.RenderSettings, *, res: tuple[int, int] = (48, 36)) -> rw.RenderOutputs:
+  """The outputs of one frame of `scene` on the CPU."""
   cfg = settings.replace(**{"performance.traversal": "software"})
-  gpu_inline = rw.upload(scene, device="cpu")
-  r_inline = rw.Renderer(gpu_inline, nworld=nworld, resolution=res, settings=cfg)
-  try:
-    out_inline = r_inline.render()
-    assert out_inline.rgb is not None
-    rgb_inline = out_inline.rgb.numpy().copy()
-  finally:
-    r_inline.close()
+  with rw.Renderer(rw.upload(scene, device="cpu"), nworld=1, resolution=res, settings=cfg) as r:
+    return r.render()
 
-  monkeypatch.setattr(wf_mod, "inline_fast_tier", lambda *_a, **_kw: "none")
-  gpu_wf = rw.upload(scene, device="cpu")
-  r_wf = rw.Renderer(gpu_wf, nworld=nworld, resolution=res, settings=cfg)
-  try:
-    out_wf = r_wf.render()
-    assert out_wf.rgb is not None
-    rgb_wf = out_wf.rgb.numpy().copy()
-  finally:
-    r_wf.close()
-  return rgb_inline, rgb_wf
+
+def _rgb(scene: rw.Scene, settings: rw.RenderSettings, *, res: tuple[int, int] = (48, 36)) -> np.ndarray:
+  """(..., 3) display colors of one frame."""
+  rgb = _render_cpu(scene, settings, res=res).rgb
+  assert rgb is not None
+  return rgb.numpy()[..., :3].astype(np.int32)
 
 
 def test_w7_2_p0_1_multiworld_deformables_1world_bvh_refit() -> None:
@@ -145,9 +121,8 @@ def test_w7_2_p0_1_multiworld_deformables_1world_bvh_refit() -> None:
   assert np.all(np.isfinite(bvhs_1w._normal.numpy()))
 
 
-def test_w7_2_p1_1_penumbra_filter_sw_inline_and_wavefront_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`shadows.filter="penumbra"` runs on BOTH SW Inline and Wavefront (`samples=1` and `2`),
-  softens area-light shadow edges vs `filter="off"`, and matches bit-for-bit across backends."""
+def test_w7_2_p1_1_penumbra_filter_softens() -> None:
+  """`shadows.filter="penumbra"` softens the shadow edges of an area light, with 1 and 2 samples."""
   b = SceneBuilder()
   m_floor = b.add_material(Material(base_color=(0.75, 0.75, 0.75), specular_roughness=0.85))
   m_block = b.add_material(Material(base_color=(0.35, 0.35, 0.38), specular_roughness=0.5))
@@ -181,32 +156,18 @@ def test_w7_2_p1_1_penumbra_filter_sw_inline_and_wavefront_parity(monkeypatch: p
     }
   )
   hard_cfg = base.replace(shadows=rw.settings.Shadows(enabled=True, samples=1, filter="off"))
-  hard_inline, hard_wf = _render_pair_cpu(scene, hard_cfg, monkeypatch, res=(48, 36))
-  assert int(np.abs(hard_inline.astype(np.int32) - hard_wf.astype(np.int32)).max()) == 0
-
+  hard = _rgb(scene, hard_cfg)
   for samples in (1, 2):
     pen_cfg = base.replace(shadows=rw.settings.Shadows(enabled=True, samples=samples, filter="penumbra"))
-    pen_inline, pen_wf = _render_pair_cpu(scene, pen_cfg, monkeypatch, res=(48, 36))
-    # Penumbra filter must visibly soften shadow edges relative to 1-sample hard shadows.
-    diff_vs_hard = int(np.abs(pen_inline.astype(np.int32) - hard_inline.astype(np.int32)).max())
-    assert diff_vs_hard >= 15, f"samples={samples}: penumbra filter had no visible softening (diff={diff_vs_hard})"
-    # SW Inline and Wavefront must match bit-exactly on penumbra-filtered soft shadows.
-    max_u8_diff = int(np.abs(pen_inline.astype(np.int32) - pen_wf.astype(np.int32)).max())
-    assert max_u8_diff == 0, f"samples={samples}: SW Inline vs Wavefront penumbra mismatch (max={max_u8_diff})"
+    softened = int(np.abs(_rgb(scene, pen_cfg) - hard).max())
+    assert softened >= 15, f"samples={samples}: penumbra filter had no visible softening (diff={softened})"
 
 
-def test_w7_2_p1_2_optix_ltc_bounce_and_launch_params_budget() -> None:
-  """OptiX LaunchParams stay <= 7,680 B and reflection bounce never skips LTC area lights."""
+def test_launch_params_budget() -> None:
+  """OptiX LaunchParams stay <= 7,680 B."""
   assert thin_programs.thin_params_size() <= 7680
   assert thin_fast_programs.fast_params_size() <= 7680
   assert thin_fast_rich_programs.rich_params_size() <= 7680
-
-  # Rough/spread area-light shortcut constants were deleted; reflection bounce always runs LTC.
-  assert not hasattr(thin_fast_rich_programs, "REFL_LTC_SPREAD_MAX")
-  assert not hasattr(thin_fast_rich_programs, "REFL_LTC_HIT_ROUGH_MAX")
-  src = inspect.getsource(thin_fast_rich_programs.build_rich)
-  assert "_rich_eval_area_light = _make_rich_eval_area_light(compact=is_any_bounce)" in src
-  assert "BUDGET_REMAINDER_FLOOR" not in src
 
 
 def test_w7_1_p0_1_emissive_translucent_diffuser_transmittance() -> None:
@@ -250,9 +211,9 @@ def test_w7_1_p0_1_emissive_translucent_diffuser_transmittance() -> None:
   np.testing.assert_allclose(tr[2], [0.0, 0.0, 0.0], atol=1e-6)
 
 
-def test_w7_1_p0_2_and_p2_2_capped_remainder_no_wall_bleed_parity(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_w7_1_p0_2_and_p2_2_capped_remainder_no_wall_bleed() -> None:
   """Capped overflow lights (`max_exact=4`) completely occluded behind a solid opaque wall must
-  NOT bleed through the wall (`visible_share` without 0.5 floor) and must match SW Inline vs WF."""
+  NOT bleed through the wall (`visible_share` without 0.5 floor)."""
   b = SceneBuilder()
   m_wall = b.add_material(Material(base_color=(0.75, 0.75, 0.75), specular_roughness=0.85))
   # Receiver wall facing the camera at y = +0.5; solid blocker wall behind it at y = +1.0.
@@ -290,49 +251,36 @@ def test_w7_1_p0_2_and_p2_2_capped_remainder_no_wall_bleed_parity(monkeypatch: p
       "exposure.ev100": 0.0,
     }
   )
-  rgb_inline, rgb_wf = _render_pair_cpu(scene, cfg, monkeypatch, res=(32, 24))
+  mean = float(_rgb(scene, cfg, res=(32, 24)).mean())
   # Previously the 0.5 floor blasted occluded overflow lights through the wall (> 150 sRGB).
-  assert float(rgb_inline[..., :3].mean()) < 15.0, f"ghost wall bleed on SW Inline: mean={rgb_inline[..., :3].mean():.1f}"
-  assert float(rgb_wf[..., :3].mean()) < 15.0, f"ghost wall bleed on Wavefront: mean={rgb_wf[..., :3].mean():.1f}"
-  max_diff = int(np.abs(rgb_inline.astype(np.int32) - rgb_wf.astype(np.int32)).max())
-  assert max_diff <= 2, f"SW Inline vs Wavefront remainder parity mismatch: max={max_diff}"
+  assert mean < 15.0, f"ghost wall bleed: mean={mean:.1f}"
 
 
-def test_w7_4_p1_4_and_p2_1_spp2_sw_inline_vs_wavefront_parity(monkeypatch: pytest.MonkeyPatch) -> None:
-  """`aa.spp=2` evaluates all 4 sub-pixel samples symmetrically on coplanar textured surfaces
-  and silhouettes, matching bit-for-bit between SW Inline and Wavefront."""
+def test_w7_4_p1_4_and_p2_1_supersampling_converges() -> None:
+  """The more samples a pixel takes, the closer it is to the mean over its area."""
   b = SceneBuilder()
-  h, w = 32, 32
-  yy, xx = np.mgrid[0:h, 0:w]
-  chk = ((xx // 2) + (yy // 2)) % 2 == 0
-  tex = np.zeros((h, w, 4), dtype=np.uint8)
-  tex[..., 0] = np.where(chk, 235, 35)
-  tex[..., 1] = np.where(chk, 225, 45)
-  tex[..., 2] = np.where(chk, 210, 55)
-  tex[..., 3] = 255
-  tid = b.add_texture(tex, colorspace=ColorSpace.SRGB_REC709)
-  m_chk = b.add_material(
-    Material(base_color=(1.0, 1.0, 1.0), specular_roughness=0.8).with_texture(Slot.BASE_COLOR, TextureRef(tid))
-  )
+  m_floor = b.add_material(Material(base_color=(0.6, 0.6, 0.5), specular_roughness=0.8))
   m_box = b.add_material(Material(base_color=(0.8, 0.25, 0.15), specular_roughness=0.4))
-  b.add_instance(InstanceKind.PLANE, xform=_tx((0.0, 0.0, 0.0)), size=(4.0, 4.0, 0.1), material=m_chk)
+  b.add_instance(InstanceKind.PLANE, xform=_tx((0.0, 0.0, 0.0)), size=(4.0, 4.0, 0.1), material=m_floor)
   b.add_instance(InstanceKind.BOX, xform=_tx((0.1, 0.0, 0.25)), size=(0.25, 0.25, 0.25), material=m_box)
   b.add_light(Light.point(position=(1.5, -1.5, 2.5), color=(1.0, 1.0, 1.0), intensity=20.0, shadows=True))
   b.add_camera("cam", Camera(xform=_look_xform((0.0, -2.2, 1.3), (0.0, 0.0, 0.1)), focal_length=24.0))
   scene = b.build()
-
   cfg = (
     rw.RenderSettings()
     .replace(rw.FAST)
-    .replace(
-      aa=rw.settings.AntiAliasing(mode="none", spp=2),
-      gi=rw.settings.GI(enabled=False),
-      exposure=rw.settings.Exposure(mode="manual", ev100=1.0),
-    )
+    .replace({"outputs": rw.Outputs.of("hdr"), "gi.enabled": False, "exposure.mode": "manual"})
   )
-  rgb_inline, rgb_wf = _render_pair_cpu(scene, cfg, monkeypatch, res=(48, 36))
-  max_diff = int(np.abs(rgb_inline.astype(np.int32) - rgb_wf.astype(np.int32)).max())
-  assert max_diff <= 1, f"aa.spp=2 SW Inline vs Wavefront mismatch: max_diff={max_diff}"
+
+  def hdr(spp: int, scale: int = 1) -> np.ndarray:
+    """(36, 48, 3) linear colors: the mean of `scale` x `scale` pixels of a larger render."""
+    out = _render_cpu(scene, cfg.replace({"aa.spp": spp}), res=(48 * scale, 36 * scale)).hdr
+    assert out is not None
+    return out.numpy()[0, 0, ..., :3].reshape(36, scale, 48, scale, 3).mean(axis=(1, 3))
+
+  area = hdr(1, scale=8)
+  one, two, four = (float(np.abs(hdr(spp) - area).mean()) for spp in (1, 2, 4))
+  assert two < 0.6 * one and four < 0.6 * two, (one, two, four)
 
 
 def test_scene_bvh_nworld1_refit_with_multiworld_empty_flex_vert() -> None:

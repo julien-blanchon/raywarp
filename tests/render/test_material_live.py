@@ -400,7 +400,18 @@ def _swap_renderer(
   return renderer
 
 
-@pytest.mark.parametrize("effect", ["vertex_color", "vertex_alpha", "coat", "transmission"])
+def test_a_world_that_takes_a_see_through_material_raises():
+  """Every world has the same glass: a swap to a clear material in one world is refused, here when
+  the renderer closes after the last frame."""
+  renderer = _swap_renderer(_swap_scene("transmission", selected=0), worlds=2, vary=True)
+  renderer.render(seed=17)
+  renderer.per_world["instance.material"].assign(np.array([[0], [1]], np.int32))
+  renderer.render(seed=17)
+  with pytest.raises(ValueError, match="see-through material it was not made with"):
+    renderer.close()
+
+
+@pytest.mark.parametrize("effect", ["vertex_color", "vertex_alpha", "coat"])
 def test_prepared_unused_shading_matches_fresh_selection(effect: Effect):
   dynamic = _swap_renderer(_swap_scene(effect, selected=0), worlds=2, vary=True)
   fresh = _swap_renderer(_swap_scene(effect, selected=1), worlds=1, vary=False)

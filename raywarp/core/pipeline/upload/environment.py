@@ -33,7 +33,7 @@ from raywarp.scene.images.colorspace import REC709_Y, ColorSpace
 from raywarp.scene.lighting.derive import derive_environments
 from raywarp.scene.model.report import LoadReport
 from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.types import Matrices, Projection, Rows, TextureId
+from raywarp.scene.model.types import CAMERA_LENS_META, Matrices, Projection, Rows, TextureId
 from raywarp.scene.model.xform import Mat3, polar
 
 # Color channels of an RGB(A) map.
@@ -365,9 +365,6 @@ def _rotations(frames: Matrices[np.float64, 3, 3], names: list[str], report: Loa
   return polar(np.where(mirrored[:, None, None], frames * np.array([-1.0, 1.0, 1.0]), frames))[0]
 
 
-_USD_CAMERA_LENS_META: Final = "usd.camera_lens"
-
-
 def _lens_camera_spec(
   entry: object, *, mount: str, znear: float, zfar: float, exposure: float, report: LoadReport
 ) -> CameraSpec | None:
@@ -410,7 +407,7 @@ def cameras(scene: Scene, report: LoadReport) -> SceneCameras:
   """
   cams = scene.cameras
   n = len(cams)
-  raw_lenses = scene.meta.get(_USD_CAMERA_LENS_META)
+  raw_lenses = scene.meta.get(CAMERA_LENS_META)
   lenses = raw_lenses if isinstance(raw_lenses, dict) else {}
   specs: dict[str, CameraSpec] = {}
   for i in range(n):

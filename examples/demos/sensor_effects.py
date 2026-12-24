@@ -44,7 +44,7 @@ def main(
         if f == frames // 2:
           r.update_settings(**{"sensor.rolling_shutter": 0.8, "sensor.motion_blur": 0.5})
         fast = f >= frames // 2
-        swing = _common.orbit_pose(stage.view, 4 * f if fast else f, frames, 60.0 if fast else 20.0)
+        swing = _common.turn_pose(stage.view, 4 * f if fast else f, frames, 60.0 if fast else 20.0)
         _common.pose_cameras(r, swing)
         stage.step()
         r.render(stage.sim, seed=f)  # new noise every frame

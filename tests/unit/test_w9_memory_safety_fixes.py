@@ -23,7 +23,6 @@ from raywarp.core.post.decals import Decal, DecalPass
 from raywarp.core.post.sensor import effects as sensor_effects
 from raywarp.core.trace.accel import meshes as accel_meshes
 from raywarp.core.trace.accel import nodes as accel_nodes
-from raywarp.core.trace.rays import camera
 from raywarp.formats.usd.materials.mdl import bake as mdl_bake
 from raywarp.formats.usd.materials.mdl import dag as mdl_dag
 from raywarp.formats.usd.materials.mdl import load as mdl_load
@@ -627,6 +626,7 @@ import warp as wp
 wp.config.mode = "debug"
 wp.init()
 from raywarp._base.types import ColorRule, ShapeType
+from raywarp.core.kernels.abi.structs import Lens, lens_coefficients
 from raywarp.core.shade.ao import contact
 
 dev = wp.get_device("cpu")
@@ -660,6 +660,16 @@ axes = wp.zeros((nworld, ncam * ninst), dtype=wp.mat33, device=dev)
 half = wp.zeros((nworld, ncam * ninst), dtype=wp.vec3, device=dev)
 er = wp.zeros((nworld, ncam * ninst), dtype=float, device=dev)
 kind_out = wp.zeros((nworld, ncam * ninst), dtype=int, device=dev)
+rect = wp.zeros((nworld, ncam * ninst), dtype=wp.vec4, device=dev)
+one = Lens()
+one.znear = 0.01
+lens = wp.array([one] * ncam, dtype=Lens, device=dev)
+sizes = wp.full(ncam, wp.vec2i(64, 48), dtype=wp.vec2i, device=dev)
+proxies = contact.Proxies()
+proxies.count = ninst
+proxies.fovy = wp.ones((1, ncam), dtype=float, device=dev)
+proxies.intrinsics = wp.zeros((1, ncam), dtype=wp.vec4, device=dev)
+proxies.distortion = wp.zeros((1, ncam), dtype=lens_coefficients, device=dev)
 
 wp.launch(
   contact.gather_kernel,
@@ -667,9 +677,9 @@ wp.launch(
   inputs=[
     int(ColorRule.TINT), inst_type, inst_mesh, inst_size, inst_mat, inst_col, mat_base,
     vis_slot, mesh_c, mesh_h, mesh_r, kinds, inst_vis, inst_pos, inst_rot, cam_pos, cam_rot,
-    0, ids, cols, ninst, ref, reach_lim,
+    0, ids, cols, ninst, ref, reach_lim, lens, sizes, proxies,
   ],
-  outputs=[centre, cr2, axes, half, er, kind_out],
+  outputs=[centre, cr2, axes, half, er, kind_out, rect],
   device=dev,
 )
 hist = wp.zeros((nworld, ncam, contact._SCORE_BUCKETS), dtype=wp.int32, device=dev)
@@ -697,12 +707,14 @@ wp.launch(
   dim=(nworld, ncam, ninst),
   inputs=[
     inst_type, inst_mesh, inst_size, mesh_c, mesh_h, mesh_r, kinds, inst_pos, inst_rot, cam_pos, cam_rot,
-    ids, cols, ninst, bucket, cutoff, rank,
+    ids, cols, ninst, bucket, cutoff, rank, lens, sizes, proxies,
   ],
-  outputs=[centre, cr2, axes, half, er, kind_out],
+  outputs=[centre, cr2, axes, half, er, kind_out, rect],
   device=dev,
 )
 assert (np.linalg.norm(half.numpy(), axis=-1) > 0.0).all()
+x0, y0, x1, y1 = np.moveaxis(rect.numpy(), -1, 0)
+assert (x0 < x1).all() and (y0 < y1).all() and (x0[:, 0] < 32).all() and (x1[:, 0] > 32).all()
 print("CONTACT_AO_DEBUG_OK")
 """
   res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False)
@@ -734,29 +746,6 @@ def test_p1_14_linear_to_srgb_u8_sanitizes_nan_and_inf(dtype: type[np.floating])
   enc_lin = _encode_color(vals.astype(np.float32), "linear")
   assert enc_lin.dtype == np.uint8
   assert enc_lin[0] == 0 and enc_lin[7] == 255
-
-
-# ---------------------------------------------------------------------------
-# P1-4: camera.thread_ids int64 arithmetic (no int32 overflow at large nray)
-# ---------------------------------------------------------------------------
-
-
-def test_p1_4_camera_thread_ids_no_int32_overflow() -> None:
-  """`camera.thread_ids` computes `(i - first) * nray + j` in int64 so `nray = 100_000_000`
-  with `i = 25` (`25 * 100M > 2^31`) does not wrap negative."""
-
-  @wp.kernel(module="unique")
-  def _probe(order: wp.int32, out: wp.array1d[wp.int32]):
-    w, r = camera.thread_ids(order, wp.int32(32), wp.int32(100_000_000), wp.int32(25), wp.int32(12345))
-    out[0] = w
-    out[1] = r
-
-  out = wp.zeros(2, dtype=wp.int32, device=CPU)
-  wp.launch(_probe, dim=1, inputs=[int(camera.RenderOrder.WORLD)], outputs=[out], device=CPU)
-  w, r = out.numpy().tolist()
-  expected_flat = 25 * 100_000_000 + 12345
-  assert r == expected_flat // 32
-  assert w == expected_flat % 32
 
 
 # ---------------------------------------------------------------------------

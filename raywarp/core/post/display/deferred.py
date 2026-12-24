@@ -6,12 +6,12 @@ Off (the default) nothing here is allocated or launched. On, the render also wri
 output (`RenderSettings.written_outputs`); per frame:
 
 1. automatic exposure (`exposure.AutoExposure`): metering + solve, one launch per camera + one;
-2. per camera, `make_display`'s kernel (on the CPU in bands of pixels over the cores): each
-   pixel's exposed color (per-channel positions where the world's chromatic aberration strength
-   is not 0: a run-time branch) times its view's exposure scale, with the contact AO on its
-   ambient share occluded by the dynamic objects' proxies (`contact.apply`; off: the kernel
-   variant without that code), through `transform.make_display`, written by `display.write_display`
-   in the output word's layout (the coverage alpha kept).
+2. with the contact AO on, its darkening of the ambient light under moving objects, in the image
+   itself (`contact.darken`; the fused TAA display darkens what it reads instead);
+3. per camera, `deferred_display` (on the CPU in bands of pixels over the cores): each pixel's
+   exposed color (per-channel positions where the world's chromatic aberration strength is not 0:
+   a run-time branch) times its view's exposure scale, through `transform.make_display`, written by
+   `display.write_display` in the output word's layout (the coverage alpha kept).
 
 The launches cover the frame's launch units (`Source.worlds`: every world, or the entries of
 `Renderer.render(active=...)`'s list, holes returning at once): the worlds not listed launch
@@ -22,25 +22,20 @@ capturable), and nothing is read back to the host.
 from __future__ import annotations
 
 import dataclasses
-import functools
 from typing import TYPE_CHECKING, Final, cast, final
 
 import warp as wp
 
 from raywarp.core.kernels.abi.output_layout import (
   OUT_ALPHA,
-  OUT_DEPTH,
-  OUT_DEPTH_RADIAL,
   OUT_HDR_SQRT,
-  OUT_MISS_FAR,
   BufferKind,
   OutputLayout,
 )
 from raywarp.core.kernels.abi.structs import WANT_RGB, EnvironmentArrays, Lens, OutputArrays, skipped, u32s
 from raywarp.core.kernels.abi.tables import batched, batched1d, table_row
-from raywarp.core.kernels.abi.toggles import out_half, out_on
+from raywarp.core.kernels.abi.toggles import out_on
 from raywarp.core.kernels.display import write_display
-from raywarp.core.kernels.generic import concrete
 from raywarp.core.pipeline.platform.device import launch_bands
 from raywarp.core.post.aa import taa as taa_lib
 from raywarp.core.post.display import bloom as bloom_lib
@@ -53,7 +48,7 @@ from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.temporal.state import Temporal
 from raywarp.core.shade.ao import contact
-from raywarp.core.trace.rays import camera
+from raywarp.core.trace.rays.primary import CameraModel
 
 if TYPE_CHECKING:
   from collections.abc import Callable
@@ -182,83 +177,61 @@ def _write(
 _DISPLAY_OPTS: Final = {"enable_backward": False, "default_grid_stride": False, "fast_math": True, "max_unroll": 4}
 
 
-@functools.cache
-def make_display(*, ao: bool) -> wp.Kernel:
-  """The deferred display kernel, with contact AO (`ao`: in its own module so AO off compiles
-  none of `contact`) or without (source kind and grading are runtime flags)."""
-  # Bind `contact.apply` only when `ao=True` so Warp's AST scanner never references `contact`
-  # in the AO-off module.
-  apply_ao = contact.apply if ao else cast("Callable[..., wp.vec3]", None)
-
-  @wp.kernel(module="unique", enable_backward=False, module_options=_DISPLAY_OPTS)
-  @concrete(proxies=contact.Proxies if ao else int)
-  def deferred_display(
-    # In:
-    src: Source,
-    env: EnvironmentArrays,
-    scale: wp.array2d[float],
-    intrinsics: wp.array2d[wp.vec4],
-    proxies: contact.Proxies,
-    strength: float,
-    bloom_mip: wp.array3d[wp.vec4h],
-    bloom_scale: float,
-    lut_table: wp.array2d[wp.vec3],
-    lut_indices: wp.array1d[int],
-    lut_params: wp.array1d[lut_lib.Lut3DParams],
-    graded: int,
-    cam: int,
-    width: int,
-    height: int,
-    first: int,
-    # Out:
-    out: OutputArrays,
-    exposed_out: wp.array2d[wp.vec3],
-  ):
-    """Pixel `first` + j of camera `cam` of launch unit `unit`'s world (see the module doc;
-    `first`: the launch's first pixel, `Imaging.run`'s bands; pass `cam = -ncam` to batch `ncam`
-    uniform-resolution cameras over `(nunit * ncam, b - a)`)."""
-    row_id, j = wp.tid()
-    if cam < 0:
-      ncam = -cam
-      unit = row_id // ncam
-      c_id = row_id - unit * ncam
-    else:
-      unit = row_id
-      c_id = cam
-    i = first + j
-    world = exposure_source.unit_world(src, unit)
-    if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
-      return
-    y = i // width
-    x = i - y * width
-    c = _exposed(src, env, scale, intrinsics, world, c_id, x, y, i, width, height)
-    if wp.static(ao):
-      c = apply_ao(
-        c, out, proxies, src.lens[c_id], world, c_id, src.lens[c_id].adr, x, y, width, height, strength, wp.vec2(0.0, 0.0)
-      )
-    if bloom_scale > 0.0:
-      u = (float(x) + 0.5) * float(bloom_mip.shape[2]) / float(width)
-      v = (float(y) + 0.5) * float(bloom_mip.shape[1]) / float(height)
-      b_row = world * (-cam) + c_id if cam < 0 else world
-      c = c + bloom_lib.sample_bilinear(bloom_mip, b_row, u, v) * bloom_scale
-    adr0 = src.lens[c_id].adr
-    alpha = _coverage(out, world, adr0 + i)
-    _write(env, lut_table, lut_indices, lut_params, world, adr0, i, width, height, c, graded, alpha, out, exposed_out)
-
-  return deferred_display
+@wp.kernel(module="unique", enable_backward=False, module_options=_DISPLAY_OPTS)
+def deferred_display(
+  # In:
+  src: Source,
+  env: EnvironmentArrays,
+  scale: wp.array2d[float],
+  intrinsics: wp.array2d[wp.vec4],
+  bloom_mip: wp.array3d[wp.vec4h],
+  bloom_scale: float,
+  lut_table: wp.array2d[wp.vec3],
+  lut_indices: wp.array1d[int],
+  lut_params: wp.array1d[lut_lib.Lut3DParams],
+  graded: int,
+  cam: int,
+  width: int,
+  height: int,
+  first: int,
+  # Out:
+  out: OutputArrays,
+  exposed_out: wp.array2d[wp.vec3],
+):
+  """Pixel `first` + j of camera `cam` of launch unit `unit`'s world (see the module doc;
+  `first`: the launch's first pixel, `Imaging.run`'s bands; pass `cam = -ncam` to batch `ncam`
+  uniform-resolution cameras over `(nunit * ncam, b - a)`)."""
+  row_id, j = wp.tid()
+  if cam < 0:
+    ncam = -cam
+    unit = row_id // ncam
+    c_id = row_id - unit * ncam
+  else:
+    unit = row_id
+    c_id = cam
+  i = first + j
+  world = exposure_source.unit_world(src, unit)
+  if world < 0 or skipped(out, world) or (src.lens[c_id].wants & wp.static(WANT_RGB)) == 0:
+    return
+  y = i // width
+  x = i - y * width
+  c = _exposed(src, env, scale, intrinsics, world, c_id, x, y, i, width, height)
+  if bloom_scale > 0.0:
+    u = (float(x) + 0.5) * float(bloom_mip.shape[2]) / float(width)
+    v = (float(y) + 0.5) * float(bloom_mip.shape[1]) / float(height)
+    b_row = world * (-cam) + c_id if cam < 0 else world
+    c = c + bloom_lib.sample_bilinear(bloom_mip, b_row, u, v) * bloom_scale
+  adr0 = src.lens[c_id].adr
+  alpha = _coverage(out, world, adr0 + i)
+  _write(env, lut_table, lut_indices, lut_params, world, adr0, i, width, height, c, graded, alpha, out, exposed_out)
 
 
-deferred_display: Final = make_display(ao=False)
-
-
-_TAA_TILE: Final = 16
+_TAA_TILE: Final = contact.TILE  # 16: `contact.run_half_res_vis` marks the occluded ones
 _TAA_APRON: Final = 18
 _TAA_APRON_N: Final = 324
 _TAA_BLOCK_DIM: Final = 256
-# 2 * _TAA_BLOCK_DIM so every cooperative `while k < _TAA_SMEM_N` fill runs the exact
-# same iteration count on all 256 CUDA lanes (Warp's `tile_element_assign` emits a
-# block-wide tile sync on every write, so a non-multiple-of-256 loop deadlocks CUDA!).
-_TAA_SMEM_N: Final = 512
+# The traced pixels in shared memory, and one more element: whether the contact AO darkens the tile.
+_TAA_SMEM_N: Final = _TAA_APRON_N + 1
 
 
 @wp.func_native(
@@ -273,77 +246,120 @@ def _block_sync() -> None:
   ...
 
 
+@wp.func_native("tile.data.ptr[k] = value;")
+def _put(
+  tile: wp.tile(dtype=float, shape=(_TAA_SMEM_N,), storage="shared"),  # pyrefly: ignore[invalid-annotation]
+  k: int,
+  value: float,
+) -> None:
+  """`tile[k] = value` without Warp's wait of the whole block after each write: the lanes write
+  different elements, and `_block_sync` waits once when all are written."""
+  ...
+
+
 @wp.func(inline=True)
-def _bilateral_weight(z_tap: float, z_c: float, is_miss: bool) -> float:
-  """Depth-aware bilateral upsample weight (0 for sky/miss taps; sharp edge stop on jumps)."""
-  if is_miss:
+def _tap_weight(far: float, near: float, code: int, own: bool) -> float:
+  """Weight of a tap `far` away in depth (relative; negative: the sky), where the pixel's nearest
+  tap is `near` away: a tap much farther than that lies on another surface. Where an object touches
+  the ground both are as near: a tap on a moving object (`code`: its whole quad) counts for little
+  to a pixel beside it, and one beside it to a pixel on it (`own`)."""
+  if far < 0.0:
     return 0.0
-  dz = wp.abs(z_tap - z_c) / wp.max(z_c, 1.0e-3)
-  return 1.0 / (1.0 + 625.0 * dz * dz)
+  ratio = far / (3.0 * near + 0.01)  # 0.01: the ground's own slope over a pixel
+  square = ratio * ratio
+  return wp.where(((code & 15) == 15) != own, 0.0625, 1.0) / (1.0 + square * square)
 
 
-@wp.func(inline=True)
-def _upsample_ao_vis_taps(
-  ao_vis: wp.array2d[wp.uint8],
+@wp.func
+def _at_foot(
+  ao_occlusion: wp.array2d[wp.uint16],
   world: int,
   ao_base: int,
   ao_hw: int,
+  ao_hh: int,
+  hx: int,
+  hy: int,
+) -> float:
+  """The visibility at a pixel on a moving object whose quad `(hx, hy)` has the ground's: the mean
+  of the quads around it that lie on the object."""
+  total, count = int(0), int(0)
+  for dy in range(-1, 2):
+    for dx in range(-1, 2):
+      x, y = hx + dx, hy + dy
+      if x >= 0 and y >= 0 and x < ao_hw and y < ao_hh:
+        code = int(ao_occlusion[world, ao_base + y * ao_hw + x])
+        if (code & 15) == 15:
+          total += code >> 4
+          count += 1
+  return 1.0 - float(total) / (wp.static(float(contact.LEVELS)) * wp.max(float(count), 1.0))
+
+
+@wp.func(inline=True)
+def _tap_distance(z_tap: float, z_c: float) -> float:
+  """How far in depth a tap lies from the pixel, relative to its depth (-1: the sky)."""
+  return wp.where(z_tap >= wp.static(taa_lib.BACKGROUND), -1.0, wp.abs(z_tap - z_c) / wp.max(z_c, 1.0e-3))
+
+
+@wp.func(inline=True)
+def _upsample_ao_taps(
+  ao_occlusion: wp.array2d[wp.uint16],
+  world: int,
+  ao_base: int,
+  ao_hw: int,
+  ao_hh: int,
   hx0: int,
   hy0: int,
-  odd_x: bool,
-  odd_y: bool,
+  hx1: int,
+  hy1: int,
+  pixel: int,
   zc: float,
-  z_xm: float,
-  z_xp: float,
-  z_ym: float,
-  z_yp: float,
   z00: float,
   z10: float,
   z01: float,
   z11: float,
-  lens_c: Lens,
-  radial: bool,
-  miss_far: bool,
-  depth_half: bool,
 ) -> float:
-  """Depth-aware 2x2 bilateral upsample of half-res `ao_vis` from smem-loaded neighbor depths."""
-  if camera.is_depth_miss(zc, lens_c, radial, miss_far, depth_half):
+  """The visibility at a pixel: depth-aware 2x2 upsample of the half-resolution occlusions between
+  `(hx0, hy0)` and `(hx1, hy1)`, with the depths there: on an even row or column the two are one,
+  so that all pixels of a tile take the same path. `pixel`: which
+  of the quad at `(hx0, hy0)`."""
+  if zc >= wp.static(taa_lib.BACKGROUND):
     return 1.0
-  inv_255 = wp.static(1.0 / 255.0)
-  if not odd_x and not odd_y:
-    return float(ao_vis[world, ao_base + hy0 * ao_hw + hx0]) * inv_255
-  if odd_x and not odd_y:
-    w0 = _bilateral_weight(z_xm, zc, camera.is_depth_miss(z_xm, lens_c, radial, miss_far, depth_half))
-    w1 = _bilateral_weight(z_xp, zc, camera.is_depth_miss(z_xp, lens_c, radial, miss_far, depth_half))
-    ws = w0 + w1
-    if ws <= 0.0:
-      return 1.0
-    v0 = float(ao_vis[world, ao_base + hy0 * ao_hw + hx0]) * inv_255
-    v1 = float(ao_vis[world, ao_base + hy0 * ao_hw + (hx0 + 1)]) * inv_255
-    return (v0 * w0 + v1 * w1) / ws
-  if not odd_x and odd_y:
-    w0 = _bilateral_weight(z_ym, zc, camera.is_depth_miss(z_ym, lens_c, radial, miss_far, depth_half))
-    w1 = _bilateral_weight(z_yp, zc, camera.is_depth_miss(z_yp, lens_c, radial, miss_far, depth_half))
-    ws = w0 + w1
-    if ws <= 0.0:
-      return 1.0
-    v0 = float(ao_vis[world, ao_base + hy0 * ao_hw + hx0]) * inv_255
-    v1 = float(ao_vis[world, ao_base + (hy0 + 1) * ao_hw + hx0]) * inv_255
-    return (v0 * w0 + v1 * w1) / ws
-  w00 = _bilateral_weight(z00, zc, camera.is_depth_miss(z00, lens_c, radial, miss_far, depth_half))
-  w10 = _bilateral_weight(z10, zc, camera.is_depth_miss(z10, lens_c, radial, miss_far, depth_half))
-  w01 = _bilateral_weight(z01, zc, camera.is_depth_miss(z01, lens_c, radial, miss_far, depth_half))
-  w11 = _bilateral_weight(z11, zc, camera.is_depth_miss(z11, lens_c, radial, miss_far, depth_half))
+  d00 = _tap_distance(z00, zc)
+  d10 = _tap_distance(z10, zc)
+  d01 = _tap_distance(z01, zc)
+  d11 = _tap_distance(z11, zc)
+  near = float(1.0)
+  near = wp.where(d00 >= 0.0, wp.min(near, d00), near)
+  near = wp.where(d10 >= 0.0, wp.min(near, d10), near)
+  near = wp.where(d01 >= 0.0, wp.min(near, d01), near)
+  near = wp.where(d11 >= 0.0, wp.min(near, d11), near)
+  r0 = ao_base + hy0 * ao_hw
+  r1 = ao_base + hy1 * ao_hw
+  c00, c10 = int(ao_occlusion[world, r0 + hx0]), int(ao_occlusion[world, r0 + hx1])
+  c01, c11 = int(ao_occlusion[world, r1 + hx0]), int(ao_occlusion[world, r1 + hx1])
+  on = c00 & 15
+  if on != 0 and on != 15:
+    if ((on >> pixel) & 1) != 0:
+      return _at_foot(ao_occlusion, world, ao_base, ao_hw, ao_hh, hx0, hy0)
+    if pixel == contact.lit_pixel(on):
+      return 1.0 - float(c00 >> 4) * wp.static(1.0 / contact.LEVELS)
+  own = on == 15
+  w00 = _tap_weight(d00, near, c00, own)
+  w10 = _tap_weight(d10, near, c10, own)
+  w01 = _tap_weight(d01, near, c01, own)
+  w11 = _tap_weight(d11, near, c11, own)
   ws = w00 + w10 + w01 + w11
   if ws <= 0.0:
     return 1.0
-  r0 = ao_base + hy0 * ao_hw
-  r1 = ao_base + (hy0 + 1) * ao_hw
-  v00 = float(ao_vis[world, r0 + hx0]) * inv_255
-  v10 = float(ao_vis[world, r0 + hx0 + 1]) * inv_255
-  v01 = float(ao_vis[world, r1 + hx0]) * inv_255
-  v11 = float(ao_vis[world, r1 + hx0 + 1]) * inv_255
-  return (v00 * w00 + v10 * w10 + v01 * w01 + v11 * w11) / ws
+  upper = float(c00 >> 4) * w00 + float(c10 >> 4) * w10
+  lower = float(c01 >> 4) * w01 + float(c11 >> 4) * w11
+  return 1.0 - (upper + lower) / (wp.static(float(contact.LEVELS)) * ws)
+
+
+@wp.func
+def _tiles(size: int) -> int:
+  """The display's tiles along an image side of `size` pixels."""
+  return (size + wp.static(_TAA_TILE - 1)) // wp.static(_TAA_TILE)
 
 
 @wp.func(inline=True)
@@ -402,7 +418,8 @@ def deferred_taa_display(  # noqa: PLR0915 (one shared-memory tile: TAA + AO + b
   scale: wp.array2d[float],
   traced: OutputArrays,
   tmp: Temporal,
-  ao_vis: wp.array2d[wp.uint8],
+  ao_occlusion: wp.array2d[wp.uint16],
+  ao_occluded: wp.array3d[int],
   ao_strength: float,
   ao_hw: int,
   ao_hh: int,
@@ -435,14 +452,11 @@ def deferred_taa_display(  # noqa: PLR0915 (one shared-memory tile: TAA + AO + b
   ao_base = wp.where(cam < 0, c_id * (ao_hw * ao_hh), ao_adr)
   lens_c = src.lens[c_id]
   jitter = tmp.jitter[world]
-  radial = out_on(traced.bits, wp.static(OUT_DEPTH_RADIAL))
-  miss_far = out_on(traced.bits, wp.static(OUT_MISS_FAR))
-  depth_half = out_half(traced.half, wp.static(OUT_DEPTH))
   spacing = wp.vec2(float(im.width) / float(im.traced_width), float(im.height) / float(im.traced_height))
-  sm_z = wp.tile_zeros(shape=(512,), dtype=float, storage="shared")
-  sm_y0 = wp.tile_zeros(shape=(512,), dtype=float, storage="shared")
-  sm_y1 = wp.tile_zeros(shape=(512,), dtype=float, storage="shared")
-  sm_y2 = wp.tile_zeros(shape=(512,), dtype=float, storage="shared")
+  sm_z = wp.tile_zeros(shape=(_TAA_SMEM_N,), dtype=float, storage="shared")
+  sm_y0 = wp.tile_zeros(shape=(_TAA_SMEM_N,), dtype=float, storage="shared")
+  sm_y1 = wp.tile_zeros(shape=(_TAA_SMEM_N,), dtype=float, storage="shared")
+  sm_y2 = wp.tile_zeros(shape=(_TAA_SMEM_N,), dtype=float, storage="shared")
 
   lanes = wp.block_dim()
   bx0 = tile_x * wp.static(_TAA_TILE)
@@ -454,17 +468,21 @@ def deferred_taa_display(  # noqa: PLR0915 (one shared-memory tile: TAA + AO + b
   aw = last.x - first.x + 3
   ah = last.y - first.y + 3
 
-  # Every lane runs the same number of steps: Warp synchronizes the block at each tile write.
   k = lane
   while k < wp.static(_TAA_SMEM_N):
     z_val = float(0.0)
     ly = k // wp.static(_TAA_APRON)
     lx = k - ly * wp.static(_TAA_APRON)
     if lx < aw and ly < ah:
-      z_val = taa_lib.read_depth(traced, world, taa_lib.traced_address(im, ax0 + lx, ay0 + ly))
-    sm_z[k] = z_val
+      z_val = taa_lib.view_depth(traced, lens_c, world, taa_lib.traced_address(im, ax0 + lx, ay0 + ly))
+    elif k == wp.static(_TAA_SMEM_N - 1) and ao_strength > 0.0:
+      # One lane reads for all whether the contact AO darkens the tile: a load by every lane is a
+      # wait for every lane.
+      z_val = float(ao_occluded[world, c_id, tile_y * _tiles(im.width) + tile_x])
+    _put(sm_z, k, z_val)
     k += lanes
   _block_sync()
+  occluded = sm_z[wp.static(_TAA_SMEM_N - 1)] > 0.0
 
   k = lane
   while k < wp.static(_TAA_SMEM_N):
@@ -476,44 +494,34 @@ def deferred_taa_display(  # noqa: PLR0915 (one shared-memory tile: TAA + AO + b
       gy = wp.clamp(ay0 + ly, 0, im.traced_height - 1)
       gadr = taa_lib.traced_address(im, gx, gy)
       raw_hdr = color.sanitize_hdr(_read_hdr(traced, world, gadr))
-      if ao_strength > 0.0:
+      if occluded:
         hx0 = gx >> 1
         hy0 = gy >> 1
-        ox = (gx & 1) != 0 and (hx0 + 1) < ao_hw and lx > 0 and lx < aw - 1
-        oy = (gy & 1) != 0 and (hy0 + 1) < ao_hh and ly > 0 and ly < ah - 1
-        lxm = wp.max(lx - 1, 0)
-        lxp = wp.min(lx + 1, aw - 1)
-        lym = wp.max(ly - 1, 0)
-        lyp = wp.min(ly + 1, ah - 1)
-        vis = _upsample_ao_vis_taps(
-          ao_vis,
+        ox = int((gx & 1) != 0 and (hx0 + 1) < ao_hw and lx > 0 and lx < aw - 1)
+        oy = int((gy & 1) != 0 and (hy0 + 1) < ao_hh and ly > 0 and ly < ah - 1)
+        vis = _upsample_ao_taps(
+          ao_occlusion,
           world,
           ao_base,
           ao_hw,
+          ao_hh,
           hx0,
           hy0,
-          ox,
-          oy,
+          hx0 + ox,
+          hy0 + oy,
+          (gx & 1) + 2 * (gy & 1),
           sm_z[ly * 18 + lx],
-          sm_z[ly * 18 + lxm],
-          sm_z[ly * 18 + lxp],
-          sm_z[lym * 18 + lx],
-          sm_z[lyp * 18 + lx],
-          sm_z[lym * 18 + lxm],
-          sm_z[lym * 18 + lxp],
-          sm_z[lyp * 18 + lxm],
-          sm_z[lyp * 18 + lxp],
-          lens_c,
-          radial,
-          miss_far,
-          depth_half,
+          sm_z[(ly - oy) * 18 + lx - ox],
+          sm_z[(ly - oy) * 18 + lx + ox],
+          sm_z[(ly + oy) * 18 + lx - ox],
+          sm_z[(ly + oy) * 18 + lx + ox],
         )
         if vis < 1.0:
-          raw_hdr = wp.cw_mul(raw_hdr, contact.vis_to_attenuation(raw_hdr * exp_s, traced, world, gadr, vis, ao_strength))
+          raw_hdr = raw_hdr * contact.attenuation(raw_hdr, traced, world, gadr, vis, ao_strength)
       ycc = taa_lib.rgb_to_ycocg(taa_lib.hdr_compress_clean(raw_hdr * exp_s))
-    sm_y0[k] = ycc[0]
-    sm_y1[k] = ycc[1]
-    sm_y2[k] = ycc[2]
+    _put(sm_y0, k, ycc[0])
+    _put(sm_y1, k, ycc[1])
+    _put(sm_y2, k, ycc[2])
     k += lanes
   _block_sync()
 
@@ -530,7 +538,7 @@ def deferred_taa_display(  # noqa: PLR0915 (one shared-memory tile: TAA + AO + b
         near_y = taa_lib.nearby(s.offset[1] + float(dy) * spacing[1])
         for dx in range(-1, 2):
           sk = s_row + s.x + dx - ax0
-          nz = taa_lib.view_depth(sm_z[sk], lens_c, radial, miss_far, depth_half)
+          nz = sm_z[sk]
           nycc = wp.vec3(sm_y0[sk], sm_y1[sk], sm_y2[sk])
           wx = taa_lib.sample_weight(s.offset[0] + float(dx) * spacing[0], spacing[0])
           n = taa_lib.add_neighbor(
@@ -566,63 +574,48 @@ def deferred_taa_display(  # noqa: PLR0915 (one shared-memory tile: TAA + AO + b
 @wp.func(inline=True)
 def _cpu_hdr_with_ao(
   out: OutputArrays,
-  ao_vis: wp.array2d[wp.uint8],
+  ao_occlusion: wp.array2d[wp.uint16],
+  occluded: bool,
   ao_strength: float,
   ao_base: int,
   ao_hw: int,
   ao_hh: int,
   lens_c: Lens,
-  radial: bool,
-  miss_far: bool,
-  depth_half: bool,
   world: int,
   c_adr: int,
   width: int,
-  height: int,
   gx: int,
   gy: int,
-  exp_s: float,
 ) -> wp.vec3:
   """Reads linear HDR at `(gx, gy)` and applies decoupled half-res bilateral Contact AO."""
   gadr = c_adr + gy * width + gx
   raw_hdr = color.sanitize_hdr(_read_hdr(out, world, gadr))
-  if ao_strength > 0.0:
+  if occluded:
     hx0 = gx >> 1
     hy0 = gy >> 1
-    ox = (gx & 1) != 0 and (hx0 + 1) < ao_hw
-    oy = (gy & 1) != 0 and (hy0 + 1) < ao_hh
-    gxm = wp.max(gx - 1, 0)
-    gxp = wp.min(gx + 1, width - 1)
-    gym = wp.max(gy - 1, 0)
-    gyp = wp.min(gy + 1, height - 1)
-    r0 = c_adr + gym * width
-    r1 = c_adr + gy * width
-    r2 = c_adr + gyp * width
-    vis = _upsample_ao_vis_taps(
-      ao_vis,
+    ox = int((gx & 1) != 0 and (hx0 + 1) < ao_hw)
+    oy = int((gy & 1) != 0 and (hy0 + 1) < ao_hh)
+    r0 = c_adr + (gy - oy) * width + gx
+    r1 = c_adr + (gy + oy) * width + gx
+    vis = _upsample_ao_taps(
+      ao_occlusion,
       world,
       ao_base,
       ao_hw,
+      ao_hh,
       hx0,
       hy0,
-      ox,
-      oy,
-      taa_lib.read_depth(out, world, r1 + gx),
-      taa_lib.read_depth(out, world, r1 + gxm),
-      taa_lib.read_depth(out, world, r1 + gxp),
-      taa_lib.read_depth(out, world, r0 + gx),
-      taa_lib.read_depth(out, world, r2 + gx),
-      taa_lib.read_depth(out, world, r0 + gxm),
-      taa_lib.read_depth(out, world, r0 + gxp),
-      taa_lib.read_depth(out, world, r2 + gxm),
-      taa_lib.read_depth(out, world, r2 + gxp),
-      lens_c,
-      radial,
-      miss_far,
-      depth_half,
+      hx0 + ox,
+      hy0 + oy,
+      (gx & 1) + 2 * (gy & 1),
+      taa_lib.view_depth(out, lens_c, world, gadr),
+      taa_lib.view_depth(out, lens_c, world, r0 - ox),
+      taa_lib.view_depth(out, lens_c, world, r0 + ox),
+      taa_lib.view_depth(out, lens_c, world, r1 - ox),
+      taa_lib.view_depth(out, lens_c, world, r1 + ox),
     )
     if vis < 1.0:
-      raw_hdr = wp.cw_mul(raw_hdr, contact.vis_to_attenuation(raw_hdr * exp_s, out, world, gadr, vis, ao_strength))
+      raw_hdr = raw_hdr * contact.attenuation(raw_hdr, out, world, gadr, vis, ao_strength)
   return raw_hdr
 
 
@@ -635,7 +628,8 @@ def deferred_taa_display_cpu(
   scale: wp.array2d[float],
   traced: OutputArrays,
   tmp: Temporal,
-  ao_vis: wp.array2d[wp.uint8],
+  ao_occlusion: wp.array2d[wp.uint16],
+  ao_occluded: wp.array3d[int],
   ao_strength: float,
   ao_hw: int,
   ao_hh: int,
@@ -669,11 +663,10 @@ def deferred_taa_display_cpu(
   ao_base = wp.where(cam < 0, c_id * (ao_hw * ao_hh), ao_adr)
   lens_c = src.lens[c_id]
   jitter = tmp.jitter[world]
-  radial = out_on(traced.bits, wp.static(OUT_DEPTH_RADIAL))
-  miss_far = out_on(traced.bits, wp.static(OUT_MISS_FAR))
-  depth_half = out_half(traced.half, wp.static(OUT_DEPTH))
   spacing = wp.vec2(float(im.width) / float(im.traced_width), float(im.height) / float(im.traced_height))
   s = taa_lib.nearest_sample(im, x, y, jitter)
+  tile = y // wp.static(_TAA_TILE) * _tiles(im.width) + x // wp.static(_TAA_TILE)
+  occluded = ao_strength > 0.0 and ao_occluded[world, c_id, tile] != 0
   n = taa_lib.neighborhood(taa_lib.traced_address(im, s.x, s.y))
   for dy in range(-1, 2):
     ny = wp.clamp(s.y + dy, 0, im.traced_height - 1)
@@ -682,25 +675,21 @@ def deferred_taa_display_cpu(
     for dx in range(-1, 2):
       nx = wp.clamp(s.x + dx, 0, im.traced_width - 1)
       nadr = taa_lib.traced_address(im, nx, ny)
-      nz = taa_lib.view_depth(taa_lib.read_depth(traced, world, nadr), lens_c, radial, miss_far, depth_half)
+      nz = taa_lib.view_depth(traced, lens_c, world, nadr)
       raw_hdr = _cpu_hdr_with_ao(
         traced,
-        ao_vis,
+        ao_occlusion,
+        occluded,
         ao_strength,
         ao_base,
         ao_hw,
         ao_hh,
         lens_c,
-        radial,
-        miss_far,
-        depth_half,
         world,
         im.traced_adr,
         im.traced_width,
-        im.traced_height,
         nx,
         ny,
-        exp_s,
       )
       nycc = taa_lib.rgb_to_ycocg(taa_lib.hdr_compress_clean(raw_hdr * exp_s))
       wx = taa_lib.sample_weight(s.offset[0] + float(dx) * spacing[0], spacing[0])
@@ -737,36 +726,47 @@ def can_fuse_taa(
 ) -> bool:
   """Single source of truth for whether TAA + half-res Contact AO + Pre-TAA Bloom + display fuses
   into one `deferred_taa_display` kernel launch (shared by `first_frame_kernels` and `Renderer`)."""
-  need_taa_wb = settings.outputs.hdr is not None or sensor_pixel_on
   return (
     settings.taa_enabled()
-    and not need_taa_wb
+    and not sensor_pixel_on
     and (settings.outputs.rgb is not None or settings.outputs.luminance is not None)
     and settings.sensor.aberration <= 0.0
     and not per_world_aberration
   )
 
 
-def first_frame_kernels(settings: RenderSettings) -> list[wp.Kernel]:
-  """The deferred display's kernels under `settings` (`warmup`): compiles only what `settings`
-  actually executes on frame 1 (empty when `deferred_display()` is off)."""
+def first_frame_kernels(settings: RenderSettings, model: CameraModel) -> list[wp.Kernel]:
+  """The deferred display's kernels under `settings` for cameras of `model` (`warmup`):
+  compiles only what `settings` actually executes on frame 1 (empty when `deferred_display()` is
+  off)."""
   if not settings.deferred_display():
     return []
   ao = settings.contact_ao() > 0.0
   bloom = settings.post.bloom_strength > 0.0
+  occlusion = [contact.darken_kernel]
   if can_fuse_taa(settings, sensor_pixel_on=settings.sensor.color()):
     out: list[wp.Kernel] = [deferred_taa_display]
-    if ao:
-      out.append(contact.half_res_vis_kernel)
+    occlusion = [contact.make_half_res_vis(curved=model != CameraModel.PINHOLE)]
   elif settings.taa_enabled():
-    out = [taa_lib.make_resolve_ao() if ao else taa_lib.taa_resolve, make_display(ao=False)]
+    out = [taa_lib.taa_resolve, deferred_display]
   else:
-    out = [make_display(ao=ao)]
+    out = [deferred_display]
   if settings.auto_exposure():
     out.extend((exposure_lib.meter, *exposure_lib.STATE_KERNELS))
-  gather = [contact.gather_kernel, contact.group_kernel, contact.group_rect_kernel, contact.bin_kernel] if ao else []
+  gather = [contact.gather_kernel, contact.bin_kernel, *occlusion] if ao else []
   bloom_kernels = [bloom_lib.extract_source, *bloom_lib.PYRAMID_KERNELS] if bloom else []
   return [*out, *gather, *bloom_kernels]
+
+
+@final
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class _HalfOcclusion:
+  """The half-resolution contact occlusion (`contact.run_half_res_vis`), and the tiles with an
+  occluded pixel, in one `buffer`."""
+
+  buffer: wp.array[int, [int]]
+  occlusion: wp.array[wp.uint16, [int, int]]
+  occluded: wp.array[int, [int, int, int]]
 
 
 @final
@@ -786,6 +786,7 @@ class Imaging:
     self._traced_sizes: wp.array[wp.vec2i, [int]] = wp.array(
       [wp.vec2i(w, h) for w, h in self.traced_sizes], dtype=wp.vec2i, device=device
     )
+    self._no_jitter: wp.array[wp.vec2, [int]] = wp.zeros(1, dtype=wp.vec2, device=device)
     self._no_intrinsics: wp.array[wp.vec4, [int, int]] = wp.zeros((1, max(len(sizes), 1)), dtype=wp.vec4, device=device)
     self._no_exposed: wp.array[wp.vec3, [int, int]] = wp.zeros((0, 0), dtype=wp.vec3, device=device)
     self.exposed: wp.array[wp.vec3, [int, int]] = self._no_exposed
@@ -797,7 +798,7 @@ class Imaging:
     self._ao_half_adr: list[int] = [sum(w * h for w, h in self._ao_half_sizes[:c]) for c in range(len(self._ao_half_sizes))]
     self._ao_half_total = sum(w * h for w, h in self._ao_half_sizes)
     self._ao_adr: list[int] = [sum(w * h for w, h in self.traced_sizes[:c]) for c in range(len(self.sizes))]
-    self._ao_vis: wp.array[wp.uint8, [int, int]] | None = None
+    self._ao: _HalfOcclusion | None = None
     self.settings: RenderSettings | None = None
 
   def configure(self, settings: RenderSettings, *, need_exposed: bool | None = None) -> None:
@@ -828,11 +829,23 @@ class Imaging:
       self._bloom = None
       self._bloom_batched = None
     if settings.contact_ao() > 0.0 and settings.taa_enabled():
-      if self._ao_vis is None or self._ao_vis.shape != (self.nworld, self._ao_half_total):
-        self._ao_vis = wp.full((self.nworld, self._ao_half_total), wp.uint8(255), dtype=wp.uint8, device=self.device)
+      self._ao = self._ao or self._new_occlusion()
     else:
-      self._ao_vis = None
+      self._ao = None
     self.settings = settings
+
+  def _new_occlusion(self) -> _HalfOcclusion:
+    """The half-resolution contact occlusion's buffer, cleared at once, and its two views."""
+    ncam, tiles = len(self.sizes), max(_tiles(w) * _tiles(h) for w, h in self.sizes)
+    marks, pixels = self.nworld * ncam * tiles, self.nworld * self._ao_half_total
+    buffer = wp.zeros(marks + (pixels + 1) // 2, dtype=int, device=self.device)
+    start = buffer.ptr
+    assert start is not None
+    return _HalfOcclusion(
+      buffer=buffer,
+      occluded=wp.array(ptr=start, dtype=int, shape=(self.nworld, ncam, tiles), device=self.device),
+      occlusion=wp.array(ptr=start + 4 * marks, dtype=wp.uint16, shape=(self.nworld, self._ao_half_total), device=self.device),
+    )
 
   def reset(self, worlds: wp.array[bool, [int]] | None) -> None:
     """The masked worlds' cameras (None: all) meter their next frame without adaptation."""
@@ -846,9 +859,10 @@ class Imaging:
     out: OutputArrays,
     ao: tuple[float, contact.Proxies] | None,
     *,
+    traced: OutputArrays,
+    jitter: wp.array[wp.vec2, [int]] | None = None,
     intrinsics: wp.array[wp.vec4, [int, int]] | None = None,
     pre_display: Callable[[], Source] | None = None,
-    pre_display_applied_ao: bool = False,
     fused_taa: FusedTaa | None = None,
     lut: lut_lib.Lut3DPass | None = None,
     handoff_lut: lut_lib.Lut3DPass | None = None,
@@ -856,10 +870,10 @@ class Imaging:
     skip_auto: bool = False,
   ) -> DeferredHandoff:
     """The frame's deferred display (see the module doc) of the traced image `src` into the outputs
-    `out`; `ao`: the contact
-    AO's strength and the frame's proxies (None: off), `intrinsics`: optional camera intrinsics (1
-    or nworld, ncam) for lateral chromatic aberration's optical principal point. Returns the
-    scene-referred linear HDR handoff for `Sensor.run`."""
+    `out`; `ao`: the contact AO's strength and the frame's proxies (None: off), which darkens the
+    linear image in place (`traced`: `src`'s outputs; `jitter`: the TAA's), `intrinsics`: optional
+    camera intrinsics (1 or nworld, ncam) for lateral chromatic aberration's optical principal
+    point. Returns the scene-referred linear HDR handoff for `Sensor.run`."""
     s = self.settings
     if s is None:
       raise RuntimeError("Imaging.run before configure")
@@ -892,11 +906,13 @@ class Imaging:
         nunit=nunit,
         handoff_lut=handoff_lut,
       )
+    if ao is not None:
+      contact.bin_proxies(ao[1], self._traced_sizes, self.device)
+      offsets = self._no_jitter if jitter is None else jitter
+      contact.darken(traced, ao[1], ao[0], src.lens, self.traced_sizes, offsets, src.worlds, nunit, self.device)
     if pre_display is not None:
       src = pre_display()
-    if pre_display_applied_ao:
-      ao = None
-    cam_intrinsics = intrinsics if intrinsics is not None else (ao[1].intrinsics if ao is not None else self._no_intrinsics)
+    cam_intrinsics = intrinsics if intrinsics is not None else self._no_intrinsics
     ncam = len(self.sizes)
     bloom_active = s.post.bloom_strength > 0.0 and (self._bloom_batched is not None or self._bloom is not None)
     bloom_batched_mip: wp.array[wp.vec4h, [int, int, int]] | None = None
@@ -925,11 +941,6 @@ class Imaging:
               knee=s.post.bloom_knee,
             )
           )
-    if ao is not None:
-      contact.bin_proxies(ao[1], src.lens, self._traced_sizes, self.device)
-    ao_proxies: object = ao[1] if ao is not None else 0
-    ao_strength = ao[0] if ao is not None else 0.0
-    kernel = make_display(ao=ao is not None)
     if self._uniform_cams and (not bloom_active or bloom_batched_mip is not None):
       width, height = self.sizes[0]
       if bloom_active and bloom_batched_mip is not None and self._bloom_batched is not None:
@@ -946,8 +957,6 @@ class Imaging:
           env,
           scale,
           cam_intrinsics,
-          ao_proxies,
-          ao_strength,
           bmip,
           bscale,
           lut_table,
@@ -959,9 +968,9 @@ class Imaging:
           height,
           a,
         ]
-        wp.launch(kernel, dim=(nunit * ncam, b - a), inputs=inputs, outputs=[out, self.exposed], device=self.device)
+        wp.launch(deferred_display, dim=(nunit * ncam, b - a), inputs=inputs, outputs=[out, self.exposed], device=self.device)
 
-      launch_bands(kernel.module, device=self.device, n=width * height, launch=band_all, min_band=DISPLAY_BAND)
+      launch_bands(deferred_display.module, device=self.device, n=width * height, launch=band_all, min_band=DISPLAY_BAND)
     else:
       for cam, (width, height) in enumerate(self.sizes):
         if bloom_active and self._bloom is not None:
@@ -990,8 +999,6 @@ class Imaging:
             env,
             scale,
             cam_intrinsics,
-            ao_proxies,
-            ao_strength,
             bmip,
             bscale,
             lut_table,
@@ -1003,9 +1010,9 @@ class Imaging:
             height,
             a,
           ]
-          wp.launch(kernel, dim=(nunit, b - a), inputs=inputs, outputs=[out, self.exposed], device=self.device)
+          wp.launch(deferred_display, dim=(nunit, b - a), inputs=inputs, outputs=[out, self.exposed], device=self.device)
 
-        launch_bands(kernel.module, device=self.device, n=width * height, launch=band, min_band=DISPLAY_BAND)
+        launch_bands(deferred_display.module, device=self.device, n=width * height, launch=band, min_band=DISPLAY_BAND)
     handoff = DeferredHandoff(
       exposed=self.exposed,
       exposure=src.exposure,
@@ -1046,8 +1053,7 @@ class Imaging:
         per_core=2,
       )
       return
-    tx = (width + _TAA_TILE - 1) // _TAA_TILE
-    ty = (height + _TAA_TILE - 1) // _TAA_TILE
+    tx, ty = _tiles(width), _tiles(height)
     wp.launch_tiled(
       deferred_taa_display,
       dim=(n_rows, ty, tx),
@@ -1082,9 +1088,9 @@ class Imaging:
     # 1. Decoupled half-res Contact AO visibility pass (4x fewer AO evals, 0 spills in TAA).
     ao_active = ao is not None and ao[0] > 0.0 and ao[1].count > 0
     if ao_active and ao is not None:
-      if self._ao_vis is None or self._ao_vis.shape != (self.nworld, self._ao_half_total):
-        self._ao_vis = wp.full((self.nworld, self._ao_half_total), wp.uint8(255), dtype=wp.uint8, device=self.device)
-      contact.bin_proxies(ao[1], src.lens, self._traced_sizes, self.device)
+      half = self._ao = self._ao or self._new_occlusion()
+      ao_occlusion, ao_occluded = half.occlusion, half.occluded
+      contact.bin_proxies(ao[1], self._traced_sizes, self.device)
       contact.run_half_res_vis(
         traced,
         tmp,
@@ -1092,17 +1098,19 @@ class Imaging:
         src.lens,
         self.traced_sizes,
         self._ao_half_sizes,
+        self.sizes,
         self._ao_adr,
         self._ao_half_adr,
         src.worlds,
         nunit,
-        self._ao_vis,
+        half.buffer,
+        ao_occlusion,
+        ao_occluded,
         self.device,
       )
-      ao_vis_arr = self._ao_vis
       ao_strength = float(ao[0])
     else:
-      ao_vis_arr = self.placeholders.u8_2d
+      ao_occlusion, ao_occluded = self.placeholders.u16_2d, self.placeholders.int_3d
       ao_strength = 0.0
 
     # 2. Pre-TAA Bloom extraction on raw `out.hdr` (already Karis-firefly-filtered & L2-hot),
@@ -1153,7 +1161,8 @@ class Imaging:
         scale,
         traced,
         tmp,
-        ao_vis_arr,
+        ao_occlusion,
+        ao_occluded,
         ao_strength,
         hw,
         hh,
@@ -1186,7 +1195,8 @@ class Imaging:
           scale,
           traced,
           tmp,
-          ao_vis_arr,
+          ao_occlusion,
+          ao_occluded,
           ao_strength,
           hw,
           hh,
@@ -1214,6 +1224,15 @@ class Imaging:
     return handoff
 
 
+def _half_view(hdr: AnyDeviceArray) -> wp.array[wp.vec3h, [int, int]]:
+  """The float16 image in `hdr`: itself, or the values at the start of each float32 pixel
+  (`output_layout.OUT_HDR_WIDE`)."""
+  if wp.types.types_equal(hdr.dtype, wp.vec3h):
+    return cast("wp.array[wp.vec3h, [int, int]]", hdr)
+  strides = cast("tuple[int, ...]", hdr.strides)
+  return wp.array(ptr=hdr.ptr, dtype=wp.vec3h, shape=hdr.shape, strides=strides, device=hdr.device)
+
+
 def source(
   *,
   kind: int,
@@ -1233,7 +1252,7 @@ def source(
   # The hdr output's dtype follows its spec (float32 or float16): one of the two fields.
   src.hdr = flat["hdr"] if (flat is not None and kind == exposure_source.HDR) else placeholders.vec3
   half = flat is not None and kind in (exposure_source.HDR16, exposure_source.HDR_SQRT16)
-  src.hdr16 = cast("wp.array[wp.vec3h, [int, int]]", flat["hdr"]) if half and flat is not None else placeholders.vec3h
+  src.hdr16 = _half_view(flat["hdr"]) if half and flat is not None else placeholders.vec3h
   src.taa_history = taa_history if taa_history is not None else placeholders.u32_3d
   src.taa_frame = taa_frame if taa_frame is not None else placeholders.int_1d
   src.exposure, src.lens, src.worlds = exposure, lens_table, worlds
@@ -1252,7 +1271,8 @@ class Placeholders:
     self.vec3h_3d: wp.array[wp.vec3h, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec3h, device=device)
     self.vec4h_3d: wp.array[wp.vec4h, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec4h, device=device)
     self.u32_3d: wp.array[wp.uint32, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.uint32, device=device)
-    self.u8_2d: wp.array[wp.uint8, [int, int]] = wp.zeros((1, 1), dtype=wp.uint8, device=device)
+    self.u16_2d: wp.array[wp.uint16, [int, int]] = wp.zeros((1, 1), dtype=wp.uint16, device=device)
+    self.int_3d: wp.array[int, [int, int, int]] = wp.zeros((1, 1, 1), dtype=int, device=device)
     self.int_1d: wp.array[int, [int]] = wp.zeros(1, dtype=int, device=device)
     self.bool_1d: wp.array[bool, [int]] = wp.zeros(1, dtype=bool, device=device)
     self.bloom: wp.array[wp.vec4h, [int, int, int]] = wp.zeros((1, 1, 1), dtype=wp.vec4h, device=device)

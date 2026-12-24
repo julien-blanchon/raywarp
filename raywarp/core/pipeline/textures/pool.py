@@ -40,17 +40,17 @@ identically) are one source, so their recipes share a core texture.
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import hashlib
-import os
 import warnings
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Final, Literal, NamedTuple, cast, final
 
 import numpy as np
 import warp as wp
 
+from raywarp._base.threads import parallel_map, process_cores
 from raywarp._base.types import TEX_LAYOUT_IDENTITY
 from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import cache_dir
@@ -120,6 +120,8 @@ class Coverage(NamedTuple):
 
 # Float32 texels of any shape (`_unit_float`, `_resampled`).
 type _Floats = np.ndarray[tuple[int, ...], np.dtype[np.float32]]
+# One channel of an image, in its dtype.
+type _Plane = np.ndarray[[int, int], np.dtype[np.generic]]
 # The four channels of a core texture.
 type Recipe = tuple[Channel, Channel, Channel, Channel]
 # A core texture's (u, v) address modes.
@@ -148,15 +150,25 @@ def _as_rgba(img: Texels) -> Texels:
   c = img.shape[2]
   if c == _RGBA:
     return img
-  one = np.array(255 if img.dtype == np.uint8 else 1.0, img.dtype)
-  alpha = img[..., 1:2] if c == _GREY_ALPHA else np.broadcast_to(one, (*img.shape[:2], 1))
-  return np.concatenate([np.repeat(img[..., :1], 3, axis=2), alpha], axis=2)
+  return np.stack([_channel(img, k) for k in range(_RGBA)], axis=2)
 
 
-def _rgba_view(scene: Scene, texture: TextureId) -> tuple[Texels, ColorSpace]:
-  """(level-0 image of a host texture as (h, w, 4) in its stored dtype, color space)."""
+def _channel(img: Texels, k: int) -> _Plane:
+  """A view of the (h, w) RGBA channel `k` of `img`, stored with 1 (grey), 2 (grey, alpha) or 4."""
+  c = img.shape[2]
+  if c == _RGBA:
+    return img[..., k]
+  if k < _RGBA - 1:
+    return img[..., 0]
+  if c == _GREY_ALPHA:
+    return img[..., 1]
+  return np.broadcast_to(np.array(255 if img.dtype == np.uint8 else 1.0, img.dtype), img.shape[:2])
+
+
+def _stored_view(scene: Scene, texture: TextureId) -> tuple[Texels, ColorSpace]:
+  """(level-0 image of a host texture as it is stored, color space)."""
   img = scene.images.level(int(scene.textures.image[texture]), 0)
-  return _as_rgba(img), colorspace.from_code(int(scene.textures.colorspace[texture]))
+  return img, colorspace.from_code(int(scene.textures.colorspace[texture]))
 
 
 class Converted(NamedTuple):
@@ -480,7 +492,7 @@ class TexturePool:
     root = cache_dir()
     files = [None if root is None else root / "textures" / f"pool-{key}.json" for key in keys]
     upload = TextureUploader(self.device)
-    threads = min(_MAX_THREADS, os.cpu_count() or 1)
+    threads = min(_MAX_THREADS, process_cores())
     staging = acquire_staging(_STAGING_SLOTS, self.device) if self.device.is_cuda else None
     abort = staging.close if staging is not None else None
     try:
@@ -489,9 +501,8 @@ class TexturePool:
           done[missing[k]] = PoolTexture(upload.add(hit[0]), hit[2])
           if staging is not None:
             staging.release(hit[1])
-      with concurrent.futures.ThreadPoolExecutor(threads) as pool:
-        misses = [i for i, d in enumerate(done) if d is None]
-        self._convert(pool, [pending[i] for i in misses], {i: d.entry for i, d in enumerate(done) if d is not None})
+      misses = [i for i, d in enumerate(done) if d is None]
+      self._convert([pending[i] for i in misses], {i: d.entry for i, d in enumerate(done) if d is not None})
       tasks = _grouped(pending, misses)
       for k, built in as_done(lambda task: self._build_all([(pending[i], files[i]) for i in task]), tasks, threads):
         for i, (host, entry) in zip(tasks[k], built, strict=True):
@@ -657,10 +668,11 @@ class TexturePool:
     converted = [t for t in _textures_of(item.recipe) if not self._as_is(t)]
     return [(int(self.scene.textures.image[t]), self._space(t), item.hdr) for t in converted]
 
-  def _convert(self, pool: concurrent.futures.ThreadPoolExecutor, misses: list[_Request], entries: dict[int, _Entry]) -> None:
-    """Converts (on `pool`) the color sources of the requests to build (`misses`) whose space is
-    not stored as is, once per (image, space); reports each conversion and gamut clamp of every
-    pending request, those of cached ones (`entries`, by pending index) from their entries."""
+  def _convert(self, misses: list[_Request], entries: dict[int, _Entry]) -> None:
+    """Converts (on the worker threads) the color sources of the requests to build (`misses`)
+    whose space is not stored as is, once per (image, space); reports each conversion and gamut
+    clamp of every pending request, those of cached ones (`entries`, by pending index) from their
+    entries."""
     todo: dict[tuple[int, ColorSpace, bool], TextureId] = {}
     for item in self._pending:
       for t in _textures_of(item.recipe) if item.color else []:
@@ -678,9 +690,10 @@ class TexturePool:
     def convert(item: tuple[tuple[int, ColorSpace, bool], TextureId]) -> Converted:
       """The converted texels of a host texture."""
       (_, _, hdr), t = item
-      return converted_view(*_rgba_view(self.scene, t), hdr=hdr)
+      img, space = _stored_view(self.scene, t)
+      return converted_view(_as_rgba(img), space, hdr=hdr)
 
-    for (key, _), done in zip(work, pool.map(convert, work), strict=True):
+    for (key, _), done in zip(work, parallel_map(convert, work), strict=True):
       self._converted[key] = done
     for key, t in todo.items():
       done = self._converted.get(key)
@@ -702,19 +715,19 @@ class TexturePool:
     return stored_as_is(self._space(texture), float_texels=pixel != PixelType.U8)
 
   def _view(self, texture: TextureId, item: _Request) -> tuple[Texels, ColorSpace]:
-    """(level-0 RGBA texels, space) a request reads from a host texture: its stored texels, or for
+    """(level-0 texels, space) a request reads from a host texture: its stored texels, or for
     color requests of a space not stored as is the converted ones (`_convert`)."""
     space = self._space(texture)
     if not item.color or self._as_is(texture):
-      return _rgba_view(self.scene, texture)
+      return _stored_view(self.scene, texture)
     done = self._converted[int(self.scene.textures.image[texture]), space, item.hdr]
     return done.texels, done.space
 
   def _coverage(self, coverage: Coverage, h: int, w: int) -> np.ndarray[[int, int], np.dtype[np.float32]]:
     """(h, w) weights in [0, 1] of an opacity, resampled (nearest) and flipped like the texels."""
     t, ch, invert = coverage.channel
-    img, _ = _rgba_view(self.scene, t)
-    f = _unit_float(img[..., ch])
+    img, _ = _stored_view(self.scene, t)
+    f = _unit_float(_channel(img, ch))
     if invert:
       f = 1.0 - f
     return np.clip(coverage.scale * _resampled(f, h, w) + coverage.bias, 0.0, 1.0).astype(np.float32)
@@ -733,31 +746,25 @@ class TexturePool:
     sources = _textures_of(recipe)
     address = self._address(sources)
     views = {t: self._view(t, item) for t in sources}
-    if len(sources) == 1 and views[sources[0]][0].dtype == np.uint8:
-      img, space = views[sources[0]]
-      fast = _copied_channels(recipe, img, space, color=color)
-      if fast is not None:
-        return fast[0], fast[1], address
-    # General path: float32 per channel, sources resampled (nearest) to the largest one.
+    # Sources are resampled (nearest) to the largest one.
     h = max((views[t][0].shape[0] for t in sources), default=1)
     w = max((views[t][0].shape[1] for t in sources), default=1)
+    if all(img.dtype == np.uint8 for img, _ in views.values()):
+      srgb = color and any(space == ColorSpace.SRGB_REC709 for _, space in views.values())
+      # Color of one sRGB source is linearised by `host_texture`; here when a channel is inverted
+      # (after the linearisation).
+      if not color or (len(sources) == 1 and not (srgb and any(c.invert for c in recipe[:3]))):
+        return _copied_channels(recipe, {t: img for t, (img, _) in views.items()}, h, w), srgb, address
     out = np.empty((h, w, 4), np.float32)
-    cache: dict[TextureId, np.ndarray[[int, int, int], np.dtype[np.float32]]] = {}
     for k, (t, ch, invert) in enumerate(recipe):
       if t < 0:
         out[..., k] = 1.0
         continue
-      if t not in cache:
-        img, cs = views[t]
-        f = _unit_float(img)
-        if color and cs == ColorSpace.SRGB_REC709:
-          f[..., :3] = srgb_to_linear(f[..., :3])
-        cache[t] = _resampled(f, h, w)
-      out[..., k] = 1.0 - cache[t][..., ch] if invert else cache[t][..., ch]
-    if color or any(views[t][0].dtype != np.uint8 for t in sources):
-      return formats.to_float16(out), False, address
-    clean = np.clip(np.nan_to_num(out, nan=0.0, posinf=1.0, neginf=0.0), 0.0, 1.0)
-    return (clean * 255.0 + 0.5).astype(np.uint8), False, address
+      img, space = views[t]
+      f = _linear_plane(_channel(img, ch), srgb=color and space == ColorSpace.SRGB_REC709 and ch < _RGBA - 1)
+      f = _resampled(f, h, w)
+      out[..., k] = 1.0 - f if invert else f
+    return formats.to_float16(out), False, address
 
 
 def _uniform(host: HostTexture) -> HostTexture | None:
@@ -770,7 +777,7 @@ def _uniform(host: HostTexture) -> HostTexture | None:
   texel = level0[:1, :1]
   bits = f"u{texel.itemsize}"  # bitwise: -0 and NaN texels compare as stored
   if not all(
-    isinstance(lv, np.ndarray) and np.array_equal(lv.view(bits), np.broadcast_to(texel.view(bits), lv.shape))
+    isinstance(lv, np.ndarray) and formats.equal_texels(lv.view(bits), np.broadcast_to(texel.view(bits), lv.shape))
     for lv in host.levels
   ):
     return None
@@ -809,31 +816,39 @@ def _unit_float(img: Array) -> _Floats:
   return f
 
 
-def _resampled(f: _Floats, h: int, w: int) -> _Floats:
-  """(h, w, ...) `f` resampled (nearest) and flipped to the core's row order."""
-  ys = np.arange(h) * f.shape[0] // h
-  xs = np.arange(w) * f.shape[1] // w
-  return f[np.ix_(ys, xs)][::-1]
+def _linear_plane(plane: Array, *, srgb: bool) -> _Floats:
+  """A channel as linear float32 values, decoded from sRGB with `srgb`."""
+  if plane.dtype == np.uint8:  # by code
+    return _linear_plane(_unit_float(np.arange(256).astype(np.uint8)), srgb=srgb)[plane]
+  linear = plane.astype(np.float32)
+  return srgb_to_linear(linear).astype(np.float32) if srgb else linear
 
 
-def _copied_channels(recipe: Recipe, img: Texels, space: ColorSpace, *, color: bool) -> tuple[Texels, bool] | None:
-  """The path of one 8-bit source: channels copied, inverted (1 - x) or the constant 1.
+def _resampled[T: np.generic](
+  plane: np.ndarray[tuple[int, ...], np.dtype[T]], h: int, w: int
+) -> np.ndarray[tuple[int, ...], np.dtype[T]]:
+  """(h, w) `plane` resampled (nearest) and flipped to the core's row order (a view at its size)."""
+  if plane.shape == (h, w):
+    return plane[::-1]
+  ys = np.arange(h) * plane.shape[0] // h
+  xs = np.arange(w) * plane.shape[1] // w
+  return plane[np.ix_(ys[::-1], xs)]
 
-  Returns (texels, sRGB to linearise), or None for an inverted sRGB color channel (inverted after
-  linearisation: the general path). A color texture of sRGB texels is linearised by
-  `host_texture` (rgb only); linear 8-bit texels stay normalised uint8.
-  """
-  srgb = color and space == ColorSpace.SRGB_REC709
-  if srgb and any(c.invert for c in recipe[:3]):
-    return None
-  perm = [c.channel if c.texture >= 0 else 0 for c in recipe]
-  flipped = img[::-1]
-  # Always a copy: the writes below must not reach the source (a 1-row flip is contiguous, and
-  # converted sources are shared by every recipe of the pool).
-  out = flipped.copy() if perm == [0, 1, 2, 3] else flipped[..., perm]
-  for k, (t, _, invert) in enumerate(recipe):
+
+def _copied_channels(recipe: Recipe, images: Mapping[TextureId, Texels], h: int, w: int) -> Texels:
+  """(h, w, 4) texels of 8-bit sources: channels copied, inverted (1 - x) or the constant 1."""
+  out = np.empty((h, w, 4), np.uint8)
+  first = images.get(recipe[0].texture)
+  if first is not None and first.shape == out.shape and all(c == (recipe[0].texture, k, False) for k, c in enumerate(recipe)):
+    out[...] = first[::-1]
+    return out
+  for k, (t, ch, invert) in enumerate(recipe):
     if t < 0:
       out[..., k] = 255
-    elif invert:
-      np.subtract(255, out[..., k], out=out[..., k])
-  return out, srgb
+      continue
+    plane = _resampled(_channel(images[t], ch), h, w)
+    if invert:
+      np.subtract(255, plane, out=out[..., k])
+    else:
+      out[..., k] = plane
+  return out

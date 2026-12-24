@@ -93,3 +93,21 @@ def test_a_material_field_of_a_scene_without_materials_is_refused(scene: MakeSce
   for field in ("base_color", "specular_ior", "texture"):
     with pytest.raises(ValueError, match=rf"material\.{field} varies nothing: the scene has no materials"):
       scene(XML, nworld=2, cam_res=(8, 8), per_world=rw.PerWorld(material=[field]))
+
+
+def test_a_light_field_of_a_scene_without_lights_is_refused() -> None:
+  """An empty light table would vary nothing; under a sky the message names its fields."""
+
+  def make(lighting: rw.Lighting, per_world: rw.PerWorld) -> None:
+    b = rw.SceneBuilder()
+    b.add_instance("box", size=(0.3, 0.3, 0.3), path="box")
+    host = rw.upload(b.build().with_lighting(lighting), device="cpu")
+    rw.Renderer(host, nworld=2, cameras=[rw.CameraSpec()], resolution=(8, 8), per_world=per_world).close()
+
+  for field in ("color", "shape", "active"):
+    with pytest.raises(ValueError, match=rf"light\.{field} varies nothing: the scene has no lights$"):
+      make(rw.Lighting(), rw.PerWorld(light=[field]))
+  sky = rw.Lighting(envmap=np.ones((8, 16, 3), np.float32))
+  with pytest.raises(ValueError, match=r"no lights: .* vary env=\['intensity', 'yaw'\] instead"):
+    make(sky, rw.PerWorld(light=["color"]))
+  make(sky, rw.PerWorld(env=["intensity", "yaw"]))

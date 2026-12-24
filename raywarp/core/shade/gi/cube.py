@@ -4,7 +4,7 @@
 After every update the probe lookup (`probes.lookup`: 8 probes, Chebyshev visibility) is
 evaluated at the centre of every texel of a regular grid over the probe box (`subdiv` texels per
 probe spacing and axis) for the six axis normals, each looked up from a point biased along its
-normal by the volume's normal bias. Shading blends the three axis values facing its normal by the
+normal by one texel (`Cube.bias`). Shading blends the three axis values facing its normal by the
 squared normal components (Valve's ambient cube), sampled at the point pushed one texel along the
 normal. One slab of (nz, ny, nx) texels per (group, axis direction), rgb = E / pi times
 `Volume.scale`, a = sky visibility; three fetches (`ambient`).
@@ -964,19 +964,6 @@ def _svopp_corner_mask(  # noqa: C901 (planar + wall-aware 90-deg crease corner 
 
 
 @wp.func
-def lookup_point(
-  # Model:
-  cube: Cube,
-  # In:
-  point: wp.vec3,
-  outward: wp.vec3,
-) -> wp.vec3:
-  """Wall-clamped texel coordinates of `point` offset along unit geometric normal `outward`."""
-  q, _q_surf = svopp_bias_point(cube, point, outward)
-  return q
-
-
-@wp.func
 def ambient_from_texture(
   tex: wp.Texture3D,
   tiles: int,
@@ -1211,96 +1198,6 @@ def directional_ao_tex(
   oy = wp.where(direction[1] >= 0.0, pos[1], neg[1])
   oz = wp.where(direction[2] >= 0.0, pos[2], neg[2])
   return wp.clamp((ox * d2[0] + oy * d2[1] + oz * d2[2]) / denom, 0.0, 1.0)
-
-
-@wp.func(inline=True)
-def _ao_texel(
-  ao_vol: wp.array4d[wp.uint8],
-  k: int,
-  j: int,
-  i: int,
-  fx: int,
-  fy: int,
-  fz: int,
-  d2: wp.vec3,
-) -> float:
-  return float(ao_vol[k, j, i, fx]) * d2[0] + float(ao_vol[k, j, i, fy]) * d2[1] + float(ao_vol[k, j, i, fz]) * d2[2]
-
-
-@wp.func
-def directional_ao_at(
-  # Model:
-  ao_vol: wp.array4d[wp.uint8],
-  cube: Cube,
-  # In:
-  q: wp.vec3,
-  direction: wp.vec3,
-) -> float:
-  """Directional macro occlusion (0-1) from the ambient cube's per-face contact occlusion at
-  texel coordinates `q` along unit `direction` (2 HW-3D RGBA8 fetches when `cube.has_ao_tex != 0`,
-  else trilinear over `ao_vol`)."""
-  d2 = wp.vec3(direction[0] * direction[0], direction[1] * direction[1], direction[2] * direction[2])
-  denom = wp.max(d2[0] + d2[1] + d2[2], 1.0e-6)
-  if cube.has_ao_tex != 0:
-    qx = wp.clamp(q[0], 0.5, float(cube.counts[0]) - 0.5)
-    qy = wp.clamp(q[1], 0.5, float(cube.counts[1]) - 0.5)
-    qz = wp.clamp(q[2], 0.5, float(cube.counts[2]) - 0.5)
-    pos = tex3d_f4(cube.ao_pos, qx, qy, qz)
-    neg = tex3d_f4(cube.ao_neg, qx, qy, qz)
-    ox = wp.where(direction[0] >= 0.0, pos[0], neg[0])
-    oy = wp.where(direction[1] >= 0.0, pos[1], neg[1])
-    oz = wp.where(direction[2] >= 0.0, pos[2], neg[2])
-    return wp.clamp((ox * d2[0] + oy * d2[1] + oz * d2[2]) / denom, 0.0, 1.0)
-  nx_max = cube.counts[0] - 1
-  ny_max = cube.counts[1] - 1
-  nz_max = cube.counts[2] - 1
-  ux = wp.clamp(q[0] - 0.5, 0.0, float(nx_max))
-  uy = wp.clamp(q[1] - 0.5, 0.0, float(ny_max))
-  uz = wp.clamp(q[2] - 0.5, 0.0, float(nz_max))
-  i0 = wp.clamp(int(wp.floor(ux)), 0, nx_max)
-  j0 = wp.clamp(int(wp.floor(uy)), 0, ny_max)
-  k0 = wp.clamp(int(wp.floor(uz)), 0, nz_max)
-  i1 = wp.min(i0 + 1, nx_max)
-  j1 = wp.min(j0 + 1, ny_max)
-  k1 = wp.min(k0 + 1, nz_max)
-  tx = ux - float(i0)
-  ty = uy - float(j0)
-  tz = uz - float(k0)
-  fx = wp.where(direction[0] >= 0.0, 0, 1)
-  fy = wp.where(direction[1] >= 0.0, 2, 3)
-  fz = wp.where(direction[2] >= 0.0, 4, 5)
-  c000 = _ao_texel(ao_vol, k0, j0, i0, fx, fy, fz, d2)
-  c100 = _ao_texel(ao_vol, k0, j0, i1, fx, fy, fz, d2)
-  c010 = _ao_texel(ao_vol, k0, j1, i0, fx, fy, fz, d2)
-  c110 = _ao_texel(ao_vol, k0, j1, i1, fx, fy, fz, d2)
-  c001 = _ao_texel(ao_vol, k1, j0, i0, fx, fy, fz, d2)
-  c101 = _ao_texel(ao_vol, k1, j0, i1, fx, fy, fz, d2)
-  c011 = _ao_texel(ao_vol, k1, j1, i0, fx, fy, fz, d2)
-  c111 = _ao_texel(ao_vol, k1, j1, i1, fx, fy, fz, d2)
-  c00 = c000 + (c100 - c000) * tx
-  c10 = c010 + (c110 - c010) * tx
-  c01 = c001 + (c101 - c001) * tx
-  c11 = c011 + (c111 - c011) * tx
-  c0 = c00 + (c10 - c00) * ty
-  c1 = c01 + (c11 - c01) * ty
-  val = c0 + (c1 - c0) * tz
-  return wp.clamp(val / (255.0 * denom), 0.0, 1.0)
-
-
-@wp.func
-def directional_ao(
-  # Model:
-  ao_vol: wp.array4d[wp.uint8],
-  cube: Cube,
-  # In:
-  point: wp.vec3,
-  direction: wp.vec3,
-  outward: wp.vec3,
-) -> float:
-  """Directional macro occlusion (0-1) at `point` along unit `direction` (typically reflection
-  vector `R`), using wall-clamped `lookup_point` (2 HW-3D RGBA8 fetches when `has_ao_tex != 0`)."""
-  q = lookup_point(cube, point, outward)
-  return directional_ao_at(ao_vol, cube, q, direction)
 
 
 @wp.func

@@ -2,9 +2,11 @@
 
   python -m tools.release.optix_programs [-j N]
 
-Writes the PTX of every program as `raywarp/data/optix/<key>.ptx.xz` (`ptx.SHIPPED`), which
-`ptx.get` reads before it compiles. Run it before building the wheel; a program whose code changed
-since has another key and is compiled on the user's machine.
+Writes the PTX of every program for the installed Warp as
+`raywarp/data/optix/<Warp version>/<key>.ptx.xz`, which `ptx.get` reads before it compiles. Run it
+with each release of `raywarp/_warp_versions.py` before building the wheel; a program whose code
+changed since has another key and is compiled on the user's machine. It needs no GPU, and the files
+serve every CPU and GPU.
 """
 
 from __future__ import annotations
@@ -15,7 +17,6 @@ import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from pathlib import Path
 
 import warp as wp
 
@@ -23,11 +24,10 @@ from raywarp.core.build.programs import optix_programs
 from raywarp.core.trace.optix import ptx
 
 
-def write(folder: Path, name: str, module: wp.Module) -> int:
-  """Compiles `module` into `folder` as `name`; the file's bytes."""
+def write(name: str, module: wp.Module) -> int:
+  """Compiles `module` into the package as `name`; the file's bytes."""
   code = lzma.compress(ptx.compile_ptx(module), preset=9 | lzma.PRESET_EXTREME)
-  path = folder / f"{name}.ptx.xz"
-  path.write_bytes(code)
+  ptx.shipped_file(name).write_bytes(code)
   return len(code)
 
 
@@ -41,15 +41,16 @@ def main() -> int:
   for source in optix_programs():
     module = source.define()
     modules[ptx.key(module)] = (source, module)
-  shutil.rmtree(ptx.SHIPPED, ignore_errors=True)
-  ptx.SHIPPED.mkdir(parents=True)
+  folder = ptx.SHIPPED / wp.config.version
+  shutil.rmtree(folder, ignore_errors=True)
+  folder.mkdir(parents=True)
   total = 0
   with ThreadPoolExecutor(jobs) as pool:
-    running = {pool.submit(write, ptx.SHIPPED, name, module): source for name, (source, module) in modules.items()}
+    running = {pool.submit(write, name, module): source for name, (source, module) in modules.items()}
     for done in as_completed(running):
       total += done.result()
       print(f"{time.perf_counter() - start:6.0f} s  {done.result() >> 10:5d} KB  {running[done]}", flush=True)
-  print(f"{len(modules)} programs, {total / 1e6:.1f} MB")
+  print(f"{len(modules)} programs for Warp {wp.config.version}, {total / 1e6:.1f} MB")
   return 0
 
 

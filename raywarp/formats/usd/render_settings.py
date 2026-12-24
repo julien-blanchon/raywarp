@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Final
 
 import numpy as np
 
+from raywarp._base.extras import require_extra
 from raywarp.scene.model.report import LoadReport
 from raywarp.settings import FAST, RenderSettings
 
@@ -31,7 +32,6 @@ if TYPE_CHECKING:
 # as every upload by default), per frame.
 # Dotted changes of the default (applied per call: the default is read when the map runs).
 _RTX_LOOK: Final[dict[str, object]] = {
-  "gi.normal_bias": 0.3,
   "lighting.max_exact": None,
   "lighting.light_grid_cell": 0.5,
   "reflections.max_exact": None,
@@ -173,6 +173,7 @@ def settings(
     report: receives the keys that are ignored (`usd.settings.<key>`); without it one warning
       names them.
   """
+  require_extra("pxr", extra="usd")
   from pxr import Usd  # noqa: PLC0415  # pxr on the first stage read only
 
   from raywarp.formats.usd.util import open_stage  # noqa: PLC0415  # the readers import pxr

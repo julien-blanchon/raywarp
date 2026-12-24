@@ -20,6 +20,7 @@ import typing
 from pathlib import Path
 from typing import TYPE_CHECKING, Final
 
+from raywarp._base.extras import require_extra
 from raywarp.cache import paths as cache_paths
 from raywarp.cache.code_version import code_version
 from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
@@ -115,9 +116,11 @@ def read(
     ValueError: for displacement or missing-file options that conflict with the supplied builder's.
     FileNotFoundError: for a stage file that does not open.
   """
+  require_extra("pxr", extra="usd")
   from pxr import Usd  # noqa: PLC0415  # pxr on the first stage read only
 
   from raywarp.formats.usd import util  # noqa: PLC0415  # the readers import pxr
+  from raywarp.formats.usd.materials import udim  # noqa: PLC0415
   from raywarp.formats.usd.materials.mdl import SdkBaker  # noqa: PLC0415
   from raywarp.formats.usd.stage.reader import StageReader, builder_options, displacement_options  # noqa: PLC0415
 
@@ -144,7 +147,7 @@ def read(
     reader = StageReader(stage, adapter, baker, builder, max_texture_size=options.max_texture_size)
     reader.read()
   deps = {layer.realPath for layer in stage.GetUsedLayers() if layer.realPath}
-  deps |= set(baker.dependencies())
+  deps |= set(baker.dependencies()) | udim.tile_files(reader.shade.udims)
   builder.dependencies |= deps | assets.missing
   builder.meta.update(
     source=report.source,

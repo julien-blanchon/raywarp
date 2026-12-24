@@ -8,17 +8,15 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import numpy as np
-import pytest
 import warp as wp
-from fixtures.optix_codegen import cuda_source
 
 import raywarp as rw
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
 from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.optix import dispatch, rich_post, thin_optix
-from raywarp.core.trace.optix.device import intrinsics, thin_fast_programs, thin_fast_rich_programs, thin_programs
-from raywarp.core.trace.optix.device.program_module import HIT_PROGRAMS
+from raywarp.core.trace.optix.device import thin_fast_rich_programs
 from raywarp.core.trace.optix.wavefront import WavefrontRenderer
+from raywarp.core.trace.rays import primary
 from raywarp.scene import Camera, InstanceKind, Light, Material, SceneBuilder
 
 CPU = wp.get_device("cpu")
@@ -132,58 +130,83 @@ def test_compact_queue_fp16_oct_rgb10a2_roundtrip():
   np.testing.assert_array_equal(cams_out.numpy(), cams_np)
 
 
-def test_dead_prim_rad_absent_on_glass_and_exact_vram_budget():
-  """`OptixThinTracer._ensure_refl_queue` skips `prim_rad` when `glass=True`, allocates exact
-  `52/60/68 B/ray` compact queues, and keeps Franka `512^2 x 512w` total VRAM well `<= 5.2 GiB`."""
+def test_queues_hold_only_what_the_frame_needs():
+  """`OptixThinTracer._ensure_refl_queue` allocates 52 bytes a reflection ray (68 with coats, 4 more
+  for the indirect output) and, only with shadows, a point and its rays for every pixel."""
   assert thin_optix.OPTIX_REFL_CHUNK_THREADS == 4_194_304
 
   tracer = thin_optix.OptixThinTracer(SimpleNamespace(), CPU)  # type: ignore[arg-type]
   cap = 1024
-  rq_glass = tracer._ensure_refl_queue(
-    needed_rays=cap, needed_res=cap, coated=False, glass=True, glass_accum_floats=cap * 4, layers=0, split=False
+  rq = tracer._ensure_refl_queue(
+    needed_rays=cap,
+    needed_res=cap,
+    coated=False,
+    layers=0,
+    split=False,
+    sums=True,
+    shadow_rays=0,
+    shadow_surface=False,
+    shadow_rest=False,
+    shadow_head=False,
   )
-  assert rq_glass.has_prim_rad is False
-  assert int(rq_glass.prim_rad.shape[0]) == 1
-  # Exact per-ray base size on glass=True: pix_id(8) + origin_cone(16) + ray_dir(4) +
-  # open_spr(8) + wt_cspr(8) + normals_head(8) = 52 B/ray.
-  base_bytes = (
-    rq_glass.pix_id.capacity
-    + rq_glass.origin_cone.capacity
-    + rq_glass.ray_dir.capacity
-    + rq_glass.open_spr.capacity
-    + rq_glass.wt_cspr.capacity
-    + rq_glass.normals_head.capacity
-  )
-  assert base_bytes == cap * 52
-  assert rq_glass.glass_resolve.capacity == cap * 8
-  assert rq_glass.glass_accum.capacity == cap * 16
+  # pix_id(8) + origin_cone(16) + ray_dir(4) + open_spr(8) + wt_cspr(8) + normals_head(8)
+  rays = (rq.pix_id, rq.origin_cone, rq.ray_dir, rq.open_spr, rq.wt_cspr, rq.normals_head)
+  assert sum(a.capacity for a in rays) == cap * 52
+  assert rq.sum_pixel.capacity == cap * 8
+  assert rq.pixel_sum.capacity == cap * 16
+  assert rq.unscale.shape == rq.shadow_origin.shape == rq.shadow_ray.shape == (1,)
 
-  # Switching glass=True -> glass=False lazily upgrades `prim_rad` to `cap * 8 B` (`60 B/ray`).
-  rq_opaque = tracer._ensure_refl_queue(
-    needed_rays=cap, needed_res=cap, coated=True, glass=False, glass_accum_floats=4, layers=0, split=False
+  rq = tracer._ensure_refl_queue(
+    needed_rays=cap,
+    needed_res=cap,
+    coated=True,
+    layers=0,
+    split=True,
+    sums=True,
+    shadow_rays=9,
+    shadow_surface=True,
+    shadow_rest=True,
+    shadow_head=True,
   )
-  assert rq_opaque.has_prim_rad is True
-  assert int(rq_opaque.prim_rad.shape[0]) == cap
-  assert rq_opaque.prim_rad.capacity == cap * 8
-  coat_bytes = rq_opaque.coat_dir.capacity + rq_opaque.coat_open.capacity + rq_opaque.coat_weight.capacity
-  assert coat_bytes == cap * 16  # 52 + 16 = 68 B/ray coated+glass
+  assert rq.unscale.capacity == cap * 4
+  assert rq.coat_dir.capacity + rq.coat_open.capacity + rq.coat_weight.capacity == cap * 16
+  assert rq.shadow_surface is not None and rq.shadow_rest is not None and rq.shadow_head is not None
+  point = (
+    rq.shadow_mark,
+    rq.shadow_origin,
+    rq.shadow_lit,
+    rq.shadow_share,
+    rq.shadow_pixel,
+    rq.shadow_surface,
+    rq.shadow_rest,
+    rq.shadow_head,
+    rq.shadow_ray,
+  )
+  assert sum(a.capacity for a in point) == cap * thin_optix._shadow_point_bytes(9, surface=True, rest=True, head=True)
+  assert rq.shadow_ray.capacity == cap * 9 * 8
 
-  # Exact AR-1 C3 VRAM model on Franka 512^2 x 512w (134.2M px, 4M chunk = 16 worlds/chunk,
-  # one ray per pixel, _rich_vis_t = 0 B via out.depth):
-  chunk_pix = thin_optix.OPTIX_REFL_CHUNK_THREADS
+
+def test_franka_in_512_worlds_fits_in_memory():
+  """Memory of Franka at 512x512 in 512 worlds, with its own two lamps and with many: 8 shaded one
+  by one and the next in rank. A part is the whole worlds whose points fit in `SHADOW_BYTES`, one
+  reflection ray per pixel, `_rich_vis_t` = 0 B via out.depth."""
+  world = 512 * 512
   mib = 1024 * 1024
-  rq_mib = (chunk_pix * (52 + 8 + 16 + 4)) / mib  # queue + resolve + gacc + vis_inst
-  pen_mib = (chunk_pix * 12) / mib  # chunked penumbra
-  baseline_other_mib = 12_220.0 - 6_144.0 - 1_536.0  # outputs/TAA/scene/BVH unchanged
-  new_total_gib = (baseline_other_mib + rq_mib + pen_mib) / 1024.0
-  assert rq_mib == pytest.approx(320.0, abs=0.5)
-  assert pen_mib == pytest.approx(48.0, abs=0.5)
-  assert new_total_gib <= 5.2, f"Franka 512w total VRAM {new_total_gib:.2f} GiB exceeded 5.2 GiB!"
+  other_mib = 12_220.0 - 6_144.0 - 1_536.0  # outputs, TAA, scene, BVH
+  for rays, rest, most_gib in ((2, False, 5.2), (9, True, 5.31)):
+    point = thin_optix._shadow_point_bytes(rays, surface=False, rest=rest, head=False)
+    chunk_pix = min(thin_optix.OPTIX_REFL_CHUNK_THREADS, thin_optix.SHADOW_BYTES // point) // world * world
+    queues_mib = chunk_pix * (52 + 8 + 16 + 4) / mib  # rays + sums' pixels + sums + vis_inst
+    penumbra_mib = chunk_pix * 12 / mib
+    shadows_mib = chunk_pix * point / mib
+    total_gib = (other_mib + queues_mib + penumbra_mib + shadows_mib) / 1024.0
+    assert chunk_pix == 16 * world
+    assert shadows_mib <= 640.0
+    assert total_gib <= most_gib, f"{rays} rays: {total_gib:.3f} GiB, more than {most_gib}"
 
 
-def test_rslot_glass_resolve_coalesced_and_self_zero():
-  """`make_resolve_glass_refl` reads `r_slot`-indexed chunked `glass_accum` sequentially,
-  writes exact HDR, and self-zeroes every consumed slot."""
+def test_resolve_writes_the_pixels_that_took_their_slot():
+  """`make_resolve_pixels` writes exact HDR where a slot names a pixel, and nothing elsewhere."""
   sc = _simple_sun_scene()
   with wp.ScopedDevice(CPU):
     gpu = rw.upload(sc, device=CPU)
@@ -197,35 +220,36 @@ def test_rslot_glass_resolve_coalesced_and_self_zero():
       assert isinstance(wf, WavefrontRenderer)
       _geo, _mats, _lights, cams, env, out = wf._get_structs(ctx, fr)  # noqa: SLF001
       res_cap = 8
-      count = wp.array(np.array([2, 2, 0], dtype=np.int32), dtype=int, device=CPU)
       res_pix = wp.array(
         np.array(
           [
             [(0 << 22) | 0, 5],
             [(0 << 22) | 1, 17],
-            *([(0, 0)] * (res_cap - 2)),
+            *([(0xFFFFFFFF, 0)] * (res_cap - 2)),
           ],
           dtype=np.uint32,
         ),
         dtype=wp.vec2ui,
         device=CPU,
       )
-      gacc_np = np.zeros(res_cap * 4, dtype=np.float32)
-      gacc_np[0:4] = [1.25, 2.5, 3.75, 1.0]
-      gacc_np[4:8] = [0.5, 0.25, 4.0, 0.8]
-      gacc = wp.array(gacc_np, dtype=wp.float32, device=CPU)
+      gacc_np = np.full((res_cap, 4), 9.0, dtype=np.float32)
+      gacc_np[0] = [1.25, 2.5, 3.75, 1.0]
+      gacc_np[1] = [0.5, 0.25, 4.0, 0.8]
+      gacc = wp.array(gacc_np, dtype=wp.vec4, device=CPU)
+      before = ctx.buffers.flat["hdr"].numpy()
 
       wp.launch(
-        rich_post.make_resolve_glass_refl(),
+        rich_post.make_resolve_pixels(),
         dim=res_cap,
-        inputs=[cams, env, count, res_pix, gacc, res_cap, wp.empty(0, dtype=wp.vec4, device=CPU), 0, 1],
+        inputs=[cams, env, res_pix, gacc, wp.empty(0, dtype=wp.vec4, device=CPU), 0, 1],
         outputs=[out],
         device=CPU,
       )
       hdr = ctx.buffers.flat["hdr"].numpy()
       np.testing.assert_allclose(hdr[0, 5], [1.25, 2.5, 3.75], atol=1e-5)
       np.testing.assert_allclose(hdr[1, 17], [0.5, 0.25, 4.0], atol=1e-5)
-      assert float(np.max(np.abs(gacc.numpy()))) == 0.0
+      before[0, 5], before[1, 17] = hdr[0, 5], hdr[1, 17]
+      np.testing.assert_array_equal(hdr, before)  # the slots of no pixel write nothing
     finally:
       r.close()
 
@@ -352,7 +376,7 @@ def test_write_rich_motion_recovers_depth_without_vis_t():
       empty_t = wp.empty(0, dtype=wp.float32, device=CPU)
       for u0 in range(nworld):
         wp.launch(
-          rich_post.make_write_rich_motion(),
+          rich_post.make_write_rich_motion(primary.PINHOLE),
           dim=(1, nray),
           inputs=[
             geo,
@@ -366,7 +390,6 @@ def test_write_rich_motion_recovers_depth_without_vis_t():
             nray,
             w,
             h,
-            0,
             u0,
           ],
           outputs=[out, tmp],
@@ -377,40 +400,6 @@ def test_write_rich_motion_recovers_depth_without_vis_t():
       np.testing.assert_allclose(mot_got, mot_ref, atol=1e-4, rtol=1e-4)
     finally:
       r.close()
-
-
-# ---------------------------------------------------------------------------------------------
-# 2. OptiX 9.0 `optixTraverse` & zero `__closesthit__shadow_t` (`AR-6` Phase 1)
-# ---------------------------------------------------------------------------------------------
-
-
-def test_optix_traverse_shadow_queries_and_zero_closesthit_shadow_t():
-  """All shadow/occlusion queries in `intrinsics.py` emit OptiX 9.0 `optixTraverse` +
-  `optixHitObjectIsHit()` + `optixHitObjectGetRayTmax()`, and `__closesthit__shadow_t` is gone
-  from every OptiX module."""
-  pre = intrinsics.PREAMBLE
-  assert "optixTraverse(" in pre
-  assert "optixHitObjectIsHit()" in pre
-  assert "optixHitObjectGetRayTmax()" in pre
-  assert "closesthit_shadow_t" not in pre
-
-  for module in (
-    thin_programs.build_thin(thin_programs.THIN_SHADOW_BATCH),
-    thin_fast_programs.build_fast(thin_fast_programs.FAST_PBR_TEX),
-    thin_fast_rich_programs.build_rich(thin_fast_rich_programs.RICH_GLASS),
-  ):
-    src = cuda_source(module)
-    assert "mjpbr_optix::trace_any" in src or "mjpbr_optix::trace_shadow" in src
-  for module in (
-    thin_programs.build_thin(HIT_PROGRAMS),
-    thin_fast_programs.build_fast(HIT_PROGRAMS),
-    thin_fast_rich_programs.build_rich(HIT_PROGRAMS),
-  ):
-    assert "__closesthit__shadow_t" not in module.kernels
-
-  assert thin_programs.thin_params_size() <= 4256
-  assert thin_fast_programs.fast_params_size() <= 5500
-  assert thin_fast_rich_programs.rich_params_size() <= 6400
 
 
 # ---------------------------------------------------------------------------------------------

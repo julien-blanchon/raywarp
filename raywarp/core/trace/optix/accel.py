@@ -45,7 +45,7 @@ import warp as wp
 from raywarp._base.identity import Same
 from raywarp._base.types import TWO_SIDED, ShapeType
 from raywarp.core.kernels.abi.rays import FlexPart
-from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_free
+from raywarp.core.pipeline.gpu_scene.gpu_scene import scene_tables, shadow_free
 from raywarp.core.pipeline.platform.device import host_copy, stream_handle
 from raywarp.core.trace import omm_sources
 from raywarp.core.trace.accel import reach
@@ -72,11 +72,11 @@ _SHARED_GEOM_TABLES: Final = (
   ("instance.mesh", "instance_mesh"),
   ("instance.material", "instance_material"),
   ("instance.size", "instance_size"),
+  ("material.base_color", "material_base_color"),  # two: with and without the clear glass
 )
 _SHARED_TABLES: Final = (
   *_SHARED_GEOM_TABLES,
   ("instance.color", "instance_color"),
-  ("material.base_color", "material_base_color"),
 )
 
 
@@ -160,7 +160,8 @@ class OptixScene:
     self.rebuild_every, self.frames = 0, 0
     self.stale = False
     self._shared_tables: tuple[tuple[str, str], ...] = _SHARED_TABLES if alpha_varies else _SHARED_GEOM_TABLES
-    self._static_tables = {slot: scene.tables.get(slot) for slot, _ in self._shared_tables}
+    both = [scene_tables(scene, glass=glass) for glass in (True, False)]
+    self._static_tables = {slot: frozenset(Same(t[slot]) for t in both if slot in t) for slot, _ in self._shared_tables}
     self._shared_written_key: tuple[object, ...] | None = None
     self._shared_needs_build = True
     self._shared_static = False
@@ -412,8 +413,7 @@ class OptixScene:
       return False
     for slot, attr in self._shared_tables:
       arr = getattr(f, attr)
-      static_arr = self._static_tables.get(slot)
-      if arr is not static_arr and arr.size > 0:
+      if arr.size > 0 and Same(arr) not in self._static_tables.get(slot, frozenset()):
         return False
     return True
 
@@ -443,8 +443,7 @@ class OptixScene:
       return False
     for slot, attr in self._shared_tables:
       arr = getattr(f, attr)
-      static_arr = self._static_tables.get(slot)
-      if arr is not static_arr and arr.size > 0:
+      if arr.size > 0 and Same(arr) not in self._static_tables.get(slot, frozenset()):
         return False
     return True
 
@@ -733,6 +732,11 @@ class OptixScene:
     self.worlds.write(f, (f.instance_pos, f.instance_rot, *f.shared_poses(self.layout)), self.tables, visibility=visibility)
     self._worlds_written_key = wkey
     self._worlds_needs_build = True
+
+  @property
+  def references(self) -> wp.array[wp.vec3, [int]]:
+    """(nworld,) the reference position in each world's cell: a view."""
+    return self.tables.cell[rt_trace.CELL_REF : self.nworld * rt_trace.CELL_SIZE : rt_trace.CELL_SIZE]
 
   def build(self, stream: wp.Stream) -> None:
     """Refits (or rebuilds) both groups on `stream` (OptiX calls): one frame of the rebuild

@@ -10,7 +10,7 @@ import contextlib
 import contextvars
 import os
 import warnings
-from collections.abc import Generator, Sequence
+from collections.abc import Callable, Generator, Sequence
 from typing import Final, final
 
 import numpy as np
@@ -32,6 +32,7 @@ type Time = Usd.TimeCode
 type UsdValue = object
 # USD's own threads during a stage read (`few_threads`).
 READ_THREADS: Final = 4
+_VECTORS: Final = (Gf.Vec2f, Gf.Vec3f, Gf.Vec4f, Gf.Vec2d, Gf.Vec3d, Gf.Vec4d)
 
 
 def open_stage(path: str | os.PathLike[str]) -> Usd.Stage:
@@ -129,6 +130,8 @@ def report_unresolved(value: UsdValue, where: Usd.Object, report: LoadReport) ->
 
 def floats(v: UsdValue) -> tuple[float, ...]:
   """A Gf vector / sequence of numbers as a float tuple."""
+  if isinstance(v, (float, *_VECTORS)):  # (numpy would be 5 times slower)
+    return (v,) if isinstance(v, float) else tuple(map(float, v))
   return tuple(float(c) for c in np.asarray(v, np.float64).reshape(-1))
 
 
@@ -139,16 +142,29 @@ def vec3(v: UsdValue) -> Color:
 
 
 def describe(where: object) -> str:
-  """A load-report example: a USD object (prim, property) or schema as its path, else `str`."""
+  """A load-report example: a USD object (prim, property) or schema as its path in the file, else
+  `str`."""
   if isinstance(where, (Usd.Object, Usd.SchemaBase)):
-    return str(where.GetPath())
+    return str(_file_path(where.GetPrim().GetStage(), where.GetPath()))
   return str(where)
 
 
-def valued_attributes(prim: Usd.Prim) -> list[Usd.Attribute]:
+def _file_path(stage: Usd.Stage, path: Sdf.Path) -> Sdf.Path:
+  """`path` in the file: one inside a prototype, which USD numbers anew at every opening, as its
+  place under the first of the prototype's instances."""
+  if not Usd.Prim.IsPathInPrototype(path):
+    return path
+  root = path.GetPrefixes()[0]
+  instances = [i.GetPath() for i in stage.GetPrimAtPath(root).GetInstances()]
+  outside = [i for i in instances if not Usd.Prim.IsPathInPrototype(i)]
+  return path.ReplacePrefix(root, min(outside or [_file_path(stage, i) for i in instances]))
+
+
+def valued_attributes(prim: Usd.Prim, ignored: Callable[[str], bool] = lambda _: False) -> list[Usd.Attribute]:
   """`prim`'s attributes with an authored value or connection (a declaration without either, as
-  Kit writes for every input of an applied schema, authors nothing)."""
-  return [a for a in prim.GetAuthoredAttributes() if a.HasAuthoredValue() or a.HasAuthoredConnections()]
+  Kit writes for every input of an applied schema, authors nothing), without the names `ignored`."""
+  attributes = (prim.GetAttribute(name) for name in prim.GetAuthoredPropertyNames() if not ignored(name))
+  return [a for a in attributes if a and (a.HasAuthoredValue() or a.HasAuthoredConnections())]
 
 
 def authored(prim: Usd.Prim, name: str) -> bool:

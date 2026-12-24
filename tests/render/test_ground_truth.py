@@ -282,31 +282,3 @@ def test_exported_fisheye_projects_through_kannala_brandt() -> None:
     uv = plane @ k[world, 0][:2, :2].T + k[world, 0][:2, 2]
     np.testing.assert_allclose(uv[:, 0], u[hit], atol=5e-3)
     np.testing.assert_allclose(uv[:, 1], v[hit], atol=5e-3)
-
-
-def test_camera_log_writes_the_episode_cameras(tmp_path) -> None:  # pytest fixture
-  """The datagen camera log (`datagen.sinks.CameraLog`, development repository only) writes every
-  frame's exported cameras, frame indices and timestamps beside the episode's outputs."""
-  import json
-
-  from conftest import internal_module
-
-  sinks = internal_module("datagen.sinks")
-
-  with _renderer([rw.CameraSpec(fovy=50.0), rw.CameraSpec(projection="fisheye", fovy=180.0)]) as r:
-    log = sinks.CameraLog("cpu", steps=3)
-    info = None
-    for step in range(3):
-      r.render()
-      info = r.camera_info(out=info)
-      log.add(info, time_s=np.full(NWORLD, 0.01 * step))
-    log.write(tmp_path)
-    assert info is not None
-    expected = info.k.numpy()
-  saved = np.load(tmp_path / "cameras.npz")
-  assert saved["k"].shape == (3, NWORLD, 2, 3, 3) and saved["cam_to_world"].shape == (3, NWORLD, 2, 4, 4)
-  assert saved["distortion"].shape == (3, NWORLD, 2, 12)
-  assert saved["frame"].tolist() == [1, 2, 3] and np.allclose(saved["time"][:, 0], [0.0, 0.01, 0.02])
-  np.testing.assert_array_equal(saved["k"][-1], expected)
-  meta = json.loads((tmp_path / "cameras.json").read_text())
-  assert meta["models"] == ["pinhole", "kannala_brandt"] and meta["resolution"] == [list(SIZE)] * 2

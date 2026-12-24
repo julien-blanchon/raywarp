@@ -15,6 +15,7 @@ from raywarp.core.post.exposure import auto as exposure_auto
 from raywarp.core.post.exposure import source as exposure_source
 from raywarp.core.trace.optix import dispatch
 from raywarp.core.trace.rays import camera as cam_rays
+from raywarp.core.trace.rays.primary import CameraModel
 
 # ---------------------------------------------------------------------------
 # P0-3: _wf_blend_glass guards negative instance_id (FLEX_HIT = -2)
@@ -175,24 +176,15 @@ def test_p1_2_locked_auto_exposure_remeters_after_black_frame_0() -> None:
 
 
 # ---------------------------------------------------------------------------
-# P1-9 & H1/H5/H7/H8: abba_gate, dispatch, contact AO, resolve, deferred
+# H1/H5/H7/H8: dispatch, contact AO, resolve, deferred
 # ---------------------------------------------------------------------------
-
-
-def test_p1_9_abba_gate_linear_drift_empty_side() -> None:
-  """`_linear_drift_slope` returns 0.0 instead of ZeroDivisionError if one side is empty."""
-  abba_gate = pytest.importorskip("internal.benchmarks.abba_gate")
-  only_a = [
-    abba_gate.TrialSample(slot=abba_gate.TrialSlot(0, 0, "ABBA", 0, "baseline", "A"), ms=1.0),
-    abba_gate.TrialSample(slot=abba_gate.TrialSlot(1, 0, "ABBA", 1, "baseline", "A"), ms=1.2),
-  ]
-  assert abba_gate._linear_drift_slope(only_a) == 0.0
 
 
 def test_h1_h7_h8_speed_cliff_guards() -> None:
   """H1: `visible_lights=True` stays on OptiX `"rich"`; H7: `surfaces.textures=True` keeps
   `opacity_map=False` on opaque scenes; H8: `deferred.first_frame_kernels` is empty on `FAST`."""
-  assert deferred.first_frame_kernels(rw.RenderSettings().replace(**rw.FAST, **{"exposure.mode": "manual"})) == []
+  manual_fast = rw.RenderSettings().replace(**rw.FAST, **{"exposure.mode": "manual"})
+  assert deferred.first_frame_kernels(manual_fast, CameraModel.PINHOLE) == []
 
   b = rw.SceneBuilder()
   mat = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7), specular_roughness=0.5))

@@ -20,7 +20,7 @@ the same two-level form: `if wp.static(f.ies): if gate(lit.bits, CLASS_IES):` wi
 bound_on(f.bound)`. On OptiX the word is a launch-parameter value each module binds
 (`trace/optix/device/params.bound_words`): OptiX folds it and deletes the branches of the bits off,
 so one PTX serves every word, each in a module of its own. On the software path it is a literal of
-the kernel module's preamble (`DEFINED`, `preamble`)."""
+the kernel module's preamble (`DEFINED`)."""
 
 from __future__ import annotations
 
@@ -78,9 +78,6 @@ ENV_BACKGROUND: Final = 1 << 8
 HEADLIGHT: Final = 1 << 9
 UNLIT: Final = 1 << 10
 TRANSLUCENT_SHADOWS: Final = 1 << 11
-# OptiX 9.0 Shader Execution Reordering (`optixReorder`): set at run time by `OptixRenderer` when
-# `tuning.optix_ser` is enabled and the device supports SER (never part of `Features` or `FLAGS`).
-OPTIX_SER: Final = 1 << 12
 # Reserved: bit 13 is used by `wf_common.THIN_TINTED_SHADOWS` in thin-trace runtime flags.
 THIN_TINTED_SHADOWS: Final = 1 << 13
 # The compile-time settings a tier build reads at run time (`tiers.SETTING_FIELDS`): one bit
@@ -472,17 +469,6 @@ def _defined(half: int, every: int, runtime: int, high: bool):
     return (bit & wp.static(fixed)) != 0 or macro_bit(bit)
 
   return defined
-
-
-def preamble(f: Features, *, outputs: bool) -> str:
-  """The CUDA / C++ preamble of a render module of build `f`: its word (`WORD_MACRO`), when
-  its gates read it (`DEFINED`), and with `outputs` (a software render module) the output
-  word (`OUT_MACRO`, `HALF_MACRO`: `Features.out_word`, read by `out_on` / `out_half`); empty
-  otherwise."""
-  text = f"#define {WORD_MACRO} {f.word & HALF}u\n#define {WORD2_MACRO} {f.word >> HIGH}u\n" if f.bound & DEFINED else ""
-  if outputs and f.traversal != "optix":
-    text += f"#define {OUT_MACRO} {f.out_word & 0xFFFFFFFF}u\n#define {HALF_MACRO} {f.out_word >> 32}u\n"
-  return text
 
 
 # The output word (`kernels/abi/output_layout.py`): its `OUT_*` bits and float16 bits, read where an

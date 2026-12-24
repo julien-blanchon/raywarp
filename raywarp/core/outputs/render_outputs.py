@@ -32,6 +32,7 @@ from raywarp.core.kernels.abi.output_layout import (
   BUFFER_BITS,
   OUT_HDR,
   OUT_HDR_SQRT,
+  OUT_HDR_WIDE,
   OUT_RGBA,
   BufferKind,
   FlowStatus,
@@ -69,6 +70,17 @@ type Image1[NWorld: IntVar, NCam: IntVar, H: IntVar, W: IntVar] = (
 
 
 @final
+class _Requested(dict[str, "Tensor"]):
+  """The requested outputs by name; another name raises with the request that adds it."""
+
+  def __missing__(self, name: str) -> Tensor:
+    """Raises KeyError."""
+    status = "motion=rw.settings.MotionOutput(status=True)"  # it comes with the motion, not by its name
+    kinds = ", ".join([*(f'"{kind}"' for kind in self), status if name == "flow_status" else f'"{name}"'])
+    raise KeyError(f"output {name!r} was not requested: add it to the settings (outputs=rw.Outputs.of({kinds}))")
+
+
+@final
 @dataclasses.dataclass(frozen=True)
 class RenderOutputs[NWorld: IntVar, NCam: IntVar, H: IntVar, W: IntVar]:
   """The requested outputs (None for the others), written in place by every render.
@@ -76,7 +88,9 @@ class RenderOutputs[NWorld: IntVar, NCam: IntVar, H: IntVar, W: IntVar]:
   "First hit": the nearest surface (translucent layers included, alpha-cut texels excluded) of the
   pixel-center ray. Geometry, guides and surface values stay aligned when color samples move
   through antialiasing. First-hit outputs are written every frame and never averaged (rgb, hdr
-  and luminance are the averaged, anti-aliased ones).
+  and luminance are the averaged, anti-aliased ones). Exception: direct, indirect and shadow
+  beside a color output under TAA are those of the image's ray of this frame, up to half a pixel off
+  the center (aligned: request them without color, or aa.mode="none").
 
   Attributes:
     rgb: the display color, sRGB, in the `ColorOutput` layout: (nworld, ncam, H, W) vec4ub RGBA
@@ -144,7 +158,7 @@ class RenderOutputs[NWorld: IntVar, NCam: IntVar, H: IntVar, W: IntVar]:
   motion: Images[wp.vec2, NWorld, NCam, H, W] | Images[wp.vec2h, NWorld, NCam, H, W] | None = None
   flow_status: Images[wp.uint8, NWorld, NCam, H, W] | None = None
   cameras: tuple[RenderOutputs[NWorld, int, int, int], ...] = ()
-  _torch: dict[str, Tensor] = dataclasses.field(default_factory=dict, repr=False, compare=False)
+  _torch: _Requested = dataclasses.field(default_factory=_Requested, repr=False, compare=False)
   # The `flow_status` values (`RenderOutputs.FlowStatus.OCCLUDED`, ...).
   FlowStatus: ClassVar[type[FlowStatus]] = FlowStatus
 
@@ -171,6 +185,7 @@ class RenderOutputs[NWorld: IntVar, NCam: IntVar, H: IntVar, W: IntVar]:
 
     Raises:
       ValueError: with per-camera resolutions (no dense outputs: `cameras[c].torch()` each).
+      KeyError: from the dictionary, for an output that is not requested.
     """
     if not self._torch and not self.arrays() and any(c.arrays() for c in self.cameras):
       raise ValueError("the cameras have their own resolutions (no dense outputs): use outputs.cameras[c].torch()")
@@ -250,10 +265,11 @@ def buffer_specs(outputs: Outputs) -> tuple[BufferSpec, ...]:
   views = {
     "rgb": "rgb" if rgb is not None and layout.has("rgb") else None,
     "seg": seg_view,
-    # The deferred display's internal image: no view.
-    "hdr": None if layout.bits & OUT_HDR_SQRT else "hdr",
+    # The deferred display's internal image: no view, unless it uses the memory of the output.
+    "hdr": None if outputs.hdr is not None and outputs.hdr.sqrt and outputs.hdr.over == "none" else "hdr",
   }
-  base = tuple(BufferSpec(name=k, dtype=layout.dtype(k), on=layout.has(k), view=views.get(k, k)) for k in _BASE)
+  dtypes = {"hdr": wp.vec3} if layout.bits & OUT_HDR_WIDE else {}
+  base = tuple(BufferSpec(name=k, dtype=dtypes.get(k, layout.dtype(k)), on=layout.has(k), view=views.get(k, k)) for k in _BASE)
   # The other buffers show as their output, the RGB bytes and planes as "rgb" (planes: 3 channels).
   color = {"rgb_hwc": 1, "chw8": 3, "chw16": 3}
   extra = tuple(
@@ -565,7 +581,7 @@ class Buffers[NWorld: IntVar]:
     t.semantic_id = tables.semantic_id
     t.semantic_flex = tables.semantic_flex
     t.shadow_light = tables.shadow_light
-    for name in ("left", "frame", "before_pos", "before_rot"):
+    for name in ("left", "frame", "before_pos", "before_rot", "ambient"):
       table = getattr(tables, name)
       setattr(t, name, wp.uint64(0 if table is None else table.ptr or 0))
     return t
@@ -585,6 +601,7 @@ class OutputTables:
     shadow_light: the shadow output's light.
     left, frame, before_pos, before_rot: TAA's marks and what they are found with
       (`post/temporal/left.py`; None without TAA).
+    ambient: each pixel's ambient light for the contact AO (None without it).
     skip_hdr: True when locked inline auto-exposure (`skip_display == 2`) bypasses internal HDR
       writes (masks `OUT_HDR | OUT_HDR_SQRT` off `OutputArrays.bits`).
   """
@@ -599,6 +616,7 @@ class OutputTables:
   frame: wp.array[int, [int]] | None = None
   before_pos: wp.array[wp.vec3, [int, int]] | None = None
   before_rot: wp.array[wp.mat33, [int, int]] | None = None
+  ambient: wp.array[wp.float16, [int, int]] | None = None
   skip_hdr: bool = False
 
 

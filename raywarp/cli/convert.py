@@ -1,6 +1,6 @@
 """`raywarp convert IN.gltf OUT.xml`: a glTF 2.0 asset (.gltf / .glb) to a visual-only MJCF model
-(`raywarp.integrations.mujoco.from_gltf`, its meshes and textures beside it). Needs the `gltf` and
-`mujoco` extras.
+(`raywarp.integrations.mujoco.from_gltf`, its meshes and textures beside it). Needs the
+`mujoco` extra.
 """
 
 from __future__ import annotations
@@ -9,6 +9,7 @@ import argparse
 import math
 from pathlib import Path
 
+from raywarp._base.extras import require_extra
 from raywarp.cli.common import Sub
 
 
@@ -32,7 +33,11 @@ def run(args: argparse.Namespace) -> int:
     raise SystemExit(f"raywarp convert: --scale must be positive and finite, got {args.scale}")
   if args.normalize is not None and not (math.isfinite(args.normalize) and args.normalize > 0.0):
     raise SystemExit(f"raywarp convert: --normalize must be positive and finite, got {args.normalize}")
-  from raywarp.integrations.mujoco import from_gltf as to_mjcf  # noqa: PLC0415  # the gltf and mujoco extras
+  require_extra("mujoco", extra="mujoco")
+  from raywarp.integrations.mujoco import from_gltf as to_mjcf  # noqa: PLC0415  # the mujoco extra
 
-  print(to_mjcf.convert(args.source, args.out.parent, args.out.stem, args.scale, args.normalize))
+  try:
+    print(to_mjcf.convert(args.source, args.out.parent, args.out.stem, args.scale, args.normalize))
+  except (OSError, ValueError) as error:  # a missing or damaged asset: the message names it
+    raise SystemExit(f"raywarp convert: {error}") from error
   return 0

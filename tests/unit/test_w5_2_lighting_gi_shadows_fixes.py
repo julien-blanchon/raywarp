@@ -4,7 +4,6 @@ Reflections, Local Probes & AO fixes."""
 from __future__ import annotations
 
 import dataclasses
-import inspect
 import math
 
 import numpy as np
@@ -17,8 +16,6 @@ from raywarp._base.types import LightType
 from raywarp._base.warp_structs import warp_struct
 from raywarp.core.kernels import lighting, wf_common
 from raywarp.core.pipeline.frame import fields_changing
-from raywarp.core.shade.gi import relight as gi_relight
-from raywarp.core.shade.gi import schedule as gi_schedule
 from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import evaluators as light_evals
 from raywarp.core.shade.lights import grid as light_grid
@@ -69,15 +66,16 @@ def test_gi_tracks_wall_colour_and_update_gi() -> None:
       r.camera_pose.assign(np.array([[[0.0, -1.2, 1.0, 0.70710677, 0.0, 0.0, 0.70710677]]], np.float32))
       r.render()
       assert r.debug.gi_volume is not None
-      bakes_0 = len(r.debug.gi_rebakes().bakes)
+      assert r.debug.gi_rebakes().relights.tolist() == [0]
       assert r.outputs.indirect is not None
       ind_red = r.outputs.indirect.numpy()[0, 0].copy()
       assert ind_red[..., 0].mean() > ind_red[..., 2].mean()
 
-      # Non-linear wall albedo change (red -> blue) changes the indirect light.
+      # Non-linear wall albedo change (red -> blue) re-lights the volume, without another bake.
       r.per_world["material.base_color"].assign(np.array([[[0.2, 0.2, 0.8, 1.0]]], np.float32))
       r.render()
-      assert len(r.debug.gi_rebakes().bakes) > bakes_0
+      assert r.debug.gi_rebakes().relights.tolist() == [1]
+      assert len(r.debug.gi_rebakes().bakes) == 1
       ind_blue = r.outputs.indirect.numpy()[0, 0].copy()
       assert ind_blue[..., 2].mean() > ind_blue[..., 0].mean()
 
@@ -187,11 +185,3 @@ def test_p1_1_and_p1_2_light_grid_far_member_and_emission_fields() -> None:
   gf = wp.zeros(1, dtype=wp.int32, device=dev)
   wp.launch(_check_gf, dim=1, inputs=[lit], outputs=[gf], device=dev)
   assert int(gf.numpy()[0]) == 1
-
-
-def test_p1_6_and_p1_7_relight_fixes() -> None:
-  """Colored lights keep `_all_linear_slots_lit`, and `Schedule.update`/`step` refresh
-  `relight.shares`."""
-  assert "refresh_slots" in inspect.getsource(gi_schedule.Schedule.update)
-  assert "refresh_slots" in inspect.getsource(gi_schedule.Schedule.step)
-  assert "np.any(ap[:n_light_slots] > 0.0, axis=1)" in inspect.getsource(gi_relight.Relight._bake_slots)

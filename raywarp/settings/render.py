@@ -131,9 +131,9 @@ class RenderSettings:
   def check(self, declared: frozenset[str] = frozenset()) -> None:
     """Raises ValueError for groups that do not fit together: the sensor's effects and the post
     anti-aliasing without their outputs (`Sensor.check_outputs`), the penumbra filter with more
-    samples than it filters, the contact AO on a depth output that is not planar, and values
-    that do nothing because the effect they belong to is off (`_NEEDS`). `Renderer` runs it on
-    construction and on `update_settings`, with its `declared` per-world fields."""
+    samples than it filters, and values that do nothing because the effect they belong to is off
+    (`_NEEDS`). `Renderer` runs it on construction and on `update_settings`, with its `declared`
+    per-world fields."""
     self._check_used(declared)
     self.sensor.check_outputs(self.outputs)
     if self.taa_enabled() and self.aa.spp != 1:
@@ -146,9 +146,6 @@ class RenderSettings:
         f'sensor.ray_rolling_shutter beside {sorted(self.centred_outputs())} needs aa.mode="none": the pixel-centre '
         "geometry of a TAA frame has one camera pose, not one per row"
       )
-    if self.contact_ao() and self.outputs.depth is not None and self.outputs.depth.convention != "planar":
-      # The contact AO places points from planar depth (`shade/ao/contact.py`).
-      raise ValueError('lighting.contact_ao > 0 needs a planar depth output (outputs.depth.convention="planar"); set it to 0')
     if self.aa.scale < 1.0:
       unsupported = self.outputs.kinds & {"direct", "indirect", "shadow", "motion"}
       if unsupported:
@@ -237,11 +234,16 @@ class RenderSettings:
     taa = self.taa_enabled()
     if taa and self.outputs.motion is None:
       added["motion"] = internal_half_motion()
-    if "hdr" not in kinds:
-      added["hdr"] = internal_sqrt_hdr()
+    if taa or self.outputs.hdr is None:
+      added["hdr"] = internal_sqrt_hdr(self.outputs.hdr)
     if (self.contact_ao() or taa) and "depth" not in kinds:
       added["depth"] = DepthOutput()
     return replace_named(self.outputs, added) if added else self.outputs
+
+  @property
+  def shows_glass(self) -> bool:
+    """Whether clear glass is there: not with `transparency.enabled=False`."""
+    return self.transparency.enabled is not False
 
   def taa_enabled(self) -> bool:
     """Whether the 1-spp TAA pass runs (`aa.mode == 'taa'` on color renders)."""

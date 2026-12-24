@@ -40,7 +40,8 @@ class Shadows:
       shadow rays (C). One terminating walk per shadow ray (OptiX: the casters' any-hit programs
       multiply the transmittance in): a ray that meets no translucent caster costs a plain one.
     filter: "penumbra" smooths the soft shadows of every traced light in the image, as wide as each
-      penumbra; it takes 1 or 2 `samples` and `aa.spp=1` (more raise a ValueError) (R).
+      penumbra; it takes 1 or 2 `samples` and `aa.spp=1` (more raise a ValueError). The shadow of
+      a light below 1e-4 of display white is not smoothed: its noise shows only in `hdr` (R).
   """
 
   enabled: bool = True
@@ -103,18 +104,18 @@ class Lights:
       `Light.visible_in_primary_ray` (rect, disk, sphere and cylinder lights without geometry of
       their own; USD: Omniverse's `visibleInPrimaryRay`, false by default;
       `shade/lights/visible.py`); off: no light is seen (R).
-    contact_ao: strength of the contact ambient occlusion of the dynamic objects (0: off): an
-      analytic, deterministic occlusion of each pixel's indirect light (GI, environment, ambient;
-      never the lights' direct light) by box and sphere proxies of the moving instances (a
-      robot's links, grasped or randomised objects), which the GI probes and the environment's
-      visibility do not see; applied by the deferred display, which it turns on
-      (`shade/ao/contact.py`), from a planar depth output (a radial one raises). 0 is off
-      and free (its code is in a display kernel variant of its own); on, its cost
-      grows with the moving instances near what the pixels see (none: only the depth output). It
-      reconstructs view-space points as a pinhole camera's (an orthographic, fisheye or distorted
-      camera gets an approximate occlusion). Run time (R), but turning it on without a requested
-      depth adds that output: on the software path a render kernel of the new output word compiles
-      once, on OptiX a module of it is created.
+    contact_ao: strength of the contact ambient occlusion of the dynamic objects (0: off; 1: all
+      the light they block; 0.5: less, for the light that lit objects send back, which is not added;
+      about nearest to path tracing over six scenes with moving objects): an analytic,
+      deterministic occlusion of each pixel's indirect light (GI, environment, ambient; never the
+      lights' direct light) by box and sphere proxies of the moving
+      instances (a robot's links, grasped or randomised objects),
+      which the GI probes and the environment's visibility do not see; applied by the deferred
+      display, which it turns on (`shade/ao/contact.py`), from the depth output of any camera. 0 is
+      off and free; on, its cost grows with the moving instances near what the pixels see (none
+      move: only the depth output). Run time (R), but turning it on without a requested depth adds
+      that output: on the software path a render kernel of the new output word compiles once, on
+      OptiX a module of it is created.
     multi_bounce_ao: multi-bounce diffuse ambient occlusion approximation recovering colored
       indirect bounce energy in occluded crevices (R).
     directional_specular_ao: bent-cone directional specular ambient occlusion on environment and
@@ -130,7 +131,7 @@ class Lights:
   emissive_lights: bool = True
   max_exact: int | None = setting(8, ge=1, le=8, none="every light")
   visible_lights: bool = runtime_field(True)
-  contact_ao: float = runtime_field(0.35, ge=0, le=1)
+  contact_ao: float = runtime_field(0.5, ge=0, le=1)
   multi_bounce_ao: bool = runtime_field(True)
   directional_specular_ao: bool = runtime_field(True)
 

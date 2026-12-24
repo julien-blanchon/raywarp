@@ -24,6 +24,11 @@ r.render(state_0)  # one body_q -> instance pose kernel, then the frame; state s
 ```
 """
 
+# ruff: noqa: E402  # the modules below import newton
+from raywarp._base.extras import require_extra
+
+require_extra("newton", extra="newton")
+
 from raywarp.integrations.newton.api import binding as binding
 from raywarp.integrations.newton.api import scene as scene
 from raywarp.integrations.newton.binding import NewtonBinding as NewtonBinding

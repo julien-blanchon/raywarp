@@ -15,16 +15,13 @@ from raywarp.core.shade.lights import evaluators
 from raywarp.core.trace.accel import cutout, instances, query
 
 _CASES: list[tuple[Callable[..., object], tuple[str, ...]]] = [
-  (cutout.make_word_cut_away, ("compact", "live_uv", "world_uv", "bound")),
   (cutout.make_cut_triangle, ("has_mesh", "has_box")),
-  (query.unculled_queries, ("trees", "alpha_cutout")),
   (evaluators.make_punctual, ("has_spot", "bsdf_eval", "light_visibility")),
   (query.module_options, ("ordered",)),
   (rays.instance_pose, ("compact",)),
   (instances.pose_column, ("compact",)),
   (uploader.host_texture, ("srgb",)),
   (device.launch_bands, ("device", "n", "launch", "min_band", "per_core")),
-  (query.software_tracer, ("cull",)),
 ]
 
 

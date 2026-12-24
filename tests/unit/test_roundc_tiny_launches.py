@@ -7,7 +7,7 @@ import pytest
 import warp as wp
 
 import raywarp as rw
-from raywarp._base.types import RenderOrder, ShapeType
+from raywarp._base.types import ShapeType
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.post.grading import colorimetry, transform
 from raywarp.core.trace.accel import lbvh, reach
@@ -116,27 +116,6 @@ def test_grading_static_skips_prepare_launch_and_updates_in_place(monkeypatch: p
     assert float(record_field(g.look.numpy(), "saturation")[0]) == pytest.approx(0.25)
     r.render()
     assert launches == []
-
-
-# 3. CameraRig order resolution --------------------------------------------------------------------
-
-
-def test_camera_rig_static_mounted_skips_order_launch(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Mounted 1-row scene cameras with nworld >= 4 write MIXED once and skip both fill_ and
-  `_camera_order` on subsequent frames."""
-  with _host_scene(nworld=8) as r:
-    order_launches: list[int] = []
-    orig_tiled = r._rig._order_launch.launch_tiled
-
-    def counted(*args: object, **kwargs: object) -> None:
-      order_launches.append(1)
-      orig_tiled(*args, **kwargs)  # type: ignore[arg-type]
-
-    monkeypatch.setattr(r._rig._order_launch, "launch_tiled", counted)
-    r.render()
-    r.render()
-    assert order_launches == []
-    assert int(r._rig.order.numpy()[0][0]) == int(RenderOrder.MIXED)
 
 
 # 4. History begin/end launch reduction ------------------------------------------------------------

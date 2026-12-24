@@ -30,9 +30,10 @@ from raywarp.core.trace.optix.device.thin_fast_programs import FAST_ALPHA_TAIL, 
 from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RichPrograms,
 )
-from raywarp.core.trace.optix.device.thin_programs import THIN_CLOSEST_BATCH, THIN_SHADOW_BATCH, ThinPrograms, thin_raygen_name
-from raywarp.core.trace.optix.dispatch import pixel_raygens
-from raywarp.core.trace.optix.wavefront import OptixThinTracer, WavefrontRenderer, inline_fast_tier
+from raywarp.core.trace.optix.device.thin_programs import THIN_CLOSEST_BATCH, THIN_SHADOW_BATCH, ThinPrograms
+from raywarp.core.trace.optix.dispatch import _has_reflective, _max_rays_per_caster, inline_fast_tier, pixel_raygens
+from raywarp.core.trace.optix.thin_optix import OptixThinTracer
+from raywarp.core.trace.optix.wavefront import WavefrontRenderer
 
 if TYPE_CHECKING:
   from collections.abc import Callable
@@ -102,20 +103,23 @@ def spec_key(ctx: FrameContext) -> SpecKey:
 def _frame_programs(ctx: FrameContext) -> list[ProgramSource]:
   """The OptiX programs the first frame launches (one missing here compiles at its launch)."""
   eff = ctx.effective
-  tier = inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits, has_reflective=eff.glossy > 0)
+  tier = inline_fast_tier(
+    ctx,
+    out_bits=ctx.buffers.layout.bits,
+    has_reflective=_has_reflective(ctx),
+    max_rays_per_caster=_max_rays_per_caster(ctx),
+  )
   programs: list[ProgramSource] = []
-  if tier == "none" or eff.gi or eff.culling:
+  if eff.gi or eff.culling:
     programs += [ThinPrograms(name) for name in (THIN_CLOSEST_BATCH, THIN_SHADOW_BATCH, HIT_PROGRAMS)]
-  if tier == "none":
-    programs.append(ThinPrograms(thin_raygen_name(ctx.camera_model)))
-  elif tier == "fast":
+  if tier == "fast":
     raygen = fast_raygen_name(
       textured=eff.any_rgb and (eff.textures or eff.vertex_colors), coated=eff.any_rgb and (eff.clearcoat or eff.coat_layer)
     )
     programs += [FastPrograms(raygen), FastPrograms(HIT_PROGRAMS)]
     if eff.transparency:
       programs.append(FastPrograms(FAST_ALPHA_TAIL))
-  elif tier == "rich":
+  else:
     programs += [RichPrograms(name) for name in pixel_raygens(ctx)]
     programs.append(RichPrograms(HIT_PROGRAMS))
   return programs
@@ -168,7 +172,7 @@ class OptixRenderer:
   def _new_wavefront(self, scene: accel.OptixScene) -> WavefrontRenderer:
     """A tracer of `scene` with launch parameters and work buffers of its own."""
     me = weakref.proxy(self)  # the tracer is this renderer's: a strong reference back would be a cycle
-    tracer = OptixThinTracer(scene, self.device, cut_fn=lambda pipeline, launch: me._cut_thin(pipeline, launch))
+    tracer = OptixThinTracer(scene, self.device, cut_fn=lambda pipeline, make_launch: me._cut_thin(pipeline, make_launch))
     return WavefrontRenderer(self.device, tracer, scene=scene)
 
   def _open_scene(self) -> accel.OptixScene:
@@ -183,8 +187,8 @@ class OptixRenderer:
       raise RuntimeError("the OptiX renderer was closed")
     return self.wavefront
 
-  def _cut_thin(self, pipeline: ThinPipelineLike, launch: Callable[[wp.Stream], None]) -> None:
-    """Cuts a CUDA graph capture around `launch`, an OptiX launch of `pipeline`."""
+  def _cut_thin(self, pipeline: ThinPipelineLike, make_launch: Callable[[], Callable[[wp.Stream], None]]) -> None:
+    """Cuts a CUDA graph capture around the OptiX launch of `pipeline` that `make_launch` makes."""
     segments = graph.recording(wp.get_stream(self.device))
     if segments is None:
       raise RuntimeError("an OptiX launch is captured only inside Renderer.capture (OptixBackend.prepare)")
@@ -194,15 +198,20 @@ class OptixRenderer:
     build, self._unbuilt = self._unbuilt, False
     apart = build and self._apart is not None
 
-    def work(stream: wp.Stream) -> None:
-      sc = self._open_scene()
-      if apart:
-        sc.rebuild_apart(stream)
-      elif build:
-        sc.build(stream)
-      if build and (sc.worlds.handle != handle or sc.shared.handle != shared_handle):
-        raise RuntimeError("the OptiX IAS handle changed after the graph was captured")
-      launch(stream)
+    def make_work() -> Callable[[wp.Stream], None]:
+      launch = make_launch()
+
+      def work(stream: wp.Stream) -> None:
+        sc = self._open_scene()
+        if apart:
+          sc.rebuild_apart(stream)
+        elif build:
+          sc.build(stream)
+        if build and (sc.worlds.handle != handle or sc.shared.handle != shared_handle):
+          raise RuntimeError("the OptiX IAS handle changed after the graph was captured")
+        launch(stream)
+
+      return work
 
     def check() -> str | None:
       if self.closed or self.scene is None:
@@ -213,7 +222,7 @@ class OptixRenderer:
         return "the OptiX IAS handle changed after the graph was captured"
       return None
 
-    segments.cut(work, check=check)
+    segments.cut(make_work, check=check)
 
   def begin_frame(self) -> None:
     """A new frame: its first `refresh` writes and builds the structures."""

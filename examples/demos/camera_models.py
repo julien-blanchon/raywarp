@@ -59,7 +59,7 @@ def main(
       for f in range(frames):
         coefficients[:, 3, 0] = 0.35 * math.sin(2 * math.pi * f / frames)  # camera 3's k1
         distortion.assign(coefficients)
-        poses[:] = _common.orbit_pose(stage.view, f, frames, 40.0)
+        poses[:] = _common.turn_pose(stage.view, f, frames, 40.0)
         poses[:, 1] = _common.orbit_pose(half, f, frames, 40.0)  # pyrefly: ignore[bad-argument-type]
         r.camera_pose.assign(poses)
         stage.step()

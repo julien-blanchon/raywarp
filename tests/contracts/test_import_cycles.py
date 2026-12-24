@@ -160,7 +160,8 @@ def test_deferred_import_cycles_are_the_allowed_ones() -> None:
 LAYERS: Final = {
   "_base": 0,
   "_native": 0,
-  "_warp_compat": 0,
+  "_warp_private": 0,
+  "_warp_versions": 0,
   "cache": 0,
   "data": 0,
   "settings": 1,

@@ -7,7 +7,6 @@ import warp as wp
 from fixtures.conformance import module_loads
 
 import raywarp as rw
-from raywarp._base.types import RenderOrder
 
 XML = """
 <mujoco>
@@ -96,7 +95,7 @@ def test_random_toggling_compiles_nothing_and_matches_full_renders(scene):
 
 
 def test_invalid_ids_raise_on_the_next_render(scene):
-  s = _per_world_scene(scene)
+  s = _per_world_scene(scene).render()
   s.r.render(s.d, active=_ids([1, 1]))
   wp.synchronize()  # `poll` never waits: on a busy GPU the word lands later
   with pytest.raises(ValueError, match="distinct world ids"):
@@ -138,17 +137,3 @@ def test_a_world_rendered_again_restarts_its_history(scene):
   s.r.render(s.d, active=ids)
   s.r.render(s.d)  # every world again: world 0 restarts
   assert s.r.debug.history_length.numpy()[:, 0].tolist() == [1, 3]
-
-
-def test_auto_order_compares_the_listed_worlds_cameras_only(scene):
-  """RenderOrder.AUTO: an unlisted world whose camera differs does not turn MIXED off for the
-  listed ones; a listed one does."""
-  s = scene(XML, nworld=NWORLD, cam_res=RES, outputs=rw.Outputs.of("rgb"), per_world=rw.PerWorld(camera=["fovy"]))
-  fovy = s.r.per_world["camera.fovy"]
-  wide = fovy.numpy()
-  wide[0, 0] += 5.0  # world 0's camera
-  fovy.assign(wide)
-  s.r.render(s.d, active=_ids([4, -1, 2, 3, 1]))
-  assert int(s.r.context().cameras.order.numpy()[0][0]) == int(RenderOrder.MIXED)
-  s.r.render(s.d, active=_ids([4, 0, 2, 3, 1]))
-  assert int(s.r.context().cameras.order.numpy()[0][0]) == int(RenderOrder.TILED)

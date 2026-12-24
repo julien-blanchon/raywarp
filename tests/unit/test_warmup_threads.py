@@ -62,8 +62,7 @@ def _simulator_modules() -> list[wp.Module]:
 
 def _renderer_modules(r: rw.Renderer[mjw.Data]) -> list[wp.Module]:
   """The modules a Renderer's warm-up loads."""
-  default, render = warmup.first_frame(r.context(), r._backend).modules()
-  return default + render
+  return warmup.first_frame(r.context(), r._backend)
 
 
 def _caller_work(m: mjw.Model, d: mjw.Data, device: wp.Device) -> None:

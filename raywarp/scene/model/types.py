@@ -264,6 +264,10 @@ class TextureRef:
   uv_set: int = 0
 
 
+# `Scene.meta` key storing parsed `OmniLensDistortion*` parameters by camera name (in `.rayw`).
+CAMERA_LENS_META: Final = "usd.camera_lens"
+
+
 # No slots: the table is built from each camera's `vars` (`table.record_columns`).
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class Camera:

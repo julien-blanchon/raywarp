@@ -846,6 +846,21 @@ class GpuEnvironment:
 
 
 @final
+@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
+class GlassOff:
+  """The materials' colors with `transparency.enabled=False` (`derive.materials.glass_off`): clear
+  glass has alpha 0, which hides an instance from every ray.
+
+  Attributes:
+    factor: (1, nmaterial) what multiplies "material.base_color", a per-world one too.
+    color: (1, nmaterial) the scene's "material.base_color" times it.
+  """
+
+  factor: wp.array[wp.vec4, [int, int]]
+  color: wp.array[wp.vec4, [int, int]]
+
+
+@final
 @dataclasses.dataclass(kw_only=True)
 class GpuScene[S]:
   """GPU scene of one source model (see the module docstring).
@@ -908,6 +923,8 @@ class GpuScene[S]:
       the classes `Renderer.set_semantics` starts from (empty: none authored).
     report: load report.
     layers: the layered lobes' static tables (None: a source without them, e.g. MuJoCo).
+    glass_off: what "material.base_color" is with `transparency.enabled=False` (None: the scene
+      has no transmissive material).
   """
 
   device: wp.Device
@@ -948,6 +965,7 @@ class GpuScene[S]:
   instance_labels: list[str] = dataclasses.field(default_factory=list)
   report: LoadReport = dataclasses.field(default_factory=LoadReport)
   layers: LayerTables | None = None
+  glass_off: GlassOff | None = None
   dynamic_textures: DynamicTextureBank | None = None
   portals: HostPortals = dataclasses.field(default_factory=HostPortals.empty)
   light_link_mask: np.ndarray[[int], np.dtype[np.uint64]] | None = None
@@ -972,6 +990,14 @@ class GpuScene[S]:
   def camera_names(self) -> list[str]:
     """Names of the scene cameras, in order."""
     return list(self.cameras)
+
+
+def scene_tables(scene: GpuScene, *, glass: bool) -> Slots:
+  """The scene's tables; without `glass` (`transparency.enabled=False`) their material colors are
+  `GlassOff.color`."""
+  if glass or scene.glass_off is None:
+    return scene.tables
+  return {**scene.tables, "material.base_color": scene.glass_off.color}
 
 
 def shadow_transmit(scene: GpuScene) -> np.ndarray[[int, 3], np.dtype[np.float32]]:

@@ -31,7 +31,8 @@ images, then write `results/review.toml`; only images marked "ok" count in the a
 "newton optix" = "the lamps are missing"
 ```
 
-`costs` takes one feature away from raywarp's balanced preset at a time. Its two parts can run apart:
+`costs` turns off one feature of raywarp's balanced preset at a time, with the switches of
+`raywarp profile --features`. Its two parts can run apart:
 `--part images` renders and compiles every variant, `--part times` needs the GPU for itself.
 
 `matrix` measures raywarp alone over every scene: 1 to 4096 worlds, 128x128 to 3840x2160, native and
@@ -45,6 +46,18 @@ python -m benchmarks matrix-report --baseline 1a2b3c4   # tables, what scales ba
 Run it twice when kernels changed: the first run compiles, only the last row of a cell counts. A cell
 that does not fit in memory is followed by the largest half, quarter, ... of its worlds that does.
 `--files TABLE` measures one world of every scene file in a table instead.
+
+`robots` measures small images over many worlds, as in robot learning: MuJoCo Warp swings an arm in every
+world at another moment and raywarp draws it, with the physics step in the time and without:
+
+```bash
+python -m benchmarks robots                                    # atelier and franka, FAST and BALANCED, 128x128, 64 to 16384 worlds
+python -m benchmarks robots --mode quality fast-no-shadows    # other presets, or one without its shadows
+python -m benchmarks robots-report                             # images per second, memory, the peak, what each preset draws
+```
+
+A row is an error when the arm did not move, the image did not change, or it is blank. A preset stops at the
+first number of worlds that does not fit. The first run compiles: run it twice.
 
 `temporal` checks that the image stays calm: short films (nothing moves, the camera pans or circles,
 objects move, the world restarts, an object is lifted and put back, a light changes), native and
@@ -64,13 +77,41 @@ sparkle and crawling. The numbers cover only the films with a still camera.
 | Sparks per frame | pixels where that is more than 32 |
 | Old episode | how far the first frames after a restart are from those of a new renderer; 0 is right |
 
+## Scenes
+
+<!-- benchmark-scenes:begin (generated: python tools/settings_table.py --write) -->
+| scene | what it is | licence | source |
+| --- | --- | --- | --- |
+| `atelier` | Franka Atelier: a robotics workshop in the evening sun, two arms, a robot dog, glassware | own scene; CC0 assets (Poly Haven) and MuJoCo Menagerie robots, see ATTRIBUTION.md in the data | raywarp |
+| `bistro` | Bistro: a Paris street with 97 lamps, by day under a cloudy sky | CC-BY-4.0 (Amazon Lumberyard, NVIDIA ORCA); sky CC0-1.0 (Poly Haven) | [github.com](https://github.com/zeux/niagara_bistro) |
+| `blender_classroom` | Classroom by Christophe Seux: a dim room lit through its windows | CC0-1.0 | [blender.org](https://www.blender.org/download/demo-files/) |
+| `details` | Details: a mirror, thin bars, a screen with small text and glass, which temporal filters find hard | CC0-1.0, made for this benchmark | raywarp |
+| `franka` | Franka Panda over a plain floor with three cubes: the common robot-learning view | Apache-2.0 (robot: MuJoCo Menagerie, franka_emika_panda) | [github.com](https://github.com/google-deepmind/mujoco_menagerie) |
+| `glass` | A glass pane in the sun, stacked colour panes and cutout leaves | own test scene | raywarp |
+| `isaac_hospital` | Isaac Sim's hospital: corridors and rooms with furniture | NVIDIA Isaac Sim assets, for local use: not redistributed | [docs.isaacsim.omniverse.nvidia.com](https://docs.isaacsim.omniverse.nvidia.com/latest/assets/usd_assets_environments.html) |
+| `isaac_warehouse` | Isaac Sim's full warehouse: racks, pallets and ceiling lamps | NVIDIA Isaac Sim assets, for local use: not redistributed | [docs.isaacsim.omniverse.nvidia.com](https://docs.isaacsim.omniverse.nvidia.com/latest/assets/usd_assets_environments.html) |
+| `layered_glass` | Solid refractive glass | own test scene | raywarp |
+| `loading_yard` | Loading yard: the yard of an industrial building after rain, low sun, a robot dog and a fallen drum | own scene; CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data | raywarp |
+| `lobby_city` | A residential lobby with large windows, under a city sky | NVIDIA OpenUSD sample dataset (Residential Lobby); sky CC0-1.0 (Poly Haven) | [developer.nvidia.com](https://developer.nvidia.com/usd) |
+| `mega_warehouse` | Mega warehouse: eight 100 m aisles with racks to 10 m at night, 230 lamps, 27,712 instances | own scene; CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data | raywarp |
+| `morning_kitchen` | Morning kitchen: a family kitchen in the sun of a garden door, a Franka arm at the table | own scene; CC0 assets (Poly Haven, ambientCG) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data | raywarp |
+| `old_attic` | Old Attic: a cluttered attic of furniture, cloth and toys in low window light | NVIDIA Omniverse sample content, for local use | [docs.omniverse.nvidia.com](https://docs.omniverse.nvidia.com/usd/latest/usd_content_samples/sampled_assets.html) |
+| `polyhaven_apartment` | An apartment furnished with Poly Haven models | CC0-1.0 | [polyhaven.com](https://polyhaven.com) |
+| `sponza` | Intel's New Sponza: a courtyard with columns under a low sun and a sky | CC-BY-4.0 (Intel Corporation, Intel Graphics Research Samples) | [intel.com](https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html) |
+| `titration_bench` | Titration bench: a windowless teaching lab full of glassware, four ceiling panels, one task lamp, a Franka arm | own scene; CC0 assets and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data | raywarp |
+| `unitree_g1` | Unitree G1 humanoid on a checker floor | BSD-3-Clause (MuJoCo Menagerie, unitree_g1) | [github.com](https://github.com/google-deepmind/mujoco_menagerie) |
+<!-- benchmark-scenes:end -->
+
+"raywarp" as the source means that the scene was made for this project. The files of the scenes are not in this
+repository, except the small test scenes.
+
 ## Add a scene
 
 Create `scenes/<name>/scene.toml`; copy [atelier's](scenes/atelier/scene.toml). `data` is the folder of the
 files on Hugging Face or in this checkout, `[files]` names them, `original` is the format the scene was made in. An optional
 `usd_batch` is the same scene with smaller textures, used for more than one world. Then
 `python -m benchmarks export --scene <name>` writes the missing one of USD and MJCF. A `blend` file is
-needed only for `reference`. `[motion]`, `[contact]` and `[lamp]` say what `temporal`
+needed only for `reference`. `[robot]` names the arm that `robots` moves in a USD scene. `[motion]`, `[contact]` and `[lamp]` say what `temporal`
 moves, lifts and switches; [details](scenes/details/scene.toml) has all three. Scenes are looked up in `$RAYWARP_SCENES/<name>`, else in
 `~/.cache/raywarp/scenes/<name>`, downloaded on first use.
 

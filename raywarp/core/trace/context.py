@@ -304,7 +304,8 @@ class FrameContext[S]:
       the render launches, `resolve.camera_model`).
     nworld: worlds; `cameras` the camera rig (resolution, poses, bundles).
     buffers: the output buffers; `history` the temporal state (None without one); `left` the
-      pixels TAA should forget (`post/temporal/left.py`; None without TAA).
+      pixels TAA should forget (`post/temporal/left.py`; None without TAA); `ambient` each traced
+      pixel's ambient light (`shade/ao/contact.py`; None without contact AO).
     software: the software traversal's structures (mutable, shared with the Renderer).
     tables: the Renderer's own tables.
     light_grid: the light visibility grid (None: off or not built).
@@ -347,6 +348,7 @@ class FrameContext[S]:
   buffers: Buffers
   history: History | None
   left: wp.array[wp.uint8, [int, int, int]] | None
+  ambient: wp.array[wp.float16, [int, int]] | None
   software: SoftwareScene
   tables: RendererTables
   light_grid: Grid | None
@@ -392,6 +394,7 @@ class FrameContext[S]:
       frame=None if past is None else past.frame,
       before_pos=None if past is None else past.prev_instance_pos,
       before_rot=None if past is None else past.prev_instance_rot,
+      ambient=self.ambient,
       skip_hdr=self.params.skip_display == 2 and self.settings.outputs.hdr is None,
     )
 

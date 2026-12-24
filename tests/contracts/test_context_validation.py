@@ -36,7 +36,6 @@ def mjm() -> mujoco.MjModel:
 
 BAD_SETTINGS = [
   ({"post.tone_mapper": "filmic"}, r"post\.tone_mapper must be one of"),
-  ({"performance.render_order": "row"}, r"performance\.render_order must be one of"),
   ({"aa.spp": 0}, r"aa\.spp must be at least 1"),
   ({"shadows.samples": 0}, r"shadows\.samples must be in \[1, 256\]"),
   ({"transparency.max_layers": 0}, r"transparency\.max_layers must be at least 1"),
@@ -93,7 +92,6 @@ def test_choice_ids_follow_the_literals() -> None:
   """The Features / Params id tables list exactly the choices of their settings' annotations,
   and the device enums agree with them."""
   assert {m.name.lower(): int(m) for m in core_types.ToneMapper} == fields.TONE_MAPPERS
-  assert {m.name.lower(): int(m) for m in core_types.RenderOrder} == fields.RENDER_ORDERS
   assert rw.settings.outputs.KINDS == fields.choices(fields.OutputKind)
 
 
@@ -220,7 +218,9 @@ def test_renderer_boundary_types(mjm: mujoco.MjModel) -> None:
   for resolution in ((8, 8, 8), (8.0, 8), (True, 8), "88"):
     with pytest.raises(ValueError, match="resolution must be"):
       rw.Renderer(scene, nworld=1, resolution=resolution)  # pyrefly: ignore[bad-argument-type]
-  with pytest.raises(TypeError, match="settings must be a RenderSettings"):
+  with pytest.raises(
+    TypeError, match=r"settings must be a RenderSettings, got dict .*rw\.RenderSettings\(\)\.replace\(rw\.FAST\)"
+  ):
     rw.Renderer(scene, nworld=1, resolution=(8, 8), settings={"exposure.mode": "manual", "exposure.ev100": 2.0})  # pyrefly: ignore[bad-argument-type]
   with pytest.raises(TypeError, match=r"PerWorld\.alpha must be a bool"):
     rw.PerWorld(material=["base_color"], alpha="no")  # pyrefly: ignore[bad-argument-type]
@@ -307,8 +307,7 @@ def test_env_id_range(mjm: mujoco.MjModel) -> None:
   r = rw.Renderer(scene, nworld=2, resolution=(8, 8), per_world=rw.PerWorld(env=["id"]))
   r.per_world["env.id"].assign(np.array([0, 2], dtype=np.int32))
   d = mjw.put_data(mjm, mujoco.MjData(mjm), nworld=2)
-  r.render(d)  # checked on the device (clamped meanwhile), reported by the next render
-  with pytest.raises(ValueError, match=r"env.id must be in \[0, 2\)"):
+  with pytest.raises(ValueError, match=r"env.id must be in \[0, 2\)"):  # the first render reports its own
     r.render(d)
 
 

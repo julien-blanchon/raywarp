@@ -22,16 +22,12 @@ from raywarp.core.shade.materials.octahedral import oct_encode
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
-# Bit flags for Wavefront per-pixel penumbra state accumulation (`ShadowBatch.soft_state_bits`).
-SOFT_BIT_ANY: Final = 1 << 0
-SOFT_BIT_LIT: Final = 1 << 1
-SOFT_BIT_DARK: Final = 1 << 2
-
 
 @wp.struct
 class Penumbra:
   """A pixel's soft shadows, for the filter: their light with and without shadow, the width in
-  pixels weighted by the blocked light (`weight`), and whether any light is seen or blocked."""
+  pixels weighted by the blocked light (`weight`), and whether any light is seen or blocked.
+  `shown`: the exposure of the display (`too_dim`)."""
 
   lit: wp.vec3
   unlit: wp.vec3
@@ -39,6 +35,19 @@ class Penumbra:
   weight: float
   any_lit: wp.bool
   any_dark: wp.bool
+  shown: float
+
+
+# Displayed luminance below which the noise of a light's shadow does not show: about 0.33/255 of
+# display white.
+DIM: Final = 1.0e-4
+
+
+@wp.func(inline=True)
+def too_dim(y: float, shown: float) -> bool:
+  """Whether light of luminance `y` is too dim at the display's exposure `shown` for its shadow to
+  need the filter (`ambient.display_exposure`; 0 before the first metering: none is)."""
+  return y * shown < wp.static(DIM) and shown > 0.0
 
 
 @wp.func(inline=True)

@@ -456,6 +456,35 @@ def test_relit_update_reads_the_authored_maps_untinted() -> None:
     np.testing.assert_array_equal(image[1], image[0])  # equal inputs, equal images
 
 
+def test_a_probe_update_measures_the_lights_shares_again() -> None:
+  """An update of the shared maps, asked for (`update_gi`) or periodic (`gi.update_every`), also
+  traces how much of the light each lamp gives: colour changes after it recombine the new shares."""
+  per_world = rw.PerWorld(light=["color", "strength"])
+  with _renderer(2, scene=_room(lamp=True), per_world=per_world) as r:
+    colors, strengths = r.per_world["light.color"].numpy().copy(), r.per_world["light.strength"].numpy().copy()
+    colors[1, 1] = (1.0, 0.25, 0.1)
+    _lamps(r, colors, strengths)
+    _hdr(r)
+
+    def forget() -> wp.array:
+      vol = r.debug.gi_volume
+      assert vol is not None and vol.relight is not None
+      vol.relight.shares.zero_()
+      return vol.relight.shares
+
+    shares = forget()
+    _hdr(r)
+    assert not shares.numpy().any()  # a frame without an update leaves them alone
+    r.update_gi()
+    _hdr(r)
+    assert shares.numpy().any()
+    r.update_settings({"gi.update_every": 1})
+    _hdr(r)
+    shares = forget()
+    _hdr(r)
+    assert shares.numpy().any()
+
+
 def test_relit_worlds_depend_on_their_own_inputs_only() -> None:
   """BUG-E15 / I16: a relit world's image is a function of its own inputs: the shared volume is
   baked with the scene's authored inputs, whatever world 0 holds or the renderer met before (a

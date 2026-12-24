@@ -141,7 +141,7 @@ def host_scene(path: Path) -> rw.Scene:
   if path.suffix == ".rayw":
     return rw.Scene.load(path)
   if path.suffix in (".gltf", ".glb"):
-    import raywarp.formats.gltf  # noqa: PLC0415  # the gltf extra, on use
+    import raywarp.formats.gltf  # noqa: PLC0415  # on use
 
     return raywarp.formats.gltf.load(path, lighting=rw.Lighting.studio())
   import raywarp.formats.usd  # noqa: PLC0415  # the usd extra, on use
@@ -197,6 +197,15 @@ def orbit_pose(view: View, frame: int, frames: int, degrees: float = 60.0) -> np
   """(7,) pose of `view` turned about the vertical through its target: a back-and-forth swing of
   `degrees` over the clip (the clip loops)."""
   return orbit(view, 0.5 * degrees * math.sin(2.0 * math.pi * frame / max(frames, 1)))
+
+
+def turn_pose(view: View, frame: int, frames: int, degrees: float) -> np.ndarray:
+  """(7,) pose of `view` looking left and right from where it stands, `degrees` in all: inside a
+  room, where an orbit would take the camera through the walls."""
+  (x, y, z), target, _ = view
+  a = math.radians(0.5 * degrees) * math.sin(2.0 * math.pi * frame / max(frames, 1))
+  dx, dy = target[0] - x, target[1] - y
+  return look_at((x, y, z), (x + dx * math.cos(a) - dy * math.sin(a), y + dx * math.sin(a) + dy * math.cos(a), target[2]))
 
 
 def pose_cameras(r: rw.Renderer, pose: np.ndarray) -> None:

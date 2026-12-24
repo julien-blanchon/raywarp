@@ -74,6 +74,7 @@ class Part:
     texcoord: (m, 2) texture coordinates of a surface (dim 2 / 3; empty: none, no texture maps).
     face_texcoord: (k, 3) `texcoord` row of each corner of `faces` (with `texcoord`). The side
       walls read the row of their vertex id (MuJoCo's convention).
+    name: what a message calls it ("": its index).
   """
 
   dim: Dim
@@ -87,6 +88,7 @@ class Part:
   material: MaterialId = NO_MATERIAL
   texcoord: Uvs = dataclasses.field(default_factory=lambda: np.zeros((0, 2), np.float32))
   face_texcoord: Triangles = dataclasses.field(default_factory=lambda: np.zeros((0, 3), np.int32))
+  name: str = ""
 
 
 def _check(i: int, p: Part, nvert: int) -> None:
@@ -150,6 +152,7 @@ class Deformables[NDeformable: IntVar, NFlexPrim: IntVar]:
     max_material: the largest material id of the parts (-1: none); `check_materials`.
     faces, borders: host per-part global-id triangles / boundary edges of the dim-2 / 3 parts.
     init_vert: (nvert, 3) float32 vertex positions the BVHs are first built from.
+    ropes: the name of each dim-1 part that has segments (what OptiX does not trace).
   """
 
   nprim: int
@@ -169,6 +172,7 @@ class Deformables[NDeformable: IntVar, NFlexPrim: IntVar]:
   faces: tuple[Triangles, ...]
   borders: tuple[Pairs, ...]
   init_vert: Points
+  ropes: tuple[str, ...]
 
   @property
   def count(self) -> int:
@@ -229,6 +233,7 @@ class Deformables[NDeformable: IntVar, NFlexPrim: IntVar]:
       faces=tuple((p.faces + p.vertadr).astype(np.int32) for p in parts),
       borders=tuple((p.borders + p.vertadr).astype(np.int32) for p in parts),
       init_vert=init_vert,
+      ropes=tuple(p.name or f"deformable {i}" for i, p in enumerate(parts) if p.dim == SEGMENTS and len(p.edges)),
     )
 
   def check_materials(self, nmaterial: int) -> None:

@@ -2,8 +2,8 @@
 `history.History`) and the first hit's history (`make_write_history`: exact motion through the
 previous instance and camera poses and projection, with its status: `FlowStatus`).
 
-Compiled in only when the motion output is (`Features.history`), invoked from the Wavefront
-finalize kernels (`core/kernels/wf_finalize.py`).
+Compiled in only when the motion output is (`Features.history`), invoked from
+`trace.optix.rich_post`.
 
 Determinism: no atomics feed a color. Same seed, inputs and reset pattern -> bitwise identical
 images.
@@ -232,7 +232,7 @@ def make_reproject(f: Features, model: primary.CameraModel):
   outside its image keeps its motion (OUT_OF_FRAME). The projection is camera model `model`'s.
   """
   bundle = model.bundle
-  project = camera.make_project(fisheye=model.distortion)
+  project = camera.make_project(distortion=model.distortion)
   compact = f.compact_poses
   pose = trace.instance_pose(compact=compact, bound=f.bound)
   column = instances.pose_column(compact=compact, bound=f.bound)
@@ -262,7 +262,7 @@ def make_reproject(f: Features, model: primary.CameraModel):
       return wp.vec2(0.0), -1.0, wp.static(unknown)
     prev = previous_pixel(tmp, pix, worldid)
     camera_static = prev.pos == pix.pos and prev.rot == pix.rot and prev.fovy == pix.fovy and prev.intrinsics == pix.intrinsics
-    camera_static = camera_static and prev.distortion == pix.distortion
+    camera_static = camera_static and (wp.static(not model.distortion) or prev.distortion == pix.distortion)
     g = hit.instance_id
     if g == -1:
       if camera_static:

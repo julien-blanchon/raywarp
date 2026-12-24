@@ -10,13 +10,13 @@ from __future__ import annotations
 
 import dataclasses
 import fnmatch
-import functools
 from typing import Final, final
 
 from raywarp._base.named import field_value
 from raywarp.core.kernels.abi.features import SMALL_LIGHTS_MAX, Features, small_form
-from raywarp.settings import PRESETS, RenderSettings, Sensor
+from raywarp.settings import RenderSettings, Sensor
 from raywarp.settings.fields import REFLECTION_SHADOWS
+from raywarp.settings.presets import chosen
 
 _REFLECTION_SHADOW_NAMES: Final = {v: k for k, v in REFLECTION_SHADOWS.items()}
 # Why `lighting.max_exact` and `shadows.max_casters` change nothing in a small scene.
@@ -127,7 +127,7 @@ def cost_class(f: Features, settings: RenderSettings | None = None) -> tuple[str
 
 def _unused(s: RenderSettings, f: Features, *, lut: bool) -> tuple[Row, ...]:
   """One row per effect that is off while settings only it reads were changed: they do nothing
-  now. A value of the default or of a preset is not one the user chose."""
+  now (`settings.presets.chosen`)."""
   unlit = "surfaces.shading is unlit"
   effects = (
     (f.unlit, unlit, ("exposure.*", "lighting.*")),
@@ -140,27 +140,20 @@ def _unused(s: RenderSettings, f: Features, *, lut: bool) -> tuple[Row, ...]:
     (not f.fog, "no fog: atmosphere.end is not above start, and haze is 0", ("atmosphere.color",)),
     (s.lighting.fill == 0.0 and not f.unlit, "lighting.fill is 0", ("lighting.fill_color",)),
     (not lut, "no color table is set", ("grading.lut_*",)),
+    (not f.orm_map and not f.unlit, "no material has an occlusion map", ("lighting.multi_bounce_ao",)),
+    (f.env_background, "the environment map is the background", ("environment.background_color",)),
   )
-  values = s.flat()
+  values = chosen(s)
   rows: list[Row] = []
   for off, why, patterns in effects:
     changed = [
       f"{name}={value!r}"
       for name, value in values.items()
-      if off
-      and any(fnmatch.fnmatchcase(name, p) for p in patterns)
-      and not name.endswith(".enabled")
-      and value not in _known_values(name)
+      if off and any(fnmatch.fnmatchcase(name, p) for p in patterns) and not name.endswith(".enabled")
     ]
     if changed:
       rows.append(Row(feature="unused", setting=", ".join(changed), resolved="ignored", why=why))
   return tuple(rows)
-
-
-@functools.cache
-def _known_values(name: str) -> tuple[object, ...]:
-  """The values of setting `name` in the default and the presets."""
-  return (RenderSettings().flat()[name], *(p[name] for p in PRESETS.values() if name in p))
 
 
 def _rows(s: RenderSettings, f: Features, *, declared: frozenset[str], lut: bool, ambient: bool) -> tuple[Row, ...]:
@@ -207,8 +200,10 @@ def _image_effects(s: RenderSettings, f: Features, *, declared: frozenset[str], 
   filtered = s.soft_shadow_filter() and f.shadows
   graded = any(name.startswith("grading.") for name in declared)
   display = s.outputs.rgb is not None or s.outputs.luminance is not None
+  lit = ", ".join(k for k in ("direct", "indirect", "shadow") if k in s.outputs.kinds)
+  moved = f"moves the ray of {lit} too: up to half a pixel off the other outputs, not averaged" if lit else ""
   return (
-    _asked("taa", f"aa.mode={s.aa.mode!r}", asked=s.aa.mode == "taa", on=s.taa_enabled(), off_why=no_color),
+    _asked("taa", f"aa.mode={s.aa.mode!r}", asked=s.aa.mode == "taa", on=s.taa_enabled(), off_why=no_color, on_why=moved),
     Row(
       feature="upscaling",
       setting=f"aa.scale={s.aa.scale!r}",

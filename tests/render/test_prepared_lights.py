@@ -129,10 +129,9 @@ def test_capped_source_within_its_cap_takes_every_light(cap: int) -> None:
     "sources.Source[wp.Vector[int, int]]",
     sources.make_source(nlight=-1, culling=False, cap=cap, has_spot=True),
   )
-  exact = sources.make_exact_test(nlight=-1, culling=False, cap=cap, has_spot=True)
   lit = _inputs(2)
   geo, _ = _outputs()
-  result = wp.full((2, 4), -9, dtype=int, device="cpu")
+  result = wp.full((2, 3), -9, dtype=int, device="cpu")
 
   @wp.kernel
   def inspect(
@@ -142,14 +141,13 @@ def test_capped_source_within_its_cap_takes_every_light(cap: int) -> None:
     # Out:
     result: wp.array2d[int],
   ):
-    """Capture each world's slots, their count and the exact-light test of both lights."""
+    """Capture each world's slots and their count."""
     w = wp.tid()
     point, normal = wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0)
     slots, _first, last, _rest = source.begin(geo, lit, w, point, normal)
     result[w, 0] = last
     for j in range(last):
       result[w, 1 + j] = source.light_of(lit, slots, j)
-    result[w, 3] = int(exact(geo, lit, w, 0, point, normal)) + 2 * int(exact(geo, lit, w, 1, point, normal))
 
   wp.launch(inspect, dim=2, inputs=[lit, geo], outputs=[result], device="cpu")
-  np.testing.assert_array_equal(result.numpy(), [[2, 0, 1, 3], [2, 0, 1, 3]])
+  np.testing.assert_array_equal(result.numpy(), [[2, 0, 1], [2, 0, 1]])

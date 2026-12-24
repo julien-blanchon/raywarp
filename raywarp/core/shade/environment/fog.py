@@ -14,16 +14,13 @@ per camera sample after layers are composited and into reflection hits; every va
 
 from __future__ import annotations
 
-from collections.abc import Callable
 from typing import Final
 
 import warp as wp
 
-from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays, FogEnvironment
+from raywarp.core.kernels.abi.structs import EnvFields, FogEnvironment
 from raywarp.core.kernels.abi.tables import batched1d, exposure_at
-from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.kernels.generic import device_generic
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -155,37 +152,3 @@ def fog_ahead[E: FogEnvironment](
     dist,
   )
   return 1.0 - hidden, batched1d(env.fog_color, worldid) * (hidden / fog_exposure(env, worldid, exposure))
-
-
-@specialize
-def make_apply_fog(setting: Callable[[int, int, int], bool]):
-  """apply_fog(env, worldid, radiance, origin, direction, instance_id, dist, exposure): `radiance`
-  of a ray `(origin, direction)` whose hit is `instance_id` at `dist` (-1: a miss, as far as
-  MuJoCo's MAXVAL) seen through the world's linear + exponential (uniform or height) fog, at the
-  pixel's `exposure` (world x camera lens; auto-exposure tracked via `fog_exposure`). A tier build
-  compiles the fog in and reads it at run time (`setting`, the build's `toggles.setting_on`,
-  `toggles.FOG`: the radiance as it is off)."""
-
-  @wp.func
-  def apply_fog(
-    # Model:
-    env: EnvironmentArrays,
-    # In:
-    worldid: int,
-    radiance: wp.vec3,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    instance_id: int,
-    dist: float,
-    exposure: float,
-  ) -> wp.vec3:
-    """The ray's radiance through the fog (see the module doc)."""
-    if not setting(env.params.rt.flags, env.bits2, wp.static(toggles.FOG)):
-      return radiance
-    d = dist
-    if instance_id == -1:
-      d = float(MJ_MAXVAL)
-    share, fog = fog_ahead(env, worldid, origin, direction, d, exposure)
-    return radiance * share + fog
-
-  return apply_fog

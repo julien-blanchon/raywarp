@@ -1,13 +1,13 @@
 {
  "materials": "c2059546938ade035452c0ea",
  "lights_area": "6f6fbcba5f06fba27c9d8d90",
- "cutouts": "c0629aa2fffbf80351b6a698",
- "instancing": "d2e66b38ccd122d113fa1a47",
- "environment": "1f1b610fa6b3799ef6cdec3e",
+ "cutouts": "9c70ecac6dfd15a3e5bc966a",
+ "instancing": "d8dff68011ab576906073362",
+ "environment": "81c00312c42eaf0b74ff9ef3",
  "ies_fixtures": "49f393b63215751acd6e623e",
- "meshes": "91dc8c7f16343f5dbcc14ab3",
- "mdl": "ca893e503e8627b18c25d55c",
- "mtlx": "c64875de855eb75b9a466d80",
- "layered_coat": "f707081931973a2f186593d7",
- "layered_fuzz": "e00ffe6664f2e89b261a01c1"
+ "meshes": "8d6c5b6bfeba5c1139fd2865",
+ "mdl": "b8222b27ae115eb74514b14d",
+ "mtlx": "6dd1041b4e18e3a9cfbc5711",
+ "layered_coat": "458dfbdcaa2bbd78daf4dde7",
+ "layered_fuzz": "f1d54af32fc9a365dc11e244"
 }

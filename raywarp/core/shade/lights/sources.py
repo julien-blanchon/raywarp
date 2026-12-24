@@ -27,7 +27,7 @@ from typing import Final, NamedTuple, final
 import warp as wp
 
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.features import RUNTIME_LIGHTS, Features
+from raywarp.core.kernels.abi.features import RUNTIME_LIGHTS
 from raywarp.core.kernels.abi.rays import GeometryFields
 from raywarp.core.kernels.generic import concrete, device_generic, specialize
 from raywarp.core.post.grading import color
@@ -94,7 +94,6 @@ STATIC_CELL: Final = -2
 # `Counts.toggle`: the run-time cap of the camera rays / of the glossy-reflection hits
 # (`Toggles.light_cap` / `hit_light_cap`); STATIC_CAP: the compiled cap alone (the GI probe rays).
 STATIC_CAP: Final = -1
-CAMERA_CAP: Final = 0
 HIT_CAP: Final = 1
 
 
@@ -122,14 +121,6 @@ class Counts(NamedTuple):
 STATIC: Final = Counts()
 
 
-def counts_of(f: Features, toggle: int) -> Counts:
-  """How the capped sources of build `f` read their cap `toggle` at run time: a counted tier
-  build as is (`Features.run_counts`), a build reading `toggles.RUN_COUNTS` within its
-  compiled cap, else not."""
-  run = toggles.reads(f, toggles.RUN_COUNTS)
-  return Counts(toggle=toggle, dual=f.run_counts, run=run, switches=toggles.switches_of(f))
-
-
 # entries(lit, head) -> the loop's entries after the source's lights (the headlight: 0 or 1);
 # is_head(lit, j, last) -> whether entry `j` of a loop over the source's entries first..last-1 is
 # the headlight's; light_at(lit, worldid, li, head_dir, head) -> the light of entry `li`;
@@ -138,16 +129,6 @@ type Entries = Callable[[Lights, wp.vec3], int]
 type IsHead = Callable[[Lights, int, int], bool]
 type LightAt = Callable[[Lights, int, int, wp.vec3, wp.vec3], Light]
 type WithHead = Callable[[Lights, wp.vec3, wp.vec3], wp.vec3]
-
-
-@final
-class HeadEntries(NamedTuple):
-  """A light loop's entries past the source's lights (`make_entries`)."""
-
-  entries: Entries
-  is_head: IsHead
-  light_at: LightAt
-  with_head: WithHead
 
 
 @specialize
@@ -178,82 +159,6 @@ def _make_run_cap(cap: int, *, toggle: int, dual: bool, switches: int, bound: in
   return run_cap
 
 
-@specialize
-def make_entries(*, headlight: bool, bound: int = 0):
-  """The entries of a light loop past the source's lights: the camera headlight as one more entry
-  (`headlight`, Features.headlight; light id `punctual.HEADLIGHT`, `punctual.light_at`) or none (the
-  loop's code is the plain fetch). The loop picks entry j's id: the source's `light_of` unless
-  `is_head` (j past `last`). `bound` (Features.bound): the entry reads the build word's headlight
-  bit (`toggles.CLASS_HEADLIGHT`), off: the loop is the headlight-free one."""
-  gate = toggles.bound_on(bound)
-
-  @wp.func(inline=True)
-  def on(
-    # Model:
-    lit: Lights,
-  ) -> bool:
-    """Whether the headlight's entry is compiled in and its class bit on."""
-    if wp.static(headlight):
-      return gate(lit.bits, wp.static(toggles.CLASS_HEADLIGHT))
-    return False
-
-  @wp.func(inline=True)
-  def entries(
-    # Model:
-    lit: Lights,
-    # In:
-    head: wp.vec3,
-  ) -> int:
-    """1 for the headlight's entry when it is on (`head` nonzero), else 0."""
-    if on(lit):
-      if wp.length_sq(head) > 0.0:
-        return 1
-    return 0
-
-  @wp.func(inline=True)
-  def is_head(
-    # Model:
-    lit: Lights,
-    # In:
-    j: int,
-    last: int,
-  ) -> bool:
-    """Whether entry `j` (of first..last-1 and the `entries` past them) is the headlight's."""
-    if on(lit):
-      return j >= last
-    return False
-
-  @wp.func(inline=True)
-  def light_at(
-    # Model:
-    lit: Lights,
-    # In:
-    worldid: int,
-    li: int,
-    head_dir: wp.vec3,
-    head: wp.vec3,
-  ) -> Light:
-    """Light `li` (`punctual.light_at`; without the headlight: `punctual.fetch`)."""
-    if on(lit):
-      return punctual.light_at(lit, worldid, li, head_dir, head)
-    return punctual.fetch(lit, worldid, li)
-
-  @wp.func(inline=True)
-  def with_head(
-    # Model:
-    lit: Lights,
-    # In:
-    total: wp.vec3,
-    head_c: wp.vec3,
-  ) -> wp.vec3:
-    """`total` plus the headlight's term `head_c` (without the headlight: `total`)."""
-    if on(lit):
-      return total + head_c
-    return total
-
-  return HeadEntries(entries, is_head, light_at, with_head)
-
-
 def make_source(
   *,
   nlight: int,
@@ -279,86 +184,6 @@ def make_source(
   if cap <= 0:
     return _uncapped(cell_range, cell_light, culling=culling, bound=bound)
   return _capped(cell_range, cell_light, cap=cap, has_spot=has_spot, ies=ies, counts=counts, bound=bound)
-
-
-@specialize
-def make_exact_test(
-  *,
-  nlight: int,
-  culling: bool,
-  cap: int,
-  has_spot: bool,
-  ies: bool = False,
-  counts: Counts = STATIC,
-  bound: int = 0,
-):
-  """exact(geo, lit, worldid, li, point, normal): whether the light loop of `make_source`'s
-  arguments shades light `li` exactly at (`point`, `normal`): uncapped, every light of the cell
-  is; capped, `li` is in the cell and fewer than the cap of its lights rank strictly above it
-  (the same cheap estimate as `_capped`'s ranking; a tie counts as exact). For the reflection
-  hits' emissive panels (`reflections.panel_light`): a panel's emission is seen in a mirror
-  unless the shading point's exact light term already integrates it. One pass over the cell,
-  only where a reflection ray meets a panel light under a cap."""
-  cell_range, cell_light = make_cell(nlight, culling=culling, bound=bound)
-  estimate = _make_estimate(has_spot=has_spot, bound=bound)
-  ies_estimate = _make_ies_estimate(has_spot=has_spot, bound=bound)
-  reads = counts.reads()
-  run_cap = _make_run_cap(max(cap, 0), toggle=counts.toggle, dual=counts.dual, switches=counts.switches, bound=bound)
-  gate = toggles.bound_on(bound)  # the IES class bit (`bound`: Features.bound)
-
-  @wp.func(inline=True)
-  def rank_y(
-    # Model:
-    lit: Lights,
-    # In:
-    worldid: int,
-    li: int,
-    point: wp.vec3,
-    normal: wp.vec3,
-  ) -> float:
-    """The ranking luminance of light `li` at the point (`_capped`'s)."""
-    if wp.static(ies):
-      if gate(lit.bits, wp.static(toggles.CLASS_IES)):
-        rank, _e = ies_estimate(lit, worldid, li, point, normal)
-        return color.luminance(rank)
-    rank, _e = estimate(lit, worldid, li, point, normal)
-    return color.luminance(rank)
-
-  @wp.func
-  @device_generic
-  def exact[G: GeometryFields](
-    # Model:
-    geo: G,
-    lit: Lights,
-    # In:
-    worldid: int,
-    li: int,
-    point: wp.vec3,
-    normal: wp.vec3,
-  ) -> bool:
-    """Whether light `li` is shaded exactly at the point (see `make_exact_test`)."""
-    k_cap = int(wp.static(max(cap, 0)))  # pyrefly: ignore[unnecessary-type-conversion]  # a variable (reassigned below), not a constant
-    if wp.static(reads):
-      k_cap = run_cap(geo.rt, geo.bits2)
-    cell, first, last, _far = cell_range(lit, worldid, point, normal)
-    found = bool(False)
-    # A cell within the cap shades every light exactly (`_capped`); past it, only lights of a
-    # positive estimate take a slot, ranked until `k_cap` of them rank above `li`.
-    ranked = k_cap > 0 and last - first > k_cap
-    y = float(0.0)
-    if ranked:
-      y = rank_y(lit, worldid, li, point, normal)
-    above = int(0)
-    for j in range(first, last):
-      other = cell_light(lit, cell, j)
-      if other == li:
-        found = True
-      elif ranked and above < k_cap:
-        if rank_y(lit, worldid, other, point, normal) > y:
-          above += 1
-    return found and (not ranked or (y > 0.0 and above < k_cap))
-
-  return exact
 
 
 @wp.func

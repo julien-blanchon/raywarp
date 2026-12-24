@@ -1,4 +1,5 @@
-"""The docs cannot rot: every ```python block of docs/*.md and README.md runs, on the CPU device.
+"""The docs cannot rot: every ```python block of docs/*.md and README.md runs, on the CPU device
+(a page with a block that needs a CUDA device: on that device, where there is one).
 
 The blocks of one page run in order in one namespace (a page reads like a notebook), in a
 temporary working directory. A block whose first line is a marker comment is skipped unless its
@@ -57,6 +58,14 @@ def missing(code: str) -> str | None:
   return None
 
 
+def device_of(found: list[tuple[int, str]]) -> str:
+  """The device a page's blocks run on: they share one namespace, so one that needs CUDA takes all
+  of them there."""
+  markers = [_MARKER.match(code.split("\n", 1)[0].strip()) for _, code in found]
+  needs = {need for m in markers if m is not None and m.group(2) for need in m.group(2).split()}
+  return "cuda:0" if "cuda" in needs and wp.is_cuda_available() else "cpu"
+
+
 def test_markers_are_known():
   """A typo in a marker would silently run (or skip) a block."""
   for page in PAGES:
@@ -73,7 +82,7 @@ _DEFAULT_PAGES = frozenset({"settings.md"})
 
 @pytest.mark.parametrize("page", PAGES, ids=lambda p: p.name)
 def test_page_snippets_run(page, tmp_path, monkeypatch):
-  """Runs the page's python blocks in order on the CPU device."""
+  """Runs the page's python blocks in order on the page's device (`device_of`)."""
   found = blocks(page)
   if not found:
     pytest.skip("no python blocks")
@@ -94,7 +103,7 @@ def test_page_snippets_run(page, tmp_path, monkeypatch):
   monkeypatch.setitem(sys.modules, module.__name__, module)
   namespace: dict[str, object] = vars(module)
   ran = 0
-  with wp.ScopedDevice("cpu"):
+  with wp.ScopedDevice(device_of(found)):
     for line, code in found:
       if missing(code) is not None:
         continue

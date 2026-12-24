@@ -16,6 +16,7 @@ from raywarp.core.kernels import ambient, layer
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
+from raywarp.core.kernels.generic import concrete
 from raywarp.core.shade.environment import envmap, ibl
 from raywarp.core.shade.lights import area as area_lights
 from raywarp.core.shade.lights import evaluators, ltc, pack, portals, punctual, sources
@@ -23,6 +24,8 @@ from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.materials import material
 from raywarp.core.shade.materials.material import Lobes, Surface
 from raywarp.core.shade.reflections import fade as refl_fade
+from raywarp.core.trace.optix.device.thin_fast_common import RichEnvironmentArrays, rich_env_from
+from raywarp.core.trace.optix.device.thin_fast_rich_programs import _rich_lobe_ambient_bounce
 from raywarp.scene.images import latlong
 
 # -------------------------------------------------------------------------------------------------
@@ -220,21 +223,23 @@ def test_gi_lobe_ambient_energy_conservation() -> None:
   p.rt.flags = toggles.ENV_LIT | toggles.GI
   env.params = p
 
-  f = _make_features(env_lit=True, gi=True)
-  lobe_amb = ambient.make_lobe_ambient(f)
-
   @wp.kernel
-  def _check_lobe(env_in: EnvironmentArrays, out: wp.array[wp.vec3]):
+  @concrete(env_in=RichEnvironmentArrays)
+  def _check_lobe(env_in: RichEnvironmentArrays, out: wp.array[wp.vec3]):
     n = wp.vec3(0.0, 0.0, 1.0)
+    cavity = wp.vec4(0.5, 0.5, 0.5, 0.5)
+    furnace = wp.vec4(1.0, 1.0, 1.0, 0.5)
     # 0: half-occluded black cavity under white sky -> probes = (0.5, 0.5, 0.5, sky_vis=0.5).
-    c_cav, _ = lobe_amb(env_in, 0, wp.vec3(0.0), n, n, n, 1.0, 0.25, 0.5, wp.vec3(0.0), wp.vec4(0.5, 0.5, 0.5, 0.5), 1.0, 0.0)
+    cavity_bounce = ambient.gi_bounce_radiance(env_in, 0, n, cavity)
+    c_cav, _ = _rich_lobe_ambient_bounce(env_in, 0, n, n, 1.0, 0.25, 0.5, wp.vec3(0.0), cavity, cavity_bounce, 1.0, 1.0, 0.0)
     # 1: white furnace -> probes = (1.0, 1.0, 1.0, sky_vis=0.5).
-    c_fur, _ = lobe_amb(env_in, 0, wp.vec3(0.0), n, n, n, 1.0, 0.25, 0.5, wp.vec3(0.0), wp.vec4(1.0, 1.0, 1.0, 0.5), 1.0, 0.0)
+    furnace_bounce = ambient.gi_bounce_radiance(env_in, 0, n, furnace)
+    c_fur, _ = _rich_lobe_ambient_bounce(env_in, 0, n, n, 1.0, 0.25, 0.5, wp.vec3(0.0), furnace, furnace_bounce, 1.0, 1.0, 0.0)
     out[0] = c_cav
     out[1] = c_fur
 
   out = wp.zeros(2, dtype=wp.vec3, device=dev)
-  wp.launch(_check_lobe, dim=1, inputs=[env], outputs=[out], device=dev)
+  wp.launch(_check_lobe, dim=1, inputs=[rich_env_from(env)], outputs=[out], device=dev)
   res = out.numpy()
   # Cavity: must be ~0.5 (old formula double-counted sky to 0.75!).
   np.testing.assert_allclose(res[0], [0.5, 0.5, 0.5], atol=2e-2)
@@ -320,21 +325,17 @@ def test_portal_mis_unbiased_on_coplanar_portal() -> None:
   tbl.nportal = 1
 
   @wp.kernel
-  def _mc_portals(table: portals.PortalTable, u: wp.array[wp.vec3], w_hemi: wp.array[float], w_sph: wp.array[float]):
+  def _mc_portals(table: portals.PortalTable, u: wp.array[wp.vec3], w_sph: wp.array[float]):
     i = wp.tid()
     ui = u[i]
-    _d1, wh = portals.sample_hemisphere_mis(table, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), ui[0], ui[1], ui[2])
-    _d2, ws = portals.sample_sphere_mis(table, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), ui[0], ui[1], ui[2])
-    w_hemi[i] = wh
+    _d, ws = portals.sample_sphere_mis(table, wp.vec3(0.0), wp.vec3(0.0, 0.0, 1.0), ui[0], ui[1], ui[2])
     w_sph[i] = ws
 
   rng = np.random.default_rng(7)
   n = 16384
   u_np = rng.random((n, 3), dtype=np.float32)
-  wh = wp.zeros(n, dtype=float, device=dev)
   ws = wp.zeros(n, dtype=float, device=dev)
-  wp.launch(_mc_portals, dim=n, inputs=[tbl, wp.array(u_np, dtype=wp.vec3, device=dev)], outputs=[wh, ws], device=dev)
-  assert abs(float(wh.numpy().mean()) - 1.0) < 0.02
+  wp.launch(_mc_portals, dim=n, inputs=[tbl, wp.array(u_np, dtype=wp.vec3, device=dev)], outputs=[ws], device=dev)
   assert abs(float(ws.numpy().mean()) - 1.0) < 0.02
 
 

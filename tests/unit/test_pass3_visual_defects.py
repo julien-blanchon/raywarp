@@ -10,8 +10,7 @@ import warp as wp
 from pxr import Sdf, Usd, UsdGeom, UsdShade
 
 import raywarp as rw
-from raywarp.core.kernels import ambient, reflections, wf_common, wf_gi, wf_secondary
-from raywarp.core.kernels.abi import toggles as k_toggles
+from raywarp.core.kernels import ambient, reflections, wf_common, wf_gi
 from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
 from raywarp.core.shade.environment import envmap
 from raywarp.core.shade.lights import flood as light_flood
@@ -31,138 +30,34 @@ CPU = wp.get_device("cpu")
 # ---------------------------------------------------------------------------
 
 
-def test_p0_2_capped_overflow_lights_do_not_bleed_through_solid_wall() -> None:
-  """With `lighting.max_exact=2` and 6 bright lights (`light_grid=False`), `shade_direct_lean`
-  routes the capped diffuse-overflow remainder through `BUDGET_MODE_FAR_FIELD` (`visible_share`):
-  when exact shadow rays are occluded by a solid wall (`budget_vis=0`), resolved radiance is 0
-  (zero bleed); when exact rays are unoccluded (`budget_vis=total_unsh`), the full remainder is
-  preserved."""
-  shade_lean, _, _ = wf_common.make_direct_shapers()
-
-  @wp.kernel
-  def _run_lean(
-    geo: wf_common.WavefrontGeo,
-    lit: Lights,
-    sq: wf_common.ShadowBatch,
-    bq: wf_common.BudgetQueue,
-    shadow_light_idx: wp.array1d[wp.int32],
-    out_imm: wp.array1d[wp.vec3],
-  ) -> None:
-    lobes = Lobes()
-    lobes.diffuse_color = wp.vec3(0.9, 0.9, 0.9)
-    lobes.f0 = wp.vec3(0.04)
-    lobes.f90 = wp.vec3(1.0)
-    lobes.alpha = 1.0
-    lobes.perceptual_roughness = 1.0
-    lobes.energy_comp = wp.vec3(1.0)
-    out_imm[0] = shade_lean(
-      geo,
-      lit,
-      sq,
-      bq,
-      shadow_light_idx,
-      0,
-      lobes,
-      wp.vec3(0.0, 2.0, 0.0),
-      wp.vec3(0.0, -1.0, 0.0),
-      wp.vec3(0.0, 2.0, 0.0),
-      wp.vec3(0.0, -1.0, 0.0),
-      1.0,
-      0,
-      0,
-      wp.vec3(0.0, -1.0, 0.0),
-      wp.vec3(0.0),
-      wp.vec3(1.0),
-      0,
-      0,
-      0,
-    )
-
+@pytest.mark.parametrize("max_exact", [None, 2])
+def test_p0_2_capped_overflow_lights_do_not_bleed_through_solid_wall(max_exact: int | None) -> None:
+  """6 bright lights behind a wall leave its other side black, also those above
+  `lighting.max_exact`, which have no shadow ray of their own."""
   b = rw.SceneBuilder()
   white = b.add_material(rw.Material(base_color=(0.9, 0.9, 0.9), base_metalness=0.0, specular_roughness=1.0))
-  b.add_instance("box", size=(4.0, 0.05, 4.0), material=white, xform=np.c_[np.eye(3), [0.0, 2.0, 0.0]])
+  b.add_instance("box", size=(4.0, 4.0, 0.05), material=white, xform=np.c_[np.eye(3), [0.0, 0.0, 0.0]])
+  b.add_instance("box", size=(40.0, 40.0, 0.05), material=white, xform=np.c_[np.eye(3), [0.0, 0.0, 2.0]])
   for i in range(6):
-    b.add_light(
-      rw.Light(
-        kind=rw.scene.LightKind.SPHERE,
-        intensity=500.0,
-        radius=0.0,
-        color=(0.0, 1.0, 1.0),
-        xform=np.c_[np.eye(3), [-1.25 + 0.5 * i, -2.0, 0.0]],
-      )
-    )
-  with wp.ScopedDevice("cpu"):
-    gpu = rw.upload(b.build())
-    settings = rw.RenderSettings().replace(
-      **{
-        "outputs": rw.Outputs.of("hdr"),
-        "performance.traversal": "software",
-        "environment.enabled": False,
-        "gi.enabled": False,
-        "lighting.camera_light": False,
-        "lighting.light_grid": False,
-        "lighting.max_exact": 2,
-        "shadows.enabled": True,
-      }
-    )
-    r = rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=30.0)], resolution=(8, 8), settings=settings)
-    try:
-      r.render()
-      ctx = r.context()
-      frame = r.debug.frame(None)
-      lit = frame_structs.lights_struct(ctx, None)
-      geo = wf_common.WavefrontGeo()
-      geo.rt = frame_structs.environment(ctx, frame).params.rt
-      geo.rt.light_cap = 2
-      geo.rt.flags = geo.rt.flags | k_toggles.SHADOWS
-      geo.bits = frame_structs.word(ctx)
-      geo.bits2 = k_toggles.SHADOWS
-
-      sq = wf_common.ShadowBatch()
-      sq.capacity = 16
-      sq.count = wp.zeros(1, dtype=wp.int32, device=CPU)
-      sq.ray0 = wp.zeros(16, dtype=wp.vec4, device=CPU)
-      sq.weight = wp.zeros(16, dtype=wp.vec3, device=CPU)
-      sq.meta = wp.zeros(16, dtype=wp.vec3i, device=CPU)
-      sq.accum_hdr = wp.zeros(1, dtype=wp.vec3, device=CPU)
-      sq.accum_direct = wp.zeros(1, dtype=wp.vec3, device=CPU)
-      sq.budget_vis = wp.zeros(4, dtype=wp.vec3, device=CPU)
-
-      bq = wf_common.BudgetQueue()
-      bq.capacity = 2
-      bq.count = wp.zeros(1, dtype=wp.int32, device=CPU)
-      bq.dst_slot = wp.zeros(2, dtype=wp.int32, device=CPU)
-      bq.mode_flags = wp.zeros(2, dtype=wp.int32, device=CPU)
-      bq.total = wp.zeros(2, dtype=wp.vec3, device=CPU)
-      bq.casters = wp.zeros(2, dtype=wp.vec3, device=CPU)
-      bq.traced = wp.zeros(2, dtype=wp.vec3, device=CPU)
-      bq.next_c = wp.zeros(2, dtype=wp.vec3, device=CPU)
-      bq.layer_scale = wp.zeros(2, dtype=wp.vec3, device=CPU)
-      bq.weakest_y = wp.zeros(2, dtype=float, device=CPU)
-      bq.next_y = wp.zeros(2, dtype=float, device=CPU)
-
-      out_imm = wp.zeros(1, dtype=wp.vec3, device=CPU)
-      sli = wp.zeros(1, dtype=wp.int32, device=CPU)
-      wp.launch(_run_lean, dim=1, inputs=[geo, lit, sq, bq, sli], outputs=[out_imm], device=CPU)
-
-      assert float(np.max(out_imm.numpy())) == 0.0, "Capped remainder leaked into unshadowed immediate!"
-      assert int(bq.count.numpy()[0]) == 1
-      assert (int(bq.mode_flags.numpy()[0]) & wf_common.WORLD_MASK) == wf_common.BUDGET_MODE_FAR_FIELD
-      rem_val = bq.casters.numpy()[0]
-      total_val = bq.total.numpy()[0]
-      assert float(rem_val.max()) > 1.0 and float(total_val.max()) > 1.0
-
-      # Case 1: Solid wall blocks exact shadow rays -> budget_vis = 0 -> resolved radiance = 0.
-      wp.launch(wf_secondary.make_resolve_budget(), dim=1, inputs=[bq, 1, 0], outputs=[sq], device=CPU)
-      assert float(sq.accum_hdr.numpy()[0].max()) == 0.0
-
-      # Case 2: Open line of sight -> budget_vis = total_unsh -> resolved = total_unsh + rem.
-      sq.accum_hdr.zero_()
-      sq.budget_vis.assign(np.array([total_val, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]], dtype=np.float32))
-      wp.launch(wf_secondary.make_resolve_budget(), dim=1, inputs=[bq, 1, 0], outputs=[sq], device=CPU)
-      np.testing.assert_allclose(sq.accum_hdr.numpy()[0], total_val + rem_val, rtol=1e-5, atol=1e-5)
-    finally:
-      r.close()
+    at = np.c_[np.eye(3), [-1.25 + 0.5 * i, 0.0, 4.0]]
+    b.add_light(rw.Light(kind=rw.scene.LightKind.SPHERE, intensity=500.0, radius=0.0, color=(0.0, 1.0, 1.0), xform=at))
+  settings = rw.RenderSettings().replace(
+    {
+      "outputs": rw.Outputs.of("hdr"),
+      "performance.traversal": "software",
+      "environment.enabled": False,
+      "gi.enabled": False,
+      "lighting.camera_light": False,
+      "lighting.light_grid": False,
+      "lighting.max_exact": max_exact,
+    }
+  )
+  gpu = rw.upload(b.build(), device="cpu")
+  with rw.Renderer(gpu, nworld=1, cameras=[rw.CameraSpec(fovy=60.0)], resolution=(8, 8), settings=settings) as r:
+    r.camera_pose.assign(np.array([[[0.0, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0]]], np.float32))
+    r.render()
+    assert r.outputs.hdr is not None
+    np.testing.assert_array_equal(r.outputs.hdr.numpy()[..., :3], 0.0)
 
 
 def test_p0_2_light_grid_drops_strictly_out_of_cone_spot_and_cosine_pairs() -> None:

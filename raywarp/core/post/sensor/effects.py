@@ -50,6 +50,7 @@ from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.display import write_display
 from raywarp.core.pipeline.platform.device import launch_bands
 from raywarp.core.post.display import deferred
+from raywarp.core.post.display.helpers import read_hdr
 from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.sensor import isp
@@ -60,7 +61,6 @@ from raywarp.core.post.sensor.inputs import (
   motion_depth_at,
   power,
   read_alpha,
-  read_hdr,
   soft_depth_compare,
   srgb_decode,
   srgb_encode,

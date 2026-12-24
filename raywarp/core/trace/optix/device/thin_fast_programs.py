@@ -33,7 +33,7 @@ from raywarp._base.types import (
   uv_xform,
 )
 from raywarp._base.warp_structs import struct_mirror
-from raywarp.core.kernels import ambient, lighting, native, surface
+from raywarp.core.kernels import ambient, layer, lighting, native, surface
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
@@ -70,7 +70,7 @@ from raywarp.core.kernels.abi.tables import (
 )
 from raywarp.core.kernels.abi.toggles import out_on
 from raywarp.core.kernels.display import coverage as display_coverage
-from raywarp.core.kernels.display import inline_exposure, store_hdr, write_display
+from raywarp.core.kernels.display import inline_exposure, store_ambient, store_hdr, write_display
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
   AOV_TRANSPARENT_EPS,
@@ -144,8 +144,6 @@ FAST_RAYGENS: Final = (
 FAST_MAX_REGISTERS: Final = 128
 # Strict launch-parameter ceiling (strictly below OptiX's 8,192 B `PARAMS_LIMIT` local-copy cliff).
 FAST_PARAMS_LIMIT: Final = 7800
-# Maximum punctual lights supported by the inline fast path (scenes above fall back to Wavefront).
-MAX_FAST_LIGHTS: Final = 16
 # Maximum shadow caster budget supported inline in scalar registers (0 B .local).
 FAST_SHADOW_BUDGET_MAX: Final = 4
 
@@ -471,6 +469,7 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   # Shared shading & traversal helpers (inlined cleanly into the 4 raygens with 0 non-OptiX calls).
   triangle_hit = rt_trace.make_triangle_hit(has_mesh=True, has_box=True, compact=True, bound=geo_bound)
   refine_box = rt_trace.make_refine_box(compact=True, bound=geo_bound)
+  refine_sphere = rt_trace.make_refine_sphere(compact=True, bound=geo_bound)
   pinhole_ray, pinhole_cone = primary.make_camera_rays(primary.PINHOLE, ray_dof=False)
   display_fn = make_display(graded=False)
   bg_fn = make_background(_FAST_NOTEX_FEATURES)
@@ -603,6 +602,8 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
           cand = triangle_hit(p.geo, worldid, r, no_hit(bound_d))
           if stage == 1 and (p.trace_flags & wp.static(THIN_BOX)) != 0:
             cand = refine_box(p.geo, worldid, origin, direction, r.primitive // 2, cand)
+          if stage == 1:
+            cand = refine_sphere(p.geo, worldid, origin, direction, cand)
           hit = _common.merge_hit(hit, cand)
           bound_d = wp.min(bound_d, rt_trace.tie_cutoff(hit.dist))
       stage += 1
@@ -975,8 +976,8 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
       view: wp.vec3,
       nov: float,
     ) -> wp.vec3:
-      """Scalar-register top-K (`<= 4`, `0 B .local`) shadow-budgeted direct lighting matching
-      Wavefront `resolve_budget` bit-for-bit (`shadow_budget.ratio_estimate` + C0 margin blend)."""
+      """Scalar-register top-K (`<= 4`, `0 B .local`) shadow-budgeted direct lighting
+      (`shadow_budget.ratio_estimate` + C0 margin blend)."""
       k_bud = wp.min(p.geo.rt.budget, wp.static(FAST_SHADOW_BUDGET_MAX))
       b_i0 = int(-1)
       b_i1 = int(-1)
@@ -1186,7 +1187,9 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
       if wp.static(coated):
         emitted = surface.coat_emission(lobes, emitted)
 
-      rad = emitted + indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, spread)
+      around = indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, spread)
+      store_ambient(p.out, worldid, adr, around)  # before any shadow ray: not kept across them
+      rad = emitted + around
       sh_origin = surf.origin
       # `surf` is now 100% dead before direct lighting and shadow traces!
 
@@ -1294,14 +1297,14 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
       throughput = float(1.0)
       covered = float(0.0)
       aov_written = bool(False)
-      need_bg = bool(False)
-      max_steps = wp.max(ep.max_layers, 1)
+      need_bg = bool(want_rgb)  # until the ray ends on a surface
+      nlayer = int(1)
 
-      for step in range(max_steps):
+      # As in the rich programs, the first `max_layers` - 1 surfaces and the one the ray ends on are
+      # lit.
+      for face in range(wp.static(layer.MAX_FACES)):
         hit = _fast_trace_closest(p, worldid, cur_origin, direction, rem_dist)
         if hit.instance_id == -1:
-          if want_rgb:
-            need_bg = True
           break
 
         point = cur_origin + direction * hit.dist
@@ -1326,7 +1329,8 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
         opacity = wp.clamp(a, 0.0, 1.0)
 
         invisible_blend = opacity <= wp.static(AOV_TRANSPARENT_EPS)
-        if not aov_written and not invisible_blend:
+        first = not aov_written and not invisible_blend
+        if first:
           if want_depth or want_seg:
             obs_hit = hit
             obs_hit.dist = hit_dist_total
@@ -1346,7 +1350,10 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
           rem_dist = wp.max(max_dist - travelled, 0.0)
           throughput = next_t
 
-        if want_rgb and layer_w > 0.0:
+        lit = face == 0 or stop_after or nlayer < ep.max_layers - 1
+        if want_rgb and layer_w > 0.0 and lit:
+          if face > 0:
+            nlayer = nlayer + 1
           world_exp = exposure_at(p.env.exposure, worldid)
           if (rt_flags & wp.static(toggles.UNLIT)) != 0:
             l_rad = surf.base_color / world_exp + emission_radiance(surf.emissive, world_exp, ep.relative_emission)
@@ -1356,7 +1363,10 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
             nov = wp.max(wp.dot(normal, view), 1.0e-4)
             lobes = lobes_coated(p.env.dfg_lut, surf, nov)
             emitted = surface.coat_emission(lobes, emission_radiance(surf.emissive, world_exp, ep.relative_emission))
-            l_rad = emitted + indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, spread)
+            around = indirect_fn(p.env, worldid, lobes, surf, point, normal, view, nov, spread)
+            if first:
+              store_ambient(p.out, worldid, adr, around * layer_w)
+            l_rad = emitted + around
             sh_origin = surf.origin
 
             if (rt_flags & wp.static(toggles.HEADLIGHT)) != 0 and (p.lit.bits & wp.static(toggles.CLASS_HEADLIGHT)) != 0:
@@ -1402,10 +1412,7 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
             acc_rad = acc_rad + l_rad * layer_w
 
         if stop_after:
-          break
-        if step == max_steps - 1:
-          if want_rgb:
-            need_bg = True
+          need_bg = False
           break
 
       if not aov_written:

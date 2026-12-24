@@ -1,28 +1,18 @@
-"""Radiance RGBE (`.hdr`) images: header and run-length decoding to linear float32, numpy only."""
+"""Radiance RGBE (`.hdr`) images: header and run-length decoding to linear float32."""
 
 from __future__ import annotations
 
 import math
 import os
 import re
-from typing import TYPE_CHECKING, Final
+from typing import Final
 
 import numpy as np
 
-from raywarp.scene.images import files
+from raywarp.scene.images import files, loops
 
-if TYPE_CHECKING:
-  from shape_extensions import Int, IntVar
-
-
-# Run-length scanlines: a count byte above _RUN is a run of count - _RUN copies; only widths in
-# [_RLE_MIN_WIDTH, _RLE_MAX_WIDTH] are run-length encoded (Radiance's rule).
-_RUN: Final = 128
-_RLE_MIN_WIDTH: Final = 8
-_RLE_MAX_WIDTH: Final = 0x7FFF
 # Bytes read for the header (64 KiB [bytes]).
 _HEADER_BYTES: Final = 65536
-_SINGLE_BYTE: Final = tuple(bytes((b,)) for b in range(256))
 
 
 def _parse_header(data: bytes, path: str) -> tuple[int, int, int, float]:
@@ -75,45 +65,6 @@ def size(path: str) -> tuple[int, int]:
   return height, width
 
 
-def _scanline[W: IntVar](
-  data: bytes,
-  pos: int,
-  width: Int[W],
-  *,
-  path: str,
-  y: int,
-  line: bytearray | None = None,
-  mv: memoryview | None = None,
-) -> tuple[np.ndarray[[W, 4], np.dtype[np.uint8]], int]:
-  """Decodes the adaptive run-length encoded RGBE scanline at `pos`: (rgbe (width, 4), end)."""
-  buf = bytearray(4 * width) if line is None else line
-  src = memoryview(data) if mv is None else mv
-  n = len(data)
-  for c in range(4):
-    x = c * width
-    end = x + width
-    while x < end:
-      if pos >= n:
-        raise ValueError(f"{path}: truncated run-length data in scanline {y}")
-      count = data[pos]
-      pos += 1
-      if count > _RUN:
-        # A run: one byte repeated count - 128 times.
-        count -= _RUN
-        if count > end - x or pos >= n:
-          raise ValueError(f"{path}: bad run-length data in scanline {y}")
-        buf[x : x + count] = _SINGLE_BYTE[data[pos]] * count
-        pos += 1
-      else:
-        # A literal sequence of count bytes.
-        if count == 0 or count > end - x or pos + count > n:
-          raise ValueError(f"{path}: bad run-length data in scanline {y}")
-        buf[x : x + count] = src[pos : pos + count]
-        pos += count
-      x += count
-  return np.frombuffer(buf, dtype=np.uint8).reshape(4, width).T, pos
-
-
 def read_hdr(path: str | os.PathLike[str]) -> np.ndarray[[int, int, 3], np.dtype[np.float32]]:
   """Reads a Radiance RGBE (.hdr) file as float32 (height, width, 3) linear radiance.
 
@@ -124,32 +75,9 @@ def read_hdr(path: str | os.PathLike[str]) -> np.ndarray[[int, int, 3], np.dtype
   name = os.fspath(path)
   data = files.read(name)
   height, width, pos, exposure = _parse_header(data, name)
-  rgbe = np.empty((height, width, 4), dtype=np.uint8)
-  line = bytearray(4 * width)
-  mv = memoryview(data)
-  n = len(data)
-  for y in range(height):
-    # A run-length scanline starts with 2, 2 and its width as two bytes (high bit clear).
-    rle_prefix = (
-      _RLE_MIN_WIDTH <= width <= _RLE_MAX_WIDTH
-      and pos + 4 <= n
-      and data[pos] == 2
-      and data[pos + 1] == 2
-      and not data[pos + 2] & 0x80
-    )
-    rle = rle_prefix and ((data[pos + 2] << 8) | data[pos + 3]) == width
-    if not rle:
-      # Flat (non run-length encoded) scanline.
-      if pos + 4 * width > n:
-        if rle_prefix:
-          raise ValueError(f"{name}: scanline {y} width does not match the header")
-        raise ValueError(f"{name}: truncated pixel data in scanline {y}")
-      rgbe[y] = np.frombuffer(data, dtype=np.uint8, count=4 * width, offset=pos).reshape(width, 4)
-      pos += 4 * width
-      continue
-    rgbe[y], pos = _scanline(data, pos + 4, width, path=name, y=y, line=line, mv=mv)
-  exponent = rgbe[..., 3].astype(np.int32)
-  scale = np.where(exponent > 0, np.ldexp(1.0, exponent - 136), 0.0)
-  if exposure != 1.0:
-    scale = scale / exposure
-  return rgbe[..., :3].astype(np.float32) * scale.astype(np.float32)[..., None]
+  scale = np.ldexp(1.0, np.arange(256) - 136)  # by exponent byte
+  scale[0] = 0.0
+  try:
+    return loops.read_rgbe(data, pos, height, width, (scale / exposure).astype(np.float32))
+  except ValueError as e:
+    raise ValueError(f"{name}: {e}") from None

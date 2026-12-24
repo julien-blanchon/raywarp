@@ -69,6 +69,7 @@ def _build_scene(
   translucent: bool = False,
   glass: bool = False,
   nlight: int = 2,
+  lamp_radius: float = 0.0,
 ) -> rw.scene.Scene:
   b = SceneBuilder()
   textures = ()
@@ -111,9 +112,19 @@ def _build_scene(
     if k == 0:
       b.add_light(Light.sun((0.3, -0.4, -1.0), illuminance=5.0, color=(1.0, 0.98, 0.95)))
     else:
-      b.add_light(Light.point((1.2 + 0.2 * k, -1.5, 2.0), intensity=20.0, color=(0.85, 0.9, 1.0)))
+      b.add_light(Light.point((1.2 + 0.2 * k, -1.5, 2.0), intensity=20.0, color=(0.85, 0.9, 1.0), radius=lamp_radius))
   b.add_camera("main", Camera(xform=_look_xform((0.0, -3.0, 1.2), (0.0, 0.0, 0.4)), focal_length=24.0))
   return b.build()
+
+
+def _check_exposures(new: list[tuple[str, ModuleRecord]], programs: set[str], exposures: int) -> None:
+  """`new`: one module of each program, or two where the exposure may lock inside a capture, which
+  can create none. The two differ in the constants of the exposure's state and the outputs alone."""
+  assert sorted(name for name, _ in new) == sorted(list(programs) * exposures)
+  for program in programs:
+    bounds = [set(rec.bound) for name, rec in new if name == program]
+    if exposures == 2:
+      assert len(bounds[0] - bounds[1]) == len(bounds[1] - bounds[0]) == 2
 
 
 def _ctx_for(
@@ -142,7 +153,7 @@ def _ctx_for(
 
 def test_fast_and_rich_launch_params_size_and_registers():
   """Direct `__constant__` `FastLaunchParams` & `RichLaunchParams` stay strictly below `7,800 B`
-  (below OptiX's `8,192 B` `PARAMS_LIMIT` cliff), register caps match (80/96 fast, 80/96/128
+  (below OptiX's `8,192 B` `PARAMS_LIMIT` cliff), register caps match (80/96 fast, 72/96/128
   rich), and each kind of frame has its raygen."""
   fast_sz = thin_fast_programs.fast_params_size()
   rich_sz = thin_fast_rich_programs.rich_params_size()
@@ -155,7 +166,7 @@ def test_fast_and_rich_launch_params_size_and_registers():
   assert thin_fast_programs.fast_max_registers(coated=False) == 80
   assert thin_fast_programs.fast_max_registers(coated=True) == 96
 
-  assert thin_fast_rich_programs.rich_max_registers(program=thin_fast_rich_programs.RICH_REFL, coated=False) == 80
+  assert thin_fast_rich_programs.rich_max_registers(program=thin_fast_rich_programs.RICH_REFL, coated=False) == 72
   assert thin_fast_rich_programs.rich_max_registers(program=thin_fast_rich_programs.RICH_BOUNCE, coated=False) == 96
   assert thin_fast_rich_programs.rich_max_registers(program=thin_fast_rich_programs.RICH_BOUNCE, coated=True) == 128
   assert thin_fast_rich_programs.rich_max_registers(program=thin_fast_rich_programs.RICH_GLASS, coated=False) == 96
@@ -419,12 +430,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         assert tracer._rich_pipeline is None, f"{label}: core FAST must never create _rich_pipeline!"
 
         if expect_new_mod:
-          assert len(fake_ctx.raygens) == mods_before + 1, (
-            f"{label}: expected 1 new bound module (no redundant locked-exposure double-compile)"
-          )
-          rec = fake_ctx.raygens[-1][1]
-          assert rec.max_registers == expected_regs
-          assert len(rec.bound) == 13
+          new = fake_ctx.raygens[mods_before:]
+          _check_exposures(new, {expected_rg}, 1 if label == "depth_only" else 2)
+          assert {(rec.max_registers, len(rec.bound)) for _, rec in new} == {(expected_regs, 13)}
         else:
           assert len(fake_ctx.raygens) == mods_before, f"{label}: resolution/nworld change must reuse cached module!"
 
@@ -444,13 +452,20 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
       finally:
         r.close()
 
-    # The rich programs were never compiled: 4 raygens for RGB, and one again for depth alone.
-    assert len(fake_ctx.raygens) == 5
+    # The rich programs were never compiled: 4 raygens for RGB at both states of the exposure, and
+    # one again for depth alone.
+    assert len(fake_ctx.raygens) == 9
     assert {name for name, _ in fake_ctx.raygens} == set(thin_fast_programs.FAST_RAYGENS) - {thin_fast_programs.FAST_ALPHA_TAIL}
 
     # --- Phase 2: Lazy `thin_fast_rich` variants (refl, glass, spp=2, dist, AOVs) ---
     refl_scene = _build_scene(reflective=True)
     dist_cams = [rw.CameraSpec(fovy=60.0, distortion=(-0.2, 0.05, 0.0, 0.0))]
+    # Each sample lights its surfaces in one launch and traces their shadow rays in the next; the
+    # walk through glass leaves the surfaces behind it to three more pairs, then the reflections.
+    refl, shadow = thin_fast_rich_programs.RICH_REFL, thin_fast_rich_programs.RICH_SHADOW
+    glass, walk = thin_fast_rich_programs.RICH_GLASS, thin_fast_rich_programs.RICH_GLASS_WALK
+    refl_launches = (refl, shadow, thin_fast_rich_programs.RICH_BOUNCE)
+    glass_launches = (glass, shadow, walk, *(glass, shadow) * 3, thin_fast_rich_programs.RICH_GLASS_BOUNCE)
     rich_variants = [
       (
         "balanced_refl",
@@ -463,7 +478,7 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         thin_fast_rich_programs.RICH_BOUNCE,
         96,
         True,
-        True,
+        refl_launches,
       ),
       # Resolution/nworld change on identical BALANCED refl config reuses cached bound rich module!
       (
@@ -477,7 +492,7 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         thin_fast_rich_programs.RICH_BOUNCE,
         96,
         False,
-        True,
+        refl_launches,
       ),
       (
         "quality_glass",
@@ -490,7 +505,7 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         thin_fast_rich_programs.RICH_GLASS_BOUNCE,
         128,
         True,
-        True,
+        glass_launches,
       ),
       (
         "spp2_thread_per_sample",
@@ -501,9 +516,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         (32, 24),
         2,
         thin_fast_rich_programs.RICH_REFL,
-        80,
+        72,
         True,
-        False,
+        (refl, shadow) * 4,
       ),
       (
         "spp3_thread_per_sample",
@@ -514,9 +529,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         (32, 24),
         3,
         thin_fast_rich_programs.RICH_REFL,
-        80,
+        72,
         True,
-        False,
+        (refl, shadow) * 9,
       ),
       (
         "spp2_ray_dof",
@@ -527,9 +542,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         (32, 24),
         2,
         thin_fast_rich_programs.RICH_REFL,
-        80,
-        False,
-        False,
+        72,
+        True,  # the lens is a constant of the programs
+        (refl, shadow) * 4,
       ),
       (
         "spp2_dist",
@@ -540,9 +555,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         (32, 24),
         2,
         thin_fast_rich_programs.RICH_REFL,
-        80,
+        72,
         True,
-        False,
+        (refl, shadow) * 4,
       ),
       (
         "distortion_cam",
@@ -553,9 +568,9 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         (32, 24),
         1,
         thin_fast_rich_programs.RICH_REFL,
-        80,
+        72,
         True,
-        False,
+        (refl, shadow),
       ),
       (
         "extra_aovs",
@@ -566,17 +581,19 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         (32, 24),
         1,
         thin_fast_rich_programs.RICH_REFL,
-        80,
+        72,
         True,
-        False,
+        (refl, shadow),
       ),
     ]
-    for label, sc, settings, cams, nworld, (w, h), spp, expected_rg, expected_regs, expect_new_mod, is_2pass in rich_variants:
+    for label, sc, settings, cams, nworld, (w, h), spp, expected_rg, expected_regs, expect_new_mod, launched in rich_variants:
       gpu = rw.upload(sc)
       r = rw.Renderer(gpu, nworld=nworld, cameras=cams, resolution=(w, h), settings=settings)
       try:
         ctx = r.context()
         frame = r.debug.frame(None)
+        if ctx.history is not None:
+          r._begin_history(ctx.history, frame)  # as `Renderer.render` before the pixel programs
         optix_scene = accel.OptixScene(gpu, nworld, ctx.layout, device=CPU, mesh_used=ctx.tables.mesh_used)
         optix_scene.write(frame, visibility=False)
         optix_scene.build(optix_fake.STREAM)
@@ -587,9 +604,13 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
         mods_before = len(fake_ctx.raygens)
         before = len(table.launches)
         wf.render(ctx, frame, seed)
-        expected_launches = 2 if is_2pass else 1
-        assert len(table.launches) - before == expected_launches, f"{label}: expected {expected_launches} optixLaunch(es)"
-        expected_threads = nworld * ((w + 7) // 8) * ((h + 3) // 4) * (spp * spp) * 32
+        pipe = tracer._rich_pipeline
+        assert pipe is not None
+        program_of = {linked.handle: token.split("#")[0] for token, linked in pipe.pipelines.items()}
+        assert tuple(program_of[h] for h in table.launch_pipelines[before:]) == launched, label
+        expected_threads = nworld * ((w + 7) // 8) * ((h + 3) // 4) * 32  # each sample has its launches
+        threads = zip(launched, table.launches[before:], strict=True)
+        assert {count for program, count in threads if program in {refl, shadow}} <= {expected_threads}
         assert table.launches[before] == expected_threads
         assert table.launch_sizes[-1] == thin_fast_rich_programs.rich_params_size() <= 7800
         assert tracer._fast_pipeline is None, f"{label}: rich route must not create _fast_pipeline!"
@@ -597,28 +618,39 @@ def test_two_module_split_lazy_rich_and_graph_replay(monkeypatch: pytest.MonkeyP
           assert tracer._spp_accum is not None, f"{label}: thread-per-sample spp={spp} must allocate spp_accum!"
 
         if expect_new_mod:
-          expected_delta = 2 if is_2pass else 1
-          assert len(fake_ctx.raygens) == mods_before + expected_delta, (
-            f"{label}: expected {expected_delta} new rich bound module(s)"
-          )
-          rec = fake_ctx.raygens[-1][1]
-          assert rec.max_registers == expected_regs
-          assert len(rec.bound) == len(thin_fast_rich_programs._RICH_BOUND_FIELDS)
+          new = fake_ctx.raygens[mods_before:]
+          _check_exposures(new, set(launched), 1 if label == "quality_glass" else 2)
+          assert {rec.max_registers for name, rec in new if name == expected_rg} == {expected_regs}
+          assert {len(rec.bound) for _, rec in new} == {len(thin_fast_rich_programs._RICH_BOUND_FIELDS)}
         else:
           assert len(fake_ctx.raygens) == mods_before, f"{label}: res/nworld change must reuse cached rich module!"
 
-        pipe = tracer._rich_pipeline
-        assert pipe is not None
         token = pipe.last_token
-        assert token is not None and token.startswith(f"{expected_rg}#")
+        assert token is not None and token.startswith(f"{launched[-1]}#")
         assert table.launch_pipelines[-1] == pipe.pipelines[token].handle
 
         wf.close()
       finally:
         r.close()
 
-  rich = {name for name, _ in fake_ctx.raygens[5:]}
+  rich = {name for name, _ in fake_ctx.raygens[9:]}
   assert rich == set(thin_fast_rich_programs.RICH_RAYGENS)
+
+
+def test_the_settings_share_the_hit_programs(monkeypatch: pytest.MonkeyPatch):
+  """Two sets of constants ask for two raygen modules and one module of hit programs."""
+  asked: list[modules.Job] = []
+  monkeypatch.setattr(modules, "load", lambda _ctx, jobs: asked.extend(jobs))
+  scene = SimpleNamespace(
+    ctx=None, has_world_curves=False, has_shared_curves=False, primitive_types=(), shared_primitive_types=()
+  )
+  pipe = thin_optix.OptixThinFastRichPipeline(scene, CPU)  # pyrefly: ignore[bad-argument-type]
+  source = thin_fast_rich_programs.RichPrograms(thin_fast_rich_programs.RICH_RAYGENS[0])
+  params = thin_fast_rich_programs.RichLaunchParams()
+  for value in ("00000000", "01000000"):
+    pipe.create_modules([(source, 96)], params, ((0, value),), prelink_locked_exposure=False)
+  assert len({job for job in asked if job[0] == source}) == 2
+  assert len({job for job in asked if job[0] != source}) == 1
 
 
 def test_recorded_launches_keep_their_own_parameters(monkeypatch: pytest.MonkeyPatch):
@@ -657,7 +689,9 @@ def test_recorded_launches_keep_their_own_parameters(monkeypatch: pytest.MonkeyP
     params = FastLaunchParams()
     params.nray = nray
     capturing[0] = record
-    pipe.launch(FastPrograms("raygen"), params, 64, lambda _p, launch: replays.append(launch), max_registers=1, bound=())
+    pipe.launch(
+      FastPrograms("raygen"), params, 64, lambda _p, make_launch: replays.append(make_launch()), max_registers=1, bound=()
+    )
     capturing[0] = False
 
   with wp.ScopedDevice("cpu"):
@@ -666,7 +700,7 @@ def test_recorded_launches_keep_their_own_parameters(monkeypatch: pytest.MonkeyP
     render(1, record=True)
     render(2, record=True)
     a, b = replays
-    assert launched == [1, 2] and stores[0] == 2  # recording launches nothing
+    assert launched == [1, 2] and stores[0] == 4  # recording stores the parameters and launches nothing
     a(optix_fake.STREAM)
     b(optix_fake.STREAM)
     render(3)
@@ -769,16 +803,16 @@ def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.Monkey
       _build_scene(reflective=True),
       rw.RenderSettings().replace(rw.FAST).replace({"reflections.enabled": True}),
       True,
-      2,
+      3,
     ),
     ("fast_manual_exp", _build_scene(), rw.RenderSettings().replace(rw.FAST).replace({"exposure.mode": "manual"}), False, 1),
-    ("default_auto_exp", _build_scene(reflective=True), rw.RenderSettings(), True, 2),
+    ("default_auto_exp", _build_scene(reflective=True), rw.RenderSettings(), True, 3),
     (
       "balanced_deferred_auto_exp",
       _build_scene(reflective=True),
       rw.RenderSettings().replace({"post.bloom_strength": 0.1}),
       False,
-      2,
+      3,
     ),
   ]
   with wp.ScopedDevice("cpu"):
@@ -815,10 +849,11 @@ def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.Monkey
           ctx_locked = r.context()
           assert ctx_locked.params.skip_display == 2
           capturing_flag[0] = True
-          before = len(table.launches)
+          before, built = len(table.launches), len(fake_ctx.raygens)
           wf.render(ctx_locked, frame, seed)
           capturing_flag[0] = False
           assert len(table.launches) - before == expected_passes, f"{label}: Frame 1 locked capture failed"
+          assert len(fake_ctx.raygens) == built, f"{label}: a later frame built a module"
           tok_locked = pipe.last_token
           assert tok_locked is not None and tok_locked != tok_unlocked
         elif cfg.exposure.mode == "auto":
@@ -829,10 +864,15 @@ def test_auto_exposure_lock_during_cuda_graph_capture(monkeypatch: pytest.Monkey
           ctx_locked = r.context()
           wf.render(ctx_locked, frame, seed)
           capturing_flag[0] = True
-          before = len(table.launches)
+          before, built = len(table.launches), len(fake_ctx.raygens)
           wf.render(ctx_locked, frame, seed)
           capturing_flag[0] = False
           assert len(table.launches) - before == expected_passes
+          assert len(fake_ctx.raygens) == built, f"{label}: a later frame built a module"
+        built = len(fake_ctx.raygens)
+        for _ in range(3):
+          wf.render(r.context(), frame, seed)
+        assert len(fake_ctx.raygens) == built, f"{label}: frames after the first ones built a module"
         wf.close()
       finally:
         r.close()
@@ -856,7 +896,7 @@ def test_gi_rays_prepare_prelinks_thin_optix_for_cached_gi_capture(monkeypatch: 
   monkeypatch.setattr(thin_optix, "device_caps", lambda _dev: _CapProxy())
 
   from raywarp.core.trace.optix.device.thin_programs import THIN_CLOSEST_BATCH, THIN_SHADOW_BATCH
-  from raywarp.core.trace.optix.dispatch import _new_chunk, build_wavefront_structs
+  from raywarp.core.trace.optix.dispatch import build_wavefront_structs
   from raywarp.core.trace.optix.gi_rays import ProbeTracer
 
   with wp.ScopedDevice("cpu"):
@@ -878,18 +918,15 @@ def test_gi_rays_prepare_prelinks_thin_optix_for_cached_gi_capture(monkeypatch: 
       pipe = tracer.pipeline()
       assert THIN_CLOSEST_BATCH in pipe.pipelines
       assert THIN_SHADOW_BATCH in pipe.pipelines
-      assert (THIN_CLOSEST_BATCH, 1, -1, -1) in pipe._params_buf  # noqa: SLF001
-      assert (THIN_SHADOW_BATCH, 1, -1, -1) in pipe._params_buf  # noqa: SLF001
+      assert (THIN_CLOSEST_BATCH, 1, True) in pipe._params_buf  # noqa: SLF001
+      assert (THIN_SHADOW_BATCH, 1, True) in pipe._params_buf  # noqa: SLF001
 
       # Launching both raygens inside capture must NOT attempt linking or fail.
       capturing_flag[0] = True
-      geo, _mats, _lit, cams, _env, _out = build_wavefront_structs(ctx, frame, optix_scene)
-      chunk = _new_chunk(CPU)
-      chunk.spp = 1
-      chunk.trace_flags = 0
+      geo = build_wavefront_structs(ctx, frame, optix_scene)[0]
       rays = wf._gi_scratch()  # noqa: SLF001
-      tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, rays.closest, max_count=64)
-      tracer.trace_shadow_batch(ctx, frame, geo, cams, chunk, rays.shadow, max_count=64)
+      tracer.trace_closest_batch(ctx, frame, geo, 0, rays.closest, max_count=64)
+      tracer.trace_shadow_batch(ctx, frame, geo, 0, rays.shadow, max_count=64)
       capturing_flag[0] = False
       wf.close()
     finally:
@@ -946,12 +983,12 @@ def test_rich_rough_transmit_dir_removed_for_zero_glass_stipple():
 
 
 def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
-  """`THIN_TINTED_SHADOWS` toggles cleanly in `RichLaunchParams` bound entries for `shadows.tinted`,
-  and `_fast_lobe_ambient` / `_rich_lobe_ambient` match `ambient.make_lobe_ambient`'s `sky_sh`
-  subtraction (zero courtyard sky double-counting)."""
+  """Coloured glass alone tints shadows, which compiles nothing (`RichLaunchParams.tinted_shadows`),
+  and the lobes' ambient light takes the sky once: seen directly by its visible share, not again
+  through the probes."""
   from raywarp.core.kernels import ambient
   from raywarp.core.kernels.abi import toggles as k_toggles
-  from raywarp.core.kernels.wf_common import THIN_TINTED_SHADOWS, WAVEFRONT_FEATURES
+  from raywarp.core.kernels.wf_common import THIN_TINTED_SHADOWS
   from raywarp.core.trace.optix.dispatch import _wavefront_trace_flags
 
   # Red stained glass -> tinted_shadows=True; neutral gray glass -> tinted_shadows=False.
@@ -989,17 +1026,12 @@ def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
 
   rp_on = thin_fast_rich_programs.RichLaunchParams()
   rp_off = thin_fast_rich_programs.RichLaunchParams()
-  rp_on.trace_flags = THIN_TINTED_SHADOWS
-  rp_off.trace_flags = 0
-  assert thin_fast_rich_programs.rich_bound_entries(rp_on) != thin_fast_rich_programs.rich_bound_entries(rp_off)
+  rp_on.tinted_shadows = 1
+  assert thin_fast_rich_programs.rich_bound_entries(rp_on) == thin_fast_rich_programs.rich_bound_entries(rp_off)
 
-  # Verify `_fast_lobe_ambient_bounce` and `_rich_lobe_ambient_bounce` match
-  # `ambient.make_lobe_ambient` with both GI and ENV_LIT active (sky_sh subtraction).
-  from raywarp.core.kernels.abi.structs import EnvironmentArrays
+  from raywarp.core.kernels.abi.structs import EnvironmentArrays, env_lookup
   from raywarp.core.kernels.generic import concrete
   from raywarp.core.trace.optix.device import thin_fast_common as _tf_common
-
-  lobe_ref = ambient.make_lobe_ambient(WAVEFRONT_FEATURES)
 
   @wp.kernel(enable_backward=False)
   @concrete(
@@ -1017,15 +1049,16 @@ def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
     rich_out: wp.array1d[wp.vec3],
   ):
     i = wp.tid()
-    pt = wp.vec3(0.0, 0.0, 0.5)
     n = wp.vec3(0.0, 0.0, 1.0)
     v = wp.normalize(wp.vec3(0.3, -0.4, 0.85))
     nov = wp.max(wp.dot(n, v), 1.0e-4)
     fill = wp.vec3(0.05, 0.05, 0.05)
     pr = probes_in[i]
-    ao_macro = ambient.macro_specular_ao(env, pt, n, v, n)
+    ao_macro = 0.8
     bounce = ambient.gi_bounce_radiance(env, 0, n, pr)
-    r_occ, _r_un = lobe_ref(env, 0, pt, n, n, v, nov, 0.16, 0.4, fill, pr, 0.9, 0.01)
+    e, yaw, scale = env_lookup(env, 0)
+    sky = ambient.prefiltered_at(env, e, yaw, v, n, 0.16, 0.4, 0.01) * scale
+    r_occ = (sky * pr[3] + bounce) * ambient.specular_occlusion(nov, 0.9 * ao_macro, 0.16)
     f_occ = thin_fast_programs._fast_lobe_ambient_bounce(fenv, 0, n, v, nov, 0.16, 0.4, fill, pr, bounce, 0.9, ao_macro, 0.01)
     ri_occ, _ri_un = thin_fast_rich_programs._rich_lobe_ambient_bounce(
       renv, 0, n, v, nov, 0.16, 0.4, fill, pr, bounce, 0.9, ao_macro, 0.01
@@ -1087,8 +1120,7 @@ def test_glass_tinted_shadows_bound_toggle_and_sky_sh_parity():
 @pytest.mark.slow  # constructs ~50 CPU Renderers across all dispatch tiers (~5 s warm / ~84 s cold)
 def test_inline_fast_tier_routing_matrix():
   """`inline_fast_tier` routes core 1-SPP opaque pinhole PBR & geometry-only to `"fast"`,
-  `BALANCED` reflections / `QUALITY` glass / multi-SPP / distortion / extra AOVs to `"rich"`,
-  and unsupported features cleanly to `"none"` (Wavefront fallback)."""
+  and `BALANCED` reflections / `QUALITY` glass / multi-SPP / distortion / extra AOVs to `"rich"`."""
   fast = rw.RenderSettings().replace(rw.FAST)
   manual = fast.replace({"exposure.mode": "manual"})
   balanced = rw.RenderSettings()
@@ -1259,12 +1291,14 @@ def test_inline_fast_tier_routing_matrix():
   assert ctx.effective.light_panels
   assert inline_fast_tier(ctx, out_bits=bits, has_reflective=True) == "rich"
 
-  # Lazy `"rich"`: inline soft shadows (`samples <= 8` & `sun_disc`), ray-traced DoF, and
+  # Lazy `"rich"`: soft shadows, ray-traced DoF, and
   # rolling-shutter / motion-blur stay on single-launch inline `"rich"`!
-  ctx, bits = _ctx_for(_build_scene(), balanced.replace({"shadows.samples": 4}))
-  assert inline_fast_tier(ctx, out_bits=bits, max_rays_per_caster=4) == "rich"
-  ctx, bits = _ctx_for(_build_scene(), balanced.replace({"shadows.samples": 16}))
-  assert inline_fast_tier(ctx, out_bits=bits, max_rays_per_caster=16) == "none"
+  # Lamps without a size have no soft shadows, whatever the samples: `"fast"`.
+  for rays in (4, 16):
+    for lamp_radius, tier in ((0.1, "rich"), (0.0, "fast")):
+      ctx, bits = _ctx_for(_build_scene(lamp_radius=lamp_radius), fast.replace({"shadows.samples": rays}))
+      assert not ctx.effective.area_lights
+      assert inline_fast_tier(ctx, out_bits=bits, max_rays_per_caster=rays) == tier
   ctx, bits = _ctx_for(_build_scene(), fast.replace({"aa.spp": 2, "post.dof_aperture": 0.05}))
   assert inline_fast_tier(ctx, out_bits=bits) == "rich"
   ctx, bits = _ctx_for(
@@ -1292,16 +1326,23 @@ def test_inline_fast_tier_routing_matrix():
     ctx, _bits = _ctx_for(_build_scene(), fast, cameras=[cam_spec])
     assert _rich_cam_model_id(ctx) == expected_id
 
-  # Wavefront fallback (`"none"`): split-lighting AOVs, spp>1+glass,
-  # nlight > 16 without light_grid, fog
+  # Split-lighting AOVs, spp>1+glass, fog: `"rich"`; many lights without a grid: `"fast"`.
   for aov in ("direct", "indirect", "shadow"):
     ctx, bits = _ctx_for(_build_scene(), fast.replace(outputs=rw.Outputs.of("rgb", aov)))
-    assert inline_fast_tier(ctx, out_bits=bits) == "none", f"Split AOV {aov!r} should fall back to Wavefront"
+    assert inline_fast_tier(ctx, out_bits=bits) == "rich", aov
 
   ctx, bits = _ctx_for(_build_scene(glass=True), balanced.replace({"aa.spp": 2}))
-  assert inline_fast_tier(ctx, out_bits=bits) == "none"
+  assert inline_fast_tier(ctx, out_bits=bits) == "rich"
 
-  ctx, bits = _ctx_for(_build_scene(nlight=17), fast.replace({"lighting.light_grid": False}))
-  assert inline_fast_tier(ctx, out_bits=bits) == "none"
+  many = _build_scene(nlight=17)
+  ctx, bits = _ctx_for(
+    many, fast.replace({"lighting.light_grid": False, "lighting.max_exact": None, "shadows.max_casters": None})
+  )
+  assert not ctx.effective.light_cap
+  assert inline_fast_tier(ctx, out_bits=bits) == "fast"
+  # A cap on the lights shaded in full picks among them: `"rich"`.
+  ctx, bits = _ctx_for(many, fast.replace({"lighting.light_grid": False}))
+  assert 0 < ctx.effective.light_cap < 17
+  assert inline_fast_tier(ctx, out_bits=bits) == "rich"
   ctx, bits = _ctx_for(_build_scene(), fast.replace({"atmosphere.haze": 0.1}))
-  assert inline_fast_tier(ctx, out_bits=bits) == "none"
+  assert inline_fast_tier(ctx, out_bits=bits) == "rich"

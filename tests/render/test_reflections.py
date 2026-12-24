@@ -1,5 +1,7 @@
 """Traced glossy reflections (`reflections.enabled`: one ray along the GGX dominant direction)."""
 
+from typing import Literal
+
 import numpy as np
 import pytest
 import warp as wp
@@ -129,6 +131,48 @@ def test_reflection_rays_skip_emissive_panels_lit_as_area_lights():
   # panel's emission.
   np.testing.assert_allclose(render(lit, glossy_refl, panels=False), off, rtol=0.05)
   np.testing.assert_allclose(render(lit, glossy_refl, light_on=False), off, rtol=0.05)
+
+
+@pytest.mark.parametrize("kind", ["rect", "disk", "sphere"])
+def test_a_mirror_shows_a_floor_lit_by_an_area_light_as_the_camera_does(kind: Literal["rect", "disk", "sphere"]) -> None:
+  """A surface that a reflection ray hits is lit by the area light as one that the camera sees."""
+
+  def floor(position: tuple[float, float, float], toward_y: float) -> np.ndarray:
+    b = rw.SceneBuilder()
+    rough = b.add_material(rw.Material(base_color=(0.7, 0.5, 0.3), specular_roughness=0.4))
+    mirror = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0), base_metalness=1.0, specular_roughness=0.0))
+    b.add_instance("box", size=(3.0, 6.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=rough)
+    if toward_y > 0.0:
+      b.add_instance("box", size=(3.0, 0.05, 2.0), xform=np.c_[np.eye(3), [0.0, 2.05, 2.0]], material=mirror)
+    down = np.c_[np.eye(3), [0.9, 0.6, 1.5]]
+    light = rw.scene.LightKind[kind.upper()]
+    b.add_light(rw.Light(kind=light, intensity=20.0, xform=down, width=0.8, height=0.4, radius=0.3))
+    settings = {
+      "outputs": rw.Outputs.of("hdr"),
+      "aa.mode": "none",
+      "gi.enabled": False,
+      "environment.enabled": False,
+      "lighting.contact_ao": 0.0,
+      "reflections.shadows": "off",
+    }
+    # The camera's -z axis: 0.8 along +-y and 0.6 down.
+    right = np.array([toward_y, 0.0, 0.0])
+    back = np.array([0.0, -0.8 * toward_y, 0.6])
+    turn = wp.quat_from_matrix(wp.mat33f(*np.stack([right, np.cross(back, right), back], axis=1).ravel().tolist()))
+    r = rw.Renderer(
+      rw.upload(b.build(), device="cpu"),
+      nworld=1,
+      cameras=[rw.CameraSpec(fovy=2.0)],
+      resolution=(8, 8),
+      settings=rw.RenderSettings().replace(**settings),
+    )
+    r.camera_pose.assign(np.array([[[*position, *turn]]], np.float32))
+    return required(r.render().hdr).numpy()[0, 0].reshape(-1, 4)[:, :3].mean(axis=0)
+
+  seen = floor((0.0, 3.0, 1.8), -1.0)  # from the mirror image of the camera, without the mirror
+  mirrored = floor((0.0, 1.0, 1.8), 1.0)
+  assert seen.min() > 0.05
+  np.testing.assert_allclose(mirrored, seen, rtol=0.03)
 
 
 def test_reflection_shadows_keep_the_sun_out_of_shadowed_reflections():

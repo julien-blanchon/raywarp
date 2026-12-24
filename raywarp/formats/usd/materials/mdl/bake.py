@@ -408,11 +408,13 @@ def _encode(values: Texels, kind: Kind) -> Stored:
 def _key(dag: Dag, path: str, dom: Domain, kind: Kind, *, mean: bool, stats: Stats) -> str | None:  # noqa: PLR0913  # a bake's inputs
   """The cache key of a bake: the expression's structure (constants, compounds and resources
   included), the domain, the kind and the stats of every texture file below it, read or not
-  (None: an expression too large to key, a texture file that is missing)."""
+  (None: an expression too large to key, a texture file that is missing). A module's files include
+  the places it was looked for in vain: part of the key, as one may appear there."""
   structure = keys.key(dag, path)
-  found = [stats.of(file) for file in sorted(keys.files(dag, path) | dag.modules)]
-  if not structure or any(size == -1 for _, _, size in found):
+  textures = keys.files(dag, path)
+  if not structure or any(stats.of(file)[2] == -1 for file in textures):
     return None
+  found = [stats.of(file) for file in sorted(textures | dag.modules)]
   text = json.dumps([code_version(*CODE), sdk.version(), structure, dom.window, dom.size, kind, mean, found])
   return hashlib.sha256(text.encode()).hexdigest()
 

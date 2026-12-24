@@ -43,6 +43,7 @@ from raywarp.core.kernels.wf_common import (
   store_vec4ui,
   vis_gi,
   vis_t,
+  warp_atomic_alloc,
   wf_kernel_options,
 )
 from raywarp.core.shade import gi as gi_lib
@@ -102,6 +103,7 @@ class LayerRays:
   travelled: wp.array1d[wp.float32]
   dist: wp.array1d[wp.float32]  # of the surface found, else MISS_DISTANCE
   flags: wp.array1d[wp.int32]
+  queued: wp.array1d[wp.int32]  # the ray at each place of the closest-hit batch (`make_emit`)
 
 
 @wp.struct
@@ -149,7 +151,7 @@ def _push(
   length: float,
 ):
   """Queues ray `i` against `world`'s geometry, both faces (length <= 0: not traced)."""
-  _push_closest_ray(cb, i, origin, direction, length, _pack_wf(world, wp.static(CL_FLAG_UNCULLED)), -1)
+  _push_closest_ray(cb, i, origin, direction, length, _pack_wf(world, wp.static(CL_FLAG_UNCULLED)))
 
 
 @wp.func
@@ -165,22 +167,21 @@ def _skip(
 
 @functools.cache
 def make_emit() -> wp.Kernel:
-  """Queues the rays that still travel."""
+  """Queues the rays that still travel, without gaps: few pass the first surface."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def emit(
-    # In:
-    rays: LayerRays,
     # Out:
+    rays: LayerRays,
     cb: ClosestBatch,
   ):
-    """Queues ray `tid` over the length it has left."""
+    """Queues ray `tid` over the length it has left, at the next free place (`LayerRays.queued`)."""
     i = wp.tid()
-    left = rays.length[i] - rays.travelled[i]
-    if (rays.flags[i] & wp.static(_ACTIVE)) == 0 or left <= 0.0:
-      _skip(cb, i)
+    if (rays.flags[i] & wp.static(_ACTIVE)) == 0:
       return
-    _push(cb, i, rays.world[i], rays.origin[i], rays.direction[i], left)
+    k = warp_atomic_alloc(cb.count)
+    rays.queued[k] = i
+    _push(cb, k, rays.world[i], rays.origin[i], rays.direction[i], rays.length[i] - rays.travelled[i])
 
   return emit
 
@@ -204,7 +205,7 @@ def make_backface_emit() -> wp.Kernel:
     # Out:
     cb_rev: ClosestBatch,
   ):
-    """For each active forward ray `i`, emits the reverse ray needed by `with_back_faces`."""
+    """For each active forward ray `i`, emits the ray back from its hit (or from `BACK_REACH`)."""
     i = wp.tid()
     r0 = cb_fwd.ray0[i]
     max_dist = r0[3]
@@ -221,14 +222,14 @@ def make_backface_emit() -> wp.Kernel:
     if end <= 0.0:
       cb_rev.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
       return
-    _push_closest_ray(cb_rev, i, origin + direction * end, -direction, end, cb_fwd.meta[i][0], -1)
+    _push_closest_ray(cb_rev, i, origin + direction * end, -direction, end, cb_fwd.meta[i])
 
   return backface_emit
 
 
 @functools.cache
 def make_backface_merge() -> wp.Kernel:
-  """Merges reverse-ray hits into `cb_fwd.vis` matching `gi.kernels.with_back_faces`."""
+  """Merges reverse-ray hits into `cb_fwd.vis` where they are nearer."""
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
   def backface_merge(
@@ -443,13 +444,12 @@ def make_free_step() -> wp.Kernel:
     # Out:
     rays: LayerRays,
   ):
-    """Reads the hit of ray `tid`: the next start, or the distance and what was hit."""
-    i = wp.tid()
-    if (rays.flags[i] & wp.static(_ACTIVE)) == 0:
-      return
+    """Reads the hit of the queued ray `tid`: the next start, or the distance and what was hit."""
+    k = wp.tid()
+    i = rays.queued[k]
     o = rays.origin[i]
     d = rays.direction[i]
-    hit = decode_vis_hit(geo, mats, cb.vis, 0, i, o, d)
+    hit = decode_vis_hit(geo, mats, cb.vis, 0, k, o, d)
     t = rays.travelled[i] + hit.dist
     if hit.instance_id == -1 or t >= rays.length[i]:
       rays.flags[i] = 0
@@ -844,6 +844,7 @@ def make_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (one layer: sky, bac
     env: EnvironmentArrays,
     # In:
     cb: ClosestBatch,
+    first: int,
     spread: float,
     updates: wp.array1d[wp.int32],
     record: int,
@@ -852,19 +853,21 @@ def make_shade_layer() -> wp.Kernel:  # noqa: C901, PLR0915 (one layer: sky, bac
     probe: ProbeRays,
     sq: ShadowBatch,
   ):
-    """Adds the light of ray `tid`'s hit to `sq.accum_hdr`, and queues its shadow rays (`record`:
-    also what a later update relights the hit with; `updates`: the update's number, if any)."""
-    i = wp.tid()
-    fl = rays.flags[i]
-    if (fl & wp.static(_ACTIVE)) == 0:
+    """Adds the light of queued ray `first + tid`'s hit to `sq.accum_hdr`, and queues its shadow
+    rays (`record`: also what a later update relights the hit with; `updates`: the update's number,
+    if any)."""
+    k = first + wp.tid()
+    if k >= cb.count[0]:
       return
+    i = rays.queued[k]
+    fl = rays.flags[i]
     world = rays.world[i]
     d = rays.direction[i]
     throughput = probe.throughput[i]
     tint = probe.tint[i]
     transmissive = (geo.bits2 & wp.static(toggles.SURF_TRANSMISSIVE)) != 0
 
-    hit = decode_vis_hit(geo, mats, cb.vis, world, i, rays.origin[i], d)
+    hit = decode_vis_hit(geo, mats, cb.vis, world, k, rays.origin[i], d)
     if hit.instance_id == -1:
       sky = _sky(env, world, d, spread) * throughput
       if transmissive:
@@ -1117,19 +1120,14 @@ def _relight_ray(q: gi_kernels.RelightLaunch, unit: int) -> RelightRay:
 def set_relight_count(
   # In:
   q: gi_kernels.RelightLaunch,
-  first: int,
   n: int,
   # Out:
   count: wp.array1d[wp.int32],
 ):
-  """Queues the rays of units [first, first + n) that belong to a world with work (device side:
-  the frame may be a recorded graph)."""
-  if _relight_idle(q):
-    count[0] = 0
-  elif q.dirty_count.shape[0] > 0:
-    count[0] = wp.clamp(q.dirty_count[0] * q.ncell * q.nsample * q.dirs.shape[0] - first, 0, n)
-  else:
-    count[0] = n
+  """Queues the `n` rays that all worlds share if a world has work (device side: the frame may be a
+  recorded graph)."""
+  idle = _relight_idle(q) or (q.dirty_count.shape[0] > 0 and q.dirty_count[0] == 0)
+  count[0] = wp.where(idle, 0, n)
 
 
 @functools.cache
@@ -1387,5 +1385,6 @@ def bake_kernels(*, relight: bool) -> list[wp.Kernel]:
       make_relight_shade(shared_shadows=False),
       make_relight_shade(shared_shadows=True),
       make_relight_finish(),
+      *wp.get_module(__name__).kernels.values(),  # `set_relight_count`
     ]
   return bake

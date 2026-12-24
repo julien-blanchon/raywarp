@@ -66,11 +66,6 @@ def _mesh_needs(material: MaterialId, needs: list[shade.MeshNeeds]) -> usd_mesh.
   return usd_mesh.MeshNeeds(uv0=uv0, uv1=uv1, color=color, unbound=unbound, inherit=material == INHERIT)
 
 
-def _has_direct_binding(prim: Usd.Prim) -> bool:
-  """Whether `prim` authors any direct material binding relationship."""
-  return any(prim.HasRelationship(name) for name in shade.BINDINGS)
-
-
 def _binding_target(rel: Usd.Relationship) -> Sdf.Path:
   """The material path of the binding relationship `rel` (direct or collection-based)."""
   binding = UsdShade.MaterialBindingAPI
@@ -179,8 +174,12 @@ class Gprims:
   double_sided: bool  # every gprim double-sided (`Options.double_sided`, resolved)
   double_sided_explicit: bool | None = None  # caller's `Options.double_sided` (None: stage default)
   has_collection_bindings: bool = True  # narrowed by StageReader._scan when the stage has none
+  bound: set[Sdf.Path] = dataclasses.field(default_factory=set)  # the prims that author a direct binding (the scan's)
   cones: dict[tuple[float, float], MeshId] = dataclasses.field(default_factory=dict)
   _bound_cache: dict[tuple[Sdf.Path, str], tuple[UsdShade.Material, Usd.Relationship]] = dataclasses.field(default_factory=dict)
+  _binders: dict[Sdf.Path, Usd.Prim] = dataclasses.field(default_factory=dict)
+  # The answers of `binding`, by the prim that decides it and `inside`.
+  _bindings: dict[tuple[Sdf.Path, bool], tuple[MaterialId, shade.MeshNeeds, bool]] = dataclasses.field(default_factory=dict)
   _missing_api_warnings: set[str] = dataclasses.field(default_factory=set)
 
   def _trap_missing_api(self, trap: Tf.DiagnosticTrap) -> None:
@@ -215,6 +214,18 @@ class Gprims:
       for prim, mat, rel in zip(unbound, mats_prev, rels_prev, strict=True):
         self._bound_cache[(prim.GetPath(), UsdShade.Tokens.preview)] = (mat, rel)
 
+  def _binder(self, prim: Usd.Prim) -> Usd.Prim:
+    """The prim whose bindings decide those of `prim`: without collections, the nearest of it and
+    its ancestors that authors one (else the stage's root)."""
+    if self.has_collection_bindings or not prim.IsValid():
+      return prim
+    path = prim.GetPath()
+    binder = self._binders.get(path)
+    if binder is None:
+      binder = prim if path in self.bound or prim.IsPseudoRoot() else self._binder(prim.GetParent())
+      self._binders[path] = binder
+    return binder
+
   def _compute_bound(self, prim: Usd.Prim, purpose: str) -> tuple[UsdShade.Material, Usd.Relationship]:
     """Cached `UsdShade.MaterialBindingAPI(prim).ComputeBoundMaterial(purpose)` that collapses
     repeated missing `MaterialBindingAPI` schema warnings."""
@@ -224,10 +235,6 @@ class Gprims:
     cached = self._bound_cache.get(key)
     if cached is not None:
       return cached
-    if not self.has_collection_bindings and not _has_direct_binding(prim):
-      res = self._compute_bound(prim.GetParent(), purpose)
-      self._bound_cache[key] = res
-      return res
     api = UsdShade.MaterialBindingAPI(prim)
     with Tf.DiagnosticTrap() as trap:
       res = api.ComputeBoundMaterial(purpose)
@@ -239,19 +246,27 @@ class Gprims:
     """(material id, mesh attributes it reads, strongerThanDescendants) bound to `prim` (full
     purpose, else all purpose, falling back to preview when unbound); unbound: INHERIT inside a
     prototype (or for an instance), else NO_MATERIAL."""
-    material, rel = self._compute_bound(prim, UsdShade.Tokens.full)
+    binder = self._binder(prim)
+    key = (binder.GetPath(), inside)
+    known = self._bindings.get(key)
+    if known is not None:
+      return known
+    material, rel = self._compute_bound(binder, UsdShade.Tokens.full)
     if not material and not (rel and not _binding_target(rel).isEmpty):
-      material, rel = self._compute_bound(prim, UsdShade.Tokens.preview)
+      material, rel = self._compute_bound(binder, UsdShade.Tokens.preview)
     if material:
       mat_id, needs = select.material(self.shade, material)
       strength = UsdShade.MaterialBindingAPI.GetMaterialBindingStrength(rel) if rel else ""
-      return mat_id, needs, strength == UsdShade.Tokens.strongerThanDescendants
+      self._bindings[key] = mat_id, needs, strength == UsdShade.Tokens.strongerThanDescendants
+      return self._bindings[key]
     # The winning binding (USD's resolution: purposes, collections, strengths) may target a
     # material that is not a stage prim (e.g. one of a `.mtlx` document the stage references).
     target = _binding_target(rel) if rel else Sdf.Path.emptyPath
     if not target.isEmpty:
-      self.report.drop("formats.usd.binding.unresolved", f"{prim.GetPath()} -> {target}")
-    return (INHERIT if inside else NO_MATERIAL), shade.MeshNeeds(), False
+      self.report.drop("formats.usd.binding.unresolved", f"{util.describe(prim)} -> {target}")
+      return (INHERIT if inside else NO_MATERIAL), shade.MeshNeeds(), False  # not kept: every such prim is reported
+    self._bindings[key] = (INHERIT if inside else NO_MATERIAL), shade.MeshNeeds(), False
+    return self._bindings[key]
 
   def material(self, prim: Usd.Prim, *, inside: bool) -> tuple[MaterialId, shade.MeshNeeds]:
     """(material id, mesh attributes it reads) bound to `prim` (`binding` without strength)."""
@@ -383,7 +398,7 @@ class Gprims:
     rad = lux.radiance(self.report, prim, self.time)
     if not np.isfinite(rad).all() or (rad < 0.0).any():
       # One bad authored light must not abort the stage (as `lux.emit_light`'s invalid lights).
-      self.report.drop("MeshLightAPI.invalid_radiance", f"{prim.GetPath()}: {tuple(float(c) for c in rad)}")
+      self.report.drop("MeshLightAPI.invalid_radiance", f"{util.describe(prim)}: {tuple(float(c) for c in rad)}")
       return parts
     if util.bool_value(prim, lux.input_names("normalize"), default=False, time=self.time):
       world = util.matrix(self.xcache.GetLocalToWorldTransform(prim))

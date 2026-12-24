@@ -39,7 +39,7 @@ jobs:
           path: |
             .native-archives
             .native-cache
-          key: native-ci-linux-x86-64-${{ hashFiles('tools/native/hook.py', 'tools/native/mdl/**') }}
+          key: native-ci-linux-x86-64-${{ hashFiles('tools/native/hook.py', 'tools/native/mdl/**', 'raywarp/scene/images/loops/loops.cpp') }}
       - name: Fetch pinned native artifacts (checksummed)
         run: uv run --no-project --python 3.12 --with setuptools python tools/native/hook.py fetch "$RAYWARP_NATIVE_ARCHIVES" --platform linux-x86-64
       - name: Install dependencies

@@ -306,7 +306,7 @@ def test_window_glass_gi_barrier_separates_walls_and_radiance() -> None:
     resolution=(8, 8),
     settings=rw.RenderSettings(performance=rw.settings.Performance(traversal="software")),
   )
-  _see_host, see_all, walls_see = _see_through_split(r.context())
+  _see_host, see_all, walls_see = _see_through_split(r.context(), r.debug.frame(None))
   all_np = see_all.numpy()
   walls_np = walls_see.numpy()
   assert all_np[0] == 0 and walls_np[0] == 0  # opaque wall: solid to both

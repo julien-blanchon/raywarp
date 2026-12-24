@@ -1,12 +1,12 @@
 """The fence around raywarp's private uses of Warp: every one is listed here and checked
-against the installed Warp, so a new Warp release (`VALIDATED_WARP`, the warp-lang cap) is
+against the installed Warp, so a new Warp release (`WARP_VERSIONS`) is
 validated by running this file with it; a private use missing from the lists fails
 `test_every_private_use_is_fenced`.
 """
 
 from __future__ import annotations
 
-import ctypes
+import importlib
 import inspect
 import re
 import tomllib
@@ -17,10 +17,10 @@ import pytest
 import warp as wp
 import warp._src.codegen
 import warp._src.context
-import warp._src.types
 
-from raywarp import _warp_compat
-from raywarp.core.trace.accel import nodes
+import raywarp.core
+from raywarp import _warp_private
+from raywarp._warp_versions import WARP_VERSIONS
 
 ROOT: Final = Path(__file__).resolve().parents[2]
 PACKAGE: Final = ROOT / "raywarp"
@@ -59,11 +59,9 @@ CPP_FIELDS: Final = {
 }
 # Private Python of Warp: (name in raywarp's source, where it is used).
 PYTHON: Final = (
-  ("warp._src.codegen", "_warp_compat / module_lock (_codegen_lock)"),
-  ("warp._src.types", "_warp_compat / optix/params (array_t)"),
-  ("warp._src.context", "_warp_compat / viewer/watch (Module._compile, runtime, user_modules)"),
-  ("_detach_references", "_warp_compat / optix/launch (Module)"),
-  ("_cls.vars", "_warp_compat / bake_cache (struct instance fields)"),
+  ("warp._src.codegen", "module_lock (_codegen_lock)"),
+  ("warp._src.context", "_warp_private / module_lock / viewer/watch (runtime, Module._compile)"),
+  ("_cls.vars", "_warp_private / bake_cache (struct instance fields)"),
   ("_generate_mipmap_chain", "textures.MipTexture2D (override)"),
 )
 
@@ -90,7 +88,6 @@ def test_python_private_uses_exist_in_the_installed_warp() -> None:
   assert hasattr(warp._src.context, "runtime")
   runtime = warp._src.context.runtime
   assert runtime is not None
-  assert callable(getattr(wp.Module, "_detach_references", None))
   # viewer/watch wraps it: (module, device, ...) -> True when it compiled, False on a cache hit.
   compile_module = warp._src.context.Module._compile
   assert inspect.signature(compile_module).return_annotation in (bool, "bool")
@@ -102,32 +99,21 @@ def test_python_private_uses_exist_in_the_installed_warp() -> None:
     a: int
 
   assert list(type(_S())._cls.vars) == ["a"]  # pyrefly: ignore[missing-attribute]  # the private field table
-  fields = {f[0]: f[1] for f in warp._src.types.array_t._fields_}
-  for word in ("shape", "strides"):
-    assert getattr(fields[word], "_type_", None) is ctypes.c_int32
   assert callable(getattr(warp._src.codegen._codegen_lock, "_is_owned", None))
-  assert isinstance(getattr(warp._src.context, "user_modules", None), dict)
 
 
-def test_warp_compat_wrappers_match_installed_warp() -> None:
-  """`raywarp._warp_compat` encapsulates the validated Warp 1.18 private contracts cleanly."""
+def test_the_shared_accessors_match_the_installed_warp() -> None:
+  """`raywarp._warp_private` reads what the installed Warp has."""
   wp.init()
-  assert _warp_compat.VALIDATED_WARP == nodes.VALIDATED_WARP
-  _warp_compat.require_compatible()
-  fields = dict(_warp_compat.array_t_fields())
-  for word in ("shape", "strides"):
-    assert getattr(fields[word], "_type_", None) is ctypes.c_int32
-  assert _warp_compat.dtype_shape(wp.vec3) == (3,)
-  assert _warp_compat.dtype_shape(wp.mat33) == (3, 3)
-  assert _warp_compat.dtype_shape(wp.float32) == ()
-  assert _warp_compat.codegen_lock_owned() is False
-  assert _warp_compat.warp_runtime().core is not None
+  _warp_private.require_compatible()
+  assert _warp_private.warp_runtime().core is not None
 
   @wp.struct
-  class _CompatStruct:
+  class _Struct:
     x: int
 
-  assert list(_warp_compat.struct_vars(_CompatStruct())) == ["x"]
+  for struct in (_Struct(), type(_Struct())):
+    assert list(_warp_private.struct_vars(struct)) == ["x"]
 
 
 def test_warps_destructor_frees_a_texture_made_through_the_driver() -> None:
@@ -150,6 +136,7 @@ def test_every_private_use_is_fenced() -> None:
   sources = _sources()
   text = "\n".join(sources.values())
   found = {m.group(1) or m.group(0).replace("wp._src", "warp._src").lstrip(".") for m in _PRIVATE_PY.finditer(text)}
+  found |= {f"warp._src.{name}" for name in re.findall(r"^\s*from warp\._src import (\w+)", text, re.MULTILINE)}
   fenced = {name for name, _ in PYTHON}
   assert found <= fenced, sorted(found - fenced)
   assert fenced <= found, f"listed but no longer used: {sorted(fenced - found)}"
@@ -159,19 +146,26 @@ def test_every_private_use_is_fenced() -> None:
   assert not unfenced, sorted(unfenced)
 
 
-def test_warp_cap_matches_the_validated_families() -> None:
-  """pyproject.toml allows exactly the validated Warp families (>= the first, < the next one)."""
+def test_pyproject_requires_the_supported_warp_releases() -> None:
+  """pyproject.toml's requirement is `WARP_VERSIONS`: from the first to the last, without the
+  release families between them that are not in it."""
   deps = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["dependencies"]
-  [spec] = [d for d in deps if d.startswith("warp-lang")]
-  first, last = nodes.VALIDATED_WARP[0], nodes.VALIDATED_WARP[-1]
-  major, minor = (int(x) for x in last.split("."))
-  assert spec == f"warp-lang>={first},<{major}.{minor + 1}", spec
+  families = [tuple(map(int, v.split(".")[:2])) for v in WARP_VERSIONS]
+  assert len({major for major, _ in families}) == 1
+  between = range(families[0][1], families[-1][1])
+  left_out = [f"!={families[0][0]}.{minor}.*" for minor in between if (families[0][0], minor) not in families]
+  spec = ",".join([f">={WARP_VERSIONS[0]}", *left_out, f"<={WARP_VERSIONS[-1]}"])
+  assert [d for d in deps if d.startswith("warp-lang")] == [f"warp-lang{spec}"]
 
 
-@pytest.mark.parametrize("version", ["1.17.9", "2.0.0", "unknown"])
-def test_unvalidated_family_is_refused(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+@pytest.mark.parametrize("version", ["1.17.2", "1.18.3", "1.19.0", "1.20.2", "1.21.0", "2.0.0", "unknown"])
+def test_another_warp_release_is_refused_on_import(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
   monkeypatch.setattr(wp, "__version__", version)
-  with pytest.raises(RuntimeError, match="validated warp-lang"):
-    nodes.require_compatible()
-  with pytest.raises(RuntimeError, match="validated warp-lang"):
-    _warp_compat.require_compatible()
+  with pytest.raises(RuntimeError, match=re.escape(f"warp-lang {', '.join(WARP_VERSIONS)}; found {version}")):
+    importlib.reload(raywarp.core)
+
+
+@pytest.mark.parametrize("version", [*WARP_VERSIONS, f"{WARP_VERSIONS[0]}+owned"])
+def test_a_supported_warp_release_is_accepted(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
+  monkeypatch.setattr(wp, "__version__", version)
+  _warp_private.require_compatible()

@@ -6,7 +6,7 @@ import mujoco
 import numpy as np
 import pytest
 
-pygltflib = pytest.importorskip("pygltflib", reason="needs the gltf extra")
+pygltflib = pytest.importorskip("pygltflib", reason="needs pygltflib")
 from fixtures.gltf import quad_glb
 
 from raywarp.integrations.mujoco.from_gltf import convert  # after the importorskip

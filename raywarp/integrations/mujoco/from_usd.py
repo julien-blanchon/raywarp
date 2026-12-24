@@ -791,8 +791,8 @@ class MjwUsdBinding(Binding[mjw.Data]):
       self._cam_t0_pos = wp.array(cpos0, dtype=wp.vec3, device=device)
       self._cam_t0_rot = wp.array(crot0, dtype=wp.mat33, device=device)
 
-    # Cached per-Renderer column index maps (`id(poses) -> columns`).
-    self._col_arrays: dict[int, wp.array[wp.int32, [int]]] = {}
+    # The instances each Renderer's pose buffers hold, by column, while the buffers live.
+    self._col_arrays: weakref.WeakKeyDictionary[PoseBuffers, wp.array[wp.int32, [int]]] = weakref.WeakKeyDictionary()
     # Cached per-nworld light and merged camera output tables (allocated once per nworld).
     self._light_out: _LightOut | None = None
     self._cam_out: _CamOut | None = None
@@ -983,9 +983,7 @@ class MjwUsdBinding(Binding[mjw.Data]):
       pos.assign(np.broadcast_to(self.bridge.instance_world_pos[cols], (int(nworld), ncol, 3)).copy())
       rot.assign(np.broadcast_to(self.bridge.instance_world_rot[cols], (int(nworld), ncol, 3, 3)).copy())
     bufs = PoseBuffers(pos=pos, rot=rot)
-    key = id(bufs)
-    self._col_arrays[key] = wp.array(cols, dtype=wp.int32, device=device)
-    weakref.finalize(bufs.pos, self._col_arrays.pop, key, None)
+    self._col_arrays[bufs] = wp.array(cols, dtype=wp.int32, device=device)
     return bufs
 
   @override
@@ -1021,7 +1019,7 @@ class MjwUsdBinding(Binding[mjw.Data]):
     """Writes batched `(nworld, ncolumn)` poses from `sim.xpos` / `sim.xmat` in one GPU kernel."""
     if sim is None or poses.pos.shape[1] == 0:
       return
-    cols = self._col_arrays.get(id(poses))
+    cols = self._col_arrays.get(poses)
     if cols is None:
       raise RuntimeError("MjwUsdBinding.write called with PoseBuffers not created by allocate()")
     wp.launch(

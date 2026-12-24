@@ -4,11 +4,12 @@ and `HDR_SQRT16` internal HDR buffer for TAA / penumbra soft-shadow filter."""
 from __future__ import annotations
 
 import math
+from typing import Literal
 
 import numpy as np
 import pytest
 import warp as wp
-from conftest import NO_GI, required
+from conftest import NO_GI, required, traversal_device
 
 import raywarp as rw
 from raywarp.core.post.display import deferred
@@ -53,12 +54,12 @@ def _scene() -> rw.Scene:
 
 
 def test_balanced_fuses_taa_into_the_display() -> None:
-  """`BALANCED` keeps a compact internal HDR image and resolves TAA in the display kernel; an HDR
-  output needs the resolved image written back."""
+  """`BALANCED` keeps a compact internal HDR image and resolves TAA in the display kernel, with an
+  HDR output too: that one is filled from the history."""
   s = rw.RenderSettings().replace(rw.BALANCED)
   assert s.written_outputs().hdr == internal_sqrt_hdr()
   assert deferred.can_fuse_taa(s)
-  assert not deferred.can_fuse_taa(s.replace(outputs=rw.Outputs.of("rgb", "hdr")))
+  assert deferred.can_fuse_taa(s.replace(outputs=rw.Outputs.of("rgb", "hdr")))
 
 
 @pytest.mark.parametrize(
@@ -78,6 +79,7 @@ def test_fused_taa_display_matches_unfused_srgb_parity(
   extra_settings: dict[str, object],
   dynamic_ao: bool,
   lut_space: str | None,
+  monkeypatch: pytest.MonkeyPatch,
 ) -> None:
   """Fused `TAA -> Exposure -> Contact AO -> Grading -> Tone-Map -> LUT -> sRGB` matches unfused
   to `< 0.001` mean sRGB error across static, moving, grading, contact AO, and 3D LUT paths."""
@@ -91,7 +93,6 @@ def test_fused_taa_display_matches_unfused_srgb_parity(
       exposure=rw.settings.Exposure(mode="auto", adaptation="locked"),
       performance=rw.settings.Performance(traversal="software"),
     ).replace(extra_settings)
-    ref_s = base.replace(outputs=rw.Outputs.of("rgb", "hdr"))
     poses = [
       np.stack(
         [
@@ -113,14 +114,73 @@ def test_fused_taa_display_matches_unfused_srgb_parity(
           r.render()
         return required(r.outputs.rgb).numpy()[..., :3].astype(np.float32) / 255.0
 
-    ref = _run(ref_s)
     fused = _run(base)
+    monkeypatch.setattr(deferred, "can_fuse_taa", lambda *_, **__: False)
+    ref = _run(base)
     diff = np.abs(fused - ref)
     # Unfused TAA round-trips display through 9-bit RGB9E5 history (and full-res Contact AO
     # vs fused half-res bilateral Contact AO), whereas fused TAA displays direct FP32.
     assert float(diff.mean()) < 2.5e-3, f"{case}: mean sRGB diff={diff.mean():.6f} >= 0.0025"
     max_lim = 0.035 if dynamic_ao else 7.0 / 255.0 + 1e-6
     assert float(diff.max()) <= max_lim, f"{case}: max sRGB diff={diff.max():.6f} > {max_lim:.6f}"
+
+
+OUTPUTS = {
+  "hdr": rw.settings.FloatOutput(),
+  "hdr16": rw.settings.FloatOutput(dtype="float16"),
+  "direct": rw.settings.FloatOutput(),
+  "indirect": rw.settings.FloatOutput(),
+}
+
+
+@pytest.mark.parametrize("traversal", ["software", "optix"])
+@pytest.mark.parametrize("scale", [1.0, 2 / 3])
+def test_one_more_output_leaves_the_picture_as_it_is(scale: float, traversal: Literal["software", "optix"]) -> None:
+  """Two worlds with a moving box and its contact shadow, two cameras of different size, and frames
+  that leave a world out: `rgb` is the same to the bit, and that world keeps its "hdr" too."""
+  with wp.ScopedDevice(traversal_device(traversal)):
+    gpu = rw.upload(_scene())
+    base = rw.RenderSettings(
+      gi=NO_GI,
+      aa=rw.settings.AntiAliasing(spp=1, mode="taa", scale=scale),
+      exposure=rw.settings.Exposure(mode="auto", adaptation="locked"),
+      performance=rw.settings.Performance(traversal=traversal),
+      post=rw.settings.Post(bloom_strength=0.1),
+    ).replace(**{"lighting.contact_ao": 0.5})
+
+    def film(extra: dict[str, object]) -> list[np.ndarray]:
+      """Every camera's color in every frame."""
+      frames, kept = [], None
+      with rw.Renderer(
+        gpu,
+        nworld=2,
+        cameras=[rw.CameraSpec(fovy=50.0, resolution=(48, 32)), rw.CameraSpec(fovy=40.0, resolution=(30, 36))],
+        resolution=(48, 32),
+        settings=base.replace(**extra),
+        per_world=rw.PerWorld(pose=["box_r"]),
+      ) as r:
+        pose = np.stack([_pose((0.0, -2.2, 1.3), (0.0, 0.2, 0.35)), _pose((0.4, -2.1, 1.4), (0.0, 0.2, 0.35))])
+        r.camera_pose.assign(np.broadcast_to(pose, (2, 2, 7)).copy())
+        box = r.per_world.columns("instance.pos", "box_r")
+        for i in range(10):
+          box.assign(np.array([[[-0.55 + 0.02 * i, 0.4, 0.4]], [[-0.55, 0.4 - 0.02 * i, 0.4]]], np.float32))
+          active = wp.array([1], dtype=wp.int32) if i % 3 == 2 else None
+          cameras = r.render(active=active).cameras
+          frames += [required(c.rgb).numpy() for c in cameras]
+          if "outputs.hdr" in extra:
+            hdr = [required(c.hdr).numpy()[0] for c in cameras]
+            if active is not None and kept is not None:
+              for now, before in zip(hdr, kept, strict=True):
+                np.testing.assert_array_equal(now, before)
+            kept = hdr
+      return frames
+
+    alone = film({})
+    for name, output in OUTPUTS.items():
+      if scale < 1.0 and not name.startswith("hdr"):
+        continue  # refused: they have the traced image's resolution
+      for got, want in zip(film({f"outputs.{name.removesuffix('16')}": output}), alone, strict=True):
+        np.testing.assert_array_equal(got, want, err_msg=name)
 
 
 def test_fused_taa_falls_back_cleanly_for_bloom_and_aberration() -> None:

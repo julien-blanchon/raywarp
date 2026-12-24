@@ -227,8 +227,8 @@ def test_degenerate_ellipsoid_distort_spherical_rect_and_oct_encode() -> None:
     rect_out: wp.array1d[wp.vec3],
     oct_out: wp.array1d[wp.vec2],
   ) -> None:
-    ao_out[0] = contact.ellipsoid_occlusion(wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.5, 0.0, 0.5))
-    inside_out[0] = int(contact._inside(wp.static(contact.KIND_ELLIPSOID), wp.vec3(0.1, 0.0, 0.0), wp.vec3(0.5, 0.0, 0.5)))
+    ao_out[0] = contact._ellipsoid_occlusion_r(wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 1.0), wp.vec3(0.5, 0.0, 0.5), 0.0)
+    inside_out[0] = int(contact._inside(wp.static(contact.KIND_ELLIPSOID), wp.vec3(0.1, 0.0, 0.0), wp.vec3(0.5, 0.0, 0.5), 0.0))
     k = camera.lens_coefficients(0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
     dist_out[0] = camera.distort(k, 1.0, 0.0)
     sr = area_lights.spherical_rect(wp.vec3(0.0, 0.0, 0.0), wp.vec3(0.0, 0.0, 2.0), wp.vec3(0.0), wp.vec3(0.0, 1.0, 0.0))

@@ -118,6 +118,8 @@ class FloatOutput:
   # Internal-only flag set by `internal_sqrt_hdr()` for the deferred display's internal sqrt-FP16
   # HDR buffer (`OUT_HDR_SQRT`): never exposed as a public constructor parameter.
   sqrt: bool = dataclasses.field(default_factory=lambda: False, init=False, repr=False)
+  # Internal too: that image uses the memory of a requested "hdr" output of this dtype.
+  over: Literal["none", "float32", "float16"] = dataclasses.field(default_factory=lambda: "none", init=False, repr=False)
 
   def __post_init__(self) -> None:
     """Validates the fields (ValueError; `Outputs.parse` names the output, a spec built directly
@@ -125,11 +127,14 @@ class FloatOutput:
     validate(self, "FloatOutput")
 
 
-def internal_sqrt_hdr() -> FloatOutput:
-  """Internal sqrt-FP16 HDR spec (`OUT_HDR_SQRT`) used by deferred display when user `outputs.hdr`
-  is not requested (3.7e-9 .. 4.3e9 at 2^-10 relative precision, half the bytes of float32)."""
+def internal_sqrt_hdr(requested: FloatOutput | None = None) -> FloatOutput:
+  """Internal sqrt-FP16 HDR spec (`OUT_HDR_SQRT`) of the image the deferred display reads
+  (3.7e-9 .. 4.3e9 at 2^-10 relative precision, half the bytes of float32). `requested`: the "hdr"
+  output whose memory it uses until TAA writes that output."""
   spec = FloatOutput(dtype="float16")
   object.__setattr__(spec, "sqrt", True)
+  if requested is not None:
+    object.__setattr__(spec, "over", requested.dtype)
   return spec
 
 
@@ -287,7 +292,8 @@ class Outputs:
     emission: the emission term of the first hit's radiance (`FloatOutput`).
     direct, indirect: the first hit's radiance from the lights / from everything else but its
       emission (`FloatOutput`).
-    shadow: visibility of one light at the first hit (`ShadowOutput`).
+    shadow: visibility of one light at the first hit (`ShadowOutput`). Beside a color output under
+      TAA, direct, indirect and shadow follow the image's moved ray, not the pixel center.
     luminance: luminance of the display color (`LuminanceOutput`).
     motion: screen-space motion of the first hit (`MotionOutput`).
 

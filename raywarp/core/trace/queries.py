@@ -131,13 +131,13 @@ def _pack_probe_rays_kernel(
   if not (o_ok and d_ok and md_ok) or w < 0 or w >= nworld:
     cb.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
     cb.direction[i] = wp.vec3(0.0, 0.0, 1.0)
-    cb.meta[i] = wp.vec2i(0, -1)
+    cb.meta[i] = 0
     return
   dn = d * (1.0 / d_len)
   cb.ray0[i] = wp.vec4(o[0], o[1], o[2], md)
   cb.direction[i] = dn
   wf = (w & wp.static(WORLD_MASK)) | (ray_flags << wp.static(FLAG_SHIFT))
-  cb.meta[i] = wp.vec2i(wf, -1)
+  cb.meta[i] = wf
 
 
 @wp.kernel(enable_backward=False)
@@ -167,7 +167,7 @@ def _decode_ray_hits_kernel(
     return
   origin = wp.vec3(r0[0], r0[1], r0[2])
   direction = cb.direction[i]
-  worldid = cb.meta[i][0] & wp.static(WORLD_MASK)
+  worldid = cb.meta[i] & wp.static(WORLD_MASK)
   h = decode_vis_hit(geo, mats, cb.vis, worldid, i, origin, direction)
   if h.instance_id == -1:
     hit_out[i] = False
@@ -209,14 +209,14 @@ def _make_pick_pack_kernel(model: primary.CameraModel) -> wp.Kernel:
     if w < 0 or w >= nworld or c < 0 or c >= cams.nrender:
       cb.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
       cb.direction[i] = wp.vec3(0.0, 0.0, 1.0)
-      cb.meta[i] = wp.vec2i(0, -1)
+      cb.meta[i] = 0
       return
     width = cams.camera_res[c][0]
     height = cams.camera_res[c][1]
     if px < 0 or px >= width or py < 0 or py >= height:
       cb.ray0[i] = wp.vec4(0.0, 0.0, 0.0, -1.0)
       cb.direction[i] = wp.vec3(0.0, 0.0, 1.0)
-      cb.meta[i] = wp.vec2i(0, -1)
+      cb.meta[i] = 0
       return
     pix = camera_lib.Pixel()
     pix.camid = c
@@ -241,7 +241,7 @@ def _make_pick_pack_kernel(model: primary.CameraModel) -> wp.Kernel:
     origin, direction, max_dist, _axis = ray_fn(cams, pix, 1, 0, 0)
     cb.ray0[i] = wp.vec4(origin[0], origin[1], origin[2], max_dist)
     cb.direction[i] = direction
-    cb.meta[i] = wp.vec2i(w & wp.static(WORLD_MASK), -1)
+    cb.meta[i] = w & wp.static(WORLD_MASK)
 
   return pack_pick_pixels
 
@@ -268,12 +268,12 @@ def _pack_freespace_rays_kernel(
   if not (o_ok and md_ok) or w < 0 or w >= nworld:
     cb.ray0[slot] = wp.vec4(0.0, 0.0, 0.0, -1.0)
     cb.direction[slot] = d
-    cb.meta[slot] = wp.vec2i(0, -1)
+    cb.meta[slot] = 0
     return
   cb.ray0[slot] = wp.vec4(o[0], o[1], o[2], max_dist)
   cb.direction[slot] = d
   wf = (w & wp.static(WORLD_MASK)) | (wp.static(CL_FLAG_UNCULLED) << wp.static(FLAG_SHIFT))
-  cb.meta[slot] = wp.vec2i(wf, -1)
+  cb.meta[slot] = wf
 
 
 @wp.kernel(enable_backward=False)
@@ -304,7 +304,7 @@ def _reduce_freespace_kernel(
       n_valid += 1
       origin = wp.vec3(r0[0], r0[1], r0[2])
       direction = cb.direction[slot]
-      worldid = cb.meta[slot][0] & wp.static(WORLD_MASK)
+      worldid = cb.meta[slot] & wp.static(WORLD_MASK)
       h = decode_vis_hit(geo, mats, cb.vis, worldid, slot, origin, direction)
       if h.instance_id != -1:
         n_hit += 1
@@ -416,24 +416,21 @@ def _trace_and_decode(
   n: int,
 ) -> RayHits:
   """Traces `n` packed rays in `cb` via `wf.tracer.trace_closest_batch` and decodes `RayHits`."""
-  from raywarp.core.trace.optix.wavefront import (  # noqa: PLC0415
+  from raywarp.core.trace.optix.dispatch import (  # noqa: PLC0415
     _materials_from_layered,
-    _new_chunk,
-    _set_count_kernel,
     _wavefront_trace_flags,
     build_wavefront_structs,
   )
+  from raywarp.core.trace.optix.gi_rays import _set_count_kernel  # noqa: PLC0415
 
   dev = wf.device
   if n <= 0:
     return _empty_hits(dev)
-  geo, layered_mats, _lit, cams, _env, _out = build_wavefront_structs(ctx, frame, wf.scene)
+  geo, layered_mats, *_ = build_wavefront_structs(ctx, frame, wf.scene)
   mats = _materials_from_layered(layered_mats)
-  chunk = _new_chunk(dev)
-  chunk.spp = 1
-  chunk.trace_flags = _wavefront_trace_flags(ctx, wf.scene, centred=False, bake=False)
+  trace_flags = _wavefront_trace_flags(ctx, wf.scene, centred=False, bake=False)
   wp.launch(_set_count_kernel, dim=1, inputs=[cb.count, n], device=dev)
-  wf.tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, cb, max_count=n)
+  wf.tracer.trace_closest_batch(ctx, frame, geo, trace_flags, cb, max_count=n)
   hit_out = wp.empty(n, dtype=wp.bool, device=dev)
   inst_out = wp.empty(n, dtype=wp.int32, device=dev)
   dist_out = wp.empty(n, dtype=wp.float32, device=dev)
@@ -469,7 +466,7 @@ def probe_rays_batched(
   cull: bool = True,
 ) -> RayHits:
   """Traces a batch of arbitrary rays through `wf.tracer` with zero recompiles."""
-  from raywarp.core.trace.optix.wavefront import _alloc_closest_batch  # noqa: PLC0415
+  from raywarp.core.trace.optix.dispatch import _alloc_closest_batch  # noqa: PLC0415
 
   dev = wf.device
   o_arr = _to_vec3_array(origins, dev, "origins")
@@ -505,7 +502,7 @@ def pick_pixel_batched(
   camera_names: Sequence[str] = (),
 ) -> RayHits:
   """Traces batched primary camera rays for pixel coordinates `(px, py)` with zero recompiles."""
-  from raywarp.core.trace.optix.wavefront import _alloc_closest_batch  # noqa: PLC0415
+  from raywarp.core.trace.optix.dispatch import _alloc_closest_batch  # noqa: PLC0415
 
   dev = wf.device
   if isinstance(camera, str):
@@ -560,14 +557,13 @@ def sample_free_space_batched(
   max_dist: float = DEFAULT_MAX_DIST,
 ) -> FreeSpaceSamples:
   """Evaluates obstacle clearance and inside-geometry status at batched 3D candidate points."""
-  from raywarp.core.trace.optix.wavefront import (  # noqa: PLC0415
+  from raywarp.core.trace.optix.dispatch import (  # noqa: PLC0415
     _alloc_closest_batch,
     _materials_from_layered,
-    _new_chunk,
-    _set_count_kernel,
     _wavefront_trace_flags,
     build_wavefront_structs,
   )
+  from raywarp.core.trace.optix.gi_rays import _set_count_kernel  # noqa: PLC0415
 
   dev = wf.device
   if n_directions < 4:
@@ -607,13 +603,11 @@ def sample_free_space_batched(
     outputs=[cb],
     device=dev,
   )
-  geo, layered_mats, _lit, cams, _env, _out = build_wavefront_structs(ctx, frame, wf.scene)
+  geo, layered_mats, *_ = build_wavefront_structs(ctx, frame, wf.scene)
   mats = _materials_from_layered(layered_mats)
-  chunk = _new_chunk(dev)
-  chunk.spp = 1
-  chunk.trace_flags = _wavefront_trace_flags(ctx, wf.scene, centred=False, bake=False)
+  trace_flags = _wavefront_trace_flags(ctx, wf.scene, centred=False, bake=False)
   wp.launch(_set_count_kernel, dim=1, inputs=[cb.count, total_rays], device=dev)
-  wf.tracer.trace_closest_batch(ctx, frame, geo, cams, chunk, cb, max_count=total_rays)
+  wf.tracer.trace_closest_batch(ctx, frame, geo, trace_flags, cb, max_count=total_rays)
 
   clr_out = wp.empty(m, dtype=wp.float32, device=dev)
   in_out = wp.empty(m, dtype=wp.bool, device=dev)

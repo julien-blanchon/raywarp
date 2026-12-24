@@ -9,8 +9,11 @@ Every preset sets the same fields, so applying one over another switches complet
 
 from __future__ import annotations
 
+import functools
 from collections.abc import Mapping
 from typing import Final
+
+from raywarp.settings.render import RenderSettings
 
 # Maximum training throughput: point lights, shadows of the 2 strongest lights, no reflection rays.
 FAST: Final[Mapping[str, object]] = {
@@ -41,7 +44,7 @@ BALANCED: Final[Mapping[str, object]] = {
   "aa.scale": 1.0,
   "aa.spp": 1,
   "lighting.area_lights": "ltc",
-  "lighting.contact_ao": 0.35,
+  "lighting.contact_ao": 0.5,
   "lighting.max_exact": 8,
   "lighting.visible_lights": True,
   "post.bloom_strength": 0.0,
@@ -81,3 +84,14 @@ QUALITY: Final[Mapping[str, object]] = {
 
 # The presets by name, for command lines and user interfaces.
 PRESETS: Final[Mapping[str, Mapping[str, object]]] = {"fast": FAST, "balanced": BALANCED, "quality": QUALITY}
+
+
+@functools.cache
+def _shipped(name: str) -> tuple[object, ...]:
+  """The values of setting `name` ("group.field") in the default and in the presets."""
+  return (RenderSettings().flat()[name], *(p[name] for p in PRESETS.values() if name in p))
+
+
+def chosen(settings: RenderSettings) -> dict[str, object]:
+  """The settings the user chose: those whose value is neither the default nor one of a preset."""
+  return {name: value for name, value in settings.flat().items() if value not in _shipped(name)}

@@ -1,11 +1,11 @@
-"""What each feature of raywarp's balanced preset costs in a scene: the preset with one setting
-reduced at a time, its frame time and how much its image differs. `python -m benchmarks costs`
-starts this file once per number of worlds and part; `report` prints the table."""
+"""What each feature of raywarp's balanced preset costs in a scene: the preset with one feature
+turned off at a time (`feature_costs.SWITCHES`, those of `Renderer.profile(features=True)`), its
+frame time and how much its image differs. `python -m benchmarks costs` starts this file once per
+number of worlds and part; `report` prints the table."""
 
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 import statistics
 from collections.abc import Iterator
@@ -16,43 +16,12 @@ import numpy as np
 from benchmarks import measure
 from benchmarks import scene as scenes
 from benchmarks.renderers import raywarp as ours
+from raywarp.core.pipeline.feature_costs import SWITCHES
 
 BASE = "balanced"
 VISIBLE = 8  # a pixel changed visibly when a channel differs by more than this, of 255
 VIEWS = 8  # worlds compared
 WARMUP_FRAMES = 4  # enough for the timing: every frame costs the same once compiled
-
-# name: (settings, what the scene needs for them to matter)
-VARIANTS: dict[str, tuple[dict[str, object], str]] = {
-  "1 glass layer": ({"transparency.max_layers": 1}, "glass"),
-  "2 glass layers": ({"transparency.max_layers": 2}, "glass"),
-  "3 glass layers": ({"transparency.max_layers": 3}, "glass"),
-  "8 glass layers": ({"transparency.max_layers": 8}, "glass"),
-  "2 shadow casters": ({"shadows.max_casters": 2}, "more than 2 lights"),
-  "4 shadow casters": ({"shadows.max_casters": 4}, "more than 4 lights"),
-  "area lights as points": ({"lighting.area_lights": "point"}, "area lights"),
-  "no indirect light": ({"gi.enabled": False}, ""),
-  "no reflections": ({"reflections.enabled": False}, ""),
-  "opaque glass shadows": ({"shadows.translucent": "off"}, "glass"),
-  "no anti-aliasing": ({"aa.mode": "none"}, ""),
-  "no contact occlusion": ({"lighting.contact_ao": 0.0}, "moving objects"),
-  "plain texture filter": ({"surfaces.anisotropy": 1}, "textures"),
-}
-
-
-def content(source: ours.Source) -> set[str]:
-  """What the scene has, in the words of `VARIANTS`."""
-  has = source.gpu.capabilities
-  found = {
-    "": True,
-    "glass": has.has_alpha or has.transmissive,
-    "more than 2 lights": source.gpu.nlight > 2,
-    "more than 4 lights": source.gpu.nlight > 4,
-    "area lights": has.has_area_lights,
-    "moving objects": source.sim is not None,
-    "textures": any(dataclasses.astuple(has.textures)),
-  }
-  return {name for name, there in found.items() if there}
 
 
 def times(loaded: measure.Loaded) -> dict[str, object]:
@@ -68,17 +37,18 @@ def image_change(images: np.ndarray, base: np.ndarray) -> dict[str, object]:
 
 
 def rows(job: measure.Job, part: str) -> Iterator[dict[str, object]]:
-  """One row per variant. "images" also compiles every variant, so run it before "times"."""
+  """One row per feature that the scene uses. "images" also compiles every variant, so run it
+  before "times"."""
   source = ours.upload(job)
-  has, base = content(source), None
-  for name, (changes, needs) in {BASE: ({}, ""), **VARIANTS}.items():
-    if needs not in has:
-      yield {"variant": name, "skipped": f"needs {needs}, not in this scene"}
-      continue
+  with ours.renderer(job, source, {}) as balanced:
+    variants = {s.feature: s.changes for s in SWITCHES if s.runs(balanced)}
+  base = None
+  for name, changes in {BASE: {}, **variants}.items():
+    variant = {"variant": name, "changes": dict(changes)}
     renderer = ours.renderer(job, source, changes)
     loaded = ours.loaded(renderer, source)
     if part == "times":
-      yield {"variant": name, **times(loaded)}
+      yield variant | times(loaded)
     else:
       for _ in range(measure.WARMUP_FRAMES):
         loaded.render()
@@ -88,7 +58,7 @@ def rows(job: measure.Job, part: str) -> Iterator[dict[str, object]]:
       base = images if base is None else base
       file = job.out / "images" / f"costs-{job.scene.name}-{job.width}x{job.height}-{job.worlds}w-{name.replace(' ', '_')}.png"
       measure.write_png(file, images[0])
-      yield {"variant": name, "image": str(file.relative_to(job.out)), **image_change(images, base)}
+      yield variant | {"image": str(file.relative_to(job.out))} | image_change(images, base)
     renderer.close()
 
 

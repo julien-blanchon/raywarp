@@ -22,7 +22,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, final
 import numpy as np
 import warp as wp
 
-from raywarp._base.types import MESH_LIKE, ROW_MEDIUM, TWO_SIDED, ShadingFlag, ShapeType, TexRole
+from raywarp._base.types import ROW_MEDIUM, TWO_SIDED, ShadingFlag, ShapeType, TexRole
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels import reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
@@ -38,7 +38,6 @@ from raywarp.core.kernels.abi.features import (
   MaterialFeatures,
   ShadowFeatures,
   SurfaceFeatures,
-  TuningFeatures,
   plane_form,
   small_form,
 )
@@ -58,12 +57,8 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.platform.device import DeviceCaps
   from raywarp.core.pipeline.worlds.sharing import Layout, PerWorld
 
-# Measured tuning defaults (per-architecture tuning sweeps).
-DEFAULT_MAX_REGISTERS: Final = 96
-# The optics inputs of no material choice (`_switched_optics`).
 # Light count from which lighting.light_grid="auto" builds the light grid: below it the grid's
-# cell lookup and dynamic light loop cost more than iterating lights inline (up to 16 lights fit
-# inline without Light Grid setup or wavefront fallback).
+# cell lookup and dynamic light loop cost more than iterating lights inline.
 GRID_MIN_LIGHTS: Final = 17
 # `Features.glossy` / `Toggles.glossy` value of traced reflections (`reflections.enabled`; 0: off).
 GLOSSY_DOMINANT: Final = 1
@@ -415,7 +410,6 @@ def _resolve(
   features = Features(
     shape_types=types,
     traversal=backend.name,
-    **_tuning(types, device, shaded=shaded, nflexprim=0 if "flex" in free else nflexprim),
     spp=1,
     any_rgb=shaded,
     fog=shaded and ("fog" in free or s.atmosphere.fog or "fog.range" in declared),
@@ -496,29 +490,6 @@ def _env_lit(s: RenderSettings, scene: GpuScene) -> bool:
   return s.environment.enabled
 
 
-def _tuning(shape_types: tuple[int, ...], device: DeviceCaps, *, shaded: bool, nflexprim: int) -> TuningFeatures:
-  """block_dim, max_registers, ordered_traversal of a build for `shape_types`: `tuning.current()`,
-  None = measured default."""
-  perf = tuning.current()
-  types = set(shape_types)
-  has_meshes = bool(set(MESH_LIKE) & types) or int(ShapeType.FLEX) in types
-  block_dim = perf.block_dim
-  if block_dim is None:
-    block_dim = device.default_block_dim(has_meshes=has_meshes)
-  ordered = perf.ordered_traversal
-  if ordered is None:
-    ordered = shaded and (has_meshes or not device.blackwell_rtx)
-  return {
-    "block_dim": block_dim,
-    # A CUDA register cap (no meaning on the CPU: one CPU kernel for every cap).
-    "max_registers": 0 if device.kind == "cpu" else DEFAULT_MAX_REGISTERS if perf.max_registers is None else perf.max_registers,
-    # Deformables keep the unordered traversal: the ordered one gives the same pixels but is no
-    # faster on CPU (cloth_mannequin 4 x 128^2: +1 %) and 7-17 % slower on the RTX PRO 6000
-    # (4096 x 64^2, local memory +224 B).
-    "ordered_traversal": ordered and nflexprim == 0,
-  }
-
-
 def _lights(s: RenderSettings, scene: GpuScene, declared: frozenset[str], free: frozenset[str], *, grid: bool) -> LightFeatures:
   """The light loop's Features: light caps, the light grid (`grid`: the scene's lights take it),
   area lights, headlight, environment (`free`: the fields resolved without the scene,
@@ -574,8 +545,7 @@ def _prepared(scene: GpuScene, declared: frozenset[str]) -> PreparedMaterialCapa
 
 def _glass_shapes(scene: GpuScene) -> bool:
   """Whether a rendered analytic primitive can be solid glass (`Features.glass_shapes`): one has
-  a medium row, or a per-world material choice composes one (`_switched_optics`) on a scene with
-  primitives. Fast-paths mesh-only and switched-all scenes with zero GPU->CPU sync."""
+  a medium row. Mesh-only scenes and those of glass alone need no GPU->CPU sync."""
   if not (_GLASS_SHAPE_SET & set(scene.capabilities.shape_types)):
     return False
   solid = np.any(scene.instance_optics[scene.rendered, ROW_MEDIUM] != 0.0, axis=-1)

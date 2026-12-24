@@ -13,8 +13,7 @@
   per-world tables and what is remembered between frames.
 - A **tracer** answers one question: what does this ray hit? There are two, OptiX and raywarp's own,
   and they share their pixel programs: the code that follows a camera ray, lights what it hits and adds the
-  reflection. For simple frames OptiX has shorter programs. A few rare combinations of
-  settings are traced in batches instead, with either tracer.
+  reflection. For simple frames OptiX has shorter programs.
 
 ## Worlds share what they can
 
@@ -22,7 +21,8 @@ Most of a scene is the same in every world: the room, the table, the shelves. ra
 objects once. Each world has its own copy only of what moves in the simulation or was declared in
 `rw.PerWorld(pose=...)`. A ray is traced against both parts and keeps the nearer hit.
 
-That is why shared scenery has to stay still. raywarp checks this, and raises if a shared object moves.
+That is why shared scenery has to stay still. raywarp checks this, and raises if a shared object moves, even
+by the same amount in every world. A ground plane is not shared when other objects move, so it may move too.
 
 ## One frame
 

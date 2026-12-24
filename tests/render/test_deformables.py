@@ -73,6 +73,7 @@ def test_create_primitives():
   assert d.prim_flexid.numpy().tolist() == [0, 1, 1, 2]
   assert d.prim_edgeid.numpy().tolist() == [-1, 0, 1, -1]
   assert d.edge.numpy().tolist() == [[0, 1], [1, 2]]  # local to the rope
+  assert d.ropes == ("deformable 1",)
   assert d.faces[2].min() == 7  # global vertex ids
   empty = Deformables.empty(wp.get_device())
   assert empty.count == 0 and empty.nprim == 0

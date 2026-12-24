@@ -14,10 +14,11 @@ from __future__ import annotations
 import dataclasses
 import itertools
 import os
+import re
 from typing import Final, final
 
 import numpy as np
-from pxr import Pcp, Usd, UsdGeom, UsdLux, UsdPhysics, UsdRender
+from pxr import Pcp, Sdf, Usd, UsdGeom, UsdLux, UsdPhysics, UsdRender
 
 from raywarp.formats.usd import util
 from raywarp.formats.usd.materials import context
@@ -32,7 +33,7 @@ from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.build.displacement import DisplacementOptions
 from raywarp.scene.images import files
 from raywarp.scene.model.report import LoadReport
-from raywarp.scene.model.types import MaterialId
+from raywarp.scene.model.types import InstanceKind, MaterialId, MeshId
 
 _CONTAINERS: Final = {"", "Xform", "Scope", "SkelRoot"}
 # Prim types that can resolve a material binding (batch-resolved when collection bindings exist).
@@ -69,6 +70,21 @@ class _InstMeta:
 
 
 _DEFAULT_META: Final = _InstMeta()
+
+
+@final
+@dataclasses.dataclass(slots=True)
+class _Placed:
+  """Shapes placed in the scene and not yet in the builder (`SceneBuilder.add_shapes`): `shapes`,
+  `xforms` and `bodies` per shape, `paths` and `labels` per instance."""
+
+  shapes: list[tuple[InstanceKind, MeshId, MaterialId, tuple[float, float, float], int]] = dataclasses.field(
+    default_factory=list
+  )
+  xforms: list[Matrices4] = dataclasses.field(default_factory=list)
+  bodies: list[str | None] = dataclasses.field(default_factory=list)
+  paths: list[str] = dataclasses.field(default_factory=list)
+  labels: list[str] = dataclasses.field(default_factory=list)
 
 
 def _resolve_binding(inherited: Binding, material: MaterialId, needs: context.MeshNeeds, *, strong: bool) -> Binding:
@@ -137,15 +153,28 @@ def builder_options(builder: SceneBuilder) -> Options:
   )
 
 
-def report_composition(stage: Usd.Stage, report: LoadReport) -> None:
+# The layer that is not there and the layer naming it, in a composition error (only its text holds
+# them; a path may hold "@" too).
+_LAYERS: Final = re.compile(r"@(.*)@ (?:for \w+ introduced by|of layer) @(.*?)@[<;: ]")
+
+
+def report_composition(stage: Usd.Stage, builder: SceneBuilder) -> None:
   """Reports what `stage` could not compose: the layers it names (sublayers, references, payloads)
-  that are not there as missing files, the rest as dropped."""
+  that are not there as missing files, the rest as dropped. A layer it could not read is a
+  dependency of the scene: once it is there or repaired, the scene is another one."""
+  report = builder.report
   for error in stage.GetCompositionErrors():
     where, text = error.rootSite.path, str(error)
     if not isinstance(error, (Pcp.ErrorInvalidAssetPath, Pcp.ErrorInvalidSublayerPath)):
       report.drop(f"usd.composition.{type(error).__name__.removeprefix('Error')}", f"{where}: {text}")
       continue
-    path = text.split("@")[1]  # (only its text holds the path)
+    found = _LAYERS.search(text)
+    if found is None:
+      raise ValueError(f"composition error of an unknown form: {text}")
+    path = os.path.join(os.path.dirname(found[2]), found[1])
+    if url := re.match(r"(\w{2,}):/+(.*)", found[1]):  # Ar folds its "//"
+      path = f"{url[1]}://{url[2]}"
+    builder.dependencies.add(files.container(path))
     if not files.is_file(path):
       report.missing_file(path, where)
     elif not path.lower().endswith(".mtlx"):  # (`report_mtlx_layers`)
@@ -195,7 +224,7 @@ class StageReader:
     self.up_z = UsdGeom.GetStageUpAxis(stage) == UsdGeom.Tokens.z
     self.root = stage_root(stage)
     frame = context.StageFrame(self.mpu, np.linalg.inv(self.root[:3, :3]))
-    report_composition(stage, self.report)
+    report_composition(stage, self.builder)
     report_mtlx_layers(stage, self.report)
     self.shade = context.ShadeContext(
       builder=self.builder,
@@ -218,7 +247,7 @@ class StageReader:
     # Prototype items by (prototype path, inherited mesh needs, strong, purpose, render_invisible):
     # instances binding materials that read other mesh attributes or with different inherited
     # purpose / renderVisibility get their own read of the prototype.
-    self.prototypes: dict[tuple[str, context.MeshNeeds, bool, str, bool], list[Item]] = {}
+    self.prototypes: dict[tuple[Sdf.Path, context.MeshNeeds, bool, str, bool], list[Item]] = {}
     self.pi_prototypes: set[str] = set()
     # Non-default metadata of Instance / PointInstancer items (keyed by id while StageReader lives).
     self._meta: dict[int, _InstMeta] = {}
@@ -226,6 +255,7 @@ class StageReader:
     # Semantic labels (UsdSemantics / Isaac SemanticsAPI): propagated top-down in `_visit()` and
     # `emit()`, avoiding per-instance ancestor walks.
     self._has_semantics = False
+    self._placed = _Placed()
     self._light_source_paths: list[str] = []
     self._has_collection_bindings = False
 
@@ -238,6 +268,7 @@ class StageReader:
         items = self.collect(self.stage.GetPseudoRoot(), None, inherited=None)
       with report.timer("usd.emit"):
         self.emit(items, self.root[None], [""], (INHERIT, context.MeshNeeds(), False), None)
+        self._add_placed()
         lux.resolve_light_linking(self.stage, self.builder, source_paths=self._light_source_paths)
     report.count("usd.prototypes", len(self.prototypes))
     report.count("instances", self.builder.ninstance)
@@ -246,11 +277,12 @@ class StageReader:
 
   def _scan_prim(self, prim: Usd.Prim, bindable: list[Usd.Prim]) -> None:
     """Collects bound materials, PointInstancer prototypes, bindable prims and semantics."""
+    authored = [name for name in prim.GetAuthoredPropertyNames() if name.startswith("material:binding")]
     for name in context.BINDINGS:  # the materials the read binds (the MDL baker prefetches them)
-      rel = prim.GetRelationship(name)
-      if rel:
-        self.shade.bound.update(dict.fromkeys(rel.GetTargets()[:1]))
-    for name in prim.GetAuthoredPropertyNames():
+      if name in authored:
+        self.gprims.bound.add(prim.GetPath())
+        self.shade.bound.update(dict.fromkeys(prim.GetRelationship(name).GetTargets()[:1]))
+    for name in authored:
       if name.startswith("material:binding:collection"):
         self._has_collection_bindings = True
         rel = prim.GetRelationship(name)
@@ -327,9 +359,9 @@ class StageReader:
     return util.matrix(self.xcache.ComputeRelativeTransform(prim, walk.base_prim)[0])
 
   def _invisible(self, walk: _Walk, prim: Usd.Prim, body: str | None) -> bool:
-    """Whether `prim` is invisible (its subtree pruned; its lights kept on request)."""
-    attr = prim.GetAttribute("visibility")
-    if not (attr and attr.Get(self.time) == UsdGeom.Tokens.invisible):
+    """Whether `prim`, whose visibility is authored, is invisible (its subtree pruned; its lights
+    kept on request)."""
+    if prim.GetAttribute("visibility").Get(self.time) != UsdGeom.Tokens.invisible:
       return False
     self.report.count("pruned.invisible")
     for light in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):  # lights inside instances too
@@ -356,19 +388,18 @@ class StageReader:
     type_name = prim.GetTypeName()
     if (not is_root and path in self.pi_prototypes) or type_name in _SKIP_SUBTREE:
       return
-    if self._invisible(walk, prim, body):
+    authored = prim.GetAuthoredPropertyNames()  # one call: an attribute looked up by name costs as much
+    if "visibility" in authored and self._invisible(walk, prim, body):
       return
     # UsdGeom.Imageable.ComputePurpose inheritance: a non-default ancestor purpose wins.
-    attr = prim.GetAttribute("purpose")
-    if purpose == "default" and attr and attr.HasAuthoredValue():
+    if purpose == "default" and "purpose" in authored and (attr := prim.GetAttribute("purpose")).HasAuthoredValue():
       purpose = str(attr.Get())
     if purpose not in self.options.purposes:
       self.report.count(f"pruned.purpose.{purpose}")
       return
     # UsdGeomVisibilityAPI: renderVisibility = invisible hides default- and render-purpose geometry
     # for final renders (pruning the whole subtree unless proxy/guide purposes may appear beneath).
-    attr = prim.GetAttribute("renderVisibility")
-    if attr and attr.HasAuthoredValue():
+    if "renderVisibility" in authored and (attr := prim.GetAttribute("renderVisibility")).HasAuthoredValue():
       vis = attr.Get(self.time)
       if vis == UsdGeom.Tokens.invisible:
         render_invisible = True
@@ -377,7 +408,7 @@ class StageReader:
     if render_invisible and purpose in ("default", "render") and (purpose == "render" or not self._other_purposes):
       self.report.count("pruned.render_visibility")
       return
-    self._report_animation(prim)
+    self._report_animation(prim, authored)
     if prim.HasAPI(UsdPhysics.RigidBodyAPI):
       body = path
     label = self._prim_label(prim, label)
@@ -405,14 +436,12 @@ class StageReader:
     """`prim`'s own semantic label if authored (when the stage uses semantics), else `inherited`."""
     return (semantics.prim_label(prim) or inherited) if self._has_semantics else inherited
 
-  def _report_animation(self, prim: Usd.Prim) -> None:
-    """Reports a prim whose transform or visibility is time-sampled: the read is one time's
-    (`Options.time`), animation is not played back."""
-    xformable = UsdGeom.Xformable(prim)
-    if xformable and xformable.TransformMightBeTimeVarying():
+  def _report_animation(self, prim: Usd.Prim, authored: list[str]) -> None:
+    """Reports a prim whose transform or visibility (among its `authored` properties) is
+    time-sampled: the read is one time's (`Options.time`), animation is not played back."""
+    if "xformOpOrder" in authored and (xformable := UsdGeom.Xformable(prim)) and xformable.TransformMightBeTimeVarying():
       self.report.approx("usd.time_samples.xform(one time read)", prim)
-    attr = prim.GetAttribute("visibility")
-    if attr and attr.ValueMightBeTimeVarying():
+    if "visibility" in authored and prim.GetAttribute("visibility").ValueMightBeTimeVarying():
       self.report.approx("usd.time_samples.visibility(one time read)", prim)
 
   def _item(  # noqa: PLR0913  # walk state, prim, and inherited purpose/renderVisibility/label
@@ -492,54 +521,15 @@ class StageReader:
   ) -> list[Item]:
     """Items of a native prototype (relative to its root) or PointInstancer prototype (cached),
     its meshes read for an inherited binding that reads `needs`."""
-    key = (str(prim.GetPath()), needs, strong, purpose, render_invisible)
-    if key not in self.prototypes:
+    key = (prim.GetPath(), needs, strong, purpose, render_invisible)
+    items = self.prototypes.get(key)
+    if items is None:
       if prim.IsInstance():
-        # An instanceable PointInstancer prototype: its own transform is in the instance xforms.
-        vis_attr = prim.GetAttribute("visibility")
-        if vis_attr and vis_attr.Get(self.time) == UsdGeom.Tokens.invisible:
-          self.report.count("pruned.invisible")
-          walk = _Walk([], prim if pi_root else None, len(str(prim.GetPath())), needs, strong)
-          for light in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):
-            if light.HasAPI(UsdLux.LightAPI) and not light.HasAPI(UsdLux.MeshLightAPI):
-              if self.options.invisible_lights:
-                self._light(walk, light, None)
-              else:
-                self.report.drop("UsdLux.invisible_light(off)", light)
-          self.prototypes[key] = walk.items
-          return self.prototypes[key]
-        proto_purpose = purpose
-        attr = prim.GetAttribute("purpose")
-        if proto_purpose == "default" and attr and attr.HasAuthoredValue():
-          proto_purpose = str(attr.Get())
-        proto_render_inv = render_invisible
-        attr = prim.GetAttribute("renderVisibility")
-        if attr and attr.HasAuthoredValue():
-          vis = attr.Get(self.time)
-          if vis == UsdGeom.Tokens.invisible:
-            proto_render_inv = True
-          elif vis == UsdGeom.Tokens.visible:
-            proto_render_inv = False
-        if proto_purpose not in self.options.purposes:
-          self.report.count(f"pruned.purpose.{proto_purpose}")
-          self.prototypes[key] = []
-        elif (
-          proto_render_inv
-          and proto_purpose in ("default", "render")
-          and (proto_purpose == "render" or not self._other_purposes)
-        ):
-          self.report.count("pruned.render_visibility")
-          self.prototypes[key] = []
-        else:
-          material, own, own_strong = self.gprims.binding(prim, inside=True)
-          instance = Instance(
-            prototype=prim.GetPrototype(), local=np.eye(4), suffix="", material=material, needs=own, body=None
-          )
-          if own_strong or proto_purpose != "default" or proto_render_inv:
-            self._meta[id(instance)] = _InstMeta(strong=own_strong, purpose=proto_purpose, render_invisible=proto_render_inv)
-          self.prototypes[key] = [instance]
+        items = self._instance_prototype(
+          prim, needs, pi_root=pi_root, strong=strong, purpose=purpose, render_invisible=render_invisible
+        )
       else:
-        self.prototypes[key] = self.collect(
+        items = self.collect(
           prim,
           prim if pi_root else None,
           inherited=needs,
@@ -547,7 +537,53 @@ class StageReader:
           purpose=purpose,
           render_invisible=render_invisible,
         )
-    return self.prototypes[key]
+      self.prototypes[key] = items
+    return items
+
+  def _instance_prototype(  # noqa: PLR0913  # as `_prototype`
+    self,
+    prim: Usd.Prim,
+    needs: context.MeshNeeds,
+    *,
+    pi_root: bool,
+    strong: bool,
+    purpose: str,
+    render_invisible: bool,
+  ) -> list[Item]:
+    """Items of an instanceable PointInstancer prototype: its own transform is in the instance
+    xforms."""
+    vis_attr = prim.GetAttribute("visibility")
+    if vis_attr and vis_attr.Get(self.time) == UsdGeom.Tokens.invisible:
+      self.report.count("pruned.invisible")
+      walk = _Walk([], prim if pi_root else None, len(str(prim.GetPath())), needs, strong)
+      for light in Usd.PrimRange(prim, Usd.TraverseInstanceProxies()):
+        if light.HasAPI(UsdLux.LightAPI) and not light.HasAPI(UsdLux.MeshLightAPI):
+          if self.options.invisible_lights:
+            self._light(walk, light, None)
+          else:
+            self.report.drop("UsdLux.invisible_light(off)", light)
+      return walk.items
+    attr = prim.GetAttribute("purpose")
+    if purpose == "default" and attr and attr.HasAuthoredValue():
+      purpose = str(attr.Get())
+    attr = prim.GetAttribute("renderVisibility")
+    if attr and attr.HasAuthoredValue():
+      vis = attr.Get(self.time)
+      if vis == UsdGeom.Tokens.invisible:
+        render_invisible = True
+      elif vis == UsdGeom.Tokens.visible:
+        render_invisible = False
+    if purpose not in self.options.purposes:
+      self.report.count(f"pruned.purpose.{purpose}")
+      return []
+    if render_invisible and purpose in ("default", "render") and (purpose == "render" or not self._other_purposes):
+      self.report.count("pruned.render_visibility")
+      return []
+    material, own, own_strong = self.gprims.binding(prim, inside=True)
+    instance = Instance(prototype=prim.GetPrototype(), local=np.eye(4), suffix="", material=material, needs=own, body=None)
+    if own_strong or purpose != "default" or render_invisible:
+      self._meta[id(instance)] = _InstMeta(strong=own_strong, purpose=purpose, render_invisible=render_invisible)
+    return [instance]
 
   # Emission -------------------------------------------------------------------------------------
 
@@ -589,6 +625,7 @@ class StageReader:
         case PointInstancer():
           self._emit_point_instancer(item, parents, paths, inherited, body, label=label, force_label=force_label)
         case StageLight():
+          self._add_placed()  # its body is listed after those of the shapes before it
           source_path = item.spec.light.path if isinstance(item.spec, PhotometricLight) else item.spec.path
           for parent, path in zip(parents, paths, strict=True):
             before = len(self.builder._lights)  # noqa: SLF001  # track emitted lights for light linking
@@ -612,23 +649,32 @@ class StageReader:
     label: str = "",
     force_label: bool = False,
   ) -> None:
-    """Adds the K instances of a shape."""
+    """Places the K instances of a shape (`_add_placed` adds them)."""
     inh_mat, _, inh_strong = inherited
     material = inh_mat if (inh_strong and inh_mat >= 0) or item.material == INHERIT else item.material
     if material < 0:
       material = self.shade.fallback(item.display)
     effective_label = label if force_label else (item.label or label)
-    self.builder.add_instances(
-      item.kind,
-      xforms=parents @ item.local,
-      mesh=item.mesh,
-      material=material,
-      size=item.size,
-      flags=item.flags,
-      paths=[p + item.suffix for p in paths],
-      body=item.body or body,
-      labels=None if not self._has_semantics else [effective_label] * len(paths),
-    )
+    placed = self._placed
+    placed.shapes.append((item.kind, item.mesh, material, item.size, item.flags))
+    placed.xforms.append(parents @ item.local)
+    placed.paths.extend(p + item.suffix for p in paths)
+    placed.bodies.append(item.body or body)
+    placed.labels.extend([effective_label] * len(paths))
+
+  def _add_placed(self) -> None:
+    """Adds the shapes placed since the last call to the builder, together: a stage places tens of
+    thousands, most of them once."""
+    placed, self._placed = self._placed, _Placed()
+    if placed.shapes:
+      self.builder.add_shapes(
+        placed.shapes,
+        [len(x) for x in placed.xforms],
+        np.concatenate(placed.xforms),
+        paths=placed.paths,
+        bodies=placed.bodies,
+        labels=placed.labels if self._has_semantics else None,
+      )
 
   def _emit_point_instancer(  # noqa: PLR0913  # instancer emission plus semantic label inheritance
     self,

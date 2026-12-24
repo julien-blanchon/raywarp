@@ -197,8 +197,7 @@ def test_pinned_host_copy_cpu_exactness() -> None:
 def test_p0_5_shadows_max_casters_enforced_in_dispatch() -> None:
   sc6 = _scene_with_lights(6)
   gpu = rw.upload(sc6, device="cpu")
-  # AR-3 Gate 1: budget <= 4 (`max_casters=2`) runs inline on OptiX (`fast`/`rich`), while
-  # software inline still rejects `budget > 0`, and `budget > 4` (`max_casters=5`) routes to WF.
+  # The fast programs hold a budget of 4 lights, the rich ones 8.
   r_bud = rw.Renderer(
     gpu,
     nworld=1,
@@ -215,7 +214,6 @@ def test_p0_5_shadows_max_casters_enforced_in_dispatch() -> None:
   finally:
     r_bud.close()
 
-  # budget > 4 (`max_casters=5` on 6 casters) -> must route to Wavefront!
   r_over = rw.Renderer(
     gpu,
     nworld=1,
@@ -228,7 +226,7 @@ def test_p0_5_shadows_max_casters_enforced_in_dispatch() -> None:
   try:
     ctx = r_over.context()
     assert ctx.effective.shadows and ctx.effective.budget == 5
-    assert dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits) == "none"
+    assert dispatch.inline_fast_tier(ctx, out_bits=ctx.buffers.layout.bits) == "rich"
   finally:
     r_over.close()
 

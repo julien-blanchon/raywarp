@@ -23,7 +23,7 @@ def quad_glb(
   material_extensions: dict | None = None,
 ):
   """A unit quad in glTF's XY plane, textured with base color, normal, MR and occlusion maps, as
-  a .glb at `path` (needs pygltflib: the gltf extra)."""
+  a .glb at `path` (needs pygltflib)."""
   import pygltflib
 
   pos = np.array([[0, 0, 0], [1, 0, 0], [1, 1, 0], [0, 1, 0]], dtype=np.float32)

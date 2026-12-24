@@ -11,17 +11,7 @@ import pytest
 import warp as wp
 
 from raywarp.core.trace.optix import software_pixels
-from raywarp.core.trace.optix import wavefront as wf_mod
 from raywarp.core.trace.optix.device.thin_fast_rich_programs import RICH_RAYGENS
-
-
-def test_l2_chunk_cap_never_shatters_worlds() -> None:
-  """`_l2_chunk_cap` never splits a single world into uneven chunks on A10G/L4/RTX 6000."""
-  mib = 1 << 20
-  assert wf_mod._l2_chunk_cap(6 * mib, 80, 108, samples_per_world=512 * 512) is None
-  assert wf_mod._l2_chunk_cap(48 * mib, 58, 108, samples_per_world=512 * 512) == int((0.65 * 48 * mib) // 108)
-  assert wf_mod._l2_chunk_cap(48 * mib, 58, 108, samples_per_world=1024 * 1024) is None
-  assert wf_mod._l2_chunk_cap(96 * mib, 188, 108, samples_per_world=512 * 512) == int((0.65 * 96 * mib) // 108)
 
 
 def _psnr_u8(a: np.ndarray, b: np.ndarray) -> float:

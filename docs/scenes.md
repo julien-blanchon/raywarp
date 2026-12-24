@@ -17,6 +17,8 @@ Import the module you use, for example `import raywarp.formats.usd`.
 
 USD and glTF scenes are converted once and kept in the cache as `.rayw` files. They are converted
 again when the file, or a file it refers to, changes. `cache=None` skips the cache, `cache="dir"` puts it elsewhere.
+MuJoCo reads its files itself and compares them by whole seconds: a program that edits a mesh or texture and loads the
+model again within a second calls `mujoco.mj_clearCache(mujoco.mj_getCache())` first.
 
 ## Build a scene in Python
 
@@ -54,8 +56,10 @@ print(host.report)  # counts, what was dropped or approximated (with an example 
 assert not host.report.dropped
 ```
 
-A file that a scene names but that does not exist is an error that lists all of them. Pass
-`rw.SceneOptions(missing_files="report")` to load the scene without them.
+A file that a scene names but that does not exist is an error that lists all of them. So is an image that cannot be
+read, and a Newton shape that raywarp does not draw (a Gaussian splat). Pass `rw.SceneOptions(missing_files="report")` to
+load the scene without them: `report.missing`, `report.unreadable` and `report.dropped` list them, and such an image is
+grey.
 
 ## Light a scene
 
@@ -214,9 +218,7 @@ Textures are the largest part of the memory of a big scene. By default raywarp h
 pixels and compresses them on the GPU. To change that:
 
 ```python
-from raywarp.core.pipeline.textures.formats import TextureStorage
-
-gpu = rw.upload(host, options=rw.SceneOptions(textures=TextureStorage(max_size=2048, compression="none")))
+gpu = rw.upload(host, options=rw.SceneOptions(textures=rw.TextureStorage(max_size=2048, compression="none")))
 ```
 
 `compression` is `"auto"`, `"bc7"` (smaller still) or `"none"`. The scene functions take the same

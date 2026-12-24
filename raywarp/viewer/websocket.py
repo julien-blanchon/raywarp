@@ -48,11 +48,6 @@ def accept_key(key: str) -> str:
   return base64.b64encode(hashlib.sha1(key.encode() + _GUID).digest()).decode()
 
 
-def new_key() -> str:
-  """A client's random `Sec-WebSocket-Key`."""
-  return base64.b64encode(os.urandom(16)).decode()
-
-
 def _exactly(stream: ByteStream, n: int, *, allow_initial_timeout: bool = False) -> bytes:
   """`n` bytes of `stream`, buffered or not (ClosedError at its end)."""
   data = bytearray()

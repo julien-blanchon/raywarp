@@ -162,7 +162,6 @@ def test_empty_bvh_tracer_needs_no_private_preamble(monkeypatch: pytest.MonkeyPa
 def test_depth32_sah_keeps_candidates_and_masked_box_hits(device: str, mirrored: bool) -> None:
   if device != "cpu" and not wp.is_cuda_available():
     pytest.skip("CUDA unavailable")
-  nodes.require_compatible()
   # Highly nonuniform but finite boxes reach the actual SAH builder's depth limit. Mirroring
   # swaps the deep branch: ordered traversal formerly lost leaves; public unordered queries
   # could overflow their unchecked stack. Refit then gives all boxes ordinary metre-scale size.
@@ -210,7 +209,6 @@ def test_occlusion_skips_the_instances_casting_no_shadow() -> None:
   """The occlusion (shadow) query passes an instance with the `NO_SHADOW` bit (USD
   `primvars:doNotCastShadows`, `rays.casts_shadow`) and the closest-hit query still sees it, on
   geometry built as the traversal tests build it (every instance's bits given)."""
-  nodes.require_compatible()
   n = 4
   lower = wp.full(n, wp.vec3(-0.5), dtype=wp.vec3, device="cpu")
   upper = wp.full(n, wp.vec3(0.5), dtype=wp.vec3, device="cpu")

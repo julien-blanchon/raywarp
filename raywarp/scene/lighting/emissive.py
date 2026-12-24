@@ -55,11 +55,9 @@ radiance. For primitives the factor alone is used (approximate).
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import hashlib
 import json
-import os
 import warnings
 from pathlib import Path
 from typing import Final
@@ -67,11 +65,13 @@ from typing import Final
 import numpy as np
 import numpy.typing as npt
 
+from raywarp._base.threads import parallel_map
 from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import cache_dir, write_atomic
 from raywarp.scene.images import colorspace, mips
 from raywarp.scene.images import decode as imaging
 from raywarp.scene.images.colorspace import ColorSpace
+from raywarp.scene.images.loops import content
 from raywarp.scene.lighting import emitter_fixture as fixtures
 from raywarp.scene.lighting import emitter_shapes as shapes
 from raywarp.scene.lighting.checks import check_light
@@ -97,10 +97,8 @@ from raywarp.scene.model.types import (
   TextureId,
 )
 
-# Emission textures are read at most this many texels wide (box-filtered in linear space), on at
-# most PREFETCH_THREADS threads.
+# Emission textures are read at most this many texels wide (box-filtered in linear space).
 TEXEL_LIMIT: Final = 256
-PREFETCH_THREADS: Final = min(16, os.cpu_count() or 1)
 
 # A box frame's determinant at or below this is flat: nothing is inside it.
 _MIN_BOX_DET: Final = 1e-18
@@ -188,15 +186,13 @@ def _reduced(scene: Scene, texture: TextureId) -> LinearRGBA:
 
 
 def _prefetch(scene: Scene, materials: list[MaterialId], cache: dict[TextureId, LinearRGBA]) -> None:
-  """Reduces the emission textures of `materials` on a thread pool into `cache` (numpy releases
+  """Reduces the emission textures of `materials` on the worker threads into `cache` (numpy releases
   the GIL in the decode and the box filter); `_texels` then finds them."""
   slot = Slot.EMISSION_COLOR
   textures = sorted({TextureId(int(scene.materials.tex[m, slot])) for m in materials} - {TextureId(-1)})
   if len(textures) < 2:
     return
-  with concurrent.futures.ThreadPoolExecutor(min(PREFETCH_THREADS, len(textures))) as pool:
-    for texture, texels in zip(textures, pool.map(lambda t: _reduced(scene, t), textures), strict=True):
-      cache[texture] = texels
+  cache.update(zip(textures, parallel_map(lambda t: _reduced(scene, t), textures), strict=True))
 
 
 def _emission(
@@ -319,6 +315,7 @@ def _behind_a_mesh(scene: Scene, lights: Lights, offset: float) -> np.ndarray[[i
   xforms = inst.xform[covers].astype(np.float64)
   middle = np.einsum("cij,cj->ci", xforms[:, :, :3], boxes.mean(1)) + xforms[:, :, 3]
   half = np.einsum("cij,cj->ci", np.abs(xforms[:, :, :3]), 0.5 * (boxes[:, 1] - boxes[:, 0]))
+  across, wide = middle[:, 0].copy(), half[:, 0].copy()
   # The way starts just inside the face: a surface in the face's own plane covers it.
   way = 1.05 * offset
   out = np.zeros(len(lights), np.bool_)
@@ -328,18 +325,37 @@ def _behind_a_mesh(scene: Scene, lights: Lights, offset: float) -> np.ndarray[[i
     disk = lights.kind[k] == LightKind.DISK
     size = np.full(2, lights.radius[k]) if disk else 0.5 * np.array([lights.width[k], lights.height[k]])
     face = xform[:, 3] - emit * way + (fixtures.face_grid(disk=bool(disk)) * size) @ xform[:, :2].T
-    reach = np.all(np.abs(middle - face.mean(0)) <= half + np.abs(face - face.mean(0)).max(0) + way, axis=1)
-    reach &= (covers != lights.instance[k]) & (inst.body[covers] == lights.body[k])
+    centre, extent = face.mean(0), np.abs(face - face.mean(0)).max(0)
+    rows = np.flatnonzero(np.abs(across - centre[0]) <= wide + extent[0] + way)  # a scene's few on one axis first
+    rows = rows[np.all(np.abs(middle[rows] - centre) <= half[rows] + extent + way, axis=1)]
+    rows = rows[(covers[rows] != lights.instance[k]) & (inst.body[covers[rows]] == lights.body[k])]
     covered = np.zeros(len(face), np.bool_)
-    for c in np.flatnonzero(reach).tolist():
-      linear = xforms[c, :, :3]
-      if np.linalg.det(linear) == 0.0:
-        continue
-      inverse, mesh = np.linalg.inv(linear), meshes.get(int(inst.mesh[covers[c]]))
+    for c in _crossed(face, emit * way, xforms, boxes, rows.astype(np.int64, copy=False)).tolist():
+      inverse, mesh = np.linalg.inv(xforms[c, :, :3]), meshes.get(int(inst.mesh[covers[c]]))
       local = (face - xforms[c, :, 3]) @ inverse.T
-      covered |= fixtures.enters(mesh.points.astype(np.float64), mesh.tris.astype(np.int64), local, step=inverse @ emit * way)
+      covered |= fixtures.enters(mesh.points, mesh.tris, local, step=inverse @ emit * way)
+      if covered.all():
+        break
     out[k] = bool(covered.all())
   return out
+
+
+def _crossed(
+  origins: Rows[np.float64, 3],
+  step: Vec3,
+  xforms: np.ndarray[[int, 3, 4], np.dtype[np.float64]],
+  boxes: np.ndarray[[int, 2, 3], np.dtype[np.float64]],
+  rows: Column[np.int64],
+) -> Column[np.int64]:
+  """The `rows` of invertible `xforms` whose mesh bounds (`boxes`, in the mesh's own frame) meet the
+  bounds of the segments origin -> origin + `step`: the others have no triangle near one."""
+  rows = rows[np.linalg.det(xforms[rows, :, :3]) != 0.0]
+  inverse = np.linalg.inv(xforms[rows, :, :3])
+  ends = np.concatenate([origins, origins + step])
+  local = np.einsum("cij,cpj->cpi", inverse, ends[None] - xforms[rows, None, :, 3])
+  margin = 1e-6 * (np.abs(local).max(1) + np.abs(boxes[rows]).max(1))  # rounding of the local points
+  meets = (boxes[rows, 1] >= local.min(1) - margin) & (boxes[rows, 0] <= local.max(1) + margin)
+  return rows[meets.all(1)]
 
 
 def _plane_panel(xform: np.ndarray[[3, 4], np.dtype[np.float64]], size: Vec3) -> Panel | None:
@@ -771,7 +787,7 @@ def _fit_key(scene: Scene, lit: Column[np.int64], limits: _Limits) -> str:
     for value in arrays:
       a: Array = np.ascontiguousarray(value)
       h.update(f"{a.dtype.str}{a.shape}".encode())
-      h.update(a.data)
+      h.update(content(a))
 
   h.update(repr((code_version("raywarp.scene"), dataclasses.astuple(limits), len(inst), len(textures))).encode())
   add(lit, inst.kind[lit], inst.xform[lit], inst.size[lit], inst.mesh[lit], inst.material[lit], inst.prim[lit], inst.body[lit])

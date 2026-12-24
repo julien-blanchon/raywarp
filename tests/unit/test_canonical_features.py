@@ -10,8 +10,6 @@
 
 from __future__ import annotations
 
-import inspect
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 from typing import Final
@@ -27,9 +25,7 @@ import raywarp.integrations.mujoco
 from raywarp._base.named import replace_named
 from raywarp.core.build.variants import resolve
 from raywarp.core.kernels.abi.features import PLANES_NONE, PLANES_SOME, Features, small_form
-from raywarp.core.pipeline.frame import FIELDS
 from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
-from raywarp.core.pipeline.platform import tuning
 
 XML = """
 <mujoco>
@@ -126,27 +122,6 @@ def test_equivalent_settings_share_one_kernel(mj_scene: GpuScene[mjw.Data], grou
   assert all(f == features[0] for f in features), group
 
 
-def test_cpu_register_cap_is_collapsed(mj_scene: GpuScene[mjw.Data]) -> None:
-  """The register cap (`tuning.max_registers`) is a CUDA option: every value is one CPU kernel."""
-  with wp.ScopedDevice("cpu"):
-    with tuning.override(max_registers=64):
-      a = _renderer(mj_scene, SHADED, None, None).features
-    with tuning.override(max_registers=0):
-      b = _renderer(mj_scene, SHADED, None, None).features
-  assert a == b and a.max_registers == 0
-
-
-def test_tuning_block_dim_applies_on_update_settings(mj_scene: GpuScene[mjw.Data]) -> None:
-  """`update_settings` picks up the active `tuning.block_dim`."""
-  with wp.ScopedDevice("cpu"):
-    r = _renderer(mj_scene, {}, None, None)
-    exposure = r.settings.exposure
-    r.update_settings(**{"exposure.mode": "manual", "exposure.ev100": 9.0})
-    with tuning.override(block_dim=64):
-      r.update_settings(exposure=exposure)
-  assert r.features.block_dim == 64
-
-
 def _other(v: int) -> int:
   """Another value of a small enum-like field: 1, or 2 when it is 1."""
   return 1 if v != 1 else 2
@@ -165,16 +140,13 @@ _FLIPS: Final[Mapping[str, Callable[[Features], Features | None]]] = {
   "glossy": lambda f: replace(f, glossy=1 - f.glossy),
   "reflection_shadows": lambda f: replace(f, reflection_shadows=1 - f.reflection_shadows),
   "planes": lambda f: replace(f, planes=PLANES_NONE if f.planes == PLANES_SOME else PLANES_SOME),
-  "block_dim": lambda f: replace(f, block_dim=f.block_dim * 2),
   # A counted tier build never takes the small light form (it shades every light: no count to read).
   "run_counts": lambda f: None if small_form(f.light_forms) else replace(f, run_counts=not f.run_counts),
 }
 # Fields that are not part of a software megakernel's codegen by design: the backend's name
-# (another backend builds other programs), the register cap (a CUDA option, 0 on the CPU) and the
-# block size (a launch argument: Warp keys its compiled binaries by it, `Module.get_module_hash`).
-# Not code generation: the backend, the tuning, and whether a build is scene-free (its routing:
-# `tiers.prebuilt`; the kernels of a tier build and its scene's own build with equal fields agree).
-_NOT_CODEGEN = {"traversal", "max_registers", "block_dim", "scene_free"}
+# (another backend builds other programs), and whether a build is scene-free (its routing; the
+# kernels of a tier build and its scene's own build with equal fields agree).
+_NOT_CODEGEN = {"traversal", "scene_free"}
 
 
 # The richest base: every effect on, so that each field has code to switch.
@@ -254,13 +226,56 @@ def test_unlit_shadow_settings_share_one_kernel(mj_scene: GpuScene[mjw.Data], mo
   assert all(f == features[0] for f in features)
 
 
-def test_declared_names_read_by_resolve_are_slots() -> None:
-  """The per-world field names `resolve` looks up in the declaration are real slot, derived or
-  renderer-level field names (a stale or misspelt name would silently never compile its feature
-  in)."""
-  names = set(re.findall(r'"([a-z_]+\.[a-z_]+)" (?:not )?in declared', inspect.getsource(resolve)))
-  known = set(FIELDS)
-  assert names and names <= known, names - known
+# A per-world field and the feature it compiles in on a scene that does not use it otherwise.
+_DECLARED = [
+  (rw.PerWorld(env=["fog.range"]), "fog"),
+  (rw.PerWorld(light=["type"]), "has_spot"),
+  (rw.PerWorld(light=["radius"]), "sun_disc"),
+  (rw.PerWorld(light=["shape"]), "area_lights"),
+  (rw.PerWorld(material=["shading"]), "clearcoat"),
+  (rw.PerWorld(material=["base_diffuse_roughness"]), "diffuse_roughness"),
+  (rw.PerWorld(material=["coat_weight"]), "coat_layer"),
+  (rw.PerWorld(material=["coat_ior"]), "coat_layer"),
+  (rw.PerWorld(material=["fuzz"]), "fuzz"),
+  (rw.PerWorld(material=["fuzz_color"]), "fuzz"),
+  (rw.PerWorld(material=["specular_anisotropy"]), "specular_anisotropy"),
+  (rw.PerWorld(material=["specular_weight"]), "specular_weight"),
+  (rw.PerWorld(material=["tex_variation"]), "base_color_map"),
+  (rw.PerWorld(material=["texture"]), "orm_map"),
+  (rw.PerWorld(material=["uv_world"]), "world_uv"),
+]
+
+
+@pytest.fixture(scope="module")
+def plain_scene() -> GpuScene[None]:
+  """A box of one material, a plain grey image and a normal map, under a point light."""
+  b = rw.SceneBuilder()
+  grey = b.add_texture(np.full((4, 4, 4), 128, np.uint8))
+  bumps = b.add_texture(np.random.default_rng(0).integers(100, 156, (4, 4, 4), np.uint8))
+  material = rw.Material().with_texture(rw.scene.Slot.BASE_COLOR, rw.scene.TextureRef(grey))
+  material = material.with_texture(rw.scene.Slot.GEOMETRY_NORMAL, rw.scene.TextureRef(bumps))
+  b.add_instance("box", size=(1.0, 1.0, 1.0), material=b.add_material(material))
+  b.add_light(rw.Light.point((0.0, 0.0, 3.0), intensity=80.0))
+  return rw.upload(b.build(), "cpu")
+
+
+@pytest.mark.parametrize(
+  ("declared", "feature"), _DECLARED, ids=lambda value: value if isinstance(value, str) else value.fields()[0]
+)
+def test_a_declared_field_turns_its_feature_on(
+  plain_scene: GpuScene[None], declared: rw.PerWorld, feature: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+  """Without it, values written to the field's table would change nothing."""
+  monkeypatch.setattr(rw.Renderer, "_start_compiles", lambda self: None)  # Features only
+  settings = rw.RenderSettings().replace(**{**SHADED, "shadows.samples": 2})
+
+  def on(per_world: rw.PerWorld | None) -> bool:
+    cameras = [rw.CameraSpec()]
+    r = rw.Renderer(plain_scene, nworld=2, cameras=cameras, resolution=(24, 16), settings=settings, per_world=per_world)
+    return getattr(r.features, feature)
+
+  assert not on(None)
+  assert on(declared)
 
 
 # Prints the module ids a software frame of the test scene loads (`warmup.first_frame`) and the
@@ -278,8 +293,7 @@ m = mujoco.MjModel.from_xml_string(XML)
 with wp.ScopedDevice("cpu"):
   scene = rw.integrations.mujoco.scene(m, mjw.put_model(m))
   r = rw.Renderer(scene, nworld=2, cameras=["cam"], resolution=(24, 16), settings=rw.RenderSettings().replace(**_RICH))
-  default, render = warmup.first_frame(r.context(), SoftwareBackend).modules()
-  ids = sorted(module.get_module_identifier() for module in (*default, *render))
+  ids = sorted(module.get_module_identifier() for module in warmup.first_frame(r.context(), SoftwareBackend))
 key = ptx.key(FastPrograms(FAST_PBR_TEX).define())
 print("IDENTITY " + json.dumps({"modules": ids, "ptx": key}))
 """

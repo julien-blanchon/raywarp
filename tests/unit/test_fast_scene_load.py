@@ -348,7 +348,14 @@ def test_viewer_camera_bounds_vectorized_matches_scalar() -> None:
 
   got = viewer_camera.bounds(host)
   assert got is not None
-  # Scalar reference
+  # Scalar reference: the half extents of each kind (MuJoCo's sizes)
+  kinds = rw.scene.InstanceKind
+  half = {
+    int(kinds.BOX): lambda x, y, z: np.array([x, y, z], float),
+    int(kinds.SPHERE): lambda x, _y, _z: np.full(3, float(x)),
+    int(kinds.CYLINDER): lambda x, y, _z: np.array([x, x, y], float),
+    int(kinds.CAPSULE): lambda x, y, _z: np.array([x, x, x + y], float),
+  }
   lows, highs = [], []
   inst = host.instances
   for kind, size, mid, matrix in zip(inst.kind, inst.size, inst.mesh, inst.xform, strict=True):
@@ -358,7 +365,7 @@ def test_viewer_camera_bounds_vectorized_matches_scalar() -> None:
       box = host.meshes.aabb[mid]
       c, h = (box[0] + box[1]) * 0.5, (box[1] - box[0]) * 0.5
     else:
-      c, h = np.zeros(3), viewer_camera.primitive_half(int(kind), size)
+      c, h = np.zeros(3), half[int(kind)](*size)
     lows.append(matrix[:, :3] @ c + matrix[:, 3] - np.abs(matrix[:, :3]) @ h)
     highs.append(matrix[:, :3] @ c + matrix[:, 3] + np.abs(matrix[:, :3]) @ h)
   np.testing.assert_allclose(got[0], np.min(lows, axis=0), atol=1e-6)

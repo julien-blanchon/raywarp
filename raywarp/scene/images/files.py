@@ -171,9 +171,9 @@ def _stored_bounds(archive: _Archive, info: zipfile.ZipInfo) -> tuple[int, int] 
   return bounds
 
 
-# A package's identity: its path inside its container chain, and the container file's mtime and
-# size (an edited container is a new archive).
-type _Key = tuple[str, int, int]
+# A package's identity: its path inside its container chain, and the container file's mtime, size
+# and change time (an edited container is a new archive).
+type _Key = tuple[str, int, int, int]
 
 
 @final
@@ -210,7 +210,7 @@ class _Archives:
       st = Path(container(package)).stat()
     except OSError as e:
       raise PackageError(f"{package}: not a readable zip package ({e})") from e
-    key = (package, st.st_mtime_ns, st.st_size)
+    key = (package, st.st_mtime_ns, st.st_size, st.st_ctime_ns)
     with self._lock:
       if (hit := self._open.get(key)) is not None:
         self._open.move_to_end(key)

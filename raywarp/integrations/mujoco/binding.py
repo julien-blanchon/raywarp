@@ -5,13 +5,14 @@ Shared scenery (`raywarp.core.pipeline.worlds.sharing`): a geom is moved per wor
 between worlds when the scene is built (rows of `d.mocap_pos` / `d.mocap_quat`), or when a batched
 pose field of `m` (geom_pos, geom_quat, or body_pos / body_quat of a body up its chain) differs
 between worlds. The other geoms are static and the same in every world: a Renderer shares them
-(world 0's row of `d.geom_xpos` / `d.geom_xmat`), unless its `PerWorld` declares them or a batched
-geom_size / geom_dataid / alpha differs (the core's implicit check).
+(world 0's row of `d.geom_xpos` / `d.geom_xmat`), unless its `PerWorld` declares them, a batched
+geom_size / geom_dataid / alpha differs (the core's implicit check), or the geom is a plane and
+another geom is moved per world (the ground is then in every world's own trees).
 
 A mocap body posed the same in every world (a room or table mjlab wraps in a mocap body) is
-shared scenery: the per-frame validation (`raywarp.core.pipeline.worlds.validator`) refits the
-shared trees when it later moves the same in every world, and raises when it moves differently per
-world (declare it with `PerWorld(pose=[...])` at construction).
+shared scenery, which must stay still: the per-frame validation
+(`raywarp.core.pipeline.worlds.validator`) raises when it later moves, also when it moves alike in
+every world. Declare a body that will move with `PerWorld(pose=[...])` at construction.
 """
 
 from __future__ import annotations
@@ -36,6 +37,9 @@ from raywarp.integrations.mujoco.hfield import HeightFields
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray, Ids, Mask
   from raywarp.core.pipeline.gpu_scene.gpu_scene import Meshes
+
+# How MuJoCo's own data gets to the device, for the messages that refuse it.
+PUT_DATA: Final = "use d = mujoco_warp.put_data(mjm, mjd) (examples/mujoco_cpu.py)"
 
 # Rank of a batched MuJoCo Warp field without a trailing axis: (nworld or 1, n).
 BATCHED_NDIM: Final = 2
@@ -245,6 +249,7 @@ class MjwBinding(Binding[mjw.Data]):
       out["light.attenuation"] = self.m.light_attenuation
     return out
 
+  @override
   def omm_static_slots(self) -> frozenset[str]:
     """Model slots whose `mjw.Model` table is single-row (not batched across worlds): safe for
     OptiX opacity micromap baking (`core/trace/omm_sources.py`) unless overridden via `PerWorld`."""
@@ -343,7 +348,9 @@ class MjwBinding(Binding[mjw.Data]):
 
   @override
   def nworld(self, sim: mjw.Data | None) -> int | None:
-    """`sim.nworld` (raises without a sim)."""
+    """`sim.nworld` (raises without a sim, and for MuJoCo's own data)."""
     if sim is None:
       raise ValueError("a MuJoCo scene renders the poses of a mujoco_warp.Data: pass it to render(d)")
+    if isinstance(sim, mujoco.MjData):
+      raise TypeError(f"render(d) needs a mujoco_warp.Data, got mujoco.MjData: {PUT_DATA}")
     return sim.nworld

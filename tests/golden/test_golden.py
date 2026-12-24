@@ -12,8 +12,9 @@ from typing import Final
 
 import numpy as np
 import pytest
-from golden.scenes import GOLDEN, render
 from PIL import Image
+
+from golden.scenes import GOLDEN, render
 
 REFERENCES: Final = Path(__file__).parent / "references"
 # Mean difference [of 255 levels] and share of pixels off by over `OUTLIER` (an edge may land on

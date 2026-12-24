@@ -26,7 +26,7 @@ from raywarp.core.pipeline.platform.device import DeviceCaps
 from raywarp.core.pipeline.textures import uploader as tex_uploader
 from raywarp.core.pipeline.textures.formats import TextureStorage
 from raywarp.core.shade.environment import ibl as ibl_lib
-from raywarp.core.shade.materials import maps, material, uv_maps
+from raywarp.core.shade.materials import material
 from raywarp.core.trace.accel import cutout
 from raywarp.formats.usd.materials import mtlx_direct, select
 from raywarp.formats.usd.materials.context import MeshNeeds, ShadeContext, StageFrame
@@ -237,13 +237,7 @@ def test_p1_openpbr_coat_darkening_aniso_aa_unlit_and_detail_nan() -> None:
     l_u = lobes_fn(dfg_lut, s_u, 0.8)
     out[5] = l_u.fuzz_weight + l_u.wrap
 
-    # 5. Reoriented normal with zero-decoded normal stays finite.
-    nts = wp.vec3(0.0, 0.0, 0.0)
-    n_safe = wp.normalize(nts) if wp.length_sq(nts) > 1.0e-12 else wp.vec3(0.0, 0.0, 1.0)
-    rn = uv_maps.reoriented_normal(n_safe, n_safe)
-    out[6] = 1.0 if wp.isfinite(rn[0]) and wp.isfinite(rn[1]) and wp.isfinite(rn[2]) else 0.0
-
-  out = wp.zeros(7, dtype=float, device=CPU)
+  out = wp.zeros(6, dtype=float, device=CPU)
   wp.launch(_check_p1_openpbr, dim=1, inputs=[dfg], outputs=[out], device=CPU)
   v = out.numpy()
   assert v[0] < 0.75  # strong TIR darkening on smooth dielectric paint
@@ -251,7 +245,6 @@ def test_p1_openpbr_coat_darkening_aniso_aa_unlit_and_detail_nan() -> None:
   assert v[2] > 1.2 and v[3] >= v[2] - 1e-6  # no discontinuous clamp to 1.0
   assert v[4] > 0.2  # deferred spec_aa_var applied even when anisotropy fell back to 0
   assert v[5] == 0.0  # UNLIT zeroed fuzz, wrap
-  assert v[6] == 1.0
 
 
 def test_p1_unwired_surface_ext_fails_no_global_staging_and_spec_color_slot() -> None:
@@ -362,7 +355,6 @@ def test_p1_non_pot_bc_skipped_layer_glass_and_cutout(monkeypatch: pytest.Monkey
     pinned=True,
     device_textures=True,
     parallel_launch=True,
-    blackwell_rtx=False,
   )
   monkeypatch.setattr(tex_uploader, "device_caps", lambda _dev: fake_cuda_caps)
   rng = np.random.default_rng(7)
@@ -428,16 +420,16 @@ def test_p1_non_pot_bc_skipped_layer_glass_and_cutout(monkeypatch: pytest.Monkey
     st = layer.empty_medium_stack()
     dir_v = wp.normalize(wp.vec3(0.5, 0.0, -0.8660254))
     sp = float(0.0)
-    st, dir_v, sp, r0 = layer.nested_dielectric_step(st, 1, 1.333, wp.vec3(0.0), 0, n, 0.0, dir_v, sp)
+    st, dir_v, sp, r0, _tir = layer.nested_dielectric_step_tir(st, 1, 1.333, wp.vec3(0.0), 0, n, 0.0, dir_v, sp)
     out_sin[0] = dir_v[0]
     out_real[0] = 1 if r0 else 0
-    st, dir_v, sp, r1 = layer.nested_dielectric_step(st, 2, 1.5, wp.vec3(0.0), 0, n, 0.0, dir_v, sp)
+    st, dir_v, sp, r1, _tir = layer.nested_dielectric_step_tir(st, 2, 1.5, wp.vec3(0.0), 0, n, 0.0, dir_v, sp)
     out_sin[1] = dir_v[0]
     out_real[1] = 1 if r1 else 0
-    st, dir_v, sp, r2 = layer.nested_dielectric_step(st, 2, 1.5, wp.vec3(0.0), 0, -n, 0.0, dir_v, sp)
+    st, dir_v, sp, r2, _tir = layer.nested_dielectric_step_tir(st, 2, 1.5, wp.vec3(0.0), 0, -n, 0.0, dir_v, sp)
     out_sin[2] = dir_v[0]
     out_real[2] = 1 if r2 else 0
-    st, dir_v, sp, r3 = layer.nested_dielectric_step(st, 1, 1.333, wp.vec3(0.0), 0, -n, 0.0, dir_v, sp)
+    st, dir_v, sp, r3, _tir = layer.nested_dielectric_step_tir(st, 1, 1.333, wp.vec3(0.0), 0, -n, 0.0, dir_v, sp)
     out_sin[3] = dir_v[0]
     out_real[3] = 1 if r3 else 0
 
@@ -454,23 +446,16 @@ def test_p1_non_pot_bc_skipped_layer_glass_and_cutout(monkeypatch: pytest.Monkey
   np.testing.assert_array_equal(out_real.numpy(), [1, 1, 1, 1])
   np.testing.assert_allclose(out_sin.numpy(), [0.5 / 1.333, 0.5 / 1.5, 0.5 / 1.333, 0.5], atol=1e-4)
 
-  # Cutout: `_NEVER_PASSES` (`cutoff > 1.0`) always rejected even at high mip_coverage distance,
-  # and `vary_cutout_uv` matches `maps.vary_uv`.
+  # Cutout: `_NEVER_PASSES` (`cutoff > 1.0`) always rejected even at high mip_coverage distance.
   tex_wp = wp.Texture2D(np.ones((4, 4, 4), dtype=np.float32), device=CPU)
 
   @wp.kernel
-  def _check_cut(t: wp.Texture2D, out_rej: wp.array1d[int], out_uv: wp.array1d[wp.vec2]):
+  def _check_cut(t: wp.Texture2D, out_rej: wp.array1d[int]):
     out_rej[0] = 1 if cutout.mip_alpha_rejected(t, 0, wp.vec2(0.5, 0.5), 2.0, 100.0, 1.0) else 0
-    v = wp.vec4(0.2, 0.3, 0.7, 0.0)
-    out_uv[0] = cutout.vary_cutout_uv(wp.vec2(0.4, 0.6), v)
-    u2, _t, _b = maps.vary_uv(v, wp.vec2(0.4, 0.6), wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0))
-    out_uv[1] = u2
 
   out_rej = wp.zeros(1, dtype=int, device=CPU)
-  out_uv = wp.zeros(2, dtype=wp.vec2, device=CPU)
-  wp.launch(_check_cut, dim=1, inputs=[tex_wp], outputs=[out_rej, out_uv], device=CPU)
+  wp.launch(_check_cut, dim=1, inputs=[tex_wp], outputs=[out_rej], device=CPU)
   assert int(out_rej.numpy()[0]) == 1
-  np.testing.assert_allclose(out_uv.numpy()[0], out_uv.numpy()[1], atol=1e-6)
 
 
 # -------------------------------------------------------------------------------------------------

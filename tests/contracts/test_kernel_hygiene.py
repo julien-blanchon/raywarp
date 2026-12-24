@@ -6,6 +6,7 @@ Guards against regressions of bug/codegen classes discovered during audits:
 2. No `wp.where(cond, ...)` eagerly indexes a device array using a variable guarded by `< 0`,
    `>= 0`, `!= -1`, or `< shape` (Warp evaluates both branches, causing GPU OOB reads).
 3. A kernel is launched with the block size of its module, the one `raywarp warmup` compiles.
+4. No device function is kept out of line.
 """
 
 from __future__ import annotations
@@ -18,15 +19,8 @@ from conftest import REPO
 
 ROOT = REPO / "raywarp"
 
-# Wavefront factories inherit `_WF_MODULE_OPTIONS` (`enable_backward=False`) from `wf_common`.
-_INHERITS_WF_MODULE_OPTIONS = frozenset(
-  {
-    "raywarp/core/kernels/wf_finalize.py",
-    "raywarp/core/kernels/wf_gi.py",
-    "raywarp/core/kernels/wf_primary.py",
-    "raywarp/core/kernels/wf_secondary.py",
-  }
-)
+# The bake's factories inherit `_WF_MODULE_OPTIONS` (`enable_backward=False`) from `wf_common`.
+_INHERITS_WF_MODULE_OPTIONS = frozenset({"raywarp/core/kernels/wf_gi.py"})
 
 
 def _kernel_files() -> list[tuple[str, str, ast.Module]]:
@@ -117,3 +111,8 @@ def test_module_level_kernels_launch_with_their_modules_block_size() -> None:
         offenders.append(f"{rel}:{call.lineno}: {kernel.key} with {size}, its module has {kernel.module.options['block_dim']}")
   assert checked
   assert not offenders, "a second compile of the module:\n" + "\n".join(offenders)
+
+
+def test_no_device_function_is_kept_out_of_line() -> None:
+  """A call that is not inlined costs a stack frame and registers in every kernel that makes it."""
+  assert [rel for rel, src, _tree in _kernel_files() if "@wp.func(inline=False)" in src] == []

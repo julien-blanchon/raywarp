@@ -12,6 +12,7 @@ import warp as wp
 from conftest import no_default_device
 from warp._src import context
 
+from raywarp._base import threads as threads_lib
 from raywarp.core.pipeline.platform import device
 
 CPU = wp.get_device("cpu")
@@ -74,18 +75,18 @@ def test_cpu_bands_keep_a_cuda_default_device():
 
 def test_process_cores_respects_a_container_limit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
   limit = tmp_path / "cpu.max"
-  monkeypatch.setattr(device, "_CGROUP_QUOTA", limit)
-  every = device.process_cores()
+  monkeypatch.setattr(threads_lib, "_CGROUP_QUOTA", limit)
+  every = threads_lib.process_cores()
   limit.write_text("max 100000\n")
-  assert device.process_cores() == every
+  assert threads_lib.process_cores() == every
   limit.write_text("100000 100000\n")
-  assert device.process_cores() == 1
+  assert threads_lib.process_cores() == 1
 
 
 def test_concurrent_callers_share_the_process_cores():
   """Worker threads baking at once share one band per core of the process (each call had its own
   pool of a thread per core: N workers ran N x cores threads)."""
-  cores = device.process_cores()
+  cores = threads_lib.process_cores()
   lock = threading.Lock()
   running, peak = [0], [0]
 
@@ -117,7 +118,7 @@ def test_concurrent_callers_share_the_process_cores():
 def test_pool_follows_the_process_mask_not_the_first_caller(monkeypatch: pytest.MonkeyPatch):
   """A worker thread pinned to one core creates the pool: the bands still get the process's core
   count and mask (the pool was sized and pinned by the creating thread's mask)."""
-  monkeypatch.setattr(device, "_POOL", device._BandPool())  # a fresh pool
+  monkeypatch.setattr(threads_lib, "POOL", threads_lib.WorkerPool())  # a fresh pool
   process = os.sched_getaffinity(0)
   masks: list[set[int]] = []
 
@@ -129,14 +130,14 @@ def test_pool_follows_the_process_mask_not_the_first_caller(monkeypatch: pytest.
   def narrow() -> None:
     """A worker pinned to one core that creates the pool (its first banded launch would)."""
     os.sched_setaffinity(0, {min(process)})
-    device._POOL.get().submit(int).result()  # executors start their threads on submit
+    threads_lib.POOL.get().submit(int).result()  # executors start their threads on submit
 
   worker = threading.Thread(target=narrow)
   worker.start()
   worker.join()
   masks.clear()
   device.launch_bands(wp.get_module(__name__), device=CPU, n=64, launch=run, min_band=1)
-  assert len(masks) == min(device.process_cores(), 64)  # a container may allow fewer cores than the mask
+  assert len(masks) == min(threads_lib.process_cores(), 64)  # a container may allow fewer cores than the mask
   assert all(m == process for m in masks)
 
 
@@ -149,7 +150,7 @@ def test_a_band_calling_launch_bands_runs_serially():
     device.launch_bands(wp.get_module(__name__), device=CPU, n=100, launch=lambda c, d: inner.append((c, d)), min_band=1)
 
   device.launch_bands(wp.get_module(__name__), device=CPU, n=2, launch=run, min_band=1)
-  assert inner == [(0, 100)] * min(2, device.process_cores())
+  assert inner == [(0, 100)] * min(2, threads_lib.process_cores())
 
 
 def test_without_affinity_mask(monkeypatch: pytest.MonkeyPatch):
@@ -163,11 +164,11 @@ def test_without_affinity_mask(monkeypatch: pytest.MonkeyPatch):
 def test_concurrent_first_callers_share_one_pool(monkeypatch: pytest.MonkeyPatch):
   """Threads that need the band pool at once get the same one (an unlocked `functools.cache` let
   each build its own: 4 pools whose threads idled for the process's life)."""
-  monkeypatch.setattr(device, "_POOL", device._BandPool())
-  real = device._process_mask
-  monkeypatch.setattr(device, "_process_mask", lambda: (time.sleep(0.05), real())[1])  # a slow creation
+  monkeypatch.setattr(threads_lib, "POOL", threads_lib.WorkerPool())
+  real = threads_lib._process_mask
+  monkeypatch.setattr(threads_lib, "_process_mask", lambda: (time.sleep(0.05), real())[1])  # a slow creation
   pools: list[object] = []
-  threads = [threading.Thread(target=lambda: pools.append(device._POOL.get())) for _ in range(4)]
+  threads = [threading.Thread(target=lambda: pools.append(threads_lib.POOL.get())) for _ in range(4)]
   for t in threads:
     t.start()
   for t in threads:
@@ -182,20 +183,22 @@ def test_min_band_below_one_is_rejected(min_band: int):
     device.launch_bands(wp.get_module(__name__), device=CPU, n=10, launch=lambda a, b: None, min_band=min_band)
 
 
-@pytest.mark.skipif(device.process_cores() < 2, reason="needs 2+ cores (two bands)")
+@pytest.mark.skipif(threads_lib.process_cores() < 2, reason="needs 2+ cores (two bands)")
 def test_a_raising_band_waits_for_the_others():
-  """When a band raises, launch_bands re-raises only after every other band ended (`Executor.map`
-  raised at once, cancelled the pending bands and left running ones writing the caller's arrays)."""
+  """When a band raises, launch_bands re-raises only after every started band ended (`Executor.map`
+  raised at once and left running ones writing the caller's arrays)."""
   done: list[int] = []
+  started = threading.Event()
 
   def run(a: int, b: int) -> None:
-    """Band 0 fails at once; band 1 ends later."""
+    """Band 0 fails once band 1 runs; band 1 ends later."""
     if a == 0:
+      assert started.wait(10.0)
       raise RuntimeError("band 0")
+    started.set()
     time.sleep(0.2)
     done.append(a)
 
-  with pytest.raises(RuntimeError, match="band 0") as failed:
+  with pytest.raises(RuntimeError, match="band 0"):
     device.launch_bands(wp.get_module(__name__), device=CPU, n=2, launch=run, min_band=1)
   assert done == [1]
-  assert failed.value.__notes__ == ["launch_bands: 1 of 2 bands failed (this is the first)"]

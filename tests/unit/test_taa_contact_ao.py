@@ -6,7 +6,6 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import warp as wp
-from warp._src.context import ModuleBuilder
 
 import raywarp as rw
 from raywarp.core.post.aa import taa as taa_lib
@@ -49,26 +48,12 @@ def _make_box_floor_scene(*, with_lamp: bool = False) -> tuple[rw.Scene, np.ndar
 
 
 # ---------------------------------------------------------------------------
-# 2. Contact AO zero-spill codegen, fast acos, & half-res bilateral parity
+# 2. Contact AO: fast acos & half-res bilateral parity
 # ---------------------------------------------------------------------------
 
 
-def test_contact_ao_zero_spill_codegen_and_fast_acos() -> None:
-  """`box_occlusion` eliminates `_HexVerts` (`mat_t<6, 3>`) & `wp.acos`, `deferred_taa_display`
-  has 0 `box_occlusion` and uses shared memory, and `_fast_acos` stays within 7.5e-5 rad."""
-  mb_ao = ModuleBuilder(contact.half_res_vis_kernel.module, {**contact.half_res_vis_kernel.module.options, "block_dim": 256})
-  cu_ao = mb_ao.codegen(device="cuda")
-  assert "mat_t<6, 3" not in cu_ao
-  assert "wp::acos(" not in cu_ao
-  assert "acosf(" not in cu_ao
-
-  mb_taa = ModuleBuilder(
-    deferred.deferred_taa_display.module, {**deferred.deferred_taa_display.module.options, "block_dim": 256}
-  )
-  cu_taa = mb_taa.codegen(device="cuda")
-  assert "box_occlusion" not in cu_taa
-  assert "mat_t<6, 3" not in cu_taa
-  assert "tile_shared_t" in cu_taa
+def test_fast_acos_is_accurate() -> None:
+  """`_fast_acos` stays within 7.5e-5 rad of arccos."""
 
   @wp.kernel(module="unique", enable_backward=False)
   def _eval_acos(xs: wp.array1d[float], ys: wp.array1d[float]):
@@ -82,7 +67,7 @@ def test_contact_ao_zero_spill_codegen_and_fast_acos() -> None:
   assert err < 7.5e-5, f"_fast_acos max error too high: {err}"
 
 
-def test_decoupled_half_res_bilateral_contact_ao_parity_and_sky_skip() -> None:
+def test_decoupled_half_res_bilateral_contact_ao_parity_and_sky_skip(monkeypatch: pytest.MonkeyPatch) -> None:
   """Decoupled half-res bilateral Contact AO in `deferred_taa_display` achieves > 45 dB PSNR vs
   full-res Contact AO reference on a box-on-floor scene, darkens the floor, and skips sky pixels."""
   scene, pose = _make_box_floor_scene()
@@ -95,9 +80,6 @@ def test_decoupled_half_res_bilateral_contact_ao_parity_and_sky_skip() -> None:
     performance=rw.settings.Performance(traversal="software"),
   )
   assert deferred.can_fuse_taa(cfg_half) is True
-  # Unfused TAA (requests `hdr` so `taa_resolve_ao` evaluates full-res Contact AO reference).
-  cfg_full = cfg_half.replace(outputs=rw.Outputs.of("rgb", "hdr", "seg"))
-  assert deferred.can_fuse_taa(cfg_full) is False
   # No-AO baseline.
   cfg_off = cfg_half.replace(**{"lighting.contact_ao": 0.0})
 
@@ -114,24 +96,23 @@ def test_decoupled_half_res_bilateral_contact_ao_parity_and_sky_skip() -> None:
       for _ in range(4):
         r.render()
       assert r.outputs.rgb is not None and r.outputs.seg is not None
-      vis = (
-        r._display.imaging._ao_vis.numpy().copy()
-        if (r._display.imaging is not None and r._display.imaging._ao_vis is not None)
-        else None
-      )  # noqa: SLF001
-      return r.outputs.rgb.numpy()[0, 0, ..., :3].copy(), r.outputs.seg.numpy()[0, 0].copy(), vis
+      half = r._display.imaging._ao if r._display.imaging is not None else None
+      occlusion = None if half is None else np.asarray(half.occlusion.numpy(), np.int64) // 2  # without the bit "on the box"
+      return r.outputs.rgb.numpy()[0, 0, ..., :3].copy(), r.outputs.seg.numpy()[0, 0].copy(), occlusion
 
-  rgb_half, seg, ao_vis = _run(cfg_half)
-  rgb_full, _, _ = _run(cfg_full)
+  rgb_half, seg, occlusion = _run(cfg_half)
   rgb_off, _, _ = _run(cfg_off)
+  # Unfused TAA: every traced pixel darkened by its own occlusion, the reference.
+  monkeypatch.setattr(deferred, "can_fuse_taa", lambda *_, **__: False)
+  rgb_full, _, _ = _run(cfg_half)
 
-  assert ao_vis is not None and ao_vis.shape == (1, 32 * 32)
+  assert occlusion is not None and occlusion.shape == (1, 32 * 32)
   # Sky pixels (`seg == -1`) must stay completely unoccluded (`rgb_half == rgb_off`).
   sky = seg == -1
   assert sky.any()
   np.testing.assert_array_equal(rgb_half[sky], rgb_off[sky])
-  # Half-res vis buffer skips sky cleanly (top row = 255).
-  assert int(ao_vis.reshape(32, 32)[0].min()) == 255
+  # The half-resolution pass skips the sky (the top row).
+  assert int(occlusion.reshape(32, 32)[0].max()) == 0 < occlusion.max()
   # Floor darkens near the box.
   assert float(rgb_half[~sky].mean()) < float(rgb_off[~sky].mean()) - 0.1
   # High PSNR parity vs full-res Contact AO reference!
@@ -245,15 +226,14 @@ def test_pre_taa_bloom_keeps_can_fuse_taa_and_matches_unfused_bloom(monkeypatch:
     assert any("deferred_taa_display" in k for k in (*launched_tiled, *launched_reg))
     assert not any("deferred_display" in k for k in launched_reg)
 
-  # Unfused post-TAA Bloom reference (request `hdr` so `can_fuse_taa` is False).
-  cfg_unfused = cfg_bloom.replace(outputs=rw.Outputs.of("rgb", "hdr"))
-  assert deferred.can_fuse_taa(cfg_unfused) is False
+  # Unfused post-TAA Bloom reference.
+  monkeypatch.setattr(deferred, "can_fuse_taa", lambda *_, **__: False)
   with rw.Renderer(
     rw.upload(scene, "cpu"),
     nworld=1,
     cameras=[rw.CameraSpec(fovy=45.0)],
     resolution=(64, 64),
-    settings=cfg_unfused,
+    settings=cfg_bloom,
   ) as r_unfused:
     r_unfused.camera_pose.assign(pose)
     for _ in range(3):

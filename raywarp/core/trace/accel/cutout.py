@@ -33,7 +33,7 @@ from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.rays import GeometryFields, Hit, instance_pose
 from raywarp.core.kernels.abi.tables import batched, in_table, material_id, texture_id
 from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.shade.materials import maps, texture
+from raywarp.core.shade.materials import texture
 from raywarp.core.shade.materials.uv_frame import live_uv_address, world_projected, world_uv_frame
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -42,20 +42,6 @@ _ROLE_OPACITY: Final = int(TexRole.OPACITY)
 
 # cut_away(geo, worldid, hit, point, direction) -> whether the alpha test discards `hit`.
 type CutAway = Callable[[GeometryFields, int, Hit, wp.vec3, wp.vec3], bool]
-
-
-@wp.func(inline=True)
-def vary_cutout_uv(
-  # In:
-  uv: wp.vec2,
-  variation: wp.vec4,
-) -> wp.vec2:
-  """Applies per-world DR UV offset & rotation `variation = (du, dv, rot, hue)` identically to
-  `maps.vary_uv` so alpha-cutout silhouettes stay locked to domain-randomized albedo UVs."""
-  if variation[0] == 0.0 and variation[1] == 0.0 and variation[2] == 0.0:
-    return uv
-  out_uv, _t, _b = maps.vary_uv(variation, uv, wp.vec3(1.0, 0.0, 0.0), wp.vec3(0.0, 1.0, 0.0))
-  return out_uv
 
 
 @wp.func(inline=True)
@@ -256,35 +242,6 @@ def make_cut_away(
     return mip_alpha_rejected(c.textures[tex_id], c.tex_layout[tex_id], uv, cutoff, hit.dist, c.mip_coverage)
 
   return cut_away
-
-
-@specialize
-def make_word_cut_away(
-  shape_types: tuple[int, ...], *, compact: bool, live_uv: bool = False, world_uv: bool = False, bound: int = 0
-):
-  """`make_cut_away` behind the build word's opacity-map bit (`toggles.MAP_OPACITY`, where `bound`,
-  Features.bound, binds it): a module whose scene has no opacity map folds the test away. The OptiX
-  analytic hits' test (planes, curves, custom primitives), which runs on every hit of its kind."""
-  cut_away = make_cut_away(shape_types, compact=compact, live_uv=live_uv, world_uv=world_uv, bound=bound)
-  field = toggles.bound_on(bound, high=True)
-
-  @wp.func
-  @device_generic
-  def word_cut_away[G: GeometryFields](
-    # Model:
-    geo: G,
-    # In:
-    worldid: int,
-    hit: Hit,
-    point: wp.vec3,
-    direction: wp.vec3,
-  ) -> bool:
-    """Whether the alpha test discards `hit` (never where the word has no opacity map)."""
-    if not field(geo.bits2, wp.static(toggles.MAP_OPACITY)):
-      return False
-    return cut_away(geo, worldid, hit, point, direction)
-
-  return word_cut_away
 
 
 @wp.func

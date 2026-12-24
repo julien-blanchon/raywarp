@@ -93,9 +93,10 @@ class TransformSource:
 
 
 @final
-@dataclasses.dataclass(frozen=True, slots=True)
+@dataclasses.dataclass(frozen=True, eq=False, slots=True, weakref_slot=True)
 class PoseBuffers[NWorld: IntVar, NColumn: IntVar]:
-  """Renderer-owned instance poses of a pose-writing binding: the per-world columns.
+  """Renderer-owned instance poses of a pose-writing binding: the per-world columns. Equal to
+  itself only, so that a binding can keep data per buffers (a `WeakKeyDictionary`).
 
   Attributes:
     pos: (nworld, ncolumn) positions ("instance.pos").
@@ -183,6 +184,11 @@ class Binding[S](abc.ABC):
     (`derived_fields.LIVE_INPUTS`: "material.shininess", (rows, nmat) float, rows 1, K or nworld
     read as world % rows; MuJoCo: `m.mat_shininess`), re-read every call; none by default."""
     return {}
+
+  def omm_static_slots(self) -> frozenset[str]:
+    """The slots of `slots(None)` that hold one row for every world, which an opacity micromap may
+    bake (`core/trace/omm_sources.py`); none by default: every live slot may differ per world."""
+    return frozenset()
 
   def nworld(self, sim: S | None) -> int | None:  # noqa: ARG002  # default hook of the Binding contract
     """Number of worlds of `sim` (None: any), checked against the Renderer's."""

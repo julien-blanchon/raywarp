@@ -26,8 +26,7 @@ import warp as wp
 
 from raywarp._base.types import TWO_SIDED, ShapeType
 from raywarp.core.kernels.abi import rays
-from raywarp.core.kernels.abi.rays import BodyClosest, offset_floor, ray_offset
-from raywarp.core.kernels.generic import device_generic, specialize
+from raywarp.core.kernels.generic import device_generic
 from raywarp.core.shade.gi.cube import (
   COMPACT_BIT,
   FACES,
@@ -81,17 +80,17 @@ ENCLOSED_FRACTION: Final = 0.75
 SEED_STRIDE: Final = 7919
 # See-through surfaces (window glass) a static ray passes at most.
 SEE_THROUGH_LAYERS: Final = 4
-# The bake's probe filter (`filter_irradiance`): a neighbour is used when the probe's mean static
-# distance towards it reaches this share of the way (a wall in between stops the rays short).
+# The bake's probe filter (`filter_irradiance_cascade`): a neighbour is used when the probe's mean
+# static distance towards it reaches this share of the way (a wall in between stops the rays short).
 FILTER_REACH: Final = 0.9
 # ... and when its texel's light is within this factor of the probe's (noise, not another region).
 # gi_stress cases against their Mitsuba references at 512 px: 2 smeared the falloff around
 # emitters (emissive_sphere blotch 0.47 without the filter -> 0.65); 1.5: emissive_sphere 0.52,
 # door_rooms 0.26 -> 0.20.
 FILTER_RATIO: Final = 1.5
-# How far a hidden back face is looked for past a miss [m] (`with_back_faces`): past any closed
-# primitive the GI meets, near enough for float32 ray-quadric tests (from 1 km a 0.4 m sphere's
-# test cancels to a miss).
+# How far a hidden back face is looked for past a miss [m] (`wf_gi.make_backface_emit`): past any
+# closed primitive the GI meets, near enough for float32 ray-quadric tests (from 1 km a 0.4 m
+# sphere's test cancels to a miss).
 BACK_REACH: Final = 20.0
 # Distance-texel lobe weights below this are dropped from its ray list (`lobe_rays`).
 LOBE_MIN: Final = 1.0e-4
@@ -114,45 +113,6 @@ AO_RAYS: Final = 48
 # references at 512 px: full strength shelves blotch 1.80, half 0.80; contact_spheres 0.143 ->
 # 0.231, within its limit.
 CONTACT_AO_STRENGTH: Final = 0.5
-
-
-@specialize
-def with_back_faces(trace_closest: BodyClosest):
-  """`trace_closest` with the back faces it does not report: OptiX's curve intersector (spheres,
-  capsules) reports no hit for a ray from inside the curve, and the placement reads those back
-  faces (a texel or probe inside a solid: `_make_inside`, the relocation survey). A second ray
-  from just before the forward hit (or BACK_REACH away on a miss) back towards the origin meets
-  the surface the forward ray passed, the exit face of the primitive the origin lies in: reported
-  as the hit at its distance from the origin (its normal faces along the ray: a back face). For
-  the hardware placement programs over scenes with curves
-  (`rays.optix.device.programs._gi_programs`; the acceleration structures are the render's, whose
-  curve GASes only OptiX's own intersector reads)."""
-
-  @wp.func
-  @device_generic
-  def closest[G: rays.GeometryFields](
-    # Model:
-    geo: G,
-    # In:
-    worldid: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    max_dist: float,
-  ) -> rays.Hit:
-    """The closest hit, back faces included (see `with_back_faces`)."""
-    hit = trace_closest(geo, worldid, origin, direction, max_dist)
-    end = wp.where(hit.instance_id == -1, wp.min(max_dist, wp.static(BACK_REACH)), hit.dist)
-    start = origin + direction * end
-    end -= ray_offset(start, offset_floor(geo, hit.instance_id))
-    if end <= 0.0:
-      return hit
-    back = trace_closest(geo, worldid, origin + direction * end, -direction, end)
-    if back.instance_id == -1 or back.dist >= end:
-      return hit
-    back.dist = end - back.dist
-    return back
-
-  return closest
 
 
 @wp.struct
@@ -308,60 +268,6 @@ def _sees(
   tx = wp.clamp(int((uv[0] + 1.0) * 0.5 * float(n)), 0, n - 1)
   ty = wp.clamp(int((uv[1] + 1.0) * 0.5 * float(n)), 0, n - 1)
   return float(vol.distance[probe, ty * n + tx][0]) * vol.max_distance >= wp.static(FILTER_REACH) * dist
-
-
-@wp.kernel
-def filter_irradiance(
-  # Model:
-  vol: Volume,
-  # Data in:
-  src: wp.array2d[wp.vec4h],
-  gate: wp.array1d[int],
-  rep: wp.array1d[wp.int32],
-  # In:
-  nworld: int,
-  first_group: int,
-  # Out:
-  target: wp.array2d[wp.vec4h],
-):
-  """Irradiance texel `texel` of probe `probe` of group `first_group + i`: the 1-2-1 binomial mean
-  over its 3 x 3 x 3 grid neighbours that are active, see it both ways (`_sees`: no wall between
-  them) and hold light within FILTER_RATIO of its own. The bake's maps hold one set of rays each
-  (no temporal mean): this averages the probes' noise (the blotches of a window-lit room, where
-  few rays meet the sunlit patch) over a probe spacing (`ProbeVolume.bake`)."""
-  i, probe, texel = wp.tid()
-  g = first_group + i
-  if not group_used(gate, rep, nworld, g) or vol.active[probe] == 0:
-    return
-  row = g * vol.nprobe
-  here = probe_position(vol, probe)
-  c = probe_coords(vol, probe)
-  own = wp.vec4(src[row + probe, texel])
-  lum = own[0] + own[1] + own[2]
-  total = own * 8.0
-  wsum = float(8.0)
-  for k in range(27):
-    d = wp.vec3i(k % 3 - 1, (k // 3) % 3 - 1, k // 9 - 1)
-    w = float((2 - wp.abs(d[0])) * (2 - wp.abs(d[1])) * (2 - wp.abs(d[2])))
-    n = c + d
-    if k == 13 or wp.min(n) < 0 or n[0] >= vol.counts[0] or n[1] >= vol.counts[1] or n[2] >= vol.counts[2]:
-      continue
-    other = probe_index(vol, n)
-    if vol.active[other] == 0:
-      continue
-    v = wp.vec4(src[row + other, texel])
-    # A neighbour whose light differs by more than FILTER_RATIO is another region, not noise (a
-    # probe outside a window seeing in through it).
-    other_lum = v[0] + v[1] + v[2]
-    if other_lum > wp.static(FILTER_RATIO) * lum or lum > wp.static(FILTER_RATIO) * other_lum:
-      continue
-    if wp.abs(v[3] - own[3]) > 0.25:
-      continue
-    if not _sees(vol, probe, probe_position(vol, other)) or not _sees(vol, other, here):
-      continue
-    total += v * w
-    wsum += w
-  target[row + probe, texel] = wp.vec4h(total / wsum)
 
 
 @wp.func(inline=True)
@@ -843,9 +749,9 @@ def resample_cube(
 ):
   """Ambient-cube texel (k, j, i) of row row0 + r = k * ny + j of group g's six slabs (row0:
   the first row of a CPU band, `volume.ProbeVolume.refresh`): the probe lookup at
-  the texel centre for each axis normal, biased along it by the normal bias; a face the probes do
-  not see is flagged invalid (`cube.store_texel`, dilated by `cube.CubeTexture.finish`). Only the
-  groups that updated (`group_used`)."""
+  the texel centre for each axis normal, whose surface point is one texel (`Cube.bias`) behind it; a
+  face the probes do not see is flagged invalid (`cube.store_texel`, dilated by
+  `cube.CubeTexture.finish`). Only the groups that updated (`group_used`)."""
   g, r, i = wp.tid()
   if not group_used(gate, rep, nworld, g):
     return

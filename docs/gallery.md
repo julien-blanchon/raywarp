@@ -8,7 +8,8 @@ python examples/demos/robot_multicam.py --worlds 4 --size 1280x720 --out robot_m
 ```
 
 Every script takes `--device`, `--worlds`, `--size`, `--frames` and `--out`. `--device cpu --worlds 2 --size 96x64
---frames 3` is a quick check without a GPU. Scripts that show a scene also take `--scene`: a name
+--frames 3` runs without a GPU: from half a minute
+to a few minutes per script, most of it compiling (`parallel_worlds.py` is among the quickest). Scripts that show a scene also take `--scene`: a name
 (`franka`, `showcase`, `sponza`; downloaded on first use) or a file.
 
 <p align="center"><img src="images/gallery.webp" alt="A robot dog on a wet concrete floor beside a workbench" width="100%"></p>

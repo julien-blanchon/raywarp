@@ -22,15 +22,15 @@ meshes or distinct (mesh, stretch) pairs.
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import hashlib
-from typing import TYPE_CHECKING, Final
+from typing import TYPE_CHECKING, Final, NamedTuple
 
 import numpy as np
 import warp as wp
 
 from raywarp._base.records import record_field
+from raywarp._base.threads import parallel_map
 from raywarp._base.types import UV_IDENTITY, UV_MESH, MaterialUvMapping, ShapeType
 from raywarp.core.pipeline.gpu_scene.binding import InstancePoses
 from raywarp.core.pipeline.gpu_scene.gpu_scene import MaterialUvTables, Meshes, MeshInstances, pack_mesh_adr
@@ -356,25 +356,17 @@ def _corner_rows(
   without the attribute -> the face rows (so a table equal to `face` is stored once,
   `_index_table`); with `second_set` the second UV set's rows follow the first's."""
   tri_adr, tri_num = np.asarray(hm.tri_adr, np.int64), np.asarray(hm.tri_num, np.int64)
-  ntri = len(face)
-  full_cover = int(tri_num.sum()) == ntri
+  full_cover = int(tri_num.sum()) == len(face)
 
   def rows_of(table: Rows[np.int32, 3], num: Column[np.int32]) -> Rows[np.int32, 3]:
-    """One attribute's table (`num`: its per-mesh count), vectorised via prefix sums."""
+    """One attribute's table (`num`: its per-mesh count)."""
     counts = np.asarray(num)
     if full_cover and not np.any(counts > 0):
       return face
-    out = np.where(table < 0, 0, table).astype(np.int32)
+    out = np.maximum(table, 0).astype(np.int32, copy=False)
     none = (counts <= 0) & (tri_num > 0)
-    if not np.any(none):
-      return out
-    starts = tri_adr[none]
-    ends = starts + tri_num[none]
-    diff = np.zeros(ntri + 1, np.int64)
-    np.add.at(diff, starts, 1)
-    np.add.at(diff, ends, -1)
-    mask = np.cumsum(diff[:-1]) > 0
-    out[mask] = face[mask]
+    for start, count in zip(tri_adr[none].tolist(), tri_num[none].tolist(), strict=True):
+      out[start : start + count] = face[start : start + count]
     return out
 
   texcoord = rows_of(hm.uv_idx, hm.uv_num)
@@ -396,14 +388,50 @@ def _padded(pool: Array, width: int, value: float) -> np.ndarray[[int, int], np.
 def table_digests(hm: HostMeshes) -> dict[str, str]:
   """The content digest of each column of a host mesh table (hashing releases the GIL)."""
   arrays = hm.arrays()
-  with concurrent.futures.ThreadPoolExecutor(len(arrays)) as pool:
-    return dict(zip(arrays, pool.map(bake_cache.array_digest, arrays.values()), strict=True))
+  return dict(zip(arrays, parallel_map(bake_cache.array_digest, list(arrays.values())), strict=True))
 
 
 def meshes_key(digests: dict[str, str], used: Column[np.int64], *, second_set: bool) -> str:
   """The content key of a `core_meshes` call: a digest of its every input (its code is part of
   every stored bake's key: `bake_cache.CODE_PACKAGES`)."""
   return hashlib.blake2b(repr((digests, used.tolist(), second_set)).encode(), digest_size=16).hexdigest()
+
+
+class _Packed(NamedTuple):
+  """The packed vertex attributes of host meshes: (n + 1,) uint32 octahedral normals, (m + 1, 2)
+  int16 UVs and their (2 used, 4) float32 affine ranges (the first UV sets, then the second)."""
+
+  normals: np.ndarray
+  uvs: np.ndarray
+  uv_ranges: np.ndarray
+
+
+def _pack(hm: HostMeshes, used: Column[np.int64]) -> _Packed:
+  """Packs the normals and UVs of `hm` (4 bytes each, from 12 and 8)."""
+  sets = ((hm.uv_adr, hm.uv_num), (hm.uv1_adr, hm.uv1_num))
+  slices = [(int(adr[h]), int(num[h])) for adr, num in sets for h in used.tolist()]
+  normals = octahedral.pack_normals_host(_padded(hm.normals, 3, 0.0))
+  return _Packed(normals, *octahedral.pack_uvs_host(_padded(hm.uvs, 2, 0.0), slices))
+
+
+def _cached_pack(hm: HostMeshes, used: Column[np.int64], key: str, device: wp.Device) -> _Packed:
+  """`_pack` from the bake cache (kind "mesh_pack") by the meshes' content `key` (`meshes_key`)."""
+  expected = {
+    "normals": (np.dtype(np.uint32), (len(hm.normals) + 1,)),
+    "uvs": (np.dtype(np.int16), (len(hm.uvs) + 1, 2)),
+    "uv_ranges": (np.dtype(np.float32), (2 * len(used), 4)),
+  }
+
+  def make() -> tuple[_Packed, bake_cache.Bake]:
+    packed = _pack(hm, used)
+    return packed, packed._asdict()
+
+  def restore(stored: bake_cache.Bake) -> _Packed | None:
+    if {name: (a.dtype, a.shape) for name, a in stored.items()} != expected:
+      return None
+    return _Packed(**stored)
+
+  return bake_cache.cached(bake_cache.key("mesh_pack", device, host=(key,)), make, restore)
 
 
 def core_meshes(
@@ -444,15 +472,8 @@ def core_meshes(
     meshes, where one index serves every attribute."""
     return face_wp if np.array_equal(index, face) else table(index, wp.vec3i, f"{key}-{name}")
 
-  # Pack normals into uint32 octahedral (4 B/vert) and UVs into affine int16 vec2s (4 B/vert).
-  packed_normals = octahedral.pack_normals_host(_padded(hm.normals, 3, 0.0))
-  uv_raw = _padded(hm.uvs, 2, 0.0)
-  n_used = len(used)
-  uv0_slices = [(int(hm.uv_adr[h]), int(hm.uv_num[h])) for h in used.tolist()]
-  uv1_slices = [(int(hm.uv1_adr[h]), int(hm.uv1_num[h])) for h in used.tolist()]
-  packed_uvs, all_ranges = octahedral.pack_uvs_host(uv_raw, [*uv0_slices, *uv1_slices])
-  uv_range = all_ranges[:n_used]
-  uv1_range = all_ranges[n_used:]
+  packed = _cached_pack(hm, used, key, device)
+  uv_range, uv1_range = packed.uv_ranges[: len(used)], packed.uv_ranges[len(used) :]
 
   faceadr = tri_adr[used]
   adr = pack_mesh_adr(
@@ -470,11 +491,11 @@ def core_meshes(
     faceadr=column(faceadr),
     normaladr=column(normaladr),
     vert=table(np.ascontiguousarray(hm.points, np.float32).reshape(-1, 3), wp.vec3, digests["points"]),
-    normal=table(packed_normals, wp.uint32, f"{key}-normal"),
+    normal=table(packed.normals, wp.uint32, f"{key}-normal"),
     face=face_wp,
     facenormal=corners("facenormal", facenormal),
     facetexcoord=corners("facetexcoord", facetexcoord),
-    texcoord=table(packed_uvs, wp.vec2s, f"{key}-texcoord"),
+    texcoord=table(packed.uvs, wp.vec2s, f"{key}-texcoord"),
     texcoord_adr=column(texcoord_adr),
     points=points,
     faces=faces,
@@ -615,8 +636,22 @@ def material_uv_tables(scene: Scene, plan: MeshPlan, plans: UvPlans, *, device: 
 
 # A UV triangle of |det| below this has no tangent (degenerate or unmapped).
 _UV_DET_EPS: Final = 1.0e-14
-# Threads computing the meshes' tangents (numpy releases the GIL).
-_TANGENT_THREADS: Final = 16
+
+
+def cached_tangents(scene: Scene, plan: MeshPlan, key: str, device: wp.Device) -> np.ndarray[[int], np.dtype[np.uint32]]:
+  """`vertex_tangents` from the bake cache (kind "tangents") by the meshes' content `key`
+  (`meshes_key`): a second start reads them."""
+
+  def make() -> tuple[np.ndarray[[int], np.dtype[np.uint32]], bake_cache.Bake]:
+    tangents = vertex_tangents(scene, plan)
+    return tangents, {"tangents": tangents}
+
+  def restore(stored: bake_cache.Bake) -> np.ndarray[[int], np.dtype[np.uint32]] | None:
+    tangents = stored.get("tangents")
+    usable = tangents is not None and tangents.dtype == np.uint32 and tangents.shape == (len(scene.meshes.normals) + 1,)
+    return tangents if usable else None
+
+  return bake_cache.cached(bake_cache.key("tangents", device, host=(key,)), make, restore)
 
 
 def vertex_tangents(scene: Scene, plan: MeshPlan) -> np.ndarray[[int], np.dtype[np.uint32]]:
@@ -636,8 +671,7 @@ def vertex_tangents(scene: Scene, plan: MeshPlan) -> np.ndarray[[int], np.dtype[
     a, n = int(hm.normal_adr[meshes[0]]), int(hm.normal_num[meshes[0]])
     out[a : a + n] = _smooth_tangents(hm, meshes)
 
-  with concurrent.futures.ThreadPoolExecutor(_TANGENT_THREADS) as pool:
-    list(pool.map(fill, sharing.values()))
+  parallel_map(fill, list(sharing.values()))
   return octahedral.pack_tangents_host(out)
 
 

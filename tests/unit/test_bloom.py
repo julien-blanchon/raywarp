@@ -8,6 +8,7 @@ import warp as wp
 
 import raywarp as rw
 from raywarp.core.post.display.bloom import Bloom, mip_sizes, soft_threshold
+from raywarp.core.trace.rays.primary import CameraModel
 
 
 def test_bloom_soft_threshold_and_knee() -> None:
@@ -176,7 +177,7 @@ def test_bloom_exposed_hdr_non_mutating_all_kinds_and_active_worlds(scene) -> No
   """
   # Kernel registration in deferred.first_frame_kernels.
   s_bloom = rw.RenderSettings(post=rw.settings.Post(bloom_strength=0.3))
-  ff = set(deferred.first_frame_kernels(s_bloom))
+  ff = set(deferred.first_frame_kernels(s_bloom, CameraModel.PINHOLE))
   assert bloom_lib.extract_source in ff
   for k in bloom_lib.PYRAMID_KERNELS:
     assert k in ff

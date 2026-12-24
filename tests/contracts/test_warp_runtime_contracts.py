@@ -14,28 +14,11 @@ import warp as wp
 from raywarp.core.pipeline import warmup
 from raywarp.core.pipeline.platform import module_lock
 from raywarp.core.trace.accel import cast as traversal
-from raywarp.core.trace.accel import nodes, query
+from raywarp.core.trace.accel import nodes
 from raywarp.core.trace.accel.packed import PackedNodes
 from raywarp.core.trace.backend import TraceBackend
 from raywarp.core.trace.context import FrameContext
 from raywarp.core.trace.rays.primary import PINHOLE
-
-
-@pytest.mark.parametrize("version", ["1.17.2", "1.19.0", "1.21.0", "2.0.0", "unknown"])
-def test_unverified_private_bvh_contract_fails_before_compile(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
-  monkeypatch.setattr(wp, "__version__", version)
-  single = (True, False, False, False, 0)
-  shared = (True, True, False, False, 0)
-  assert query.module_options((False, False, False, False, 0), ordered=False) == {}
-  for trees, ordered in ((single, False), (single, True), (shared, False)):
-    with pytest.raises(RuntimeError, match=r"validated warp-lang \(1\.18\.x, 1\.20\.x\)"):
-      query.module_options(trees, ordered=ordered)
-
-
-@pytest.mark.parametrize("version", ["1.18.0", "1.18.3", "1.18.0+owned", "1.20.0", "1.20.1"])
-def test_validated_warp_family_can_select_private_nodes(monkeypatch: pytest.MonkeyPatch, version: str) -> None:
-  monkeypatch.setattr(wp, "__version__", version)
-  assert query.module_options((True, False, False, False, 0), ordered=True)
 
 
 @wp.kernel(module="unique", enable_backward=False, module_options={"extra_build_options": nodes.BUILD_OPTIONS})
@@ -76,7 +59,6 @@ def test_private_bvh_matches_public_query_after_refit(device: str, block_dim: in
   """Mixed native/private queries fit at shared-stack and default local-fallback block sizes."""
   if device != "cpu" and not wp.is_cuda_available():
     pytest.skip("CUDA unavailable")
-  nodes.require_compatible()
   boxes = np.array([[float(i % 4), float(i // 4), 0.0] for i in range(12)], dtype=np.float32)
   lower = wp.array(boxes, dtype=wp.vec3, device=device)
   upper = wp.array(boxes + 0.5, dtype=wp.vec3, device=device)
@@ -132,11 +114,11 @@ def test_warmups_serialize_the_same_module(monkeypatch: pytest.MonkeyPatch) -> N
   # `wp.force_load` and the installed `Module.load`.
   monkeypatch.setattr(module_lock, "_WARP_LOAD", load)
   with ThreadPoolExecutor(max_workers=2) as pool:
-    first = pool.submit(warmup.Warmup._run, "cpu", [module], None)
+    first = pool.submit(warmup.Warmup._run, "cpu", [module])
     try:
       assert entered.wait(3)
-      second = pool.submit(warmup.Warmup._run, "cpu", [module], 128)
-      assert not overlap.wait(0.1), "the same module loaded concurrently across warmups/block sizes"
+      second = pool.submit(wp.force_load, "cpu", [module], block_dim=128, max_workers=0)
+      assert not overlap.wait(0.1), "the same module loaded concurrently by a warmup and the caller"
     finally:
       release.set()
     first.result(timeout=3)
@@ -146,18 +128,18 @@ def test_warmups_serialize_the_same_module(monkeypatch: pytest.MonkeyPatch) -> N
 def test_warmup_preserves_distinct_module_parallelism(monkeypatch: pytest.MonkeyPatch) -> None:
   rendezvous = threading.Barrier(2, timeout=3)
 
-  def load(*, device: wp.DeviceLike, modules: list[wp.Module], block_dim: int | None, max_workers: int) -> None:
+  def load(*, device: wp.DeviceLike, modules: list[wp.Module], max_workers: int) -> None:
     rendezvous.wait()
 
   monkeypatch.setattr(wp, "force_load", load)
   monkeypatch.setattr(warmup, "MAX_WORKERS", 2)
-  warmup.Warmup._run("cpu", [wp.get_module(__name__), wp.get_module("raywarp.core.pipeline.cameras")], None)
+  warmup.Warmup._run("cpu", [wp.get_module(__name__), wp.get_module("raywarp.core.pipeline.cameras")])
 
 
 def test_failed_module_load_releases_coordination_lock(monkeypatch: pytest.MonkeyPatch) -> None:
   calls = 0
 
-  def load(*, device: wp.DeviceLike, modules: list[wp.Module], block_dim: int | None, max_workers: int) -> None:
+  def load(*, device: wp.DeviceLike, modules: list[wp.Module], max_workers: int) -> None:
     nonlocal calls
     calls += 1
     if calls == 1:
@@ -166,9 +148,9 @@ def test_failed_module_load_releases_coordination_lock(monkeypatch: pytest.Monke
   monkeypatch.setattr(wp, "force_load", load)
   module = wp.get_module(__name__)
   with pytest.raises(RuntimeError, match="mock compile failure"):
-    warmup.Warmup._run("cpu", [module], None)
+    warmup.Warmup._run("cpu", [module])
   with ThreadPoolExecutor(max_workers=1) as pool:
-    pool.submit(warmup.Warmup._run, "cpu", [module], None).result(timeout=3)
+    pool.submit(warmup.Warmup._run, "cpu", [module]).result(timeout=3)
   assert calls == 2
 
 
@@ -213,9 +195,9 @@ def test_binding_module_kernels_are_not_compiled_without_permission(monkeypatch:
       carried_lights=(),
     ),
   )
-  backend = cast(TraceBackend, SimpleNamespace(first_frame_kernels=lambda _features, _model, _caps: warmup.FirstFrame()))
+  backend = cast(TraceBackend, SimpleNamespace(first_frame_kernels=lambda _features, _model, _caps: []))
   monkeypatch.setattr(warmup, "_validates", lambda _ctx: False)
   monkeypatch.setattr(warmup, "_feature_kernels", lambda _ctx, **_bakes: [])
   monkeypatch.setattr(warmup, "_sensor_kernels", lambda _ctx: [])
-  modules, _ = warmup.first_frame(context, backend).modules()
+  modules = warmup.first_frame(context, backend)
   assert warmup.kernel(_user_kernel).module not in modules

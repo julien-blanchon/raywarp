@@ -43,7 +43,7 @@ CASES: dict[str, tuple[tuple[str, ...], dict[str, object]]] = {
 
 def _main(name: str, monkeypatch: pytest.MonkeyPatch):
   """The demo's `main`, its `_common` the demos' own: another test of the worker may have imported
-  internal/benchmarks/_common.py under the same top-level name."""
+  a module of the same top-level name."""
   monkeypatch.syspath_prepend(str(DEMOS))
   monkeypatch.delitem(sys.modules, "_common", raising=False)
   return runpy.run_path(str(DEMOS / f"{name}.py"))["main"]

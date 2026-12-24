@@ -19,6 +19,7 @@ def register(sub: Sub) -> None:
   p.add_argument("--device", default="cuda", help="Warp device (default: cuda)")
   p.add_argument("--warmup", type=int, default=1, help="frames before timing (default: 1)")
   p.add_argument("--repeats", type=int, default=3, help="measured frames averaged (default: 3)")
+  p.add_argument("--features", action="store_true", help="also what each feature costs and the setting that turns it off")
   p.add_argument("--json", type=Path, default=None, help="also write the values to this JSON file")
   p.set_defaults(run=run)
 
@@ -40,7 +41,7 @@ def run(args: argparse.Namespace) -> int:
       loaded.gpu, nworld=args.worlds, cameras=[camera], resolution=args.size, settings=settings(args.settings)
     ) as r:
       r.camera_pose.assign(np.tile(pose, (args.worlds, 1, 1)))
-      profile = r.profile(loaded.sim, warmup=args.warmup, repeats=args.repeats)
+      profile = r.profile(loaded.sim, warmup=args.warmup, repeats=args.repeats, features=args.features)
   if args.json is not None:
     profile.write_json(args.json)
   print(profile)

@@ -28,7 +28,7 @@ import warp as wp
 
 import raywarp as rw
 import raywarp.integrations.mujoco as rw_mj
-from raywarp.core.pipeline.platform.device import process_cores
+from raywarp._base.threads import process_cores
 
 NO_GI = rw.settings.GI(enabled=False)
 

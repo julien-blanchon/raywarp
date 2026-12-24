@@ -94,7 +94,9 @@ class RendererControls[S]:
   def _scene_slots(self, sim: S | None) -> Slots:
     """The arrays of the scene and its binding in a call, without the per-world tables
     (`PerWorldTables.scene_slots`)."""
-    return self._per_world.scene_slots(self.scene, sim, emissive_lights=self.settings.lighting.emissive_lights)
+    return self._per_world.scene_slots(
+      self.scene, sim, emissive_lights=self.settings.lighting.emissive_lights, glass=self.settings.shows_glass
+    )
 
   def _frame(self, sim: S | None = None) -> Frame:
     """The arrays `render(sim)` reads, without rendering (`RendererDebug.frame`)."""

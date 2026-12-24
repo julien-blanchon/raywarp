@@ -34,8 +34,8 @@ from typing import ClassVar, Final, final
 import numpy as np
 import warp as wp
 
+from raywarp._base.threads import process_cores
 from raywarp.cache.paths import cache_dir
-from raywarp.core.pipeline.platform.device import process_cores
 from raywarp.core.trace.optix import api
 
 # Bytes of the log buffer handed to compile / link calls (OptiX truncates longer logs).

@@ -31,6 +31,8 @@ _EXTRA = {
 }
 
 
+# Ropes are traced by the software tracer only.
+_SOFTWARE = rw.settings.Performance(traversal="software")
 _DEVICES = ["cpu", *(["cuda:0"] if wp.is_cuda_available() else [])]
 
 
@@ -58,7 +60,8 @@ def test_flex_outside_the_rendered_groups_is_hidden(scene):
   assert (shown.seg()[0] == shown.scene.flex_segment).sum() > 200
   rope = '<flexcomp name="rope" type="grid" count="6 1 1" spacing="0.12 0.12 0.12" pos="0 0 0.6" radius="0.04" dim="1"/>'
   both = hidden.replace("{extra}", "").replace("</flexcomp>", "</flexcomp>" + rope)
-  two = scene(both, cam_res=(48, 48), outputs=rw.Outputs.of("seg")).render()
+  two = scene(both, cam_res=(48, 48), outputs=rw.Outputs.of("seg"), performance=_SOFTWARE).render()
+  assert two.scene.deformables.ropes == ("rope",)  # not the hidden cloth, a part without segments
   ids = set(np.unique(two.seg()[0]).tolist())
   assert two.scene.flex_segment + 1 in ids and two.scene.flex_segment not in ids
   with pytest.raises(ValueError, match="no geoms or flexes"):
@@ -80,13 +83,32 @@ _ROPE_XML = """
 def test_flex_vert_one_row_is_read_by_every_world(scene):
   """A one-row `d.flexvert_xpos` (a batched table: 1 or nworld rows) is world 0's rope in every
   world (the capsule intersection read row `worldid`, past the end of a one-row array)."""
-  s = scene(_ROPE_XML, nworld=2, cam_res=(48, 48), outputs=rw.Outputs.of("rgb", "seg"))
+  s = scene(_ROPE_XML, nworld=2, cam_res=(48, 48), outputs=rw.Outputs.of("rgb", "seg"), performance=_SOFTWARE)
   s.d.flexvert_xpos = wp.clone(s.d.flexvert_xpos[:1])
   s.render()
   seg = s.seg()
   assert (seg[0] == s.scene.flex_segment).sum() > 50  # the rope is in view
   np.testing.assert_array_equal(seg[1], seg[0])
   np.testing.assert_array_equal(s.rgb()[1], s.rgb()[0])
+
+
+def test_a_rope_looks_like_capsules_along_its_segments(scene):
+  """A dim-1 flex is drawn as a capsule per segment, with its light, shadow and reflections."""
+  floor = '<geom type="plane" size="2 2 0.1" rgba="0.6 0.6 0.6 1"/>'
+  xml = _ROPE_XML.replace("<flexcomp", floor + "<flexcomp")
+  start = xml.index("<flexcomp")
+  end = xml.index("/>", start) + 2
+  capsules = "".join(
+    f'<geom type="capsule" size="0.04" fromto="{x:.2f} 0 0.5 {x + 0.12:.2f} 0 0.5" rgba="0.2 0.7 0.3 1"/>'
+    for x in np.arange(5) * 0.12 - 0.3
+  )
+  kw = {"cam_res": (48, 48), "outputs": rw.Outputs.of("hdr", "depth", "normal"), "performance": _SOFTWARE}
+  rope, geoms = (scene(x, **kw).render().r.outputs for x in (xml, xml[:start] + capsules + xml[end:]))
+  np.testing.assert_allclose(rope.depth.numpy(), geoms.depth.numpy(), rtol=1e-4)
+  np.testing.assert_allclose(rope.normal.numpy(), geoms.normal.numpy(), atol=2e-2)
+  a, b = rope.hdr.numpy(), geoms.hdr.numpy()
+  off = np.abs(a - b) > 0.02 * b
+  assert off.mean() < 0.03, off.mean()  # pixels at the outline, seen at a grazing angle
 
 
 # A flex with a material: `{flex}` is the flexcomp (`_CLOTH` / `_BOX` with its attributes).

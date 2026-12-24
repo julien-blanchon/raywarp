@@ -14,12 +14,10 @@ from raywarp.core.kernels.abi.output_layout import (
   OUT_CHW8,
   OUT_CHW16,
   OUT_DEPTH,
-  OUT_HDR,
-  OUT_HDR_SQRT,
   OUT_RGB8,
   OUT_RGBA,
 )
-from raywarp.core.kernels.abi.structs import Lens, OutputArrays, f16s, f32s, rgb8s, u8s, u32s, vec3hs, vec3s
+from raywarp.core.kernels.abi.structs import Lens, OutputArrays, f16s, f32s, rgb8s, u8s, u32s
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.post.grading.color import (
   SRGB_ENCODED_CUTOFF,
@@ -163,23 +161,6 @@ def bilinear_corner(
   fx = wp.floor(x)
   fy = wp.floor(y)
   return int(fx), int(fy), x - fx, y - fy
-
-
-@wp.func
-def read_hdr(
-  # In:
-  out: OutputArrays,
-  worldid: int,
-  adr: int,
-) -> wp.vec3:
-  """Pixel `adr`'s unexposed scene-linear HDR radiance from the "hdr" output (float32, float16 or
-  float16 sqrt)."""
-  if out_on(out.bits, wp.static(OUT_HDR_SQRT)):
-    s = wp.vec3(vec3hs(out, out.table.hdr)[worldid, adr])
-    return wp.cw_mul(s, s)
-  if out_half(out.half, wp.static(OUT_HDR)):
-    return wp.vec3(vec3hs(out, out.table.hdr)[worldid, adr])
-  return vec3s(out, out.table.hdr)[worldid, adr]
 
 
 @wp.func

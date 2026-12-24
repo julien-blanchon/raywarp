@@ -191,21 +191,6 @@ def _decoded(
   return wp.vec3(raw[0], raw[1], raw[2]) * 2.0 - wp.vec3(1.0)
 
 
-@wp.func
-def reoriented_normal(
-  # In:
-  base: wp.vec3,
-  detail: wp.vec3,
-) -> wp.vec3:
-  """Reoriented normal mapping (Barré-Brisebois & Hill 2012; Filament listing 40): the detail
-  tangent-space normal `detail` turned from +z onto `base` (both unit: the result is unit; each
-  map's Toksvig reads its own fetched length, `make_layer_normals`). A flat detail (0, 0, 1)
-  returns `base`, a flat base returns `detail`."""
-  t = base + wp.vec3(0.0, 0.0, 1.0)
-  u = wp.vec3(-detail[0], -detail[1], detail[2])
-  return t * (wp.dot(t, u) / wp.max(t[2], 1.0e-6)) - u
-
-
 @specialize
 def make_layer_normals(specular_aa: bool, *, coat: bool, fetch: maps.FetchTexel):
   """layer_normals(...) -> (surface, shading normal): the base normal map and the coat's own

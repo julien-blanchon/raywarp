@@ -19,6 +19,7 @@ from typing import Final, NamedTuple, final, overload
 import numpy as np
 
 from raywarp._base.types import TEX_LAYOUT_ONE
+from raywarp.scene.images import loops
 from raywarp.scene.images.mips import SRGB_TO_LINEAR, area_half_sum, linear_to_srgb_u8, read_only
 from raywarp.settings.surfaces import (
   DEFAULT_STORAGE as DEFAULT_STORAGE,
@@ -85,6 +86,7 @@ def pack_channels(
   carries a normal map's spread): they share with no channel, however equal their texels.
   """
   one = np.array(255 if texels.dtype == np.uint8 else 1.0, texels.dtype)
+  ones = np.broadcast_to(one, texels.shape[:2])
   kept: list[int] = []
   source: list[int] = []  # the source channel each read channel equals, -1: the constant 1
   for c in range(4):
@@ -92,7 +94,7 @@ def pack_channels(
     twin = next((s for s in kept if _twins(texels, s, c, apart)), None)
     if twin is not None:
       source.append(twin)
-    elif not border and bool(np.all(ch == one)):
+    elif not border and equal_texels(ch, ones):
       source.append(-1)
     else:
       source.append(c)
@@ -109,7 +111,23 @@ def _twins(texels: Level[np.uint8] | Level[np.float16], s: int, c: int, apart: f
   """Whether channel `c` can read stored channel `s`: equal texels, filtered alike."""
   if s in apart or c in apart:
     return False
-  return np.array_equal(texels[..., s], texels[..., c])
+  return equal_texels(texels[..., s], texels[..., c])
+
+
+def equal_texels(a: np.ndarray, b: np.ndarray) -> bool:
+  """Whether two images of one shape are equal, by a middle row first: most that differ do there."""
+  middle = len(a) // 2
+  return np.array_equal(a[middle], b[middle]) and np.array_equal(a, b)
+
+
+def select_channels(texels: Level[np.uint8] | Level[np.float16], kept: tuple[int, ...]) -> Level[np.uint8] | Level[np.float16]:
+  """(h, w, len(kept)) contiguous channels `kept` of (h, w, 4) `texels` (itself for all four)."""
+  if kept == (0, 1, 2, 3):
+    return np.ascontiguousarray(texels)
+  out = np.empty((*texels.shape[:2], len(kept)), texels.dtype)
+  for k, c in enumerate(kept):
+    out[..., k] = texels[..., c]
+  return out
 
 
 @overload
@@ -176,7 +194,9 @@ _F16_MAX: Final = 65504.0
 
 def to_float16(values: Level[np.float32]) -> Level[np.float16]:
   """Casts float32 texels to finite float16, replacing NaN/Inf and clamping to [-65504, 65504]."""
-  return np.clip(np.nan_to_num(values, nan=0.0, posinf=_F16_MAX, neginf=-_F16_MAX), -_F16_MAX, _F16_MAX).astype(np.float16)
+  finite = np.clip(values, -_F16_MAX, _F16_MAX)
+  finite[np.isnan(finite)] = 0.0
+  return finite.astype(np.float16)
 
 
 def reduced(
@@ -232,7 +252,10 @@ def encode_srgb8(linear: Level[np.float32], srgb: Callable[[int], bool]) -> Leve
 def linear_f16(texels: Level[np.uint8], ncolor: int) -> Level[np.float16]:
   """Linear float16 values of 8-bit `texels`: the first `ncolor` channels sRGB-decoded, the rest
   unit values (`SRGB_F16`, `UNIT_F16`)."""
-  return np.stack([(SRGB_F16 if c < ncolor else UNIT_F16)[texels[..., c]] for c in range(texels.shape[2])], axis=-1)
+  out = np.take(SRGB_F16 if ncolor else UNIT_F16, texels)
+  for c in range(ncolor, texels.shape[2]) if ncolor else ():
+    out[..., c] = UNIT_F16[texels[..., c]]
+  return out
 
 
 def srgb8_mip_chain(
@@ -289,25 +312,18 @@ def normal_mip_chain[T: (np.uint8, np.float16)](base: Level[T], shapes: list[tup
   Averaging float32 normal vectors directly down the mip chain preserves exact mean vector length
   `|N_avg| <= 1` for Toksvig specular AA (`uv_maps.toksvig_variance`) without cumulative 8-bit
   quantization drift across mip levels, while keeping uniform/flat maps at exact `|N_avg| == 1`."""
+  if base.dtype == np.uint8:
+    mips = loops.normal_mips(base.astype(np.uint8, copy=False))
+    return [base, *(level.astype(base.dtype, copy=False) for level in mips)]
   levels: list[Level[T]] = [base]
-  if len(shapes) <= 1:
-    return levels
-  is_u8 = base.dtype == np.uint8
-  vec = base.astype(np.float32) * (1.0 / 255.0) if is_u8 else base.astype(np.float32)
+  vec = base.astype(np.float32)
   vec[..., :NCOLOR] = vec[..., :NCOLOR] * 2.0 - 1.0
   for w, h, _ in shapes[1:]:
     vec = halve_pairs(vec, w, h)
     enc = vec.copy()
     enc[..., :NCOLOR] = enc[..., :NCOLOR] * 0.5 + 0.5
-    if is_u8:
-      levels.append(np.clip(np.rint(enc * 255.0), 0.0, 255.0).astype(base.dtype))
-    else:
-      levels.append(to_float16(enc).astype(base.dtype))
+    levels.append(to_float16(enc).astype(base.dtype))
   return levels
-
-
-# How short a unit 8-bit normal decodes from rounding alone (`uv_maps.toksvig_variance`'s slack).
-_NORMAL_ROUNDING: Final = 2.0 / 255.0
 
 
 @final
@@ -327,17 +343,8 @@ class UnitNormals(NamedTuple):
 def unit_normals(base: Level[np.uint8]) -> UnitNormals:
   """The unit normals of an (h, w, c >= 3) tangent-space normal map at every mip level, averaged as
   vectors like `normal_mip_chain`, and the spread their averaging hides."""
-  vec = base[..., :NCOLOR].astype(np.float32) * (2.0 / 255.0) - 1.0
-  levels: list[Level[np.uint8]] = []
-  spread: list[Filtered] = []
-  for w, h, _ in level_shapes(base.shape[1], base.shape[0]):
-    vec = halve_pairs(vec, w, h)
-    length = np.sqrt(np.einsum("...k,...k", vec, vec))
-    xy = vec[..., :2] * (127.5 / np.maximum(length, 1.0e-6))[..., None]
-    levels.append((xy + 128.0).astype(np.uint8))  # 127.5 (n + 1), rounded
-    seen = np.clip(length + _NORMAL_ROUNDING, 1.0e-3, 1.0)
-    spread.append(np.minimum((1.0 - seen) / seen, 1.0))
-  return UnitNormals(levels, spread)
+  codes, spread = loops.unit_normals(base)
+  return UnitNormals(codes, [level[..., 0] for level in spread])
 
 
 def widen_roughness(roughness: Filtered, spread: Filtered) -> Filtered:

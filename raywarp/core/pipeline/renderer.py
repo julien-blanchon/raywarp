@@ -22,12 +22,12 @@ import warp as wp
 
 from raywarp._base import arguments
 from raywarp._base.identity import Same
-from raywarp._base.types import CameraSlot, RenderOrder
+from raywarp._base.types import CameraSlot
 from raywarp.core.build.variants.resolve import RenderCaps, resolve_features
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.outputs import first_image
 from raywarp.core.outputs.render_outputs import Buffers, RenderOutputs, shadow_light
-from raywarp.core.pipeline import bake_keys, graph, profiler
+from raywarp.core.pipeline import bake_keys, feature_costs, graph, profiler
 from raywarp.core.pipeline import warm as warming
 from raywarp.core.pipeline.baked import Baked
 from raywarp.core.pipeline.cameras import CameraRig, camera_specs
@@ -53,14 +53,14 @@ from raywarp.core.post.grading import color, transform
 from raywarp.core.post.grading import lut as lut_lib
 from raywarp.core.post.temporal import history as history_lib
 from raywarp.core.shade import gi as gi_lib
+from raywarp.core.shade.lights.linking import leaving_out
 from raywarp.core.trace import backend as trace_backend
 from raywarp.core.trace import queries
 from raywarp.core.trace.context import FrameContext, RendererTables, SoftwareScene
-from raywarp.core.trace.rays import camera as camera_lib
 from raywarp.core.trace.software_backend import SoftwareBackend
 from raywarp.scene.model.scene import Scene
 from raywarp.settings import FloatOutput, NormalOutput, Outputs, RenderSettings
-from raywarp.settings.fields import RENDER_ORDERS, exposure_from_ev100
+from raywarp.settings.fields import exposure_from_ev100
 from raywarp.settings.outputs import internal_sqrt_hdr
 
 if TYPE_CHECKING:
@@ -137,7 +137,9 @@ class Renderer[S](RendererControls[S]):
     nworld = arguments.check_int("nworld", nworld, low=1)
     width, height = arguments.check_resolution("resolution", resolution)
     if settings is not None and not isinstance(settings, RenderSettings):
-      raise TypeError(f"settings must be a RenderSettings, got {type(settings).__name__}")
+      raise TypeError(
+        f"settings must be a RenderSettings, got {type(settings).__name__} (a preset: rw.RenderSettings().replace(rw.FAST))"
+      )
     if per_world is not None and not isinstance(per_world, sharing.PerWorld):
       raise TypeError(f"per_world must be a PerWorld, got {type(per_world).__name__}")
     self.scene = scene
@@ -232,7 +234,9 @@ class Renderer[S](RendererControls[S]):
     the validation of their ranges, the camera rays and poses."""
     geometry = [f"instance.{g}" for g in ("size", "mesh") if self.layout.groups[g].any()]
     self._rig.check_declared(self.per_world_fields)
-    scene_slots = self._scene_slots(None)
+    lit = self.settings.lighting.emissive_lights
+    # With the glass on: the tables outlive `transparency.enabled` (`write_colors` applies it).
+    scene_slots = self._per_world.scene_slots(self.scene, None, emissive_lights=lit, glass=True)
     for field in sorted(self.per_world_fields) + geometry:
       self._per_world.declare(field, scene_slots=scene_slots, env_lit=self.features.env_lit)
     self._per_world.declare_live(scene_slots)
@@ -295,9 +299,14 @@ class Renderer[S](RendererControls[S]):
     """The renderer (`close` on exit)."""
     return self
 
-  def __exit__(self, *_: object) -> None:
-    """Closes the renderer (`close`)."""
-    self.close()
+  def __exit__(self, _kind: object, error: BaseException | None, _trace: object) -> None:
+    """Closes the renderer (`close`); an `error` of the block stays the one that is raised."""
+    try:
+      self.close()
+    except ValueError as invalid:
+      if error is None:
+        raise
+      error.add_note(f"the last frame was invalid too: {invalid}")
 
   def _setup(self, output_arrays: Mapping[str, AnyDeviceArray] | None, per_world: sharing.PerWorld | None) -> None:
     """The device tables of the constructor: cameras, outputs, layout, pose buffers, validation."""
@@ -467,8 +476,10 @@ class Renderer[S](RendererControls[S]):
     # Also when only the contact AO or TAA changed: depth/seg ride on RGB cameras.
     self._rig.set_outputs(new.outputs, depth_with_rgb=new.depth_with_rgb())
     self._configure()
-    # Toggling GI or the environment changes the radiance at once: the old look must not ghost.
-    if new.gi.enabled != old.gi.enabled or new.environment.enabled != old.environment.enabled:
+    # Toggling GI, the environment or the glass changes the image at once: the old one must
+    # not ghost.
+    toggled = new.gi.enabled != old.gi.enabled or new.environment.enabled != old.environment.enabled
+    if toggled or new.shows_glass != old.shows_glass:
       if self._history is not None:
         self._history.reset(None)
       self._display.reset(None)
@@ -540,7 +551,7 @@ class Renderer[S](RendererControls[S]):
     if t.live_cameras is not None:
       t.live_cameras.write(self.scene.binding.cameras(sim))
     t.write_lights(self.scene, sim)
-    t.write_colors(self.scene, sim)
+    t.write_colors(self.scene, sim, glass=self.settings.shows_glass)
     t.derived.derive(lambda: t.instance_material(self.scene, sim))
 
   def _display_linear(self, srgb: tuple[float, float, float]) -> wp.vec3:
@@ -575,6 +586,13 @@ class Renderer[S](RendererControls[S]):
       casters=int(self._casters.sum()) + len(self.scene.environment.suns),  # the suns cast shadows
     )
     resolved = resolve(s)
+    shadowed_gi = resolved.effective.gi and resolved.effective.shadows
+    if shadowed_gi and leaving_out(self.scene.shadow_link_mask, self.scene.inst_shadow_link_mask):
+      raise ValueError(
+        "indirect light does not support shadow linking: a light of the scene leaves instances out of its shadows "
+        "(USD collection:shadowLink), and the baked indirect light would have them cast it. Set gi.enabled=False, "
+        "or remove the shadow links from the scene"
+      )
     geometry = geometry_settings(s)
     self._centres = PixelCentres(geometry, resolve(geometry)) if geometry is not None else None
     self.features, self._params, self._build = resolved.effective, resolved.params, resolved.features
@@ -583,7 +601,7 @@ class Renderer[S](RendererControls[S]):
     self._relight = resolved.relight
     self._camera_model = resolved.camera
     self._arm_casters(self._casters)
-    self._configure_cameras()
+    self._set_lens_optics()
     self._configure_materials()
     backend = trace_backend.named(self.features.traversal)
     if type(self._backend) is not backend:
@@ -610,16 +628,6 @@ class Renderer[S](RendererControls[S]):
       self._upscale = Upscale(self.scene, self._rig, s, written, nworld=self.nworld)
     else:
       self._upscale.configure(s, written)
-
-  def _configure_cameras(self) -> None:
-    """The lens optics, the render order and TILED's band height of the traced cameras."""
-    self._set_lens_optics()
-    f = self.features
-    order = RenderOrder(RENDER_ORDERS[self.settings.performance.render_order])
-    rows = camera_lib.tile_rows(store_bound=not f.any_rgb or f.unlit)
-    self._rig.set_order(order, rows)
-    if self._upscale is not None:
-      self._upscale.rig.set_order(order, rows)
 
   def _set_lens_optics(self) -> None:
     """Writes the depth of field and the traced rolling shutter into the lens tables, in place."""
@@ -851,6 +859,7 @@ class Renderer[S](RendererControls[S]):
       buffers=self._buffers if full_res else self._trace_buffers(),
       history=self._history,
       left=self._display.taa.left if self._display.taa is not None else None,
+      ambient=self._display.ambient,
       software=self._software,
       tables=self._tables,
       light_grid=b.grid,
@@ -886,8 +895,9 @@ class Renderer[S](RendererControls[S]):
     step instead (simulation + render + policy).
 
     The first render of every world outside a graph capture reads back up to 16 worlds of the
-    display color once and warns for a camera whose image is blown out or black (`first_image`);
-    no other render synchronizes with the host.
+    display color once and warns for a camera whose image is blown out or black (`first_image`).
+    The first render also waits for its own validation. No other render synchronizes with the host:
+    an error in its inputs is raised by the next render, or by `close`.
 
     Args:
       sim: the simulator state the scene's binding reads (MuJoCo: the mjw.Data).
@@ -911,8 +921,8 @@ class Renderer[S](RendererControls[S]):
     Raises:
       ValueError: when sim's world count differs from the renderer's, for a seed outside the
         32-bit range (it would wrap: two seeds, one image), an `active` array of another dtype,
-        shape or device, or for an error the previous frame's validation found
-        (`worlds/validator.py`).
+        shape or device, or for an error that validation (`worlds/validator.py`) found in the
+        previous frame, or in this one when it is the first.
       TypeError: for an `active` that is not a Warp array.
       RuntimeError: after `close`.
     """
@@ -935,19 +945,27 @@ class Renderer[S](RendererControls[S]):
       graphs.render(self, sim, seed_array)
     if not capturing:
       self._renders += 1  # a recorded frame counts at its replays (`graph.RenderGraph.launch`)
+      if self._renders == 1:  # many scripts render once: no next frame would report its errors
+        wp.synchronize_device(self.device)
+        self._poll_validation(sim)
     if not self._first_image_checked and not capturing and active is None:
       self._first_image_checked = True
       first_image.check(self.outputs, self.nworld)
     return self.outputs
 
-  def profile(self, sim: S | None = None, *, warmup: int = 1, repeats: int = 3) -> profiler.Profile:
+  def profile(self, sim: S | None = None, *, warmup: int = 1, repeats: int = 3, features: bool = False) -> profiler.Profile:
     """Where a frame's time and this renderer's memory go: `print(r.profile(sim))`.
 
     Renders `warmup` frames, then `repeats` measured ones, launching every kernel from Python (a
     normal frame on CUDA replays a recorded graph: the same device work, less host time).
 
+    `features`: also what each feature this scene uses costs, with the setting that turns it off
+    (`feature_costs.FeatureCosts`). A second renderer beside this one measures it: that takes the
+    memory of this one again, and some seconds; this renderer is not touched.
+
     Raises:
       ValueError: for a negative `warmup`, `repeats` below 1, or a `sim` of another world count.
+      MemoryError: with `features`, when the device has no room for the second renderer.
       RuntimeError: after `close`.
     """
     self._check_open("profile")
@@ -974,6 +992,7 @@ class Renderer[S](RendererControls[S]):
       resolutions=tuple(self._rig.sizes),
       stages=timer.times(repeats),
       memory=profiler.memory(self),
+      features=feature_costs.measure(self, sim) if features else None,
     )
 
   def _replayed(self) -> None:
@@ -1029,7 +1048,7 @@ class Renderer[S](RendererControls[S]):
     look = {name: self._per_world.renderer_field(name) for name in transform.LOOK_FIELDS}
     self._tables.grading.prepare(look, worlds=self._tables.launch_worlds)
     stage("cameras")
-    self._pose_cameras(slots, frame)
+    self._pose_cameras(slots)
     if self._history is not None:
       stage("history")
       self._begin_history(self._history, frame)
@@ -1048,6 +1067,7 @@ class Renderer[S](RendererControls[S]):
       stage("geometry")
       self._centres.run(full, frame, seed, backend)
     if self._history is not None:
+      self._display.write_hdr(full)
       self._history.end(frame, self._rig.pos, self._rig.rot, world_skip=self._tables.world_skip)
     stage("sensor")
     self._display.run_sensor(full, frame, seed)
@@ -1057,16 +1077,9 @@ class Renderer[S](RendererControls[S]):
     every = tuning.current().validate_every
     self._watch.end(sim, frame, self.features, every=every, capturing=capturing)
 
-  def _pose_cameras(self, slots: Slots, frame: Frame) -> None:
+  def _pose_cameras(self, slots: Slots) -> None:
     """Writes the frame's camera poses."""
-    self._rig.pose(
-      slots.get("camera.pos"),
-      slots.get("camera.rot"),
-      frame.camera_fovy,
-      frame.camera_intrinsics,
-      frame.camera_distortion,
-      self._tables.launch_worlds,
-    )
+    self._rig.pose(slots.get("camera.pos"), slots.get("camera.rot"))
 
   def _begin_history(self, history: history_lib.History, frame: Frame) -> None:
     """The frame's motion vectors' inputs and the camera cuts, which restart a view's history and
@@ -1095,7 +1108,7 @@ class Renderer[S](RendererControls[S]):
       self._display.skip_deferred()
       return
     meter = left_out == "nothing" or self._can_leave_out() == "nothing"
-    self._display.run_deferred(full, frame, self._upscale, meter=meter)
+    self._display.run_deferred(full, frame, self._upscale, meter=meter, references=self._backend.world_references)
     self._hold_exposure()
 
   def _bake(self, ctx: FrameContext[S], frame: Frame) -> FrameContext[S]:
@@ -1120,7 +1133,7 @@ class Renderer[S](RendererControls[S]):
     self._device_writes(sim)
     slots = self._scene_slots(sim)
     frame = self._per_world.frame(slots, env_lit=self.features.env_lit)
-    self._pose_cameras(slots, frame)
+    self._pose_cameras(slots)
     ctx = self.context(full_res=True)
     self._backend.refit(ctx, frame)
     wf = self._backend.wavefront_renderer(ctx, frame)
@@ -1427,12 +1440,23 @@ class Renderer[S](RendererControls[S]):
 
   def close(self) -> None:
     """Invalidates captured graphs and releases the backend and GPU sub-objects; the renderer
-    cannot render afterwards. Idempotent."""
+    cannot render afterwards. Idempotent.
+
+    Raises:
+      ValueError: for an error in the last frame's inputs, once everything is released.
+    """
     if self._closed:
       return
     self._closed = True
     if self.device.is_cuda:
       wp.synchronize_device(self.device)
+    try:
+      self._watch.poll(self._last_sim, lambda: self._frame(self._last_sim), self.features)
+    finally:
+      self._release()
+
+  def _release(self) -> None:
+    """Releases what the renderer holds (`close`)."""
     self._changed()
     if self._graphs is not None:
       self._graphs.clear()

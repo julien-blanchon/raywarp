@@ -6,8 +6,10 @@ prune raywarp/_native/mdl/lib
 prune raywarp/_native/mdl/mdl
 prune raywarp/_native/mdl/licenses
 prune raywarp/_native/mdl/cuda_stub
+include raywarp/scene/images/loops/loops.cpp raywarp/scene/images/loops/LICENSE.xxhash.txt
+exclude raywarp/scene/images/loops/loops.bin
 exclude raywarp/_native/BUILD.json raywarp/_native/mdl/pymdlsdk.py raywarp/_native/mdl/_pymdlsdk*
-# Never in the sdist: the development tree and the repository's scripts.
+# Never in the sdist: local notes and the repository's scripts.
 prune internal
 prune benchmarks
 prune tests

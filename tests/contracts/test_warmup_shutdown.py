@@ -21,16 +21,15 @@ finished = threading.Event()
 started = threading.Event()
 output = Path(sys.argv[1])
 
-def load(device, mods, block_dim):
+def load(device, mods):
     started.set()
     time.sleep(0.2)
     finished.set()
 
-warmup.first_frame = lambda ctx, backend: SimpleNamespace(modules=lambda: ([SimpleNamespace(name="fake")], []))
+warmup.first_frame = lambda ctx, backend: [SimpleNamespace(name="fake")]
 warmup.Warmup._run = staticmethod(load)
-warmup._fetch = lambda device, mods, block_dim: None  # no bundle fetch for the fake modules
 atexit.register(lambda: output.write_text(str(finished.is_set())))
-ctx = SimpleNamespace(scene=SimpleNamespace(device="cpu"), features=SimpleNamespace(block_dim=64))
+ctx = SimpleNamespace(scene=SimpleNamespace(device="cpu"))
 warmup.start(ctx, None)
 assert started.wait(5)
 """

@@ -84,6 +84,23 @@ class Lamp:
 
 
 @dataclasses.dataclass(frozen=True)
+class Robot:
+  """The robot in a USD scene, as a MuJoCo model that can move it (`robots`).
+
+  Attributes:
+    model: the benchmark scene whose MJCF is the robot.
+    usd: the name of its objects, "{}" for the number of the model's visual mesh.
+    base: where the model's origin stands in the scene, not turned.
+    joints: the joint positions the scene shows it in.
+  """
+
+  model: str
+  usd: str
+  base: tuple[float, float, float]
+  joints: tuple[float, ...]
+
+
+@dataclasses.dataclass(frozen=True)
 class Scene:
   """A scene.toml.
 
@@ -98,6 +115,7 @@ class Scene:
     motion: what moves in the temporal check; None: not part of it.
     contact: what that check lifts off its support and puts back.
     lamp: the light it changes.
+    robot: the robot of a USD scene; an MJCF scene is its own model.
   """
 
   name: str
@@ -112,6 +130,7 @@ class Scene:
   motion: Motion | None = None
   contact: Motion | None = None
   lamp: Lamp | None = None
+  robot: Robot | None = None
   parts: tuple[str, ...] = ()
 
   def folder(self) -> Path:
@@ -152,12 +171,13 @@ def load(name: str) -> Scene:
   text = tomllib.loads((FOLDER / name / "scene.toml").read_text())
   camera = text.pop("camera")
   view = View(tuple(camera["eye"]), tuple(camera["target"]), camera["fovy"])
-  motion, contact, lamp = (text.pop(key, None) for key in ("motion", "contact", "lamp"))
+  motion, contact, lamp, robot = (text.pop(key, None) for key in ("motion", "contact", "lamp", "robot"))
   return Scene(
     name=name,
     view=view,
     motion=Motion(**motion) if motion else None,
     contact=Motion(**contact) if contact else None,
     lamp=Lamp(**lamp) if lamp else None,
+    robot=Robot(**robot) if robot else None,
     **text,
   )

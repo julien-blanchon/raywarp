@@ -13,14 +13,12 @@ import base64
 import dataclasses
 import datetime as dt
 import hashlib
-import io
 import json
 import re
 import shlex
 import shutil
 import subprocess
 import sys
-import tarfile
 import tempfile
 import time
 from pathlib import Path
@@ -59,30 +57,10 @@ def git(tree: Path, *args: str) -> str:
   return subprocess.run(["git", "-C", str(tree), *args], capture_output=True, text=True, check=True).stdout.strip()
 
 
-# History never ships: the development tree's knowledge base and results.
-_HISTORY: Final = ("research", "results")
-
-
 def archive(tree: Path, commit: str, out: Path) -> None:
-  """Writes `commit`'s committed files as the tar.gz `out`, the development-only tree included
-  (its `export-ignore`, .gitattributes, keeps it out of a plain `git archive`: the public export)
-  but not its history (`_HISTORY`). A commit without it (the public tree) ships as it is."""
-  excludes = [f":(exclude){h}" for h in _HISTORY]  # top level: a tree from before the split
-  base = ["git", "-C", str(tree), "archive", "--format=tar", commit, "--", ".", ":(exclude)internal", *excludes]
-  parts = [subprocess.run(base, capture_output=True, check=True).stdout]
-  if (
-    subprocess.run(
-      ["git", "-C", str(tree), "cat-file", "-e", f"{commit}:internal"], capture_output=True, check=False
-    ).returncode
-    == 0
-  ):
-    cmd = ["git", "-C", str(tree), "archive", "--format=tar", "--prefix=internal/", f"{commit}:internal", "--", ".", *excludes]
-    parts.append(subprocess.run(cmd, capture_output=True, check=True).stdout)
-  with tarfile.open(out, "w:gz") as dst:
-    for part in parts:
-      with tarfile.open(fileobj=io.BytesIO(part)) as src:
-        for member in src:
-          dst.addfile(member, src.extractfile(member) if member.isfile() else None)
+  """Writes `commit`'s committed files as the tar.gz `out`."""
+  cmd = ["git", "-C", str(tree), "archive", "--format=tar.gz", f"--output={out.resolve()}", commit]
+  subprocess.run(cmd, capture_output=True, check=True)
 
 
 def default_lane(tree: Path) -> str:
@@ -109,7 +87,7 @@ def package(request: Request, directory: Path) -> dict[str, str | int | list[str
   returns cmd.json's content."""
   commit = git(request.tree, "rev-parse", "HEAD")
   code = directory / "code.tgz"
-  archive(request.tree, commit, code)  # committed files only, no history
+  archive(request.tree, commit, code)
   (directory / "code.sha256").write_text(f"{hashlib.sha256(code.read_bytes()).hexdigest()}  code.tgz\n")
   lines: list[str] = []
   for name, ref in request.sources:

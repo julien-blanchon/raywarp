@@ -41,6 +41,9 @@ GLTF_COAT_IOR: Final = 1.5
 # Opacity of a fully transmissive material: alpha 0 hides an instance (the visibility convention,
 # `sharing._shown_alpha`), so clear glass keeps this much, below one 10-bit display level.
 _TRANSMISSIVE_MIN_OPACITY: Final = 2.0**-10
+# Glass that lets through more than this share of every color is clear (`glass_off`): it passes more
+# than it stops.
+_CLEAR: Final = 0.5
 # The reflectance r is at most this (F0 = 0.16 r^2 <= 1).
 MAX_REFLECTANCE: Final = 2.5
 # Slots carried but not rendered: reported when bound.
@@ -256,6 +259,25 @@ def _tint(mats: Materials, volume: Column[np.bool_]) -> Rows[np.float64, 3]:
   `pipeline/upload/optics.py`); glTF (`MaterialFlags.TRANSMISSION_TINT`): the base color."""
   openpbr = np.where(volume[:, None], 1.0, np.asarray(mats.transmission_color, np.float64))
   return np.where(_has_flag(mats, MaterialFlags.TRANSMISSION_TINT)[:, None], np.asarray(mats.base_color, np.float64), openpbr)
+
+
+def glass_off(mats: Materials, derived: DerivedMaterials, volume: Column[np.bool_]) -> Rows[np.float32, 4] | None:
+  """(m, 4) what multiplies the derived base color and opacity with `transparency.enabled=False`
+  (None: no transmissive material). Clear glass (`_CLEAR`: transmission weight x tint) gets
+  opacity 0: every ray passes it. Colored liquids and dark glass stay, as solids of their
+  transmission color squared: light crosses them on the way in and out. The derived color has the
+  transmission color once, and not at all for a `volume` material. What glows is not clear."""
+  glass = derived.transmissive & np.array([a.translucent for a in derived.alpha], bool)
+  if not np.any(glass):
+    return None
+  tint = _tint(mats, np.zeros_like(volume))
+  weight = np.asarray(mats.transmission_weight, np.float64)[:, None]
+  passes = weight * tint
+  clear = glass & np.all(passes > _CLEAR, axis=1) & (derived.emission <= 0.0)
+  out = np.ones((len(mats), 4), np.float32)
+  out[:, :3] = (1.0 + (tint - 1.0) * weight) * np.where(volume[:, None], tint, 1.0)
+  out[clear, 3] = 0.0
+  return out
 
 
 def base_shares(mats: Materials, volume: Column[np.bool_]) -> tuple[Rows[np.float64, 3], Rows[np.float64, 3]]:

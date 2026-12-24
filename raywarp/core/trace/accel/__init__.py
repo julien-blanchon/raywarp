@@ -1,7 +1,7 @@
 """Software ray traversal (Warp BVHs), the trace backend available on every device.
 
-- `trace.py`: the query types (`Ray`, `Hit`, geometry structs, `Tracer`, `TraceFeatures`).
-- `query.py`: `make_trace` (analytic planes + scene BVHs), `software_tracer`, `module_options`.
+- `trace.py`: the query types (`Ray`, `Hit`, geometry structs).
+- `query.py`: `make_trace` (analytic planes + scene BVHs), `make_light_ray`, `module_options`.
 - `cast.py` / `ordered.py`: unordered (MuJoCo Warp's) / nearest-first scene-BVH traversals.
 - `instances.py`: what both traversals do with one BVH primitive (resolve, pose, intersect, merge).
 - `nodes.py`: native BVH node accessors, traversal stacks, slab test.

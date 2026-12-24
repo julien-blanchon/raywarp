@@ -83,7 +83,7 @@ def run(args: argparse.Namespace) -> int:
   try:
     server = ViewerServer((args.host, args.port), RenderThread(session), token)
   except OSError as e:
-    raise SystemExit(f"raywarp viewer: cannot listen on {args.host}:{args.port}: {e} (try --port 0)") from None
+    raise SystemExit(f"raywarp viewer: cannot listen on {args.host}:{args.port}: {e.strerror} (try --port 0)") from None
   port = server.server_address[1]
   url = _format_url(args.host, port, token)
   _report(url, port, bundle_info(device), f"{device} ({device.name})")

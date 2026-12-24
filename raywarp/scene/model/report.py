@@ -31,6 +31,7 @@ class LoadReport:
     approximated: attribute name -> occurrences converted with a documented approximation.
     examples: counter name -> the first prim path that hit it.
     missing: file the source names but that is not there -> the first prim that names it.
+    unreadable: file the source names but that does not decode -> the error.
     timings: phase -> seconds.
     describe: names the `where` of a `drop` / `approx` in `examples` (default `str`; an adapter
       sets its own, e.g. USD prims -> their paths). Not stored.
@@ -42,6 +43,7 @@ class LoadReport:
   approximated: collections.Counter[str] = dataclasses.field(default_factory=collections.Counter)
   examples: dict[str, str] = dataclasses.field(default_factory=dict)
   missing: dict[str, str] = dataclasses.field(default_factory=dict)
+  unreadable: dict[str, str] = dataclasses.field(default_factory=dict)
   timings: dict[str, float] = dataclasses.field(default_factory=dict)
   describe: Callable[[object], str] = dataclasses.field(default=str, compare=False, repr=False)
 
@@ -65,6 +67,11 @@ class LoadReport:
     self.drop("missing_file", f"{self.describe(where)}: {path}")
     self.missing.setdefault(path, self.describe(where))
 
+  def unreadable_file(self, path: str, error: str, *, name: str = "texture.decode_failed") -> None:
+    """Records (dropped as `name`) that file `path` does not decode: as `missing_file`."""
+    self.drop(name, f"{path}: {error}")
+    self.unreadable.setdefault(path, error)
+
   def merge(self, other: LoadReport | None) -> None:
     """Adds the counters of `other` (and its examples of counters this report has none of)."""
     if other is None:
@@ -76,6 +83,8 @@ class LoadReport:
       self.examples.setdefault(name, where)
     for path, where in other.missing.items():
       self.missing.setdefault(path, where)
+    for path, error in other.unreadable.items():
+      self.unreadable.setdefault(path, error)
 
   def _example(self, name: str, where: object) -> None:
     """Keeps `where` (named by `describe`) as the example of counter `name` (the first one that has
@@ -103,6 +112,7 @@ class LoadReport:
       "approximated": dict(self.approximated),
       "examples": dict(self.examples),
       "missing": dict(self.missing),
+      "unreadable": dict(self.unreadable),
       "timings": dict(self.timings),
     }
 
@@ -127,6 +137,7 @@ class LoadReport:
       approximated=counter("approximated"),
       examples={k: v for k, v in entries("examples").items() if isinstance(v, str)},
       missing={k: v for k, v in entries("missing").items() if isinstance(v, str)},
+      unreadable={k: v for k, v in entries("unreadable").items() if isinstance(v, str)},
       timings={k: float(v) for k, v in entries("timings").items() if isinstance(v, (int, float))},
     )
 

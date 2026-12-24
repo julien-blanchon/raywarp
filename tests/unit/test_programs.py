@@ -7,21 +7,35 @@ from pathlib import Path
 
 import pytest
 import warp as wp
+import warp._src.context as warp_context
 
 import raywarp
-from raywarp import _warp_compat
 from raywarp.core.build import programs
+from raywarp.core.shade.ao import contact
+from raywarp.core.trace.optix import rich_post
 from raywarp.core.trace.optix.device.thin_fast_rich_programs import RICH_RAYGENS, RichPrograms
+from raywarp.core.trace.rays.primary import CameraModel
 
 
 def test_every_kernel_of_raywarp_is_listed() -> None:
   listed = set(programs.warp_modules())
   missing = [
     name
-    for name, module in _warp_compat.user_modules().items()
+    for name, module in warp_context.user_modules.items()
     if module not in listed and any(k.func.__module__.startswith("raywarp.") for k in module.kernels.values())
   ]
   assert not missing
+
+
+def test_both_contact_ao_kernels_are_listed() -> None:
+  """`raywarp warmup` builds both, so a lens model after a pinhole camera compiles nothing."""
+  listed = set(programs.warp_modules())
+  assert {contact.make_half_res_vis(curved=curved).module for curved in (False, True)} <= listed
+
+
+def test_the_motion_kernel_of_each_camera_model_is_listed() -> None:
+  listed = set(programs.warp_modules())
+  assert {rich_post.make_write_rich_motion(model).module for model in CameraModel} <= listed
 
 
 def test_every_function_that_builds_a_kernel_says_so() -> None:

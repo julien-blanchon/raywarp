@@ -22,6 +22,7 @@ from raywarp.core.kernels.generic import device_generic
 from raywarp.core.pipeline.derive import fields as derived_fields
 from raywarp.core.pipeline.derive.fields import DERIVED_FIELDS, DERIVED_SLOTS, SHADING_SLOT, SHININESS_SLOT, DerivedTables
 from raywarp.core.pipeline.frame import ATTRIBUTES, FIELDS, Frame
+from raywarp.core.pipeline.gpu_scene.gpu_scene import scene_tables
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.worlds import sharing
 from raywarp.core.pipeline.worlds.carried_lights import CarriedLights
@@ -156,6 +157,19 @@ def _keep_hidden(
   if live[w % live.shape[0], i][3] == 0.0:
     c = wp.vec4(c[0], c[1], c[2], 0.0)
   shown_out[w, i] = c
+
+
+@wp.kernel
+def _glass_off(
+  # In:
+  color: wp.array2d[wp.vec4],
+  factor: wp.array2d[wp.vec4],
+  # Out:
+  shown_out: wp.array2d[wp.vec4],
+) -> None:
+  """Material i's color in world w with `transparency.enabled=False` (`GlassOff.factor`)."""
+  w, i = wp.tid()
+  shown_out[w, i] = wp.cw_mul(color[w, i], factor[0, i])
 
 
 # The dtypes of the instance tables `InstanceColumns` views (ids, scalars and the derived fields'
@@ -385,6 +399,8 @@ class PerWorldTables:
     # The per-world instance colors with the binding's hiding (`write_colors`; None: not
     # declared, or a binding that hides nothing) and the frame's slots it replaces.
     self.shown_color: wp.array[wp.vec4, [int, int]] | None = None
+    # The per-world material colors without glass (`write_colors`; None: not declared, or no glass).
+    self.glass_off_color: wp.array[wp.vec4, [int, int]] | None = None
     self.composed: dict[str, AnyDeviceArray] = {}
     self._version: int = 0
     self._frame_cache: tuple[tuple[object, ...], tuple[object, ...], Frame] | None = None
@@ -438,6 +454,8 @@ class PerWorldTables:
     t.carried_lights = CarriedLights.of(scene, layout, nworld, t.shared_poses())
     if "instance.color" in declared and binding.hides_by_color:
       t.shown_color = wp.zeros((nworld, scene.ninstance), dtype=wp.vec4, device=dev)
+    if "material.base_color" in declared and scene.glass_off is not None:
+      t.glass_off_color = wp.zeros((nworld, scene.nmaterial), dtype=wp.vec4, device=dev)
     if np.any(np.asarray(mount) >= 0) and binding.cameras(None):
       t.live_cameras = LiveCameras({field: defaults[field] for field in ("camera.fovy", "camera.intrinsics")}, mount)
     return t
@@ -451,10 +469,10 @@ class PerWorldTables:
     if self.carried_lights is not None and self.poses is not None:
       self.carried_lights.write({**scene.tables, **scene.binding.slots(sim)}, self.poses, self.shared_poses())
 
-  def scene_slots[S](self, scene: GpuScene[S], sim: S | None, *, emissive_lights: bool) -> Slots:
+  def scene_slots[S](self, scene: GpuScene[S], sim: S | None, *, emissive_lights: bool, glass: bool) -> Slots:
     """The slots of a call without the per-world overrides (scene tables < binding < own
-    buffers)."""
-    slots: Slots = {**scene.tables, **scene.binding.slots(sim)}
+    buffers); `glass`: `scene_tables`."""
+    slots: Slots = {**scene_tables(scene, glass=glass), **scene.binding.slots(sim)}
     if self.poses is not None:
       slots["instance.pos"], slots["instance.rot"] = self.poses.pos, self.poses.rot
     if self.shared_table is not None:
@@ -477,22 +495,23 @@ class PerWorldTables:
       return over
     return self._slot_table(scene, scene.binding.slots(sim), "instance.material")
 
-  def write_colors[S](self, scene: GpuScene[S], sim: S | None) -> None:
-    """The call's instance colors: the per-world table with the binding's hiding applied
-    (`shown_color`: the pooled objects a world does not show stay hidden whatever the table
-    says), when the binding serves colors this call (nothing otherwise)."""
-    if self.shown_color is None:
-      return
-    live = scene.binding.slots(sim).get("instance.color")
-    if live is None:
-      if self.composed:
-        self.composed = {}
-        self._bump_version()
-      return
-    color = self.overrides["instance.color"]
-    wp.launch(_keep_hidden, dim=self.shown_color.shape, inputs=[color, live], outputs=[self.shown_color], device=color.device)
-    if self.composed.get("instance.color") is not self.shown_color:
-      self.composed = {"instance.color": self.shown_color}
+  def write_colors[S](self, scene: GpuScene[S], sim: S | None, *, glass: bool) -> None:
+    """The call's per-world colors with what hides instances applied: the binding's hiding
+    (`shown_color`: the pooled objects a world does not show stay hidden whatever the table says),
+    when it serves colors this call, and without `glass` the clear glass' (`GlassOff`)."""
+    composed: dict[str, AnyDeviceArray] = {}
+    live = None if self.shown_color is None else scene.binding.slots(sim).get("instance.color")
+    if self.shown_color is not None and live is not None:
+      inputs = [self.overrides["instance.color"], live]
+      wp.launch(_keep_hidden, dim=self.shown_color.shape, inputs=inputs, outputs=[self.shown_color], device=scene.device)
+      composed["instance.color"] = self.shown_color
+    if self.glass_off_color is not None and scene.glass_off is not None and not glass:
+      out = self.glass_off_color
+      inputs = [self.overrides["material.base_color"], scene.glass_off.factor]
+      wp.launch(_glass_off, dim=out.shape, inputs=inputs, outputs=[out], device=scene.device)
+      composed["material.base_color"] = out
+    if composed.keys() != self.composed.keys():
+      self.composed = composed
       self._bump_version()
 
   def _slot_table[S](self, scene: GpuScene[S], live: Slots, field: str) -> AnyDeviceArray | None:
@@ -537,12 +556,16 @@ class PerWorldTables:
 
     Raises:
       ValueError: for an unknown or pose field, or a slot the scene does not have (a material field
-        of a scene without materials).
+        of a scene without materials, a light field of one without lights).
     """
     _check_overridable(field)
     materials = scene_slots.get("material.base_color")
     if field.startswith("material.") and materials is not None and not materials.shape[1]:
       raise ValueError(f'{field} varies nothing: the scene has no materials (its colors are "instance.color")')
+    lights = scene_slots.get("light.color")
+    if field.startswith("light.") and lights is not None and not lights.shape[1]:
+      sky = ": its light is the environment map, vary env=['intensity', 'yaw'] instead" if env_lit else ""
+      raise ValueError(f"{field} varies nothing: the scene has no lights{sky}")
     if field in DERIVED_FIELDS:
       return self._declare_derived(field, scene_slots)
     if not FIELDS[field].from_settings:

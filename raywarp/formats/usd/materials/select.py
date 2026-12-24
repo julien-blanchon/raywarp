@@ -141,11 +141,12 @@ def _pick(ctx: ShadeContext, material: UsdShade.Material) -> UsdShade.Shader | N
   Without one: the first connected surface shader (converted as unknown: reported), else the
   first shader child that is a surface the universal context maps (never a texture or
   primvar reader), else None."""
-  connected = [(c, _surface(material, c)) for c in (*ctx.contexts, "")]
-  for context, shader in connected:
+  unknown = None
+  for context in (*ctx.contexts, ""):
+    shader = _surface(material, context)
     if shader is not None and _maps(shader, context, ctx.contexts):
       return shader
-  unknown = next((shader for _, shader in connected if shader is not None), None)
+    unknown = shader if unknown is None else unknown
   if unknown is not None:
     return unknown
   children = (UsdShade.Shader(c) for c in material.GetPrim().GetChildren() if c.IsA(UsdShade.Shader))

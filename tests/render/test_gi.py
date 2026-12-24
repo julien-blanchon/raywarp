@@ -6,21 +6,19 @@ from typing import Literal
 import numpy as np
 import pytest
 import warp as wp
-from conftest import required
+from conftest import required, whole_table
 
 import raywarp as rw
-from raywarp.core.kernels import ambient, probe
-from raywarp.core.kernels.abi import rays as trace_lib
-from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.rays import ProbeFeatures
+from raywarp.core.kernels import probe
+from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.structs import EnvironmentArrays, Params
 from raywarp.core.kernels.generic import concrete
-from raywarp.core.pipeline.platform import tuning
+from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade import gi
 from raywarp.core.shade.gi import cube
 from raywarp.core.shade.materials import octahedral
-from raywarp.core.trace.accel import query as query_lib
-from raywarp.core.trace.software_backend import SoftwareBackend
+from raywarp.core.trace.optix import gi_rays
+from raywarp.core.trace.optix.device.thin_fast_common import RichEnvironmentArrays, diffuse_ambient, rich_env_from
 
 
 def test_distance_moments_of_a_large_volume_stay_finite():
@@ -47,9 +45,9 @@ def test_distance_moments_of_a_large_volume_stay_finite():
   np.testing.assert_allclose(out.numpy()[0], [300.0, 9.0e4], rtol=2e-3)
 
 
-def _room(window: bool, glow_strength: float = 100.0, glass: bool = False, coat: float = 0.0, block: bool = False) -> rw.Scene:
+def _room(window: bool, glow_strength: float = 100.0, glass: int = 0, coat: float = 0.0, block: bool = False) -> rw.Scene:
   """A closed 2 x 2 x 2 m box room (walls 0.1 m) with an emissive ceiling panel; `window`: a hole
-  in the +y wall, under a constant sky; `glass`: a translucent pane (a thin box) in the hole;
+  in the +y wall, under a constant sky; `glass`: translucent panes (thin boxes) in the hole;
   `coat`: the walls' clearcoat weight; `block`: a 0.6 m white block on the floor (instance 0)."""
   b = rw.SceneBuilder()
   if block:
@@ -66,7 +64,8 @@ def _room(window: bool, glow_strength: float = 100.0, glass: bool = False, coat:
         ext=rw.scene.RaywarpExt(alpha_mode=rw.scene.AlphaMode.BLEND),
       )
     )
-    b.add_instance("box", size=(0.4, 0.02, 0.4), xform=np.c_[np.eye(3), [0.0, 1.05, 1.2]], material=pane)
+    for i in range(glass):
+      b.add_instance("box", size=(0.4, 0.02, 0.4), xform=np.c_[np.eye(3), [0.0, 1.05 + 0.1 * i, 1.2]], material=pane)
   wall = b.add_material(
     rw.Material(
       base_color=(0.7, 0.7, 0.7),
@@ -226,6 +225,40 @@ def test_probe_rays_cross_a_glass_pane_once():
   assert 0.6 * open_.mean() < glazed.mean() <= 1.05 * open_.mean()
 
 
+def test_a_bake_follows_its_rays_through_every_pane(monkeypatch):
+  """A bake queues only the rays that still travel, in batches. Rays through a stack of glass get
+  every round there is, an opaque room gets one, and the light does not depend on the batches."""
+  rounds: list[int] = []
+  trace = gi_rays._Scene.closest
+  probe_rays = gi_rays.ProbeTracer.probe
+
+  def traced(self, rays, n):
+    rounds.append(n)
+    trace(self, rays, n)
+
+  def baked(self, launch, n, **kwargs):
+    rounds.clear()  # the placement's
+    probe_rays(self, launch, n, **kwargs)
+
+  monkeypatch.setattr(gi_rays._Scene, "closest", traced)
+  monkeypatch.setattr(gi_rays.ProbeTracer, "probe", baked)
+  monkeypatch.setattr(bake_cache, "load", lambda _: None)
+  _render(_room(window=False), enabled=True)
+  assert len(rounds) == 1
+  layers = rw.settings.Transparency(enabled=True, max_layers=2)
+  room = _room(window=True, glass=6)
+  _, whole = _render(room, layers, enabled=True)
+  assert len(rounds) == 2 * probe._PROBE_LAYERS
+  assert rounds == sorted(rounds, reverse=True)
+  assert rounds[-1] > 0
+  monkeypatch.setattr(gi_rays, "_BATCH_RAYS", 300)
+  monkeypatch.setattr(gi_rays, "_BATCH_SHADOWS", 40)
+  _, cut = _render(room, layers, enabled=True)
+  assert len(rounds) > 2 * probe._PROBE_LAYERS
+  a, b = (required(r.debug.gi_volume).struct.irradiance.numpy() for r in (whole, cut))
+  np.testing.assert_array_equal(a, b)
+
+
 def _glass_roof(translucent: Literal["off", "transmittance", "clear"], *, fast: bool = True) -> rw.Renderer[None]:
   """A GI renderer of a floor under a glass roof lit by a sun, with `shadows.translucent`, on the
   fast field set (`fast`) or the default."""
@@ -272,15 +305,14 @@ def test_compile_time_change_re_bakes_the_probes():
 
 
 def test_camera_only_change_keeps_the_probes():
-  """Camera-only settings (the launch's block size, aa.spp, the motion output) keep the
+  """Camera-only settings (aa.spp, the motion output) keep the
   baked volume: no re-bake (it would drop the periodic updates)."""
   r = _glass_roof("clear")
   _irradiance(r)
   vol = r.debug.gi_volume
-  with tuning.override(block_dim=128):
-    r.update_settings(**{"aa.spp": 2, "outputs": rw.Outputs.of("hdr", "motion")})
-    r.render()
-  assert r.features.block_dim == 128 and r.debug.gi_volume is vol
+  r.update_settings(**{"aa.spp": 2, "outputs": rw.Outputs.of("hdr", "motion")})
+  r.render()
+  assert r.debug.gi_volume is vol
 
 
 def test_camera_only_change_leaving_the_tiers_keeps_the_probes():
@@ -328,7 +360,7 @@ def test_bright_light_stays_finite():
 
 
 # One probe of 8 rays (the volume tests below).
-_ONE_PROBE = rw.settings.GI(spacing=1.0, max_probes=1, rays=8, normal_bias=0.0)
+_ONE_PROBE = rw.settings.GI(spacing=1.0, max_probes=1, rays=8)
 
 
 def test_blend_drops_non_finite_rays():
@@ -693,63 +725,6 @@ def test_bake_bounces_light_the_traced_hits_again(monkeypatch):
   assert bounce.min() > -1e-3 * float(traced[lit][:, :3].max()) and bounce.mean() > 0.05 * traced[lit][:, :3].mean()
 
 
-def test_back_faces_a_query_misses_are_recovered(monkeypatch):
-  """`shade.gi.kernels.with_back_faces` (the hardware GI's queries over spheres and capsules, whose
-  intersector reports no hit from inside): over a query that drops back faces (the culled software
-  closest-hit query), rays from inside a sphere get the sphere's back face at the unculled query's
-  distance, and rays from outside keep their hit."""
-  captured = {}
-  bake = gi.Schedule.bake
-
-  def capture(self, inputs):
-    captured.update(inputs=inputs)
-    bake(self, inputs)
-
-  monkeypatch.setattr(gi.Schedule, "bake", capture)
-  b = rw.SceneBuilder()
-  white = b.add_material(rw.Material(base_color=(0.7, 0.7, 0.7)))
-  b.add_instance("sphere", size=(0.4, 0.4, 0.4), xform=np.c_[np.eye(3), [0.0, 0.0, 1.0]], material=white)
-  b.add_instance("box", size=(2.0, 2.0, 0.05), xform=np.c_[np.eye(3), [0.0, 0.0, -0.05]], material=white)
-  _, r = _render(b.build(), enabled=True)
-  with r:
-    geo = captured["inputs"].geo
-    f = r.features
-    features = ProbeFeatures(f.shape_types, f.trees)
-    culled = trace_lib.widen(SoftwareBackend.tracer(features, cull=True).closest)
-    unculled = trace_lib.widen(SoftwareBackend.tracer(features, cull=False).closest)
-    recovered = gi.kernels.with_back_faces(culled)
-
-    @wp.kernel(enable_backward=False, module="unique", module_options=query_lib.module_options(f.trees))
-    @concrete(geo=trace_lib.software_geometry_type(live_uv=f.live_material_uv))
-    def queries(geo: trace_lib.SoftwareGeometry, origins: wp.array[wp.vec3], dirs: wp.array[wp.vec3], out: wp.array2d[float]):
-      i = wp.tid()
-      a = recovered(geo, 0, origins[i], dirs[i], 1.0e6)
-      b = unculled(geo, 0, origins[i], dirs[i], 1.0e6)
-      out[i, 0] = float(a.instance_id)
-      out[i, 1] = a.dist
-      out[i, 2] = float(b.instance_id)
-      out[i, 3] = b.dist
-
-    rng = np.random.default_rng(3)
-    d = rng.normal(size=(64, 3))
-    d /= np.linalg.norm(d, axis=1, keepdims=True)
-    inside = np.array([0.0, 0.0, 1.0]) + 0.2 * rng.uniform(-1, 1, size=(64, 3))
-    outside = np.tile([1.5, 0.0, 1.0], (64, 1))
-    origins = np.concatenate([inside, outside]).astype(np.float32)
-    dirs = np.concatenate([d, d]).astype(np.float32)
-    out = wp.zeros((128, 4), dtype=float)
-    wp.launch(
-      queries,
-      dim=128,
-      inputs=[geo, wp.array(origins, dtype=wp.vec3), wp.array(dirs, dtype=wp.vec3)],
-      outputs=[out],
-    )
-    o = out.numpy()
-  np.testing.assert_array_equal(o[:, 0], o[:, 2])
-  np.testing.assert_allclose(o[:, 1], o[:, 3], rtol=1e-3, atol=1e-3)
-  assert (o[:64, 0] == 0).all()  # every inside ray meets the sphere's back face
-
-
 @wp.kernel
 def _probe_lookups(
   vol: gi.Volume,
@@ -810,7 +785,7 @@ def _sample(
 
 
 @pytest.mark.parametrize("bias_cells", [0.0, 0.5, 1.0])
-def test_tangent_contact_filter_is_not_repaired_by_normal_bias(bias_cells: float):
+def test_tangent_contact_filter_is_not_repaired_by_a_bias(bias_cells: float):
   """At a floor/wall contact, normal offsets cannot remove tangential mixing.
 
   Two groups have opposite fields; testing both also detects cross-group leakage.
@@ -845,26 +820,21 @@ def test_tangent_contact_filter_is_not_repaired_by_normal_bias(bias_cells: float
     print({"bias_cells": bias_cells, "cell_m": cell, "distance_m": xs.tolist(), "dark_side": actual[0].tolist()})
 
 
-def _selected_kernel(features: Features) -> wp.Kernel:
-  """Exercise the production ambient factory (camera and reflection hits share it), not a
-  test-side GI selector."""
-  diffuse_ambient = ambient.make_diffuse_ambient(dataclasses.replace(features, env_lit=False))
-
-  @wp.kernel(module="unique")
-  def sample(
-    # Model:
-    env: EnvironmentArrays,
-    # In:
-    points: wp.array[wp.vec3],
-    # Out:
-    values: wp.array[wp.vec3],
-  ):
-    i = wp.tid()
-    up = wp.vec3(0.0, 0.0, 1.0)
-    _fill, diffuse, _probes, _sky = diffuse_ambient(env, 0, points[i], up, up, 1.0)
-    values[i] = diffuse
-
-  return sample
+@wp.kernel
+@concrete(env=RichEnvironmentArrays)
+def _sample_ambient(
+  # Model:
+  env: RichEnvironmentArrays,
+  # In:
+  points: wp.array[wp.vec3],
+  # Out:
+  values: wp.array[wp.vec3],
+):
+  """The ambient light of up-facing points, as the pixel programs read it."""
+  i = wp.tid()
+  up = wp.vec3(0.0, 0.0, 1.0)
+  _fill, diffuse, _probes, _sky, _q = diffuse_ambient(env, env.params.rt.flags, 0, points[i], up, up, 1.0, False)
+  values[i] = diffuse
 
 
 def test_sealed_room_stays_dark_next_to_a_lit_one():
@@ -884,10 +854,12 @@ def test_sealed_room_stays_dark_next_to_a_lit_one():
     env = EnvironmentArrays()
     env.gi = vol.struct
     env.params = Params()
+    env.params.rt.flags = toggles.GI
+    env.bits = toggles.SETTING_GI
     env.exposure = wp.ones(1, dtype=float)
     env.ambient_radiance = wp.zeros(1, dtype=wp.vec3)
     values = wp.zeros(64, dtype=wp.vec3)
-    wp.launch(_selected_kernel(r.features), dim=64, inputs=[env, points], outputs=[values])
+    wp.launch(_sample_ambient, dim=64, inputs=[rich_env_from(env), points], outputs=[values])
     result = values.numpy()
     np.testing.assert_array_equal(result[:32], 0.0)
     assert result[32:].mean() > 0.01
@@ -903,8 +875,8 @@ def _probe_groups(
   values: wp.array2d[wp.vec4],
 ):
   world, i = wp.tid()
-  p = points[i] + wp.vec3(0.0, 0.0, vol.normal_bias)
-  value, _visible = gi.probes.lookup(vol, gi.probes.group_row(vol, world), points[i], p, p, 4, 255)  # 4: +z
+  p = points[i]
+  value, _visible = gi.probes.lookup(vol, vol.world_group[world] * vol.nprobe, points[i], p, p, 4, 255)  # 4: +z
   values[world, i] = wp.vec4(value[0] / vol.scale, value[1] / vol.scale, value[2] / vol.scale, value[3])
 
 
@@ -1025,3 +997,51 @@ def test_sphere_over_thin_floor_has_no_wall_aware_gi_seam():
   # Previously snapped through the thin floor into the dark void (< 1.0); now stays smoothly lit.
   assert vals.min() > 0.3 * vals.max(), vals
   assert float(np.abs(np.diff(vals)).max()) < 0.25 * float(vals.max()), vals
+
+
+@pytest.mark.parametrize("tinted", [False, True], ids=["shared", "tinted"])
+@pytest.mark.parametrize("sky", [False, True], ids=["sun", "sky"])
+def test_open_ground_far_from_a_box_has_no_colour_of_it(*, sky: bool, tinted: bool):
+  """The floor around a lone red box, far outside the probe box: the same light along an axis of the
+  box as along the diagonal, that of a floor without the box. `tinted`: the second world's box is
+  green (one shared bake, a tint per world)."""
+  b = rw.SceneBuilder()
+  floor = b.add_material(rw.Material(base_color=(0.5, 0.5, 0.5)))
+  paint = b.add_material(rw.Material(base_color=(1.0, 1.0, 1.0)))
+  b.add_instance("plane", size=(0, 0, 1), material=floor)
+  b.add_instance(
+    "box", size=(0.25, 0.25, 0.25), xform=np.c_[np.eye(3), [0.0, 0.0, 0.25]], material=paint, color=(0.8, 0.05, 0.05, 1.0)
+  )
+  c, s = np.cos(0.7), np.sin(0.7)
+  b.add_light(
+    rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=5000.0, xform=np.array([[c, 0, s, 0], [0, 1, 0, 0], [-s, 0, c, 0]]))
+  )
+  if sky:
+    b.add_environment(rw.scene.EnvironmentLight(intensity=100.0))
+  settings = rw.RenderSettings(
+    outputs=rw.Outputs.of("indirect"),
+    performance=rw.settings.Performance(traversal="software"),
+    gi=rw.settings.GI(enabled=True, spacing=0.25, rays=256),
+    lighting=rw.settings.Lights(contact_ao=0.0),
+  )
+  per_world = rw.PerWorld(material=["color"]) if tinted else None
+  # The camera 4 m above the box sees the floor to 4 m on each side: 8 pixels a metre.
+  cameras = [rw.CameraSpec(fovy=90.0)]
+  with rw.Renderer(
+    rw.upload(b.build()), nworld=2, cameras=cameras, resolution=(64, 64), settings=settings, per_world=per_world
+  ) as r:
+    r.camera_pose.assign(np.tile(np.array([0.0, 0.0, 4.0, 0.0, 0.0, 0.0, 1.0], np.float32), (2, 1, 1)))
+    if tinted:
+      color = whole_table(r.per_world["instance.color"])
+      rows = color.numpy().copy()
+      rows[1, 1] = [0.05, 0.8, 0.05, 1.0]
+      color.assign(rows)
+    r.render()
+    light = required(r.outputs.indirect).numpy()[:, 0, ..., :3].astype(np.float64)
+    assert (required(r.debug.gi_volume).relight is not None) == tinted
+  steps = np.array([(0, 1), (0, -1), (1, 0), (-1, 0), (1, 1), (1, -1), (-1, 1), (-1, -1)])
+  at = 32 + 8 * np.concatenate([2 * steps, 3 * steps])
+  far = light[:, at[:, 0], at[:, 1]]
+  near = light[:, 32 - 5 : 32 + 5, 32 - 5 : 32 + 5].max() - far.mean()
+  assert near > 10.0  # the box colours the floor beside it
+  assert np.abs(far - far.mean()).max() < 0.01 * near

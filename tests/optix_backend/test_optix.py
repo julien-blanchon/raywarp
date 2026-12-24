@@ -1,7 +1,6 @@
 """OptiX traversal backend: parity with the software traversal (skipped without OptiX)."""
 
 import re
-import warnings
 from typing import Final
 
 import mujoco
@@ -13,6 +12,7 @@ from conftest import MjScene, caster_transmittance, make_scene, optix_build, pan
 
 import raywarp as rw
 import raywarp.integrations.mujoco
+from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.lights.sources import make_cell
@@ -358,10 +358,17 @@ def test_gi_bake_leaves_deformables_out_on_both_backends():
 
 @pytest.mark.parametrize("spp", [1, 2])
 def test_graph_capture_matches_eager(spp):
-  s = _setup(_XML, 3, cam_res=(32, 24), outputs=rw.Outputs.of(*_ALL), aa=rw.settings.AntiAliasing(spp=spp))
+  s = _setup(
+    _XML,
+    3,
+    cam_res=(32, 24),
+    outputs=rw.Outputs.of(*_ALL),
+    aa=rw.settings.AntiAliasing(spp=spp),
+    reflections=rw.settings.Reflections(max_roughness=1.0),  # every surface sends a ray
+  )
   graph = s.r.capture(sim=s.d)  # one eager render (compile, build), then the capture
-  # Cut at the OptiX calls, two for each sample: the pixels, then their reflections.
-  assert len(graph.segments.graphs) == 2 * spp * spp + 1
+  # Cut at the OptiX calls, three for each sample: the pixels, their shadow rays, their reflections.
+  assert len(graph.segments.graphs) == 3 * spp * spp + 1
   for seed in range(3):
     _move(s.m, s.d, s.mjd, seed)
     s.render()
@@ -417,6 +424,22 @@ def test_a_captured_gi_update_traces_the_gi_programs():
     graph.launch(s.d)
   wp.synchronize()
   assert int(vol.updates.numpy()[0]) == before + 2
+  assert np.isfinite(_outputs(s)[0]).all()
+
+
+def test_a_gi_update_after_a_bake_that_lit_nothing(monkeypatch):
+  """A bake whose rays all miss queues no shadow ray, so it launches no shadow program; the first
+  update, in a recorded frame, launches it."""
+  monkeypatch.setattr(bake_cache, "load", lambda key: None)
+  box = ((-1.0, -1.0, 50.0), (1.0, 1.0, 51.0))  # above the scene
+  gi = rw.settings.GI(enabled=True, bounds=box, max_probes=1, rays=1, bake_updates=1, update_every=1)
+  s = _setup(_XML, 2, cam_res=(16, 16), outputs=rw.Outputs.of(*_ALL), gi=gi)
+  s.render()
+  vol = required(s.r.debug.gi_volume)
+  before = int(vol.updates.numpy()[0])
+  for _ in range(3):
+    s.render()
+  assert int(vol.updates.numpy()[0]) == before + 3
   assert np.isfinite(_outputs(s)[0]).all()
 
 
@@ -868,13 +891,6 @@ def test_settings_do_not_rebuild():
   s.r.update_settings(**{"performance.rebuild_every": 128})
   s.render()
   assert optix_build(s.r) is first
-  # The render order is a runtime field (d0446a8e): no rebuild, same pixels.
-  with warnings.catch_warnings():
-    warnings.filterwarnings("error", message=".*rebuilding", category=UserWarning)
-    s.r.update_settings(**{"performance.render_order": "world"})
-    s.render()
-  assert optix_build(s.r) is first and not first.closed
-  np.testing.assert_array_equal(required(s.out.rgb).numpy(), ref)
   # Back-face culling, in the ray flags: the same closed shapes, the same image.
   s.r.update_settings(**{"surfaces.backface_culling": False})
   s.render()

@@ -29,7 +29,6 @@ from raywarp.core.trace.optix.dispatch import (
   _alloc_closest_batch,
   _copy_struct,
   _materials_from_layered,
-  _new_chunk,
   _wavefront_trace_flags,
   _wavefront_word,
   build_wavefront_structs,
@@ -47,8 +46,10 @@ if TYPE_CHECKING:
 
 wp.set_module_options(dict(WF_MODULE_OPTIONS))
 
-# Rays of one batch of placement rays.
-_PLACEMENT_BATCH: Final = 1 << 18
+# Most rays of one batch, and most entries of its shadow queue (40 B each): a batch costs a fixed
+# number of launches, which was most of a bake's time with small batches.
+_BATCH_RAYS: Final = 1 << 19
+_BATCH_SHADOWS: Final = 1 << 22
 
 
 def _shadow_batch(rows: int, queue: int, dev: wp.Device) -> ShadowBatch:
@@ -61,19 +62,7 @@ def _shadow_batch(rows: int, queue: int, dev: wp.Device) -> ShadowBatch:
   sq.capacity = queue
   sq.accum_hdr = wp.zeros(rows, dtype=wp.vec3, device=dev)
   sq.accum_direct = wp.zeros(rows, dtype=wp.vec3, device=dev)
-  sq.accum_indirect = wp.zeros(1, dtype=wp.vec3, device=dev)
-  sq.budget_vis = wp.zeros(1, dtype=wp.vec3, device=dev)
   sq.shadow_aov = wp.zeros(rows, dtype=wp.float32, device=dev)
-  sq.primary_scale = wp.zeros(1, dtype=wp.float32, device=dev)
-  sq.soft_filter = 0
-  sq.soft_pen_param = wp.zeros(1, dtype=wp.vec4, device=dev)
-  sq.soft_pix_dst = wp.zeros(1, dtype=wp.int32, device=dev)
-  sq.soft_accum = wp.zeros(1, dtype=wp.vec3, device=dev)
-  sq.soft_unsh = wp.zeros(1, dtype=wp.vec3, device=dev)
-  sq.soft_pen_acc = wp.zeros(1, dtype=wp.vec2, device=dev)
-  sq.soft_state_bits = wp.zeros(1, dtype=wp.uint32, device=dev)
-  sq.soft_geom = wp.zeros(1, dtype=wp.uint32, device=dev)
-  sq.soft_pix_info = wp.zeros(1, dtype=wp.vec4, device=dev)
   return sq
 
 
@@ -86,6 +75,7 @@ def _layer_rays(n: int, dev: wp.Device) -> wf_gi.LayerRays:
   rays.travelled = wp.zeros(n, dtype=wp.float32, device=dev)
   rays.dist = wp.zeros(n, dtype=wp.float32, device=dev)
   rays.flags = wp.zeros(n, dtype=wp.int32, device=dev)
+  rays.queued = wp.zeros(n, dtype=wp.int32, device=dev)
   return rays
 
 
@@ -131,6 +121,13 @@ class BakeRays:
     if have[0] < rows or have[1] < queue:
       self.shadow = _shadow_batch(max(rows, have[0]), max(queue, have[1]), self.device)
 
+  def queue_layer(self, n: int, *, read: bool) -> int:
+    """Queues those of the first `n` layer rays that still travel. Returns how many to launch: just
+    as many (`read`, which waits for the device), or `n`."""
+    wp.launch(reset_counter_kernel, dim=1, outputs=[self.closest.count], device=self.device)
+    wp.launch(wf_gi.make_emit(), dim=n, outputs=[self.layers, self.closest], device=self.device)
+    return int(host_copy(self.closest.count)[0]) if read else n
+
 
 @final
 class _Scene:
@@ -142,10 +139,8 @@ class _Scene:
     self.ctx = ctx
     self.frame = frame
     build = wf._get_structs(ctx, frame) if cached else build_wavefront_structs(ctx, frame, wf.scene)
-    self.geo, self.mats, _lit, self.cams, _env, _out = build
-    self.chunk = _new_chunk(wf.device)
-    self.chunk.spp = 1
-    self.chunk.trace_flags = _wavefront_trace_flags(ctx, wf.scene, centred=False, bake=True)
+    self.geo, self.mats, *_ = build
+    self.trace_flags = _wavefront_trace_flags(ctx, wf.scene, centred=False, bake=True)
 
   def lit_by(self, lit: Lights, env: EnvironmentArrays) -> tuple[Lights, EnvironmentArrays]:
     """`lit` and `env` for these structs. One shadow ray per light: a probe averages many rays."""
@@ -163,11 +158,11 @@ class _Scene:
 
   def closest(self, rays: ClosestBatch, n: int) -> None:
     """Traces the queued rays (at most `n`)."""
-    self.wf.tracer.trace_closest_batch(self.ctx, self.frame, self.geo, self.cams, self.chunk, rays, max_count=n)
+    self.wf.tracer.trace_closest_batch(self.ctx, self.frame, self.geo, self.trace_flags, rays, max_count=n)
 
   def shadows(self, rays: ShadowBatch, n: int) -> None:
     """Traces the queued shadow rays (at most `n`), each adding its light to its row."""
-    self.wf.tracer.trace_shadow_batch(self.ctx, self.frame, self.geo, self.cams, self.chunk, rays, max_count=n)
+    self.wf.tracer.trace_shadow_batch(self.ctx, self.frame, self.geo, self.trace_flags, rays, max_count=n)
 
 
 @wp.kernel(enable_backward=False)
@@ -190,8 +185,8 @@ class PlacementTracer:
     self.two_ways = wf.scene is not None and (wf.scene.has_world_curves or wf.scene.has_shared_curves)
 
   def _trace(self, n: int) -> None:
+    """Traces the `n` queued rays."""
     geo, fwd, rev, dev = self.scene.geo, self.rays.closest, self.rays.reverse, self.device
-    wp.launch(_set_count_kernel, dim=1, inputs=[fwd.count, n], device=dev)
     self.scene.closest(fwd, n)
     if self.two_ways:
       wp.launch(wf_gi.make_backface_emit(), dim=n, inputs=[geo, fwd], outputs=[rev], device=dev)
@@ -209,7 +204,7 @@ class PlacementTracer:
   ) -> None:
     """Traces `per_unit` rays of each of `n` units to the first surface that is not glass."""
     rays, dev = self.rays, self.device
-    batch = min(n, _PLACEMENT_BATCH // per_unit)
+    batch = min(n, _BATCH_RAYS // per_unit)
     room = batch * per_unit
     rays.ensure(closest=room, layers=room, reverse=room if self.two_ways else 0)
     for first in range(0, n, max(batch, 1)):
@@ -217,19 +212,22 @@ class PlacementTracer:
       count = units * per_unit
       wp.launch(start, dim=count, inputs=[launch, first], outputs=[rays.layers], device=dev)
       for _ in range(gi_kernels.SEE_THROUGH_LAYERS):
-        wp.launch(wf_gi.make_emit(), dim=count, inputs=[rays.layers], outputs=[rays.closest], device=dev)
-        self._trace(count)
+        queued = rays.queue_layer(count, read=True)
+        if queued == 0:
+          break
+        self._trace(queued)
         inputs = [self.scene.geo, self.mats, launch.see_through, rays.closest]
-        wp.launch(wf_gi.make_free_step(), dim=count, inputs=inputs, outputs=[rays.layers], device=dev)
+        wp.launch(wf_gi.make_free_step(), dim=queued, inputs=inputs, outputs=[rays.layers], device=dev)
       wp.launch(finish, dim=units, inputs=[launch, first, rays.layers], device=dev)
 
   def survey(self, launch: gi_kernels.SurveyLaunch, n: int) -> None:
     """`n` (ray, point) units of a survey."""
     rays, dev = self.rays, self.device
-    room = min(n, _PLACEMENT_BATCH)
+    room = min(n, _BATCH_RAYS)
     rays.ensure(closest=room, reverse=room if self.two_ways else 0)
-    for first in range(0, n, _PLACEMENT_BATCH):
-      count = min(_PLACEMENT_BATCH, n - first)
+    for first in range(0, n, _BATCH_RAYS):
+      count = min(_BATCH_RAYS, n - first)
+      wp.launch(_set_count_kernel, dim=1, inputs=[rays.closest.count, count], device=dev)
       wp.launch(wf_gi.make_survey_emit(), dim=count, inputs=[launch, first], outputs=[rays.closest], device=dev)
       self._trace(count)
       inputs = [self.scene.geo, self.mats, launch, first, rays.closest]
@@ -261,12 +259,6 @@ def _has_static_transparency(ctx: FrameContext) -> bool:
   sc_caps = sc.capabilities
   pw_alpha = "instance.color" in ctx.per_world_fields or "material.base_color" in ctx.per_world_fields
   return static_tx or sc_caps.transmissive or sc_caps.alpha_map or pw_alpha
-
-
-# Most rays and shadow-queue entries (40 B each) of one batch of probe rays: a batch costs a fixed
-# number of launches, which was most of a bake's time with small batches.
-_PROBE_BATCH_RAYS: Final = 1 << 19
-_PROBE_BATCH_SHADOWS: Final = 1 << 22
 
 
 # The per-world fields that give each world shadow rays of its own.
@@ -310,8 +302,9 @@ def _whole_samples(total: int, nray: int, most: int) -> int:
 
 
 def _probe_batch(n: int, shadows_per_hit: int) -> int:
-  """The rays of one batch of `n` probe rays that queue at most `shadows_per_hit` shadow rays."""
-  return max(1, min(n, _PROBE_BATCH_RAYS, _PROBE_BATCH_SHADOWS // shadows_per_hit))
+  """The rays of one batch of `n` probe rays whose hits all have room for `shadows_per_hit` shadow
+  rays."""
+  return max(1, min(n, _BATCH_RAYS, _BATCH_SHADOWS // shadows_per_hit))
 
 
 @final
@@ -358,11 +351,10 @@ class ProbeTracer:
         pipe.prepare(THIN_CLOSEST_BATCH, batch)
         if self._shadowed:
           pipe.prepare(THIN_SHADOW_BATCH, batch * self._per_hit)
-    _new_chunk(self.wf.device)
     rays = self.wf._gi_scratch()
     rays.ensure(closest=batch, layers=batch, probe=batch)
     rays.ensure_shadow(batch, batch * self._per_hit)
-    for kernel in (*wf_gi.probe_kernels(), _set_count_kernel, reset_counter_kernel):
+    for kernel in (*wf_gi.probe_kernels(), reset_counter_kernel):
       wp.load_module(kernel.module, device=self.wf.device)
 
   def _ensure_structures(self, source: Frame, colors: wp.array[wp.vec4, [int, int]]) -> None:
@@ -384,27 +376,36 @@ class ProbeTracer:
     n: int,
     *,
     record: bool,
-    read_count: bool,
+    read: bool,
   ) -> None:
-    """Traces the queued rays, lights their hits, then traces the shadow rays those queued
-    (`read_count`: launches just as many, which waits for the device)."""
+    """Traces the `n` queued rays, then lights their hits, as many at once as the shadow queue
+    surely has room for, and traces the shadow rays those queued. `read`: reads how many they are
+    (waits for the device), so the queue is filled before it is traced."""
     rays = self.wf._gi_scratch()
-    dev = self.wf.device
+    shadow, dev = rays.shadow, self.wf.device
     scene.closest(rays.closest, n)
-    wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[rays.shadow.count], device=dev)
-    wp.launch(
-      wf_gi.make_shade_layer(),
-      dim=n,
-      inputs=[scene.geo, scene.mats, lit, env, rays.closest, spread, updates, int(record)],
-      outputs=[rays.layers, rays.probe, rays.shadow],
-      device=dev,
-    )
-    if not self._shadowed:
-      return
-    queued = int(host_copy(rays.shadow.count)[0]) if read_count else n * self._per_hit
-    if queued > rays.shadow.capacity:
-      raise RuntimeError(f"the probe bake queued {queued} shadow rays, room for {rays.shadow.capacity}")
-    scene.shadows(rays.shadow, queued)
+    wp.launch(reset_counter_kernel, dim=1, outputs=[shadow.count], device=dev)
+    whole = shadow.capacity // self._per_hit
+    first = queued = 0
+    while first < n:
+      count = min(n - first, (shadow.capacity - queued) // self._per_hit)
+      wp.launch(
+        wf_gi.make_shade_layer(),
+        dim=count,
+        inputs=[scene.geo, scene.mats, lit, env, rays.closest, first, spread, updates, int(record)],
+        outputs=[rays.layers, rays.probe, shadow],
+        device=dev,
+      )
+      first += count
+      if not self._shadowed:
+        continue
+      queued = int(host_copy(shadow.count)[0]) if read else queued + count * self._per_hit
+      if queued > shadow.capacity:
+        raise RuntimeError(f"the probe bake queued {queued} shadow rays, room for {shadow.capacity}")
+      if first == n or shadow.capacity - queued < whole // 2 * self._per_hit:
+        scene.shadows(shadow, queued)
+        wp.launch(reset_counter_kernel, dim=1, outputs=[shadow.count], device=dev)
+        queued = 0
 
   def probe(
     self,
@@ -423,22 +424,23 @@ class ProbeTracer:
     scene = _Scene(self.wf, self.ctx, dataclasses.replace(source, instance_color=colors))
     lit, env = scene.lit_by(lit, env)
     dev = self.wf.device
-    batch = _probe_batch(n, self._per_hit)
+    # A bake reads how many rays pass each layer and how many shadow rays they queue: both are far
+    # fewer than there is room for. An update reads nothing back (it may be in a recorded graph).
+    bake = launch.hits.at.shape[0] > 0
+    batch = min(n, _BATCH_RAYS) if bake else _probe_batch(n, self._per_hit)
     rays = self.wf._gi_scratch()
     rays.ensure(closest=batch, layers=batch, probe=batch)
-    rays.ensure_shadow(batch, batch * self._per_hit)
-    # Few rays pass the first surface, so a bake reads how many shadow rays each layer queued. An
-    # update reads nothing back (it may be in a recorded graph).
-    bake = launch.hits.at.shape[0] > 0
+    rays.ensure_shadow(batch, min(batch * self._per_hit, _BATCH_SHADOWS))
     layers = _PROBE_LAYERS * self.ctx.params.max_layers if self.ctx.effective.transparency else 1
     for first in range(0, n, batch):
       count = min(batch, n - first)
       started = [rays.layers, rays.probe, rays.shadow]
       wp.launch(wf_gi.make_probe_start(), dim=count, inputs=[env, launch, first], outputs=started, device=dev)
       for _ in range(layers):
-        wp.launch(wf_gi.make_emit(), dim=count, inputs=[rays.layers], outputs=[rays.closest], device=dev)
-        wp.launch(_set_count_kernel, dim=1, inputs=[rays.closest.count, count], device=dev)
-        self._light_layer(scene, lit, env, launch.spread, launch.updates, count, record=True, read_count=bake)
+        queued = rays.queue_layer(count, read=bake)
+        if queued == 0:
+          break
+        self._light_layer(scene, lit, env, launch.spread, launch.updates, queued, record=True, read=bake)
       wp.launch(wf_gi.make_probe_finish(), dim=count, inputs=[env, launch, *started, first], device=dev)
 
   def placement(self, colors: wp.array[wp.vec4, [int, int]]) -> PlacementTracer:
@@ -464,9 +466,7 @@ class ProbeTracer:
       started = [rays.layers, rays.probe, rays.shadow]
       wp.launch(wf_gi.make_relight_start(), dim=n, inputs=[env, launch, first], outputs=started, device=dev)
       for _ in range(_RELIGHT_LAYERS):
-        wp.launch(wf_gi.make_emit(), dim=n, inputs=[rays.layers], outputs=[rays.closest], device=dev)
-        wp.launch(wf_gi.set_relight_count, dim=1, inputs=[launch, first, n], outputs=[rays.closest.count], device=dev)
-        self._light_layer(scene, lit, env, launch.spread, no_updates, n, record=False, read_count=False)
+        self._light_layer(scene, lit, env, launch.spread, no_updates, rays.queue_layer(n, read=False), record=False, read=False)
       wp.launch(wf_gi.make_relight_finish(), dim=n // nray, inputs=[env, launch, rays.shadow, first], device=dev)
 
   def _relight_shared(
@@ -487,7 +487,7 @@ class ProbeTracer:
       rays.ensure_shadow(batch, batch * self._per_hit)
 
     wp.launch(wf_gi.make_relight_base_emit(), dim=base, inputs=[env, launch], outputs=[rays.closest], device=dev)
-    wp.launch(wf_gi.set_relight_count, dim=1, inputs=[launch, 0, base], outputs=[rays.closest.count], device=dev)
+    wp.launch(wf_gi.set_relight_count, dim=1, inputs=[launch, base], outputs=[rays.closest.count], device=dev)
     scene.closest(rays.closest, base)
     if shared and self._shadowed:
       wp.launch(reset_counter_kernel, dim=1, inputs=[], outputs=[rays.shadow.count], device=dev)

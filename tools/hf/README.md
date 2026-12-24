@@ -44,9 +44,9 @@ python -m tools.hf kill <run>...
 ```
 
 What a run does:
-1. `git archive HEAD` of the worktree (without the development repository's results and notes) → `runs/<YYYY-MM-DD>-<tag>/code.tgz`
+1. `git archive HEAD` of the worktree → `runs/<YYYY-MM-DD>-<tag>/code.tgz`
    + `code.sha256` + `cmd.json`; `--source NAME=REF` adds `sources/NAME.tgz` (that ref's committed
-   tree, same exclusions, extracted to `$HF_SOURCES/NAME/` with `COMMIT`: A/B trees).
+   tree, extracted to `$HF_SOURCES/NAME/` with `COMMIT`: A/B trees).
 2. The command reaches the job base64-encoded (`HF_CMD_B64`; HF parses `--env` values as dotenv lines,
    which cut at a newline or a ` #`), so multi-line commands, quotes and `#` need no workaround:
    `python -m tools.hf run --tag t -- "$(cat script.sh)"` runs the script as written.

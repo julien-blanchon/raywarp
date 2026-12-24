@@ -170,6 +170,30 @@ def test_a_udim_set_without_a_tile_is_a_missing_file(tmp_path):
   assert list(_read(stage).report.missing) == ["./none.<UDIM>.png"]
 
 
+def test_an_input_texture_that_does_not_decode_is_unreadable(tmp_path):
+  stage = new_stage(tmp_path)
+  (tmp_path / "bad.png").write_bytes(b"not an image")
+  file = (Sdf.ValueTypeNames.Asset, "./bad.png")
+  bind(quad(stage, "/Q"), _shader(stage, "/Looks/M", "OmniPBR.mdl", "OmniPBR", diffuse_texture=file))
+  assert [Path(p).name for p in _read(stage).report.unreadable] == ["bad.png"]
+
+
+def test_a_repaired_input_texture_is_read_again(tmp_path):
+  """The conversion kept on disk did not depend on the damaged file: the error outlived it."""
+  from PIL import Image
+
+  stage = new_stage(tmp_path)
+  (tmp_path / "bad.png").write_bytes(b"not an image")
+  file = (Sdf.ValueTypeNames.Asset, "./bad.png")
+  bind(quad(stage, "/Q"), _shader(stage, "/Looks/M", "OmniPBR.mdl", "OmniPBR", diffuse_texture=file))
+  stage.Save()
+  source = stage.GetRootLayer().realPath
+  with pytest.raises(ValueError, match=r"bad\.png"):
+    rw.formats.usd.load(source, cache=tmp_path / "cache")
+  Image.new("RGB", (4, 4), (200, 30, 30)).save(tmp_path / "bad.png")
+  assert len(rw.formats.usd.load(source, cache=tmp_path / "cache").images) == 1
+
+
 def test_glass_and_coat_lobes(tmp_path):
   """OmniGlass: full transmission at its IOR; OmniPBR_ClearCoat: a glTF-style coat."""
   stage = new_stage(tmp_path)

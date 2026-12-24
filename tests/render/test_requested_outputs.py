@@ -51,3 +51,13 @@ def test_an_output_appears_with_its_setting(scene) -> None:
   assert np.ptp(s.r.nocs(s.d).numpy()) > 0
   s.r.update_settings(outputs=rw.Outputs.of("rgb"))
   assert _shown(s.r.render(s.d)) == {"rgb"}
+
+
+def test_an_output_that_is_off_names_the_request(scene) -> None:
+  pytest.importorskip("torch")
+  out = scene(_XML, cam_res=(24, 16), outputs=rw.Outputs.of("rgb", "seg")).render().r.outputs.torch()
+  assert set(out) == {"rgb", "seg"} and "depth" not in out and out.get("depth") is None
+  with pytest.raises(KeyError, match=r'outputs=rw\.Outputs\.of\("rgb", "seg", "depth"\)'):
+    out["depth"]
+  with pytest.raises(KeyError, match=r'of\("rgb", "seg", motion=rw\.settings\.MotionOutput\(status=True\)\)'):
+    out["flow_status"]

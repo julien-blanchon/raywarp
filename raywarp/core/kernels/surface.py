@@ -15,21 +15,12 @@ from typing import Final
 
 import warp as wp
 
-from raywarp.core.kernels import ambient, reflections
 from raywarp.core.kernels.abi import structs as kernel_structs
-from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.features import Features
-from raywarp.core.kernels.abi.rays import GeometryFields
-from raywarp.core.kernels.abi.structs import EnvFields, EnvironmentArrays, Params, ParamsFields
-from raywarp.core.kernels.abi.tables import exposure_at
-from raywarp.core.kernels.ambient import horizon_fade
-from raywarp.core.kernels.generic import device_generic, specialize
-from raywarp.core.post.grading import color
+from raywarp.core.kernels.abi.structs import EnvFields, ParamsFields
+from raywarp.core.kernels.generic import device_generic
 from raywarp.core.shade.environment import envmap
-from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials import material
-from raywarp.core.shade.materials.material import Lobes, MaterialTables, Surface
-from raywarp.core.shade.reflections import fade as refl_fade
+from raywarp.core.shade.materials.material import Lobes
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -67,158 +58,6 @@ def env_radiance[E: EnvFields, P: ParamsFields](
   return envmap.sample_radiance(rad, direction, yaw, env_lod(rad, spread)) * scale
 
 
-@specialize
-def make_deferred_indirect(f: Features, *, traced: bool):  # noqa: C901, PLR0915 (deferred indirect + reflection setup)
-  """Trace-free indirect shading plus deferred reflection ray setup (for trace-last and wavefront).
-
-  Returns deferred_indirect(env, p, worldid, lobes, surface, point, normal, view, nov, spread) ->
-  (indirect_env, base_w, base_dir, base_spread, base_unoccluded, base_weight,
-   coat_w, coat_dir, coat_normal, coat_spread, coat_unoccluded, coat_weight).
-  """
-  diffuse_ambient = ambient.make_diffuse_ambient(f)
-  lobe_ambient = ambient.make_lobe_ambient(f)
-  deferred_layered = ambient.make_deferred_layered_ambient(f)
-  prepare_dominant = reflections.make_prepare_dominant_ray(anisotropy=f.specular_anisotropy, bound=f.bound)
-  layered = f.clearcoat or f.fuzz
-  layered_coat = f.coat_layer or f.coat_normal
-  clearcoat = f.clearcoat
-  anisotropy = f.specular_anisotropy
-  horizon = f.horizon_fade
-  gate = toggles.bound_on(f.bound)
-  field = toggles.bound_on(f.bound, high=True)
-
-  @wp.func
-  def deferred_indirect(  # noqa: C901  # deferred indirect + smooth reflection fade setup
-    # Model:
-    env: EnvironmentArrays,
-    p: Params,
-    # In:
-    worldid: int,
-    lobes: Lobes,
-    surface: Surface,
-    point: wp.vec3,
-    normal: wp.vec3,
-    view: wp.vec3,
-    nov: float,
-    spread: float,
-  ) -> tuple[
-    wp.vec3,
-    float,
-    wp.vec3,
-    float,
-    wp.vec3,
-    wp.vec3,
-    float,
-    wp.vec3,
-    wp.vec3,
-    float,
-    wp.vec3,
-    wp.vec3,
-  ]:
-    """Non-traced ambient radiance and deferred base/coat reflection rays."""
-    ao_micro = surface.occlusion
-    mbao = (p.lighting_flags & wp.static(kernel_structs.FLAG_MULTI_BOUNCE_AO)) != 0 and ao_micro < 0.9999
-    ao_in = wp.where(mbao, 1.0, ao_micro)
-    fill, irradiance, probes, _sky_seen = diffuse_ambient(env, worldid, point, surface.ambient_normal, surface.outward, ao_in)
-    if mbao:
-      irradiance = wp.cw_mul(irradiance, ambient.multi_bounce_ao(ao_micro, lobes.diffuse_color))
-    spec_normal = normal
-    if wp.static(anisotropy):
-      if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)) and field(lobes.bits2, wp.static(toggles.LAYER_ANISOTROPY)):
-        spec_normal = material.bent_normal(lobes, normal, view)
-    specular, unoccluded = lobe_ambient(
-      env,
-      worldid,
-      point,
-      spec_normal,
-      surface.outward,
-      view,
-      nov,
-      lobes.alpha,
-      lobes.perceptual_roughness,
-      fill,
-      probes,
-      ao_micro,
-      spread,
-    )
-    base_w = float(0.0)
-    base_dir = wp.vec3(0.0)
-    base_spread = spread
-    base_shown = float(0.0)
-    if wp.static(traced):
-      base_w, base_dir, base_spread = prepare_dominant(p, lobes, surface.outward, normal, view, spread)
-      if base_w > 0.0:
-        base_w = refl_fade.smooth_reflection_weight(
-          base_w,
-          lobes.perceptual_roughness,
-          p.reflection_max_roughness,
-          p.reflection_fade_roughness,
-          wp.dot(base_dir, surface.outward),
-        )
-        if base_w > 0.0:
-          base_w = refl_fade.cull_low_weight(
-            base_w,
-            color.luminance(wp.cw_mul(lobes.spec_albedo, lobes.energy_comp)),
-            p.reflection_min_weight,
-          )
-      if base_w > 0.0:
-        base_shown = ambient.specular_occlusion(nov, ao_micro, lobes.alpha) * base_w
-        specular = specular * (1.0 - base_w)
-    h_base = float(1.0)
-    if wp.static(horizon):
-      if gate(lobes.bits, wp.static(toggles.SCENE_HORIZON_FADE)):
-        h_base = horizon_fade(view, normal, surface.outward)
-        specular = specular * h_base
-    base = ambient.base_ambient(lobes, irradiance, specular)
-    base_spec_gain = wp.cw_mul(lobes.spec_albedo, lobes.energy_comp) * (base_shown * h_base)
-
-    coat_w = float(0.0)
-    coat_dir = wp.vec3(0.0)
-    coat_normal = normal
-    coat_spread = spread
-    coat_unoccluded = wp.vec3(0.0)
-    coat_weight = wp.vec3(0.0)
-    radiance = base
-    base_weight = base_spec_gain
-    if wp.static(layered):
-      if gate(lobes.bits, wp.static(toggles.CLASS_COAT | toggles.CLASS_LAYERS)):
-        if wp.static(traced and clearcoat):
-          if gate(lobes.bits, wp.static(toggles.CLASS_COAT)) and lobes.coat > 0.0:
-            if wp.static(layered_coat):
-              if gate(lobes.bits, wp.static(toggles.CLASS_LAYERS)):
-                coat_normal = lobes.coat_normal
-            coat_w, coat_dir, coat_spread = reflections.prepare_coat_ray(p, lobes, surface.outward, coat_normal, view, spread)
-            if coat_w > 0.0:
-              coat_w = refl_fade.smooth_reflection_weight(
-                coat_w,
-                lobes.coat_roughness,
-                p.reflection_max_roughness,
-                p.reflection_fade_roughness,
-                wp.dot(coat_dir, surface.outward),
-              )
-              if coat_w > 0.0:
-                coat_w = refl_fade.cull_low_weight(coat_w, lobes.coat_albedo, p.reflection_min_weight)
-        radiance, base_weight, coat_unoccluded, coat_weight = deferred_layered(
-          env, worldid, lobes, surface, point, normal, view, nov, fill, probes, spread, base, base_spec_gain, coat_w
-        )
-    return (
-      radiance,
-      base_w,
-      base_dir,
-      base_spread,
-      unoccluded,
-      base_weight,
-      coat_w,
-      coat_dir,
-      coat_normal,
-      coat_spread,
-      coat_unoccluded,
-      coat_weight,
-    )
-
-  return deferred_indirect
-
-
 @wp.func
 def coat_emission(
   # In:
@@ -232,35 +71,3 @@ def coat_emission(
     single = wp.vec3(wp.sqrt(t2[0]), wp.sqrt(t2[1]), wp.sqrt(t2[2]))  # T^(1 / mu_o')
     return wp.cw_mul(emissive, wp.vec3(1.0 - lobes.coat) + single * lobes.coat)
   return emissive
-
-
-@wp.func
-@device_generic
-def shade_unlit[G: GeometryFields, M: MaterialTables](
-  # Model:
-  _geo: G,
-  _lit: Lights,
-  env: EnvironmentArrays,
-  p: Params,
-  # In:
-  worldid: int,
-  _mats: M,
-  surface: Surface,
-  _point: wp.vec3,
-  _normal: wp.vec3,
-  _view: wp.vec3,
-  _footprint: float,
-  _spread: float,
-  _headlight_dir: wp.vec3,
-  _seed: int,
-  _stream: int,
-) -> wp.vec3:
-  """shade_surface(...) of `surfaces.shading="unlit"` (`make_shade_surface`'s signature): the
-  surface's base color as display-relative radiance, plus its emission as a lit render shows it
-  (lamps and emissive panels stay visible to a policy; `Params.relative_emission`). No light,
-  shadow, environment, GI or reflection term (`canonical.canonical` collapses their Features); the
-  other arguments are unused."""
-  exposure = exposure_at(env.exposure, worldid)
-  if p.relative_emission != 0:
-    return (surface.base_color + surface.emissive) / exposure
-  return surface.base_color / exposure + surface.emissive

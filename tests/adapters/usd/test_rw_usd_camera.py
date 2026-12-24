@@ -13,7 +13,9 @@ from pxr import Gf, Sdf, UsdGeom
 
 import raywarp as rw
 import raywarp.formats.usd
-from raywarp.formats.usd.stage.camera import CAMERA_LENS_META, camera_spec, read_camera
+from raywarp.core.pipeline.upload import environment
+from raywarp.formats.usd.stage.camera import read_camera
+from raywarp.scene.model.types import CAMERA_LENS_META
 
 
 def test_opencv_pinhole_schema_maps_to_camera_spec_and_survives_rayw(tmp_path):
@@ -54,7 +56,7 @@ def test_opencv_pinhole_schema_maps_to_camera_spec_and_survives_rayw(tmp_path):
   out = tmp_path / "cam.rayw"
   s.save(out)
   loaded = rw.Scene.load(out)
-  spec = camera_spec(loaded, "/World/Cam")
+  spec = environment.cameras(loaded, rw.scene.LoadReport()).specs["/World/Cam"]
   assert spec.projection == "perspective"
   assert spec.resolution == (640, 480)
   assert spec.sensor_size == (640.0, 480.0)
@@ -98,13 +100,13 @@ def test_opencv_fisheye_and_kannala_brandt_k3_schemas(tmp_path):
   assert not s.report.dropped
   assert s.report.approximated["Camera.omni:lensdistortion:kannalaBrandtK3:maxFov(ignored)"] == 1
 
-  fe_spec = camera_spec(s, "/World/Fisheye")
+  fe_spec = environment.cameras(s, rw.scene.LoadReport()).specs["/World/Fisheye"]
   assert fe_spec.projection == "fisheye"
   assert fe_spec.resolution == (640, 480)
   assert fe_spec.distortion is not None
   np.testing.assert_allclose(fe_spec.distortion, (0.05, -0.01, 0.002, -0.0003), atol=1e-6)
 
-  kb_spec = camera_spec(s, "/World/KB3")
+  kb_spec = environment.cameras(s, rw.scene.LoadReport()).specs["/World/KB3"]
   assert kb_spec.projection == "fisheye"
   assert kb_spec.resolution == (1280, 720)
   assert kb_spec.intrinsics is not None
@@ -143,7 +145,7 @@ def test_rad_tan_thin_prism_schema(tmp_path):
 
   s = rw.formats.usd.read(stage).build()
   assert not s.report.dropped
-  spec = camera_spec(s, "/World/RadTan")
+  spec = environment.cameras(s, rw.scene.LoadReport()).specs["/World/RadTan"]
   assert spec.projection == "perspective"
   assert spec.resolution == (800, 600)
   assert spec.distortion is not None

@@ -3,7 +3,6 @@ concave faces)."""
 
 from __future__ import annotations
 
-import concurrent.futures
 import dataclasses
 import math
 from collections.abc import Sequence
@@ -12,6 +11,7 @@ from typing import TYPE_CHECKING, Final
 import numpy as np
 import numpy.typing as npt
 
+from raywarp._base.threads import parallel_map
 from raywarp.scene.model.types import Array, Column, Rows
 
 if TYPE_CHECKING:
@@ -50,27 +50,48 @@ def _ears(outline: Rows[np.float64, 2]) -> list[tuple[int, int, int]]:
   return [*out, (left[0], left[1], left[2])]
 
 
+# Polygons `_concave` tests together: few enough that its arrays stay in the CPU's cache.
+_BLOCK: Final = 4096
+
+
 def _concave(
   points: Array, counts: Column[np.int64], starts: Column[np.int64], indices: Column[np.int64], faces: Column[np.intp]
 ) -> list[tuple[int, list[tuple[int, int, int]]]]:
   """(face, its triangles as corner indices within the face) of every concave polygon of `faces`,
   which a fan would cover wrongly."""
   num = counts[faces]
-  first = np.cumsum(num) - num
-  face = np.repeat(np.arange(len(faces)), num)  # of each corner
-  at = np.arange(len(face)) - first[face]
-  p = points[indices[starts[faces][face] + at]].astype(np.float64)
-  p -= p[first][face]
-  after = p[first[face] + (at + 1) % num[face]]
-  before = p[first[face] + (at - 1) % num[face]]
-  normal = np.add.reduceat(np.cross(p, after), first, axis=0)  # Newell: twice the area
-  turn = np.einsum("ij,ij->i", np.cross(p - before, after - p), normal[face])
-  reflex = turn < -_REFLEX * np.einsum("ij,ij->i", normal, normal)[face]
   out: list[tuple[int, list[tuple[int, int, int]]]] = []
-  for f in np.unique(face[reflex]):
-    drop = np.abs(normal[f]).argmax()  # project along the dominant axis, kept counter-clockwise
-    axes = [(drop + 1) % 3, (drop + 2) % 3] if normal[f, drop] > 0.0 else [(drop + 2) % 3, (drop + 1) % 3]
-    out.append((int(faces[f]), _ears(p[first[f] : first[f] + num[f]][:, axes])))
+  for n in np.flatnonzero(np.bincount(num)):  # the faces of n corners together
+    same = faces[num == n]
+    for start in range(0, len(same), _BLOCK):
+      out += _concave_block(points, starts, indices, same[start : start + _BLOCK], int(n))
+  return out
+
+
+def _concave_block(
+  points: Array, starts: Column[np.int64], indices: Column[np.int64], faces: Column[np.intp], n: int
+) -> list[tuple[int, list[tuple[int, int, int]]]]:
+  """`_concave` of `faces`, which all have `n` corners."""
+  corners = np.take(indices, starts[faces] + np.arange(n)[:, None])
+  p = np.take(points, corners, axis=0).transpose(2, 0, 1).astype(np.float64, order="C")  # (3, n, faces)
+  p -= p[:, :1].copy()
+  x, y, z = p
+  after = [*range(1, n), 0]
+  ex, ey, ez = x[after], y[after], z[after]
+  normal = np.stack([(y * ez - z * ey).sum(axis=0), (z * ex - x * ez).sum(axis=0), (x * ey - y * ex).sum(axis=0)])
+  nx, ny, nz = normal  # Newell: twice the area
+  ex -= x
+  ey -= y
+  ez -= z
+  before = [n - 1, *range(n - 1)]
+  bx, by, bz = ex[before], ey[before], ez[before]
+  turn = (by * ez - bz * ey) * nx + (bz * ex - bx * ez) * ny + (bx * ey - by * ex) * nz
+  reflex = turn < -_REFLEX * (nx * nx + ny * ny + nz * nz)
+  out: list[tuple[int, list[tuple[int, int, int]]]] = []
+  for f in np.flatnonzero(reflex.any(axis=0)):
+    drop = np.abs(normal[:, f]).argmax()  # project along the dominant axis, kept counter-clockwise
+    axes = [(drop + 1) % 3, (drop + 2) % 3] if normal[drop, f] > 0.0 else [(drop + 2) % 3, (drop + 1) % 3]
+    out.append((int(faces[f]), _ears(p[axes, :, f].T)))
   return out
 
 
@@ -81,7 +102,7 @@ def triangulate(  # noqa: PLR0913  # the polygons, then how to read them
   holes: npt.ArrayLike | None = None,
   *,
   left_handed: bool = False,
-) -> tuple[Rows[np.int64, 3], Rows[np.int64, 3], Column[np.int64]]:
+) -> tuple[Rows[np.int32, 3], Rows[np.int32, 3], Column[np.int32]]:
   """Triangulates polygons given as (face vertex counts, face vertex indices): a fan from the first
   corner, ear clipping for concave ones.
 
@@ -97,31 +118,32 @@ def triangulate(  # noqa: PLR0913  # the polygons, then how to read them
     (tris (T, 3) vertex indices, corners (T, 3) face-corner indices (for faceVarying data),
     tri_face (T,) source face of each triangle).
   """
-  counts = np.asarray(counts, dtype=np.int64)
-  indices = np.asarray(indices, dtype=np.int64)
-  starts = np.zeros(len(counts), dtype=np.int64)
-  if len(counts) > 1:
-    np.cumsum(counts[:-1], out=starts[1:])
-  ntri = np.maximum(counts - 2, 0)
+  counts = np.asarray(counts, dtype=np.int32)
+  indices = np.asarray(indices, dtype=np.int32)
   hole_ids = np.zeros(0, np.int64) if holes is None else np.asarray(holes, dtype=np.int64).reshape(-1)
   hole_ids = hole_ids[(hole_ids >= 0) & (hole_ids < len(counts))]  # a negative index must not wrap
-  ntri[hole_ids] = 0
   if np.all(counts == _TRIANGLE) and not len(hole_ids):
-    corners = np.arange(3 * len(counts)).astype(np.int64).reshape(-1, 3)
-    tri_face = np.arange(len(counts)).astype(np.int64)
+    corners = np.arange(3 * len(counts)).astype(np.int32).reshape(-1, 3)
+    tri_face = np.arange(len(counts)).astype(np.int32)
+    tris = indices[: corners.size].reshape(-1, 3)
   else:
-    tri_face = np.repeat(np.arange(len(counts)).astype(np.int64), ntri)
+    starts = np.cumsum(counts) - counts
+    ntri = np.maximum(counts - 2, 0)
+    ntri[hole_ids] = 0
+    tri_face = np.repeat(np.arange(len(counts)).astype(np.int32), ntri)
     first = np.cumsum(ntri) - ntri
-    k = np.arange(len(tri_face)).astype(np.int64) - first[tri_face]
-    base = starts[tri_face]
+    # The fan's first corner of each triangle, and its place in the fan.
+    base = np.repeat(starts, ntri).astype(np.int32)
+    k = np.arange(len(tri_face)).astype(np.int32) - np.repeat(first, ntri).astype(np.int32)
     corners = np.stack([base, base + k + 1, base + k + 2], axis=1)
     polygons = np.flatnonzero(ntri > 1)
     if len(polygons):
       for f, ears in _concave(points, counts, starts, indices, polygons):
         corners[first[f] : first[f] + len(ears)] = starts[f] + np.asarray(ears)
+    tris = indices[corners]
   if left_handed:
-    corners = corners[:, [0, 2, 1]]
-  return indices[corners], corners, tri_face
+    corners, tris = corners[:, [0, 2, 1]], tris[:, [0, 2, 1]]
+  return tris, corners, tri_face
 
 
 # Welding tolerance relative to a point set's extent: float32 keeps ~6e-8 of relative precision, so
@@ -205,7 +227,6 @@ def axis_rotation(axis: str) -> np.ndarray[[3, 3], np.dtype[np.float64]]:
 # --- 30-bit Morton Z-order spatial triangle & first-use vertex reordering ------------------------
 
 MORTON_MIN_TRIS: Final = 256
-_MORTON_THREADS: Final = 16
 _MAX_POOL_ROWS: Final = np.iinfo(np.int32).max
 
 
@@ -405,8 +426,7 @@ def morton_reorder_table(hm: HostMeshes, *, min_tris: int = MORTON_MIN_TRIS) -> 
     excl_c=_disjoint_slices(np.asarray(hm.color_adr, np.int64).tolist(), c_num.tolist()),
   )
   if len(candidates) >= 4 and int(tri_num[candidates].sum()) >= 10_000:
-    with concurrent.futures.ThreadPoolExecutor(min(_MORTON_THREADS, len(candidates))) as pool:
-      list(pool.map(work.reorder_mesh, candidates))
+    parallel_map(work.reorder_mesh, candidates)
   else:
     for m in candidates:
       work.reorder_mesh(m)

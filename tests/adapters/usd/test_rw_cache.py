@@ -61,7 +61,7 @@ def test_load_keeps_one_generation_during_atomic_replace(tmp_path: Path, monkeyp
   np.testing.assert_array_equal(arrays["a"], [11, 12])
   with pytest.raises(ValueError, match="read-only"):
     arrays["a"][0] = 0
-  assert isinstance(arrays["a"], np.memmap)
+  assert isinstance(arrays["a"].base.base, np.memmap)
   current, header = rayw.load(path)
   assert header["generation"] == "new"
   np.testing.assert_array_equal(current["a"], [21, 22])
@@ -266,7 +266,7 @@ def test_dependencies_outside_the_source_tree_stay_absolute(tmp_path: Path) -> N
   assert isinstance(entry, dict)
   assert entry["dependencies"] == [
     ["scene.usda", *rayw.stat_files([str(source)])[0].to_json(tree)[1:]],
-    [str(outside), -1, -1],
+    [str(outside), -1, -1, 0, 0],
   ]
   deeper = tmp_path / "b" / "c" / "scene"
   deeper.parent.mkdir(parents=True)

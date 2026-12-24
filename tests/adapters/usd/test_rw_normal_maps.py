@@ -92,7 +92,7 @@ def test_usd_mtlx_normalmap_binds_the_normal_slot(tmp_path):
 
 def test_gltf_normal_texture_scale(tmp_path):
   """glTF normalTexture.scale k is the unpack with strength k on x and y."""
-  pygltflib = pytest.importorskip("pygltflib", reason="needs the gltf extra")
+  pygltflib = pytest.importorskip("pygltflib", reason="needs pygltflib")
   from fixtures.gltf import quad_glb
 
   from raywarp.formats import gltf

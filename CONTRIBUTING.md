@@ -4,9 +4,11 @@
 
 ```bash
 git clone https://github.com/julien-blanchon/raywarp && cd raywarp
-uv sync --all-extras   # also fetches the OptiX headers and the MDL SDK
+uv sync --all-extras   # also fetches the OptiX headers and the MDL SDK, and compiles loops.cpp
 uv run raywarp info
 ```
+
+[`loops.cpp`](raywarp/scene/images/loops/loops.cpp) holds the few image loops that NumPy runs slowly when a scene loads.
 
 Read [how it works](docs/how-it-works.md) first. It explains the words used below.
 
@@ -45,10 +47,9 @@ A good place to start reading is `Renderer.eager_frame` in
 
 1. Find the function. What happens at a hit is in `core/shade/`; what happens to the finished image is in `core/post/`.
    The path of a camera ray, from the first hit to the reflections, is in
-   [`thin_fast_rich_programs.py`](raywarp/core/trace/optix/device/thin_fast_rich_programs.py), for both tracers. There are
-   two more versions of it: `thin_fast_programs.py` beside it, for simple frames with OptiX, and
-   `core/trace/optix/wavefront.py`, for a few rare settings with either tracer. A change to the path itself may be needed
-   in all three.
+   [`thin_fast_rich_programs.py`](raywarp/core/trace/optix/device/thin_fast_rich_programs.py), for both tracers.
+   `thin_fast_programs.py` beside it is a shorter version for simple frames with OptiX: a change to the path itself may
+   be needed in both.
 2. Edit it and run a small scene:
 
    ```bash
@@ -64,22 +65,105 @@ A good place to start reading is `Renderer.eager_frame` in
 
 ### Add a setting
 
-Add a field to its group in `raywarp/settings/`, with a docstring and its limits. Use it in
-`core/build/variants/resolve.py`, which turns settings into what the kernels read, then in the kernel. Then run
+Add a field to its group in `raywarp/settings/`, with a line in the docstring (the docs show its first sentence) and
+its limits. For the light and the materials, use it in `core/build/variants/resolve.py`, which turns settings into what
+the kernels read, then in the kernel. For the finished image, see [post effects](#add-a-post-effect). Then run
 `python tools/settings_table.py --write` to update the table in the docs. A setting that has no
 effect together with another one must be refused by `RenderSettings.check`.
 
 ### Add a material input
 
-Add a row to the table in `core/pipeline/frame.py`, a member with the same name in
-`core/shade/materials/material.py`, and the code that reads it. Randomisation, checks and
-defaults follow from the row.
+`material.reflectance` is a small one to follow: search for `material_reflectance`. The kernels and
+`PerWorld(material=[...])` need these:
+
+1. A `row(...)` in `core/pipeline/frame.py`, with its limits and its neutral value. Randomisation and checks follow from it.
+2. Its first values: the dict that `_tables` returns in `core/pipeline/upload/build.py`.
+3. A member `material_<name>` of `Materials` and `LayeredMaterials` in `core/shade/materials/material.py`.
+4. The same member for the camera's rays, in `core/trace/optix/device/`: `COMMON_MATS_FIELDS` in `thin_fast_common.py`,
+   `FastCoatMaterials` in `thin_fast_programs.py`, `RichMaterials` in `thin_fast_rich_programs.py`.
+5. The code that reads it: `core/shade/materials/evaluate.py`.
+
+For a value that `rw.Material` and scene files can set, add these:
+
+6. The field and its limits: `material.py`, `tables.py` and `checks.py` in `scene/model/`, and a row in `COVERAGE` in
+   `openpbr.py` there.
+7. From the scene to the GPU: `core/pipeline/derive/materials.py`.
+8. The formats: `formats/usd/materials/mtlx_direct.py` and `formats/gltf/to_scene.py`.
 
 ### Add a source
 
 An adapter has two functions. `load(source)` fills an `rw.SceneBuilder` and reports everything it drops
 or approximates. `binding(scene, source)` returns the arrays of a simulator state on each frame. The Newton adapter is the
 one to copy. `tests/fixtures/conformance.py` holds the checks that every adapter has to pass.
+
+### Add a light
+
+A new kind of light needs a case in each of these places. To find every line, follow the disk light: search for
+`LightKind.DISK`, `LightShape.DISK` and `SHAPE_DISK`.
+
+1. The host light: a `LightKind` in `scene/model/types.py`, a constructor of `Light` in `scene/model/lights.py`, its
+   limits in `scene/lighting/checks.py`.
+2. What the device gets: a `LightShape` in `_base/types.py`, and `scene/lighting/derive.py`, which turns host lights into
+   arrays.
+3. The light on a surface, in `core/shade/lights/`: `pack.py` (its radiance), `area.py` (its shape and the points that
+   shadow rays go to), `evaluators.py` (its shadow) and `visible.py` (the lamp itself, seen by the camera).
+4. Its share of the indirect light: `core/kernels/wf_gi.py`.
+5. The formats that have such a light, for example `formats/usd/stage/lux.py`.
+
+`tests/render/test_area_lights.py` holds the checks of the shapes: compare a new one with a numerical integral there.
+
+### Add a post effect
+
+**A change of colour** goes with the other grading, and `grading.saturation` is the one to copy: the field and
+`Grading._values` in `settings/imaging.py`, the `Look` struct in `core/post/grading/look.py`, then `grade`, `static_look`
+and the `key` of `Grading` in `core/post/grading/transform.py`. The `key` decides when the stored look is made again: a
+value missing there has no effect when it changes.
+
+**An effect that reads neighbouring pixels** needs its own kernels. Bloom is the one to copy.
+
+1. Its settings go into a group in `raywarp/settings/`: `Post` in `surfaces.py`. A setting that does nothing while the
+   effect is off gets a row in `_NEEDS` in `render.py`.
+2. An effect on the linear image makes `deferred` in `settings/imaging.py` return true; `deferred_without_auto` in
+   `render.py` gives it the setting.
+3. The kernels go into `core/post/display/`. `Imaging` in `deferred.py` there runs them; add them to
+   `first_frame_kernels` in the same file. `core/pipeline/stages/display.py` holds the order of the steps.
+4. An effect of the camera's sensor, after the tone mapper, goes into `settings/sensor.py` and
+   `core/post/sensor/effects.py` instead.
+5. Add a row to `core/build/variants/explain.py`, and a `Switch` to `core/pipeline/feature_costs.py` with its line in
+   [performance](docs/performance.md#turn-off-what-you-do-not-need).
+
+### Add an output
+
+`uv` is a simple one to follow.
+
+1. The request: its name in `OutputKind` in `settings/fields.py`, then a row in `SPECS` and a field of `Outputs` in
+   `settings/outputs.py`. If it needs materials or light, add it to `_SHADED` or `_LIT` there.
+2. Its memory: a bit, a buffer and a type in `core/kernels/abi/output_layout.py`, with the bit in the group it belongs
+   to (`OUT_HITS`, `OUT_RECORDED`). The address is a field of `OutputTable` in `core/kernels/abi/structs.py`, and of
+   `RichOutputTable` and its list of names in `core/trace/optix/device/thin_fast_common.py`.
+3. The value: `core/kernels/first_hit.py` if it follows from the hit alone. Else `_RICH_SURFACE_AOVS`,
+   `_rich_write_surface_aovs` and each call of it in `thin_fast_rich_programs.py`.
+4. The result: a field of `RenderOutputs` and its colour space in `core/outputs/render_outputs.py`.
+5. The viewer's list in `viewer/display.py`, the table in [cameras](docs/cameras.md#outputs), and
+   `python tools/settings_table.py --write`.
+6. Ask for it alone. `_surface_aovs_only` in `core/build/variants/resolve.py` turns off what a request without colour does
+   not need (clearcoat, fuzz, detail normals), so an output that reads one of them is zero until you keep it on there.
+   `test_each_output_alone_equals_the_same_beside_the_others` in `tests/render/test_outputs.py` checks this for every
+   output; it fails until its scene shows your value, so give the scene a material with it.
+
+### Add a preset
+
+Add a dict to `raywarp/settings/presets.py` with the same fields as the others, and its name to `PRESETS`: the command
+line and the viewer read that. Export it in `settings/__init__.py` and `raywarp/__init__.py`, list it in
+`tests/contracts/test_namespace.py`, and add a column to the table in [settings](docs/settings.md#presets) and a line to
+`MODES` in `benchmarks/renderers/raywarp.py`.
+
+### Add a scene
+
+- For a **reference image**: a small file in `tests/data/scenes/` and a line in `GOLDEN` in `tests/golden/scenes.py`.
+  `uv run pytest tests/golden -k <name> --update-golden` writes the image; look at it.
+- For the **benchmark**: a folder with a `scene.toml` ([how](benchmarks/README.md#add-a-scene)). Say where the scene
+  comes from and under which licence, then run `python tools/settings_table.py --write` to list it.
 
 ## Tests
 

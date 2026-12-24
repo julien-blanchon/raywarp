@@ -17,11 +17,10 @@ from raywarp._base.types import ShapeType
 from raywarp.core.build.variants import resolve
 from raywarp.core.trace.accel import bounds, nodes, ordered
 from raywarp.core.trace.accel.packed import PackedNodes
-from raywarp.core.trace.optix import thin_optix, wavefront
+from raywarp.core.trace.optix import thin_optix
 from raywarp.core.trace.optix.context import OptixObject
-from raywarp.core.trace.optix.device.thin_programs import ThinLaunchParams
+from raywarp.core.trace.optix.device.thin_programs import THIN_CLOSEST_BATCH, ThinLaunchParams
 from raywarp.core.trace.rays import camera as cam_rays
-from raywarp.core.trace.software_backend import SoftwareBackend
 
 # ---------------------------------------------------------------------------
 # 1. Constant-index Shepperd quaternion parity vs wp.quat_from_matrix
@@ -259,16 +258,13 @@ def test_ordered_32bit_ref_inline_and_indirect_leaves() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 4. Clearcoat 64x64 reflection queue zero overflow
+# 4. Clearcoat reflections
 # ---------------------------------------------------------------------------
 
 
-def test_clearcoat_64x64_reflection_queue_zero_overflow(monkeypatch: pytest.MonkeyPatch) -> None:
-  """Full-screen 64x64 clearcoat + glossy surface sizes `reflect_queue` for >= 2*p_batch so
-  neither top nor bottom half reflections are dropped."""
-  # Force Wavefront so this Wavefront-specific reflection queue test exercises `reflect_queue`
-  # rather than the SW BALANCED inline fast tier.
-  monkeypatch.setattr(wavefront, "inline_fast_tier", lambda *_a, **_kw: "none")
+def test_clearcoat_reflections_fill_the_image() -> None:
+  """A coat and a sharp base over the whole view, two reflection rays per pixel: no ray of the
+  top or of the bottom half is dropped."""
   b = rw.SceneBuilder()
   b.add_camera("cam", rw.scene.Camera(xform=_xform_look_at((0.0, -3.0, 0.0), (0.0, 0.0, 0.0))))
   # Full-screen clearcoat metallic wall facing the camera, plus a bright red wall behind camera.
@@ -293,13 +289,6 @@ def test_clearcoat_64x64_reflection_queue_zero_overflow(monkeypatch: pytest.Monk
     out = r.render()
     assert out.rgb is not None
     rgb = out.rgb.numpy()[0, 0].astype(np.float32) / 255.0
-    backend = cast(SoftwareBackend, r._backend)  # noqa: SLF001
-    wf = backend._wavefront  # noqa: SLF001
-    assert wf is not None
-    assert wf.scratch.rq_cap >= 2 * 64 * 64
-    queued = int(wf.scratch.reflect_queue.count.numpy()[0])
-    assert queued > 64 * 64, f"expected > 1 reflection/pixel for clearcoat, got {queued}"
-    assert queued <= wf.scratch.reflect_queue.capacity
     top_r = float(rgb[:32, :, 0].mean())
     bot_r = float(rgb[32:, :, 0].mean())
     assert top_r > 0.25 and bot_r > 0.25
@@ -350,24 +339,23 @@ def test_resolve_auto_textures_with_declared_material_texture() -> None:
 def test_optix_thin_pipeline_preallocates_capture_slot(
   monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-  """Eager `launch()` pre-allocates `(program, len(chunks), -1, -1)` so first capture never
+  """Eager `launch()` pre-allocates the captured launches' buffer so first capture never
   calls `wp.zeros`."""
   pipe = object.__new__(thin_optix.OptixThinPipeline)
   pipe.device = wp.get_device("cpu")
   pipe._destroyed = False
   pipe._owned = []
-  pipe.pipelines = {"__raygen__primary_pinhole": cast(OptixObject, SimpleNamespace(handle=1))}
+  pipe.pipelines = {THIN_CLOSEST_BATCH: cast(OptixObject, SimpleNamespace(handle=1))}
   pipe.sbts = {}
   pipe._raygen_records = {}
   pipe._params_size = thin_optix.thin_programs.thin_params_size()
   pipe._params_buf = {}
   pipe._stored = {}
-  pipe._eager_slot = None
-  traced: list[tuple[str, int, tuple[str, int, int, int]]] = []
+  traced: list[tuple[str, int, object]] = []
   monkeypatch.setattr(
     pipe,
-    "_trace_slot",
-    lambda _stream, prog, cnt, slot: traced.append((prog, cnt, slot)),
+    "dispatch",
+    lambda _stream, prog, cnt, buf: traced.append((prog, cnt, buf)),
   )
   monkeypatch.setattr(thin_optix.params_lib, "store_inputs", lambda _p: (wp.vec2ui(0, 0), 4, -1))
   monkeypatch.setattr(thin_optix, "struct_bytes", lambda _p: b"\x00" * 16)
@@ -381,11 +369,9 @@ def test_optix_thin_pipeline_preallocates_capture_slot(
     lambda _d: SimpleNamespace(capturing=lambda: cap_flag[0]),
   )
   params = ThinLaunchParams()
-  params.world_offset = 0
-  params.ray_offset = 0
 
-  pipe.launch("__raygen__primary_pinhole", params, 100)
-  cap_slot = ("__raygen__primary_pinhole", 1, -1, -1)
+  pipe.launch(THIN_CLOSEST_BATCH, params, 100)
+  cap_slot = (THIN_CLOSEST_BATCH, 1, True)
   assert cap_slot in pipe._params_buf
   pre_buf = pipe._params_buf[cap_slot]
 
@@ -397,12 +383,12 @@ def test_optix_thin_pipeline_preallocates_capture_slot(
 
   monkeypatch.setattr(wp, "zeros", _forbid_zeros)
   cut_calls: list[Callable[[wp.Stream], None]] = []
-  pipe.launch("__raygen__primary_pinhole", params, 100, cut_fn=lambda _p, launch: cut_calls.append(launch))
+  pipe.launch(THIN_CLOSEST_BATCH, params, 100, cut_fn=lambda _p, make_launch: cut_calls.append(make_launch()))
   monkeypatch.setattr(wp, "zeros", orig_zeros)
   assert pipe._params_buf[cap_slot] is pre_buf
   assert len(cut_calls) == 1 and len(traced) == 1
   cut_calls[0](optix_fake.STREAM)
-  assert traced[1:] == [("__raygen__primary_pinhole", 100, cap_slot)]
+  assert traced[1:] == [(THIN_CLOSEST_BATCH, 100, pre_buf)]
 
 
 # ---------------------------------------------------------------------------
@@ -476,49 +462,3 @@ def test_dr_resolve_pc_5_pc_6_fixes() -> None:
       assert r_no_refl.features.hit_light_cap == 0
       assert r_no_refl.features.reflection_shadows == 0
       assert r_no_refl.features.light_panels is False
-
-
-def test_wavefront_scratch_trim_release() -> None:
-  """`WavefrontScratch` grows with `refl_mult`, reports all buffers in `vram_bytes()`, trims
-  disabled feature buffers outside capture, and `release()` frees VRAM."""
-  dev = wp.get_device("cpu")
-  sc = wavefront.WavefrontScratch(dev)
-  base_bytes = sc.vram_bytes()
-  sc.ensure(
-    p_batch=2048,
-    pix_1x=2048,
-    need_reflect=True,
-    need_layers=True,
-    need_budget=True,
-    need_direct=True,
-    need_indirect=True,
-    need_shadow_aov=True,
-    need_center=True,
-    need_linking=True,
-    shadow_mult=2,
-    refl_mult=3,
-  )
-  assert sc.rq_cap >= 3 * 2048
-  full_bytes = sc.vram_bytes()
-  assert full_bytes > base_bytes + 200_000
-
-  sc.ensure(
-    p_batch=2048,
-    pix_1x=2048,
-    need_reflect=False,
-    need_layers=False,
-    need_budget=False,
-    need_direct=False,
-    need_indirect=False,
-    need_shadow_aov=False,
-    need_center=False,
-    need_linking=False,
-    shadow_mult=1,
-    refl_mult=1,
-  )
-  trimmed_bytes = sc.vram_bytes()
-  assert trimmed_bytes < full_bytes * 0.5
-  assert sc.rq_cap == 0 and sc.link_cap == 0
-
-  sc.release()
-  assert sc.vram_bytes() == base_bytes

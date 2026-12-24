@@ -21,17 +21,19 @@ SHA256 = re.compile(r"[0-9a-f]{64}")
 
 def _artifacts() -> list[hook.Artifact]:
   """Every pinned artifact."""
-  return [hook.OPTIX_HEADERS, *hook.SOURCE_ARTIFACTS.values(), *(p.release for p in hook.PLATFORMS.values())]
+  return [hook.OPTIX_HEADERS, hook.XXHASH, *hook.SOURCE_ARTIFACTS.values(), *(p.release for p in hook.PLATFORMS.values())]
 
 
 def test_pin_table() -> None:
-  """Every artifact: a sha256, an https URL on NVIDIA's GitHub at the pinned version / commit, a
-  unique file name; every platform: a release archive of the pinned version and build."""
+  """Every artifact: a sha256, an https URL on GitHub (NVIDIA's, and xxHash's header) at the pinned
+  version / commit, a unique file name; every platform: a release archive of the pinned version and
+  build."""
   artifacts = _artifacts()
   assert len({a.name for a in artifacts}) == len(artifacts)
   for a in artifacts:
     assert SHA256.fullmatch(a.sha256), a
-    assert a.url.startswith(("https://github.com/NVIDIA/", "https://raw.githubusercontent.com/NVIDIA/")), a
+    xxhash = f"https://raw.githubusercontent.com/Cyan4973/xxHash/{hook.XXHASH_COMMIT}/xxhash.h"
+    assert a.url == xxhash or a.url.startswith(("https://github.com/NVIDIA/", "https://raw.githubusercontent.com/NVIDIA/")), a
     assert "/" not in a.name and a.url.rsplit("/", 1)[-1] in (a.name, f"{hook.OPTIX_COMMIT}.tar.gz", a.name.split("-", 3)[-1])
   assert hook.OPTIX_COMMIT in hook.OPTIX_HEADERS.url and len(hook.OPTIX_COMMIT) == 40
   assert all(f"/{hook.MDL_SDK_COMMIT}/" in a.url for a in hook.SOURCE_ARTIFACTS.values()) and len(hook.MDL_SDK_COMMIT) == 40
@@ -45,6 +47,7 @@ def test_pin_table() -> None:
   assert pyproject["tool"]["setuptools"]["ext-modules"][0]["name"] == hook.BINDING
   # The sdist carries the hook and its patch.
   manifest = (ROOT / "MANIFEST.in").read_text()
+  assert str(hook.LOOPS.relative_to(ROOT)) in manifest and hook.LOOPS.is_file()
   assert "tools/native/hook.py" in manifest and str(hook.PATCH.relative_to(ROOT)) in manifest
 
 

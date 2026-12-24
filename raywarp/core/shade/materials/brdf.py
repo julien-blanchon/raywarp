@@ -19,9 +19,8 @@ MIN_PERCEPTUAL_ROUGHNESS: Final = 0.045
 DIELECTRIC_F0_SCALE: Final = 0.16
 # Floor of the DFG table's directional albedo in the multiscatter compensation 1 / dfg.y.
 _MIN_DFG_ALBEDO: Final = 1.0e-4
-# OpenPBR F82-tint grazing reference cosine mu_bar = 1 / 7 (~81.79 deg) and denominator
-# mu_bar * (1 - mu_bar)^6.
-_F82_MU_BAR: Final = 1.0 / 7.0
+# OpenPBR F82-tint denominator mu_bar * (1 - mu_bar)^6 at the grazing reference cosine
+# mu_bar = 1 / 7 (~81.79 deg).
 _F82_ONE_MINUS_MU_BAR_5: Final = (6.0 / 7.0) ** 5
 _F82_DENOM: Final = (1.0 / 7.0) * ((6.0 / 7.0) ** 6)
 
@@ -234,16 +233,6 @@ def weighted_fresnel(
   if reflectance > 0.0:
     grazing = 1.0 - metallic
   return f0, wp.vec3(grazing + metal)
-
-
-@wp.func
-def energy_compensation(
-  # In:
-  f0: wp.vec3,
-  dfg: wp.vec2,
-) -> wp.vec3:
-  """Multiscatter energy compensation 1 + f0 (1 / dfg.y − 1) (Kulla-Conty via Filament)."""
-  return wp.vec3(1.0) + f0 * (1.0 / wp.max(dfg[1], wp.static(_MIN_DFG_ALBEDO)) - 1.0)
 
 
 @wp.func(inline=True)

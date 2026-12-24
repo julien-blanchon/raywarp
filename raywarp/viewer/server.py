@@ -375,7 +375,6 @@ class ViewerServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     """Binds `address` (port 0: any free port; selects AF_INET6 for IPv6 hosts)."""
     if ":" in address[0]:
       self.address_family = socket.AF_INET6
-    super().__init__(address, Handler)
     self.render = render
     self.token = token
     self.request_timeout = request_timeout
@@ -385,6 +384,7 @@ class ViewerServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     self._active_cond = threading.Condition(self._active_lock)
     self._active_count = 0
     self._active_sockets: set[socket.socket] = set()
+    super().__init__(address, Handler)  # last: a failed bind calls `server_close`, which reads the fields above
 
   @typing.override
   def process_request(self, request: socket.socket | tuple[bytes, socket.socket], client_address: object) -> None:

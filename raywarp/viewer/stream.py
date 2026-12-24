@@ -147,12 +147,6 @@ def frame_message(info: dict[str, object], jpeg: bytes) -> bytes:
   return struct.pack(">I", len(head)) + head + jpeg
 
 
-def parse_frame(message: bytes) -> tuple[dict[str, object], bytes]:
-  """(info, JPEG) of a frame message (`frame_message`)."""
-  n = struct.unpack(">I", message[:4])[0]
-  return json.loads(message[4 : 4 + n]), message[4 + n :]
-
-
 class Stream:
   """One page's stream (see the module doc): a reader thread for the page's messages, the
   caller's thread rendering and sending (`run`)."""

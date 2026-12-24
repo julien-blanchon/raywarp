@@ -151,7 +151,7 @@ def test_rayw_round_trip(tmp_path):
   loaded = rw.Scene.load(tmp_path / "a.rayw")
   for name, array in mem.arrays().items():
     np.testing.assert_array_equal(loaded.arrays()[name], array, err_msg=name)
-  assert isinstance(loaded.images.data, np.memmap)
+  assert isinstance(loaded.images.data.base.base, np.memmap)
   assert list(loaded.materials.extras) == [-1, 0] and loaded.materials.specular_weight.dtype == np.float64
   assert loaded.material_extras.fuzz_weight[0] == 0.5 and list(loaded.material_extras.tex_material) == [fuzzy]
   assert rw.scene.model.material.INPUTS[int(loaded.material_extras.tex_input[0])] == "geometry_coat_normal"

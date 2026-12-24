@@ -17,7 +17,7 @@ from raywarp.scene.model.types import MaterialFlags
 def test_metal_weight_scales_whole_compensated_lobe(weight: float) -> None:
   base = wp.vec3(0.12, 0.45, 0.8)
   dfg = wp.vec2(0.06, 0.7)
-  compensation = brdf.energy_compensation(base, dfg)
+  compensation = wp.vec3(1.0) + base * (1.0 / dfg[1] - 1.0)  # taken from the unweighted metal
   f0, f90 = brdf.weighted_fresnel(base, 1.0, 0.5 * weight**0.5, weight)
   for cosine in (0.0, 0.05, 0.5, 1.0):
     original = brdf.f_schlick_rgb(base, wp.vec3(1.0), cosine)

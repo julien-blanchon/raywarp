@@ -68,6 +68,7 @@ def _part(mjm: mujoco.MjModel, f: int, material: int, *, shown: bool) -> Part:
     material=MaterialId(material),
     texcoord=texcoord,
     face_texcoord=face_texcoord,
+    name=mujoco.mj_id2name(mjm, mujoco.mjtObj.mjOBJ_FLEX, f) or "",
   )
 
 

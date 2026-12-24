@@ -241,6 +241,13 @@ def parse(text: str) -> IesData:
   )
 
 
+def tilt_file(text: str, directory: str) -> str | None:
+  """The file a TILT=<file> line of `text` names (looked up in `directory`), or None."""
+  lines = _lines(text)
+  mode = lines[_split_header(lines)[2]].strip()[len(_TILT_PREFIX) :].strip()
+  return None if mode.upper() in ("NONE", "INCLUDE") else os.path.join(directory, mode)
+
+
 def inline_tilt(text: str, directory: str) -> str:
   """`text` with a TILT=<file> line replaced by TILT=INCLUDE and that file's block (the file is
   looked up in `directory`, the profile's own; other files are returned unchanged).
@@ -248,12 +255,11 @@ def inline_tilt(text: str, directory: str) -> str:
   Raises:
     IesError: when the tilt file cannot be read.
   """
-  lines = _lines(text)
-  _fmt, _keywords, at = _split_header(lines)
-  mode = lines[at].strip()[len(_TILT_PREFIX) :].strip()
-  if mode.upper() in ("NONE", "INCLUDE"):
+  path = tilt_file(text, directory)
+  if path is None:
     return text
-  path = os.path.join(directory, mode)
+  lines = _lines(text)
+  at = _split_header(lines)[2]
   try:
     with open(path, encoding="latin-1") as f:
       block = f.read()

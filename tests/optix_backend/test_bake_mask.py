@@ -1,7 +1,7 @@
 """Deformables never occlude a shared bake (the GI probes and their placement, the light grid) on
 either backend: the software bakes hide their parts (`baked.Baked._hide_flex`), the OptiX bakes'
 rays leave out their identity instances' visibility-mask bit (`trace.BAKE_RAY_MASK`). GPU-free:
-the instance records through the OptiX stand-in, and the programs' generated source."""
+the instance records through the OptiX stand-in."""
 
 from __future__ import annotations
 
@@ -9,13 +9,10 @@ import pytest
 import warp as wp
 from conftest import make_scene, no_default_device
 from fixtures import optix_fake
-from fixtures.optix_codegen import cuda_source
 
 import raywarp as rw
 from raywarp._base.records import record_field
 from raywarp.core.trace.optix import accel
-from raywarp.core.trace.optix.device import intrinsics as optix_device
-from raywarp.core.trace.optix.device import thin_programs
 from raywarp.core.trace.optix.device import trace as rt_trace
 
 # A cloth over a floor and a moving sphere (a per-world curve GAS beside the deformable's).
@@ -66,24 +63,3 @@ def _cpu_device():
   """The scene on the CPU device (the stand-in's stream is the CPU's)."""
   with wp.ScopedDevice("cpu"):
     yield
-
-
-@pytest.fixture
-def _headers(tmp_path, monkeypatch):
-  """`device.build_options` only checks that the SDK header exists: codegen never reads it."""
-  (tmp_path / "optix_device.h").write_text("")
-  monkeypatch.setattr(optix_device, "INCLUDE_DIR", tmp_path)
-
-
-@pytest.mark.usefixtures("_headers")
-def test_thin_programs_apply_bake_ray_mask():
-  """The fixed thin OptiX module masks deformables out via `BAKE_RAY_MASK` when `THIN_BAKE_MASK`
-  is set in `trace_flags`, while keeping all instances for render rays."""
-  import inspect
-
-  src = inspect.getsource(thin_programs.build_thin)
-  assert "THIN_BAKE_MASK" in src and "BAKE_RAY_MASK" in src
-  with wp.ScopedDevice("cpu"):
-    closest = cuda_source(thin_programs.build_thin(thin_programs.THIN_CLOSEST_BATCH))
-    shadow = cuda_source(thin_programs.build_thin(thin_programs.THIN_SHADOW_BATCH))
-  assert "mjpbr_optix::trace_closest(" in closest and "mjpbr_optix::trace_shadow(" in shadow

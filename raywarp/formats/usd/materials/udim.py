@@ -102,6 +102,15 @@ def find(
   return found[key]
 
 
+def tile_files(found: dict[tuple[str, str], UdimSet | None]) -> set[str]:
+  """Every file that is, or would be once it exists, a tile of the sets in `found` (`find`)."""
+  templates = [
+    os.path.join(os.path.dirname(layer), template) if tiles is None else tiles.template
+    for (layer, template), tiles in found.items()
+  ]
+  return {t.replace(_TOKEN, str(n)) for t in templates if not files.is_packaged(t) for n in range(_FIRST, _LAST + 1)}
+
+
 def template_layer(attr: Usd.Attribute, time: util.Time | None = None) -> Sdf.Layer | None:
   """The layer whose authored file value anchors attribute `attr`'s UDIM path (None: none)."""
   t = util.current_time() if time is None else time

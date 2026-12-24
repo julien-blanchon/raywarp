@@ -7,6 +7,7 @@ import dataclasses
 from typing import TYPE_CHECKING, final
 
 from raywarp.core.outputs.render_outputs import Buffers
+from raywarp.settings.outputs import internal_sqrt_hdr
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.cameras import CameraRig
@@ -16,7 +17,8 @@ if TYPE_CHECKING:
 
 def _traced(settings: RenderSettings, written: Outputs) -> Outputs:
   """`written` without the display color, which the display writes; the alpha output needs the
-  traced coverage and keeps it."""
+  traced coverage and keeps it. A requested "hdr" output is TAA's result, not the traced image."""
+  written = dataclasses.replace(written, hdr=internal_sqrt_hdr())
   rgb = settings.outputs.rgb
   if settings.deferred_display() and (rgb is None or not rgb.alpha):
     return dataclasses.replace(written, rgb=None, luminance=None)

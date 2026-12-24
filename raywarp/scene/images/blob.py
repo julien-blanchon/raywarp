@@ -11,12 +11,12 @@ from __future__ import annotations
 import collections
 import concurrent.futures
 import dataclasses
-import os
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Iterator, Sequence
 from typing import Final
 
 import numpy as np
 
+from raywarp._base.threads import process_cores
 from raywarp.scene.images.decode import ImageInfo, ImageSource, decode_base, image_nbytes
 from raywarp.scene.images.mips import mip_chain, mip_count
 from raywarp.scene.model.tables import texel_digest
@@ -24,22 +24,22 @@ from raywarp.scene.model.types import Column, Texels
 
 # Working memory of the decodes in flight [bytes].
 DECODE_BYTES: Final = 4 << 30
-# Worker threads by default: the CPU count, at most this.
+# Worker threads by default: the process's cores, at most this.
 MAX_THREADS: Final = 32
 # Bytes of a float32 component: mip filtering works on float32 copies of a level.
 _F32_BYTES: Final = 4
 
 
 def worker_count(threads: int | None) -> int:
-  """Worker count: `threads` (at least 1), else (None) the CPU count, at most MAX_THREADS.
+  """Worker count: `threads` (at least 1), else (None) the process's cores, at most MAX_THREADS.
 
   Raises:
     ValueError: for a `threads` below 1.
   """
   if threads is None:
-    return min(MAX_THREADS, os.cpu_count() or 1)
+    return min(MAX_THREADS, process_cores())
   if threads < 1:
-    raise ValueError(f"worker threads must be at least 1 (None: the CPU count), got {threads}")
+    raise ValueError(f"worker threads must be at least 1 (None: one per core), got {threads}")
   return threads
 
 
@@ -122,14 +122,3 @@ def decode_all(
       yield waiting.popleft()[0].result()
   finally:
     pool.shutdown(cancel_futures=True)
-
-
-def parallel_map[T, R](fn: Callable[[T], R], items: Sequence[T], threads: int | None) -> list[R]:
-  """`[fn(x) for x in items]` on `worker_count(threads)` threads (in order)."""
-  if not items:
-    return []
-  workers = worker_count(threads)
-  if workers == 1 or len(items) == 1:
-    return [fn(x) for x in items]
-  with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-    return list(pool.map(fn, items))

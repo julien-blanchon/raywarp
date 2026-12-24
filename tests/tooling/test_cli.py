@@ -12,6 +12,7 @@ import warp as wp
 
 from raywarp import cli
 from raywarp.cache import prune
+from raywarp.cache.paths import cache_dir
 from raywarp.cli import convert, record, warmup
 from raywarp.core.build import programs
 
@@ -85,7 +86,16 @@ def test_warmup_compiles_every_program_once_and_again_after_an_edit(
 def test_info_on_a_cpu_machine(monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
   monkeypatch.setattr(wp, "get_cuda_device_count", lambda: 0)
   assert cli.main(["info"]) == 0
-  assert "CPU (no CUDA device)" in capsys.readouterr().out
+  out = capsys.readouterr().out
+  assert "CPU (no CUDA device)" in out
+  assert f"raywarp cache  {cache_dir()}" in out and f"warp cache     {wp.config.kernel_cache_dir}" in out
+
+
+@pytest.mark.parametrize("command", [["view"], ["record", "a.usd", "a.mp4"], ["profile", "a.usd"]])
+def test_without_a_gpu_a_command_names_the_cpu_option(command: list[str], monkeypatch: pytest.MonkeyPatch) -> None:
+  monkeypatch.setattr(wp, "get_cuda_device_count", lambda: 0)
+  with pytest.raises(SystemExit, match=r"no CUDA GPU is available \(use --device cpu\)"):
+    cli.main(command)
 
 
 def test_convert_writes_mjcf_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

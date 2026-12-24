@@ -814,14 +814,12 @@ def load_gltf_document(path: Path) -> GltfDocument:
   """
   with path.open("rb") as fh:
     head = fh.read(4)
-  if head == _GLB_MAGIC:
-    json_bytes, bin_offset, bin_length = _read_glb(path)
-    raw = json.loads(json_bytes.decode("utf-8"))
-    if not isinstance(raw, Mapping):
-      raise ValueError(f"{path}: glTF root must be a JSON object")
-    return _build_document(cast("RawDict", raw), bin_path=path, bin_offset=bin_offset, bin_length=bin_length)
-  with path.open("r", encoding="utf-8-sig") as fh:
-    raw = json.load(fh)
+  binary = head == _GLB_MAGIC
+  json_bytes, bin_offset, bin_length = _read_glb(path) if binary else (path.read_bytes(), -1, 0)
+  try:
+    raw = json.loads(json_bytes.decode("utf-8-sig"))
+  except ValueError as error:  # not UTF-8, or not JSON
+    raise ValueError(f"{path}: not a glTF file, or a damaged one ({error})") from error
   if not isinstance(raw, Mapping):
     raise ValueError(f"{path}: glTF root must be a JSON object")
-  return _build_document(cast("RawDict", raw))
+  return _build_document(cast("RawDict", raw), bin_path=path if binary else None, bin_offset=bin_offset, bin_length=bin_length)

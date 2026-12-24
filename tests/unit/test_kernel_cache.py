@@ -19,18 +19,17 @@ XML = """
 </mujoco>
 """
 
-# (setting, new value, compile-time).
+# (setting, new value, compile-time: on every tracer, or on the software tracer alone).
 CHANGES = [
-  ("performance.render_order", "world", False),
-  ("post.tone_mapper", "aces", False),
-  ("shadows.enabled", False, True),
-  ("aa.spp", 2, False),
-  ("exposure.ev100", 14.0, False),
-  ("reflections.max_roughness", 0.3, False),
+  ("post.tone_mapper", "aces", "never"),
+  ("shadows.enabled", False, "every"),
+  ("aa.spp", 2, "never"),
+  ("exposure.ev100", 14.0, "never"),
+  ("reflections.max_roughness", 0.3, "never"),
   # Run-time switches of the deferred display: on under manual exposure they add its HDR / depth
-  # output (the software build's output word, so its Features change).
-  ("grading.saturation", 0.5, True),
-  ("lighting.contact_ao", 1.0, True),
+  # output, which only the software build's Features name (OptiX reads it when it runs).
+  ("grading.saturation", 0.5, "software"),
+  ("lighting.contact_ao", 1.0, "software"),
 ]
 
 
@@ -46,7 +45,7 @@ def test_change_after_first_render(scene, field, value, compiled):
   np.testing.assert_allclose(s.rgb(), expected.rgb(), atol=1.5 / 255)
   np.testing.assert_array_equal(s.seg(), expected.seg())
   # Compile-time settings update Features; runtime ones keep the same Features.
-  assert (s.r.features != features) == compiled
+  assert (s.r.features != features) == (compiled in ("every", features.traversal))
 
 
 def test_same_features_share_a_kernel(scene):

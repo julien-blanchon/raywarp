@@ -33,7 +33,7 @@ from raywarp.integrations.mujoco import lights as mj_lights
 from raywarp.integrations.mujoco import materials as mj_materials
 from raywarp.integrations.mujoco import meshes as mj_meshes
 from raywarp.integrations.mujoco._cameras import mjm_cameras
-from raywarp.integrations.mujoco.binding import BATCHED_NDIM, MjwBinding, dynamic_geoms, moving_lights
+from raywarp.integrations.mujoco.binding import BATCHED_NDIM, PUT_DATA, MjwBinding, dynamic_geoms, moving_lights
 from raywarp.integrations.mujoco.capabilities import Content, content
 from raywarp.integrations.mujoco.environment import environment
 from raywarp.integrations.mujoco.hfield import HeightFields, height_fields
@@ -174,9 +174,17 @@ def scene(  # noqa: PLR0913  # the model, its device copy, its data and keyword-
       instead of the model's geoms, materials and skybox: an `adapter` option raises.
 
   Raises:
+    TypeError: for swapped models, or MuJoCo's own model or data in place of MuJoCo Warp's.
     ValueError: for a model with nothing to render in the enabled groups, extra lights in
       `lighting`, `options.emissive_lights=True`, or an `adapter` option beside `usd_stage`.
   """
+  if isinstance(mjm, mjw.Model) or isinstance(m, mujoco.MjModel):
+    raise TypeError(
+      f"scene(mjm, m) needs a mujoco.MjModel and its mujoco_warp.Model, got {type(mjm).__name__} and {type(m).__name__}: "
+      "use m = mujoco_warp.put_model(mjm), then scene(mjm, m) (examples/mujoco_cpu.py)"
+    )
+  if isinstance(d, mujoco.MjData):
+    raise TypeError(f"scene(mjm, m, d) needs a mujoco_warp.Data, got mujoco.MjData: {PUT_DATA}")
   if usd_stage is not None:
     from raywarp.integrations.mujoco.from_usd import from_usd as mujoco_from_usd  # noqa: PLC0415  # optional usd extra
 

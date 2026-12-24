@@ -1,6 +1,6 @@
 [build-system]
 # swig: the MDL SDK binding is generated at install time. A source build downloads the pinned
-# NVIDIA MDL SDK and OptiX header artifacts (tools/native/hook.py), so it needs network access.
+# NVIDIA MDL SDK, OptiX headers and xxhash.h (tools/native/hook.py), so it needs network access.
 requires = ["setuptools>=77", "swig==4.2.1.post0"]
 build-backend = "setuptools.build_meta"
 
@@ -27,7 +27,8 @@ requires-python = ">=3.12"
 dependencies = [
     "numpy",
     "pillow",
-    "warp-lang>=1.18,<1.21",
+    # Exactly the releases of raywarp/_warp_versions.py (tests/contracts/test_warp_private.py).
+    "warp-lang>=1.18.0,!=1.19.*,<=1.20.1",
 ]
 
 [project.urls]
@@ -74,6 +75,15 @@ video = [
 ]
 all = [
     "raywarp[mujoco,newton,usd,video]",
+]
+
+[tool.uv]
+# `uv sync` and `uv run` install raywarp again when what its build compiles changes.
+cache-keys = [
+    {file = "pyproject.toml"},
+    {file = "tools/native/hook.py"},
+    {file = "tools/native/mdl/*"},
+    {file = "raywarp/scene/images/loops/loops.cpp"},
 ]
 
 [[tool.uv.index]]
@@ -131,8 +141,8 @@ warp-lang = {index = "nvidia"}
 [tool.ruff]
 line-length = 128
 indent-width = 2
-# Not maintained code: run outputs, the knowledge base, the native wheels' submodules.
-extend-exclude = ["context", "third_party", "*.ipynb", "results", "internal/results", "internal/research"]
+# Not maintained code: run outputs, reference repositories.
+extend-exclude = ["context", "third_party", "*.ipynb", "results"]
 
 [tool.ruff.lint]
 # ANN401 no `Any`, ARG no unused arguments (an imposed signature is
@@ -182,10 +192,8 @@ max-statements = 60
 # (PLC0415); they read the private state they measure or test (SLF001).
 "benchmarks/**" = ["D", "ANN401", "ARG", "C901", "PLR0915", "E402", "PLC0415", "SLF001"]
 "tools/**" = ["D", "ANN401", "ARG", "C901", "PLR0915", "E402", "PLC0415", "SLF001"]
-"internal/**" = ["D", "ANN401", "ARG", "C901", "PLR0915", "E402", "PLC0415", "SLF001"]
 # Tests also hold long MJCF strings (E501).
 "tests/**" = ["D", "ANN401", "ARG", "C901", "PLR0915", "E501", "E402", "PLC0415", "SLF001"]
-"internal/tests/**" = ["D", "ANN401", "ARG", "C901", "PLR0915", "E501", "E402", "PLC0415", "SLF001"]
 "conftest.py" = ["D", "ANN401", "ARG", "C901", "PLR0915", "E501", "E402", "PLC0415", "SLF001"]
 # Vendored MuJoCo Warp code, kept close to upstream.
 "raywarp/core/trace/accel/primitives.py" = ["D205", "RUF059"]
@@ -201,12 +209,10 @@ docstring-code-format = true
 docstring-code-line-length = 100
 
 [tool.pytest.ini_options]
-# internal/tests: the development repository's tests of internal/ (absent from the public export).
-testpaths = ["tests", "internal/tests"]
-# "." for `tools.<module>`, `internal.<package>` and the root conftest (`from conftest import ...`);
-# "tests" for `from fixtures import ...`; the internal benchmark scripts and tools import their
-# siblings as top-level modules.
-pythonpath = [".", "tests", "internal/benchmarks", "internal/tools", "tools"]
+testpaths = ["tests"]
+# "." for `tools.<module>` and the root conftest (`from conftest import ...`); "tests" for
+# `from fixtures import ...`; "tools" for the scripts that tests import as top-level modules.
+pythonpath = [".", "tests", "tools"]
 # Every test: `pytest -m "slow or not slow"` (a later -m replaces this one).
 addopts = ["-m", "not slow"]
 markers = ["slow: needs more than ~5 s on the CPU even when made small (the reason is next to the mark); runs at wave gates (--full)"]
@@ -214,7 +220,8 @@ markers = ["slow: needs more than ~5 s on the CPU even when made small (the reas
 faulthandler_timeout = 900
 
 # The build hook (tools/native/hook.py) bundles the pinned OptiX headers and MDL SDK in
-# raywarp/_native and builds the MDL SDK binding for the stable ABI (cp312-abi3 wheels).
+# raywarp/_native, builds the MDL SDK binding for the stable ABI (cp312-abi3 wheels) and compiles the
+# host loops (raywarp/scene/images/loops).
 [tool.setuptools]
 ext-modules = [{name = "raywarp._native.mdl._pymdlsdk", sources = [], py-limited-api = true}]
 
@@ -224,11 +231,11 @@ build_ext = "tools.native.hook.BuildNative"
 [tool.distutils.bdist_wheel]
 py-limited-api = "cp312"
 
-# Only the library: benchmarks/, tools/, tests/ and internal/ never ship (MANIFEST.in prunes them
-# from the sdist too).
+# Only the library: benchmarks/, tools/ and tests/ never ship (MANIFEST.in prunes them from the
+# sdist too).
 [tool.setuptools.packages.find]
 include = ["raywarp*"]
-exclude = ["internal*", "benchmarks*", "tests*", "tools*"]
+exclude = ["benchmarks*", "tests*", "tools*"]
 
 # Pyrefly with the `typing` extra. The `default` preset: `basic` hides shape errors.
 [tool.pyrefly]
@@ -238,10 +245,6 @@ python-version = "3.12"
 # Test directories whose files import each other (pytest puts a test file's directory on sys.path).
 search-path = [
   ".",
-  "internal/benchmarks",
-  "internal/benchmarks/competitors",
-  "internal/benchmarks/report",
-  "internal/tools",
   "tools",
   "tests",
   "tests/contracts",
@@ -254,7 +257,6 @@ search-path = [
 project-includes = [
   "raywarp",
   "tests",
-  "internal/tests",
   "conftest.py",
   "benchmarks",
   # The public kernel-audit and release tooling (the rest of tools/ is outside the gate).
@@ -384,7 +386,9 @@ unknown-return-type = "error"
 [tool.setuptools.package-data]
 "*" = ["py.typed", "*.pyi", "*.npz"]
 # The compiled OptiX programs (tools/release/optix_programs.py writes them before a wheel is built).
-"raywarp.data" = ["optix/*.ptx.xz"]
+"raywarp.data" = ["optix/*/*.ptx.xz"]
+# What loops.bin was compiled from (checked at import) and the license of the xxhash.h in it.
+"raywarp.scene.images.loops" = ["loops.cpp", "LICENSE.xxhash.txt"]
 "raywarp.viewer" = ["static/*.html", "static/*.js", "static/*.css"]
 # Omniverse's MDL library (Omniverse Core Materials 2.1.4, BSD-3), read by the USD adapter.
 "raywarp.formats.usd.materials.mdl" = ["library/*.md", "library/Base/*.mdl", "library/Ue4/*.mdl", "library/mdl/*/*.mdl"]

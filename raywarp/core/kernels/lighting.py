@@ -10,9 +10,8 @@ from typing import Literal, cast, overload
 import warp as wp
 
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.features import Features, small_form
+from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.generic import concrete, specialize
-from raywarp.core.shade.lights import sources
 from raywarp.core.shade.materials import brdf, material, openpbr_lobes
 from raywarp.core.shade.materials.material import COAT_F0, Lobes
 
@@ -316,19 +315,3 @@ def make_bsdf_eval(f: Features, *, split: bool = False) -> BsdfEval | BsdfEvalSp
       return layers(lobes, wp.cw_mul(diff_base + spec_base, scale), coat, coat_nol, sheen)
 
   return cast(BsdfEvalSplit, bsdf_eval) if split else cast(BsdfEval, bsdf_eval)
-
-
-def make_exact_test(f: Features):
-  """exact(geo, lit, worldid, li, point, normal): whether the light loop of `f` shades light `li`
-  exactly at the point (`sources.make_exact_test`; the small table's loop: every light)."""
-  if small_form(f.light_forms):
-    return sources.make_exact_test(nlight=f.nlight, culling=False, cap=0, has_spot=f.has_spot, ies=f.ies, bound=f.bound)
-  return sources.make_exact_test(
-    nlight=f.nlight,
-    culling=f.culling,
-    cap=f.light_cap,
-    has_spot=f.has_spot,
-    ies=f.ies,
-    bound=f.bound,
-    counts=sources.counts_of(f, sources.CAMERA_CAP),
-  )

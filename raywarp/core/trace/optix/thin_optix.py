@@ -22,17 +22,15 @@ import warp as wp
 
 from raywarp._base.identity import Same
 from raywarp.core.kernels.abi import structs as kernel_structs
-from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_HDR, OUT_HDR_SQRT, OUT_INDIRECT
+from raywarp.core.kernels.abi import toggles
+from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DIRECT, OUT_HDR, OUT_HDR_SQRT, OUT_INDIRECT
 from raywarp.core.kernels.wf_common import (
   CAM_PINHOLE,
-  THIN_DIRECT_SHADOW,
-  THIN_LIGHT_LINKING,
   THIN_REFLECT,
   THIN_SINGLE_CAM,
+  THIN_TINTED_SHADOWS,
   ClosestBatch,
   ShadowBatch,
-  VisBuffer,
-  WavefrontChunk,
   WavefrontGeo,
 )
 from raywarp.core.pipeline.platform.device import device_caps, stream_handle
@@ -63,16 +61,17 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RICH_BOUNCE,
   RICH_CENTRED_FIRST,
   RICH_COATED,
-  RICH_F_LIGHT_LINKING,
   RICH_GLASS,
   RICH_GLASS_BOUNCE,
   RICH_GLASS_WALK,
   RICH_LIGHT_CAP,
   RICH_LIGHT_GRID,
+  RICH_LIGHT_LINKING,
   RICH_LIGHT_PANELS,
   RICH_RAY_DOF,
   RICH_REFL,
   RICH_ROLLING_SHUTTER,
+  RICH_SHADOW,
   RICH_SOFT_SHADOWS,
   RICH_TAA_MOTION,
   RICH_TEXTURED,
@@ -83,25 +82,39 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RQ_COAT_WEIGHT,
   RQ_COUNT,
   RQ_COUNTS,
-  RQ_GLASS_ACCUM,
   RQ_GLASS_PIXEL,
-  RQ_GLASS_RES_CAP,
-  RQ_GLASS_RESOLVE,
   RQ_LAYER_CAP,
   RQ_LAYER_DIR,
   RQ_LAYER_ORIGIN,
   RQ_LAYER_PIXEL,
   RQ_LAYER_SHARE,
   RQ_NORMALS_HEAD,
+  RQ_NOTHING,
   RQ_OPEN_SPR,
   RQ_ORIGIN_CONE,
   RQ_PIX_ID,
-  RQ_PRIM_RAD,
   RQ_PTRS_LEN,
   RQ_RAY_DIR,
+  RQ_SHADOW_HEAD,
+  RQ_SHADOW_LIT,
+  RQ_SHADOW_MARK,
+  RQ_SHADOW_ORIGIN,
+  RQ_SHADOW_PIXEL,
+  RQ_SHADOW_RAY,
+  RQ_SHADOW_RAYS,
+  RQ_SHADOW_REST,
+  RQ_SHADOW_SHARE,
+  RQ_SHADOW_SURFACE,
+  RQ_SUM,
+  RQ_SUM_CAP,
+  RQ_SUM_PIXEL,
+  RQ_UNSCALE,
   RQ_WT_CSPR,
+  SHADOW_LAMPS,
   RichLaunchParams,
   RichPrograms,
+  ShadowRest,
+  ShadowSurface,
   rich_anyhit_programs,
   rich_bound_entries,
   rich_geo_from,
@@ -117,8 +130,6 @@ from raywarp.core.trace.optix.device.thin_programs import (
   intersection_name,
   thin_anyhit_programs,
   thin_geo_from,
-  thin_raygen_name,
-  thin_shadow_batch_from,
 )
 from raywarp.core.trace.optix.group import CURVES, HitGroups
 from raywarp.core.trace.optix.pipeline import (
@@ -134,7 +145,7 @@ from raywarp.core.trace.optix.pipeline import (
 from raywarp.core.trace.optix.rich_post import (
   launch_filter_soft_shadows,
   make_precompute_rolling_shutter,
-  make_resolve_glass_refl,
+  make_resolve_pixels,
   make_write_rich_motion,
   make_zero_optix_refl_queue,
 )
@@ -143,6 +154,7 @@ if TYPE_CHECKING:
   from collections.abc import Callable, Sequence
 
   from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
+  from raywarp.core.pipeline.cameras import CameraRig
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.shade.lights.punctual import Lights
   from raywarp.core.shade.materials.material import LayeredMaterials
@@ -156,26 +168,35 @@ OPTIX_REFL_CHUNK_THREADS: Final = 4_194_304
 # Room for every ray a part can have (4 per pixel) would double the queue's memory to save almost
 # empty launches (at most 1 % of a frame of 64 worlds); the real number is known on the GPU only.
 REFL_QUEUE_RAYS: Final = OPTIX_REFL_CHUNK_THREADS
+# Most memory of the points with shadow rays: 16 worlds of 512x512 to a part in BALANCED (9 rays,
+# 152 bytes each). A frame that shades more lamps exactly renders in smaller parts.
+SHADOW_BYTES: Final = 5 << 27
+
+
+def _shadow_point_bytes(rays: int, *, surface: bool, rest: bool, head: bool) -> int:
+  """Memory of a point with `rays` shadow rays: mark, origin, three lights, 8 bytes a ray, and what
+  `_ensure_refl_queue` adds."""
+  size = wp.types.type_size_in_bytes
+  return 4 + 12 + 3 * 8 + 8 * rays + surface * size(ShadowSurface) + rest * size(ShadowRest) + head * 12
 
 
 @final
 @dataclasses.dataclass
 class _OptixReflQueueBufs:
-  """The queue of reflection rays: the pixel pass writes them, the bounce pass traces them.
+  """What the pixel programs leave to the launches after them, and the table of the addresses.
 
-  One array per field of a ray, and the table of their addresses the programs read. A ray takes
-  52 bytes with glass, 60 without, and 16 more with a coat."""
+  Reflection rays, one array per field: 52 bytes each, 16 more with a coat. `pixel_sum`: where the
+  light of a pixel of several launches is summed, for the pixel in `sum_pixel`. Points with shadow
+  rays: the arrays of `RQ_SHADOW_MARK` ..., with `shadow_rays` rays each."""
 
   capacity: int
   res_cap: int
   coated: bool
-  glass: bool
-  has_prim_rad: bool
-  glass_accum_floats: int
+  split: bool
   count: wp.array1d[int]
   ray_count: wp.array1d[int]
   pix_id: wp.array1d[wp.vec2ui]
-  prim_rad: wp.array1d[wp.vec4h]
+  unscale: wp.array1d[wp.float32]
   origin_cone: wp.array1d[wp.vec4]
   ray_dir: wp.array1d[wp.uint32]
   open_spr: wp.array1d[wp.vec4h]
@@ -184,20 +205,32 @@ class _OptixReflQueueBufs:
   coat_dir: wp.array1d[wp.uint32]
   coat_open: wp.array1d[wp.vec4h]
   coat_weight: wp.array1d[wp.uint32]
-  glass_accum: wp.array1d[wp.float32]
-  glass_resolve: wp.array1d[wp.vec2ui]
+  pixel_sum: wp.array1d[wp.vec4]
+  sum_pixel: wp.array1d[wp.vec2ui]
   layers: int
   layer_origin: wp.array1d[wp.vec4]
   layer_dir: wp.array1d[wp.uint32]
   layer_share: wp.array1d[wp.vec4h]
   layer_pixel: wp.array1d[wp.vec2i]
   glass_pixel: wp.array1d[wp.vec2i]
+  shadow_rays: int
+  shadow_surface: wp.array1d[ShadowSurface] | None
+  shadow_rest: wp.array1d[ShadowRest] | None
+  shadow_head: wp.array1d[wp.vec3] | None
+  shadow_mark: wp.array1d[int]
+  shadow_origin: wp.array1d[wp.vec3]
+  shadow_pixel: wp.array1d[wp.vec2ui]
+  shadow_lit: wp.array1d[wp.vec2ui]
+  shadow_share: wp.array1d[wp.vec2ui]
+  shadow_ray: wp.array1d[wp.vec2ui]
   ptrs: wp.array1d[wp.uint64]
 
 
 type ThinPipelineLike = OptixThinPipeline | OptixThinFastPipeline | OptixThinFastRichPipeline
 # Called with each OptiX launch of a captured frame: its pipelines and what enqueues it.
-type CutFn = Callable[[ThinPipelineLike, Callable[[wp.Stream], None]], None]
+# Called with a pipeline and what makes its launch: the launch runs at each replay, and is made
+# outside the capture.
+type CutFn = Callable[[ThinPipelineLike, Callable[[], Callable[[wp.Stream], None]]], None]
 type BoundEntries = tuple[tuple[int, str], ...]
 
 
@@ -219,6 +252,12 @@ def _dummy_u32(device_str: str) -> wp.array1d[wp.uint32]:
 @functools.cache
 def _dummy_f32(device_str: str) -> wp.array1d[wp.float32]:
   return wp.empty(0, dtype=wp.float32, device=wp.get_device(device_str))
+
+
+def _hit_record(raygen: ModuleRecord) -> ModuleRecord:
+  """The compile options of the hit programs beside a raygen: without its constants, so that every
+  scene and setting shares them (OptiX lets the modules of a pipeline bind different values)."""
+  return dataclasses.replace(raygen, bound=())
 
 
 @final
@@ -277,7 +316,6 @@ class _OptixPipelineBase:
     self._params_size = params_size
     self._params_buf: dict[object, wp.array[wp.uint32, [int, int]]] = {}
     self._stored: dict[object, tuple[bytes, int] | None] = {}
-    self._eager_slot: object = None
 
   def _record(self, max_registers: int, bound: BoundEntries = ()) -> ModuleRecord:
     """The compile options of this scene's modules."""
@@ -328,14 +366,15 @@ class _OptixPipelineBase:
     return _HitPrograms(options.pipeline, misses, hitgroups, _records(misses, self.device), _records(hitgroups, self.device))
 
   def _link(self, token: str, source: ProgramSource, record: ModuleRecord) -> None:
-    """Links the pipeline `token` of raygen `source` and the scene's hit programs, both compiled
-    with `record`."""
+    """Links the pipeline `token` of raygen `source`, compiled with `record`, and the scene's hit
+    programs (`_hit_record`)."""
     if device_caps(self.device).capturing():
       raise RuntimeError(f"the OptiX pipeline {token} must be linked outside a capture first")
-    raygen_module, hit_module = modules.load(self._ctx, [(source, record), (self._hits, record)])
-    hits = self._hit_programs.get(record)
+    hit_record = _hit_record(record)
+    raygen_module, hit_module = modules.load(self._ctx, [(source, record), (self._hits, hit_record)])
+    hits = self._hit_programs.get(hit_record)
     if hits is None:
-      hits = self._hit_programs[record] = self._build_hit_programs(hit_module, record)
+      hits = self._hit_programs[hit_record] = self._build_hit_programs(hit_module, hit_record)
     raygen = self._group(_single(api.PROGRAM_GROUP_KIND_RAYGEN, raygen_module, source.program))
     self.pipelines[token] = self._link_pipeline(hits.options, [raygen, *hits.misses, *hits.hitgroups])
     self._raygen_records[token] = _records([raygen], self.device)
@@ -424,7 +463,7 @@ class _OptixPipelineBase:
 
 @final
 class OptixThinPipeline(_OptixPipelineBase):
-  """The wavefront renderer's pipelines: each raygen traces a batch of rays and stores the hits."""
+  """The pipelines of the ray batches: each raygen traces a batch of rays and stores the hits."""
 
   def __init__(self, scene: accel.OptixScene, device: wp.Device) -> None:
     """No pipeline yet: compiled and linked at their first launch."""
@@ -436,88 +475,47 @@ class OptixThinPipeline(_OptixPipelineBase):
       params_size=thin_programs.thin_params_size(),
     )
 
-  def _ensure_pipeline(self, program: str) -> None:
-    """Links `program`'s pipeline on first use."""
+  def prepare(self, program: str, max_count: int = 1) -> None:
+    """Links `program`'s pipeline and allocates what `launch` needs inside a CUDA graph capture, for
+    up to `max_count` rays."""
     if program not in self.pipelines:
       self._link(program, ThinPrograms(program), self._record(THIN_MAX_REGISTERS))
-      cap_slot = (program, 1, -1, -1)
-      if cap_slot not in self._params_buf:
-        self._params_buf[cap_slot] = wp.zeros((1, self._params_size // 4), dtype=wp.uint32, device=self.device)
-
-  def prepare(self, program: str, max_count: int = 1) -> None:
-    """Eagerly links `program`'s OptiX pipeline and allocates its capture parameter buffer outside
-    a CUDA graph capture (used by disk-cached periodic/dynamic GI before Frame 1 capture)."""
-    self._ensure_pipeline(program)
-    nchunk = max(1, (max(max_count, 1) + MAX_LAUNCH - 1) // MAX_LAUNCH)
-    cap_slot = (program, nchunk, -1, -1)
-    if cap_slot not in self._params_buf:
-      self._params_buf[cap_slot] = wp.zeros((nchunk, self._params_size // 4), dtype=wp.uint32, device=self.device)
+    self._params(program, _chunks(max(max_count, 1)), captured=True)
     wp.load_module(params_lib.store_words.module, device=self.device)
 
-  def launch(
-    self,
-    program: str,
-    params: ThinLaunchParams,
-    count: int,
-    cut_fn: CutFn | None = None,
-  ) -> None:
-    """Stores `params` (cached when unchanged) and launches `program` over `count` 1D indices."""
+  def _params(self, program: str, rows: int, *, captured: bool) -> wp.array[wp.uint32, [int, int]]:
+    """The buffer of `program`'s launch parameters: captured launches have one of their own."""
+    slot = (program, rows, captured)
+    if slot not in self._params_buf:
+      self._params_buf[slot] = wp.zeros((rows, self._params_size // 4), dtype=wp.uint32, device=self.device)
+    return self._params_buf[slot]
+
+  def launch(self, program: str, params: ThinLaunchParams, count: int, cut_fn: CutFn | None = None) -> None:
+    """Stores `params` (unless they are those of the last launch) and launches `program` over
+    `count` threads."""
     if count <= 0:
       return
-    self._ensure_pipeline(program)
-    nchunk = (count + MAX_LAUNCH - 1) // MAX_LAUNCH
     capturing = device_caps(self.device).capturing()
     if not capturing:
-      cap_slot = (program, nchunk, -1, -1)
-      if cap_slot not in self._params_buf:
-        self._params_buf[cap_slot] = wp.zeros((nchunk, self._params_size // 4), dtype=wp.uint32, device=self.device)
-    slot = (program, nchunk, -1, -1) if capturing else (program, nchunk, params.world_offset, params.ray_offset)
-    buf = self._params_buf.get(slot)
+      self.prepare(program, count)
+    rows = _chunks(count)
+    slot = (program, rows, capturing)
+    buf = self._params(program, rows, captured=capturing)
     key = None if capturing else (struct_bytes(params), count)
-    if key is not None and buf is not None and self._stored.get(slot) == key:
-      self._eager_slot = slot
-    else:
+    if key is None or self._stored.get(slot) != key:
       words, nword, offset_word = params_lib.store_inputs(params)
-      if buf is None:
-        if not capturing and len(self._params_buf) >= 64:
-          # Drain in-flight optixLaunch reads on this stream before freeing cached param buffers.
-          wp.synchronize_stream(wp.get_stream(self.device))
-          for k in [k for k in self._params_buf if isinstance(k, tuple) and k[2] != -1]:
-            self._params_buf.pop(k, None)
-            self._stored.pop(k, None)
-        buf = self._params_buf[slot] = wp.zeros((nchunk, nword), dtype=wp.uint32, device=self.device)
-      per = MAX_LAUNCH if nchunk > 1 else 0
       wp.launch(
         params_lib.store_words,
-        dim=(nchunk, nword),
-        inputs=[words, nword, offset_word, wp.int64(per)],
+        dim=(rows, nword),
+        inputs=[words, nword, offset_word, wp.int64(MAX_LAUNCH if rows > 1 else 0)],
         outputs=[buf],
         device=self.device,
       )
       self._stored[slot] = key
-      self._eager_slot = None if capturing else slot
     if cut_fn is not None and capturing:
-      cut_fn(self, lambda stream: self.trace(stream, program, count))
+      cut_fn(self, lambda: lambda stream: self.dispatch(stream, program, count, buf))
     else:
-      self._trace_slot(wp.get_stream(self.device), program, count, slot)
-
-  def trace(self, stream: wp.Stream, program: str, count: int) -> None:
-    """Enqueues `optixLaunch` for `program` over `count` indices on `stream` (graph replay)."""
-    if count <= 0:
-      return
-    nchunk = (count + MAX_LAUNCH - 1) // MAX_LAUNCH
-    self._trace_slot(stream, program, count, (program, nchunk, -1, -1))
-
-  def _trace_slot(self, stream: wp.Stream, program: str, count: int, slot: tuple[str, int, int, int]) -> None:
-    """Enqueues `optixLaunch` using the device parameter buffer at `slot`."""
-    buf = self._params_buf[slot]
-    if buf.ptr is None:
-      raise RuntimeError(f"Thin OptiX launch of {program} before params buffer allocation")
-    if self._eager_slot == slot:
-      self._eager_slot = None
-    else:
-      self._stored[slot] = None
-    self.dispatch(stream, program, count, buf)
+      self.dispatch(wp.get_stream(self.device), program, count, buf)
 
 
 @final
@@ -526,19 +524,16 @@ class _RecordedLaunch[Params: (FastLaunchParams, RichLaunchParams)]:
   no other launch can change what it reads."""
 
   def __init__(self, pipeline: _OptixBoundPipelineBase[Params], token: str, params: Params, count: int) -> None:
-    """Records the values `params` holds now for `count` threads of the pipeline `token`."""
+    """Stores the values `params` holds now for `count` threads of the pipeline `token`."""
     self._pipeline = pipeline
     self._token = token
     self._count = count
-    self._words = params_lib.store_inputs(params)
     self._params = copy.copy(params)  # keeps the arrays the launch reads alive
-    self._buf: wp.array[wp.uint32, [int, int]] | None = None
+    self._buf = pipeline.new_params(count)
+    pipeline.store(params_lib.store_inputs(params), self._buf, wp.get_stream(self._buf.device))
 
   def __call__(self, stream: wp.Stream) -> None:
-    """Enqueues the launch on `stream`; the first call allocates and writes its parameters."""
-    if self._buf is None:
-      self._buf = self._pipeline.new_params(self._count)
-      self._pipeline.store(self._words, self._buf, stream)
+    """Enqueues the launch on `stream`."""
     self._pipeline.dispatch(stream, self._token, self._count, self._buf)
 
 
@@ -584,7 +579,7 @@ class _OptixBoundPipelineBase[Params: (FastLaunchParams, RichLaunchParams)](_Opt
       return
     bounds = self._bounds(params, bound, prelink_locked_exposure=prelink_locked_exposure)
     records = [(source, self._record(registers, b)) for source, registers in passes for b in bounds]
-    modules.load(self._ctx, [job for source, record in records for job in ((source, record), (self._hits, record))])
+    modules.load(self._ctx, [*records, *((self._hits, _hit_record(record)) for _, record in records)])
 
   def launch(
     self,
@@ -606,7 +601,7 @@ class _OptixBoundPipelineBase[Params: (FastLaunchParams, RichLaunchParams)](_Opt
     token = self._ensure_pipeline(source, max_registers, bound)
     self.last_token = token
     if device_caps(self.device).capturing() and cut_fn is not None:
-      cut_fn(self, _RecordedLaunch(self, token, params, count))  # pyrefly: ignore[bad-argument-type]
+      cut_fn(self, lambda: _RecordedLaunch(self, token, params, count))  # pyrefly: ignore[bad-argument-type]
       return
     for other in self._bounds(params, bound, prelink_locked_exposure=prelink_locked_exposure)[1:]:
       self._ensure_pipeline(source, max_registers, other)
@@ -740,6 +735,14 @@ class PixelPrograms(Protocol):
     ...
 
 
+def _bundle_entries(rig: CameraRig) -> tuple[int, ...]:
+  """The entries `AUX_BUNDLE_ORIGIN_PTR` ... `AUX_BUNDLE_LEN` of the cameras' own rays."""
+  if rig.rays is None:
+    return (0,) * 7
+  origin, direction, adr, res, cone = rig.rays
+  return (*(int(a.ptr or 0) for a in (origin, direction, cone, adr, res)), rig.ray_world_stride, int(origin.shape[0]))
+
+
 class PixelRenderer(abc.ABC):
   """Renders frames with the pixel programs, traced by OptiX (`OptixThinTracer`) or by the software
   traversal (`SoftwarePixels`), and owns their buffers."""
@@ -848,18 +851,21 @@ class PixelRenderer(abc.ABC):
     needed_res: int,
     *,
     coated: bool,
-    glass: bool,
-    glass_accum_floats: int,
     layers: int,
     split: bool,
+    sums: bool,
+    shadow_rays: int,
+    shadow_surface: bool,
+    shadow_rest: bool,
+    shadow_head: bool,
   ) -> _OptixReflQueueBufs:
-    """The reflection queue with room for `needed_rays`, reused between frames when large enough.
-
-    `prim_rad` is left out with glass unless `split`: the light then goes to `glass_accum`."""
+    """The queues with room for `needed_rays` reflection rays, `needed_res` pixels and points, and
+    `shadow_rays` rays a point (0: no shadows), reused between frames when large enough. `split`:
+    with what the bounce program needs for the indirect output. `sums`: with the pixels that
+    several launches add light to. `shadow_surface`, `shadow_rest`, `shadow_head`:
+    with a `ShadowSurface`, a `ShadowRest`, the headlight's light for each point."""
     cap = max(needed_rays, 1)
     res_cap = max(needed_res, 1)
-    need_prim_rad = not glass or split
-    g_floats = max(glass_accum_floats, 4) if glass else 4
     rq = self._refl_queue
     capturing = device_caps(self.device).capturing()
     if (
@@ -867,28 +873,34 @@ class PixelRenderer(abc.ABC):
       and rq.capacity >= cap
       and rq.res_cap >= res_cap
       and (not coated or rq.coated)
-      and (not need_prim_rad or rq.has_prim_rad)
-      and (not glass or (rq.glass and rq.glass_accum_floats >= g_floats))
+      and (not split or rq.split)
+      and (not sums or rq.pixel_sum.shape[0] >= res_cap)
       and rq.layers >= layers
+      and rq.shadow_rays >= shadow_rays
+      and (rq.shadow_surface is not None or not shadow_surface)
+      and (rq.shadow_rest is not None or not shadow_rest)
+      and (rq.shadow_head is not None or not shadow_head)
       and (
         capturing
         or (
           cap >= rq.capacity // 2
           and res_cap >= rq.res_cap // 2
           and (coated or not rq.coated)
-          and (glass or not rq.glass)
           and layers >= rq.layers // 2
+          and shadow_rays >= rq.shadow_rays // 2
+          and shadow_surface == (rq.shadow_surface is not None)
+          and shadow_rest == (rq.shadow_rest is not None)
+          and shadow_head == (rq.shadow_head is not None)
         )
       )
     ):
       return rq
     if capturing:
       raise RuntimeError("2-pass OptiX reflection queue must be allocated outside a capture first")
-    has_prim_rad = need_prim_rad
     dev = self.device
     count = wp.zeros(RQ_COUNTS, dtype=int, device=dev)
     pix_id = wp.empty(cap, dtype=wp.vec2ui, device=dev)
-    prim_rad = wp.empty(cap if has_prim_rad else 1, dtype=wp.vec4h, device=dev)
+    unscale = wp.empty(cap if split else 1, dtype=wp.float32, device=dev)
     origin_cone = wp.empty(cap, dtype=wp.vec4, device=dev)
     ray_dir = wp.empty(cap, dtype=wp.uint32, device=dev)
     open_spr = wp.empty(cap, dtype=wp.vec4h, device=dev)
@@ -898,47 +910,64 @@ class PixelRenderer(abc.ABC):
     coat_dir = wp.empty(coat_n, dtype=wp.uint32, device=dev)
     coat_open = wp.empty(coat_n, dtype=wp.vec4h, device=dev)
     coat_weight = wp.zeros(coat_n, dtype=wp.uint32, device=dev)
-    glass_accum = wp.zeros(g_floats, dtype=wp.float32, device=dev)
-    glass_resolve = wp.empty(res_cap if glass else 1, dtype=wp.vec2ui, device=dev)
+    pixel_sum = wp.empty(res_cap if sums else 1, dtype=wp.vec4, device=dev)
+    sum_pixel = wp.full(res_cap if sums else 1, wp.vec2ui(RQ_NOTHING, 0), dtype=wp.vec2ui, device=dev)
     layer_origin = wp.empty(max(layers, 1), dtype=wp.vec4, device=dev)
     layer_dir = wp.empty(max(layers, 1), dtype=wp.uint32, device=dev)
     layer_share = wp.empty(max(layers, 1), dtype=wp.vec4h, device=dev)
     layer_pixel = wp.empty(max(layers, 1), dtype=wp.vec2i, device=dev)
     glass_pixel = wp.empty(res_cap if layers else 1, dtype=wp.vec2i, device=dev)
-    table = [0] * RQ_PTRS_LEN
-    table[RQ_COUNT] = int(count.ptr or 0)
-    table[RQ_CAPACITY] = cap
-    table[RQ_PIX_ID] = int(pix_id.ptr or 0)
-    table[RQ_PRIM_RAD] = int(prim_rad.ptr or 0)
-    table[RQ_ORIGIN_CONE] = int(origin_cone.ptr or 0)
-    table[RQ_RAY_DIR] = int(ray_dir.ptr or 0)
-    table[RQ_OPEN_SPR] = int(open_spr.ptr or 0)
-    table[RQ_WT_CSPR] = int(wt_cspr.ptr or 0)
-    table[RQ_NORMALS_HEAD] = int(normals_head.ptr or 0)
-    table[RQ_COAT_DIR] = int(coat_dir.ptr or 0)
-    table[RQ_COAT_OPEN] = int(coat_open.ptr or 0)
-    table[RQ_COAT_WEIGHT] = int(coat_weight.ptr or 0)
-    table[RQ_GLASS_ACCUM] = int(glass_accum.ptr or 0)
-    table[RQ_GLASS_RESOLVE] = int(glass_resolve.ptr or 0)
-    table[RQ_GLASS_RES_CAP] = res_cap if glass else 1
-    table[RQ_LAYER_ORIGIN] = int(layer_origin.ptr or 0)
-    table[RQ_LAYER_DIR] = int(layer_dir.ptr or 0)
-    table[RQ_LAYER_SHARE] = int(layer_share.ptr or 0)
-    table[RQ_LAYER_PIXEL] = int(layer_pixel.ptr or 0)
-    table[RQ_GLASS_PIXEL] = int(glass_pixel.ptr or 0)
-    table[RQ_LAYER_CAP] = max(layers, 1)
-    ptrs = wp.array(table, dtype=wp.uint64, device=dev)
+    points = res_cap if shadow_rays else 1
+    surfaces = wp.empty(points, dtype=ShadowSurface, device=dev) if shadow_surface else None
+    rests = wp.empty(points, dtype=ShadowRest, device=dev) if shadow_rest else None
+    heads = wp.empty(points, dtype=wp.vec3, device=dev) if shadow_head else None
+    shadow_mark = wp.empty(points, dtype=int, device=dev)
+    shadow_origin = wp.empty(points, dtype=wp.vec3, device=dev)
+    shadow_pixel = wp.empty(points, dtype=wp.vec2ui, device=dev)
+    shadow_lit = wp.empty(points, dtype=wp.vec2ui, device=dev)
+    shadow_share = wp.empty(points, dtype=wp.vec2ui, device=dev)
+    shadow_ray = wp.empty(points * max(shadow_rays, 1), dtype=wp.vec2ui, device=dev)
+    table = {RQ_CAPACITY: cap, RQ_SUM_CAP: res_cap, RQ_LAYER_CAP: max(layers, 1), RQ_SHADOW_RAYS: shadow_rays}
+    arrays = {
+      RQ_COUNT: count,
+      RQ_PIX_ID: pix_id,
+      RQ_UNSCALE: unscale,
+      RQ_ORIGIN_CONE: origin_cone,
+      RQ_RAY_DIR: ray_dir,
+      RQ_OPEN_SPR: open_spr,
+      RQ_WT_CSPR: wt_cspr,
+      RQ_NORMALS_HEAD: normals_head,
+      RQ_COAT_DIR: coat_dir,
+      RQ_COAT_OPEN: coat_open,
+      RQ_COAT_WEIGHT: coat_weight,
+      RQ_SUM: pixel_sum,
+      RQ_SUM_PIXEL: sum_pixel,
+      RQ_LAYER_ORIGIN: layer_origin,
+      RQ_LAYER_DIR: layer_dir,
+      RQ_LAYER_SHARE: layer_share,
+      RQ_LAYER_PIXEL: layer_pixel,
+      RQ_GLASS_PIXEL: glass_pixel,
+      RQ_SHADOW_MARK: shadow_mark,
+      RQ_SHADOW_ORIGIN: shadow_origin,
+      RQ_SHADOW_LIT: shadow_lit,
+      RQ_SHADOW_SHARE: shadow_share,
+      RQ_SHADOW_PIXEL: shadow_pixel,
+      RQ_SHADOW_SURFACE: surfaces,
+      RQ_SHADOW_REST: rests,
+      RQ_SHADOW_HEAD: heads,
+      RQ_SHADOW_RAY: shadow_ray,
+    }
+    table |= {place: int(array.ptr or 0) if array is not None else 0 for place, array in arrays.items()}
+    ptrs = wp.array([table[place] for place in range(RQ_PTRS_LEN)], dtype=wp.uint64, device=dev)
     rq = _OptixReflQueueBufs(
       capacity=cap,
       res_cap=res_cap,
       coated=coated,
-      glass=glass,
-      has_prim_rad=has_prim_rad,
-      glass_accum_floats=g_floats,
+      split=split,
       count=count,
       ray_count=count[:1],
       pix_id=pix_id,
-      prim_rad=prim_rad,
+      unscale=unscale,
       origin_cone=origin_cone,
       ray_dir=ray_dir,
       open_spr=open_spr,
@@ -947,14 +976,24 @@ class PixelRenderer(abc.ABC):
       coat_dir=coat_dir,
       coat_open=coat_open,
       coat_weight=coat_weight,
-      glass_accum=glass_accum,
-      glass_resolve=glass_resolve,
+      pixel_sum=pixel_sum,
+      sum_pixel=sum_pixel,
       layers=layers,
       layer_origin=layer_origin,
       layer_dir=layer_dir,
       layer_share=layer_share,
       layer_pixel=layer_pixel,
       glass_pixel=glass_pixel,
+      shadow_rays=shadow_rays,
+      shadow_surface=surfaces,
+      shadow_rest=rests,
+      shadow_head=heads,
+      shadow_mark=shadow_mark,
+      shadow_origin=shadow_origin,
+      shadow_pixel=shadow_pixel,
+      shadow_lit=shadow_lit,
+      shadow_share=shadow_share,
+      shadow_ray=shadow_ray,
       ptrs=ptrs,
     )
     self._refl_queue = rq
@@ -1027,6 +1066,7 @@ class PixelRenderer(abc.ABC):
     light_linking: bool = False,
     soft_shadows: bool = False,
     soft_filter: bool = False,
+    shadows: bool = False,
     rolling_shutter: bool = False,
     seed: wp.array1d[wp.int32] | None = None,
   ) -> None:
@@ -1069,7 +1109,8 @@ class PixelRenderer(abc.ABC):
       flags |= RICH_VISIBLE_LIGHTS
     if ray_dof:
       flags |= RICH_RAY_DOF
-    rich_flags = RICH_F_LIGHT_LINKING if light_linking else 0
+    if light_linking:
+      flags |= RICH_LIGHT_LINKING
 
     curve_arr, prim_arr, shared_curve_arr, shared_prim_arr, fn_arr, boxes = self.custom_geometry()
 
@@ -1093,12 +1134,23 @@ class PixelRenderer(abc.ABC):
     primary_glass = glass if has_primary_glass is None else has_primary_glass
     see_through = primary_glass and total_threads > 0
     use_2pass_refl = reflections and total_threads > 0
+    # The most shadow rays of a point: its listed lamps and the one fading in.
+    shadow_rays = min(lit.nlight, geo.rt.light_cap + 1) if light_cap else lit.nlight
+    shadow_rays = shadow_rays if shadows and total_threads > 0 else 0
+    if shadow_rays and lit.nlight > SHADOW_LAMPS:
+      raise ValueError(f"{lit.nlight} lights: a scene with shadows can have at most {SHADOW_LAMPS}")
+    cloth = (geo.bits2 & toggles.LAYER_FUZZ) != 0
+    area = (lit.bits & toggles.CLASS_AREA) != 0
+    shadow_surface = shadow_rays > 0 and (use_soft_filter or soft_shadows or area or cloth)
+    shadow_rest = shadow_rays > 0 and (light_grid or light_cap)
+    shadow_head = shadow_rays > 0 and (out.bits & OUT_DIRECT) != 0
+    queues = use_2pass_refl or see_through or shadow_rays > 0
     can_use_out_depth = (
       bool(out.bits & OUT_DEPTH) and ncam > 0 and all((wt & kernel_structs.WANT_DEPTH) != 0 for wt in ctx.cameras.wants[:ncam])
     )
     need_vis_t = need_motion and ctx.history is not None and not can_use_out_depth
     self.trim(
-      need_refl=use_2pass_refl or see_through,
+      need_refl=queues,
       need_soft=use_soft_filter,
       need_vis=need_motion,
       need_vis_t=need_vis_t,
@@ -1109,7 +1161,8 @@ class PixelRenderer(abc.ABC):
     sums = self._ensure_spp_accum(ctx.nworld * ctx.nray) if samples > 1 else self._dummy_sums
 
     # A part holds whole worlds where one fits, so no buffer of a part is shared between two.
-    chunk_lim = OPTIX_REFL_CHUNK_THREADS
+    point_bytes = _shadow_point_bytes(shadow_rays, surface=shadow_surface, rest=shadow_rest, head=shadow_head)
+    chunk_lim = min(OPTIX_REFL_CHUNK_THREADS, SHADOW_BYTES // point_bytes) if shadow_rays else OPTIX_REFL_CHUNK_THREADS
     if threads_per_world > 0 and threads_per_world <= chunk_lim:
       chunk_worlds = max(1, min(ctx.nunit, chunk_lim // threads_per_world))
       chunk_threads = chunk_worlds * threads_per_world
@@ -1180,15 +1233,18 @@ class PixelRenderer(abc.ABC):
     # a launch's, up to `REFL_QUEUE_RAYS`: beyond, it is traced several times.
     pixel_rays = 1 + _queued_layers(env.params.max_layers) if see_through else 1
     ray_cap = min(chunk_pix * pixel_rays, max(chunk_pix, REFL_QUEUE_RAYS)) if use_2pass_refl else 1
-    if use_2pass_refl or see_through:
+    if queues:
       rq = self._ensure_refl_queue(
         needed_rays=ray_cap,
         needed_res=chunk_pix,
         coated=coated,
-        glass=glass,
-        glass_accum_floats=chunk_pix * 4 if glass else 4,
         layers=chunk_pix * _queued_layers(env.params.max_layers) if see_through else 0,
         split=(out.bits & OUT_INDIRECT) != 0,
+        sums=use_2pass_refl or glass,
+        shadow_rays=shadow_rays,
+        shadow_surface=shadow_surface,
+        shadow_rest=shadow_rest,
+        shadow_head=shadow_head,
       )
       refl_queue_ptr = int(rq.ptrs.ptr or 0)
     trans_aabb_ptr = int(boxes.ptr or 0) if (glass and boxes is not None) else 0
@@ -1219,6 +1275,7 @@ class PixelRenderer(abc.ABC):
       int(shared_prim_arr.ptr or 0),
       int(shared_prim_arr.shape[1]),
       trans_aabb_ptr,
+      *_bundle_entries(ctx.cameras),
     )
     if self._rich_aux_ptrs is None:
       if device_caps(self.device).capturing():
@@ -1262,7 +1319,6 @@ class PixelRenderer(abc.ABC):
       out.bits,
       out.half,
       flags,
-      rich_flags,
       cam_model,
       spp,
       p_soft_filter,
@@ -1291,8 +1347,8 @@ class PixelRenderer(abc.ABC):
       p.nunit = ctx.nunit
       p.unit_offset = 0
       p.nray = ctx.nray
-      p.trace_flags = flags
-      p.rich_flags = rich_flags
+      p.trace_flags = flags & ~THIN_TINTED_SHADOWS
+      p.tinted_shadows = flags & THIN_TINTED_SHADOWS
       p.cam_model = cam_model
       p.spp = spp
       p.soft_filter = p_soft_filter
@@ -1341,7 +1397,7 @@ class PixelRenderer(abc.ABC):
     )
     sw0 = ctx.cameras.sizes[0][0] if uniform_tiled else 0
     sh0 = ctx.cameras.sizes[0][1] if uniform_tiled else 0
-    k_motion = make_write_rich_motion() if (need_motion and ctx.history is not None) else None
+    k_motion = make_write_rich_motion(ctx.camera_model) if (need_motion and ctx.history is not None) else None
     if total_threads > 0 and chunk_worlds > 0:
       bounce_prog = RICH_GLASS_BOUNCE if glass else RICH_BOUNCE
       bounce_regs = (
@@ -1356,9 +1412,12 @@ class PixelRenderer(abc.ABC):
         if use_2pass_refl
         else 0
       )
-      k_res_glass = make_resolve_glass_refl() if rq is not None and glass else None
+      k_res_glass = make_resolve_pixels() if use_2pass_refl or see_through else None
       walk_regs = rich_max_registers(program=RICH_GLASS_WALK, coated=coated, arch=arch)
+      shadow_regs = rich_max_registers(program=RICH_SHADOW, coated=coated, arch=arch)
       passes = [(RichPrograms(prog), max_regs)]
+      if shadow_rays:
+        passes.append((RichPrograms(RICH_SHADOW), shadow_regs))
       if see_through:
         passes.append((RichPrograms(RICH_GLASS_WALK), walk_regs))
       if use_2pass_refl:
@@ -1379,8 +1438,9 @@ class PixelRenderer(abc.ABC):
       queued = 0  # the most rays the reflection queue can hold now
 
       def launch_surfaces(count: int, most: int) -> None:
-        """Lights `count` surfaces, each queueing at most one reflection ray (all of them at most
-        `most` with those queued before): the queue is traced first if it has no room for them."""
+        """Lights `count` surfaces and traces their shadow rays. Each queues at most one reflection
+        ray (all of them at most `most` with those queued before): the queue is traced first if it
+        has no room for them."""
         nonlocal queued
         if use_2pass_refl and min(queued + count, most) > ray_cap:
           assert rq is not None
@@ -1388,6 +1448,8 @@ class PixelRenderer(abc.ABC):
           wp.launch(make_zero_optix_refl_queue(), dim=1, inputs=[rq.ray_count], device=self.device)
           queued = 0
         launch(prog, max_regs, count)
+        if shadow_rays:
+          launch(RICH_SHADOW, shadow_regs, count)
         queued = min(queued + count, most)
 
       for u0 in range(0, ctx.nunit, chunk_worlds):
@@ -1401,7 +1463,7 @@ class PixelRenderer(abc.ABC):
           p.offset = wp.int64(world_base_off + sub_off)
           for sample in range(samples):
             p.sample = sample
-            if rq is not None:
+            if rq is not None and (use_2pass_refl or see_through):
               wp.launch(make_zero_optix_refl_queue(), dim=1, inputs=[rq.count], device=self.device)
             queued = 0
             most = n_chunk * pixel_rays
@@ -1410,6 +1472,7 @@ class PixelRenderer(abc.ABC):
               launch(RICH_GLASS_WALK, walk_regs, n_chunk)
               left = n_chunk * _queued_layers(env.params.max_layers)
               part = min(left, ray_cap) if use_2pass_refl else left
+              part = min(part, chunk_pix) if shadow_rays else part
               for first in range(0, left, part):
                 p.layers_from = first + 1
                 launch_surfaces(min(part, left - first), most)
@@ -1421,7 +1484,7 @@ class PixelRenderer(abc.ABC):
               wp.launch(
                 k_res_glass,
                 dim=min(rq.res_cap, n_chunk),
-                inputs=[cams, env, rq.count, rq.glass_resolve, rq.glass_accum, rq.res_cap, sums, sample, samples],
+                inputs=[cams, env, rq.sum_pixel, rq.pixel_sum, sums, sample, samples],
                 outputs=[out],
                 device=self.device,
               )
@@ -1446,7 +1509,7 @@ class PixelRenderer(abc.ABC):
           wp.launch(
             k_motion,
             dim=(u_cnt, ctx.nray),
-            inputs=[geo, cams, vis_inst, vis_t_arr, rs_pos_arr, rs_rot_arr, rs_stride, ncam, ctx.nray, sw0, sh0, cam_model, u0],
+            inputs=[geo, cams, vis_inst, vis_t_arr, rs_pos_arr, rs_rot_arr, rs_stride, ncam, ctx.nray, sw0, sh0, u0],
             outputs=[out, ctx.history.struct],
             device=self.device,
           )
@@ -1471,8 +1534,8 @@ class PixelRenderer(abc.ABC):
 
 @final
 class OptixThinTracer(PixelRenderer):
-  """OptiX: the pixel programs, the lean program of plain frames and the ray batches of the staged
-  renderer."""
+  """OptiX: the pixel programs, the lean program of plain frames and the ray batches of the bake,
+  the light grid and the ray queries."""
 
   def __init__(
     self,
@@ -1536,115 +1599,43 @@ class OptixThinTracer(PixelRenderer):
     self._thin_geo_cache = (key, tg)
     return tg
 
-  def _make_params(
-    self,
-    geo: WavefrontGeo,
-    chunk: WavefrontChunk,
-    spp: int,
-    *,
-    cams: Cameras | None = None,
-    vis: VisBuffer | None = None,
-    cb: ClosestBatch | None = None,
-    sq: ShadowBatch | None = None,
-    lit: Lights | None = None,
-    shadow_light_idx: wp.array1d[wp.int32] | None = None,
-    extra_flags: int = 0,
-    launch_stride: int = 0,
-  ) -> ThinLaunchParams:
+  def _batch_params(self, geo: WavefrontGeo, trace_flags: int) -> ThinLaunchParams:
     p = ThinLaunchParams()
     p.geo = self._thin_geo(geo)
-    if cams is not None:
-      p.cams = cams
-    p.prev_camera_ptr = wp.uint64(chunk.prev_camera.ptr or 0) if chunk.prev_camera.shape[0] > 0 else wp.uint64(0)
-    p.prev_count_ptr = wp.uint64(chunk.prev_count.ptr or 0) if chunk.prev_count.shape[0] > 0 else wp.uint64(0)
-    p.jitter_ptr = wp.uint64(chunk.jitter.ptr or 0) if chunk.jitter.shape[0] > 0 else wp.uint64(0)
-    p.light_links_ptr = wp.uint64(lit.links.ptr or 0) if (lit is not None and lit.links.shape[0] > 0) else wp.uint64(0)
-    p.shadow_light_idx_ptr = (
-      wp.uint64(shadow_light_idx.ptr or 0) if (shadow_light_idx is not None and shadow_light_idx.shape[0] > 0) else wp.uint64(0)
-    )
-    p.shadow_light_idx_len = int(shadow_light_idx.shape[0]) if shadow_light_idx is not None else 0
     p.curve_instance, p.prim_code, p.shared_curve_instance, p.shared_prim_code, p.face_normal, _boxes = self.custom_geometry()
-    if vis is not None:
-      p.vis = vis
-    if cb is not None:
-      p.closest_batch = cb
-    if sq is not None:
-      p.shadow_batch = thin_shadow_batch_from(sq)
     p.offset = wp.int64(0)
-    p.world_offset = chunk.world_offset
-    p.chunk_worlds = chunk.chunk_worlds
-    p.ray_offset = chunk.ray_offset
-    p.chunk_nray = chunk.chunk_nray
-    p.nworld = chunk.nunit
-    p.spp = spp
-    p.trace_flags = chunk.trace_flags | extra_flags
-    p.launch_stride = launch_stride
+    p.trace_flags = trace_flags
     return p
-
-  def trace_primary(
-    self,
-    ctx: FrameContext,
-    frame: Frame,  # noqa: ARG002
-    geo: WavefrontGeo,
-    cams: Cameras,
-    chunk: WavefrontChunk,
-    vis: VisBuffer,
-    spp: int,
-  ) -> None:
-    """Traces Stage 1 primary visibility rays via OptiX into `vis`."""
-    pipe = self.pipeline()
-    p = self._make_params(geo, chunk, spp, cams=cams, vis=vis)
-    prog = thin_raygen_name(ctx.camera_model)
-    pipe.launch(prog, p, chunk.chunk_worlds * chunk.chunk_nray * spp * spp, self.cut_fn)
 
   def trace_closest_batch(
     self,
     ctx: FrameContext,  # noqa: ARG002
     frame: Frame,  # noqa: ARG002
     geo: WavefrontGeo,
-    cams: Cameras,  # noqa: ARG002
-    chunk: WavefrontChunk,
+    trace_flags: int,
     cb: ClosestBatch,
     *,
-    max_count: int | None = None,
+    max_count: int,
   ) -> None:
-    """Traces Stage 3B/3C/GI/Area closest-hit ray batch `cb` via OptiX (1 ray/thread)."""
-    pipe = self.pipeline()
-    n = cb.capacity if max_count is None else min(cb.capacity, max_count)
-    p = self._make_params(geo, chunk, chunk.spp, cb=cb, launch_stride=n)
-    pipe.launch(THIN_CLOSEST_BATCH, p, n, self.cut_fn)
+    """Traces the first `max_count` rays of `cb`, one per thread."""
+    p = self._batch_params(geo, trace_flags)
+    p.closest_batch = cb
+    self.pipeline().launch(THIN_CLOSEST_BATCH, p, min(cb.capacity, max_count), self.cut_fn)
 
   def trace_shadow_batch(
     self,
     ctx: FrameContext,  # noqa: ARG002
     frame: Frame,  # noqa: ARG002
     geo: WavefrontGeo,
-    cams: Cameras,  # noqa: ARG002
-    chunk: WavefrontChunk,
+    trace_flags: int,
     sq: ShadowBatch,
     *,
-    max_count: int | None = None,
-    direct: bool = False,
-    lit: Lights | None = None,
-    shadow_light_idx: wp.array1d[wp.int32] | None = None,
-    light_linking: bool = False,
+    max_count: int,
   ) -> None:
-    """Traces Stage 3A/GI/Grid/Area shadow batch `sq` via OptiX (1 ray/thread, including single-pass
-    hardware any-hit `shadowLink` when `light_linking=True`)."""
-    pipe = self.pipeline()
-    n = sq.capacity if max_count is None else min(sq.capacity, max_count)
-    extra = (THIN_DIRECT_SHADOW if direct else 0) | (THIN_LIGHT_LINKING if light_linking else 0)
-    p = self._make_params(
-      geo,
-      chunk,
-      chunk.spp,
-      sq=sq,
-      lit=lit if light_linking else None,
-      shadow_light_idx=shadow_light_idx if light_linking else None,
-      extra_flags=extra,
-      launch_stride=n,
-    )
-    pipe.launch(THIN_SHADOW_BATCH, p, n, self.cut_fn)
+    """Traces the first `max_count` rays of `sq`, one per thread."""
+    p = self._batch_params(geo, trace_flags)
+    p.shadow_batch = sq
+    self.pipeline().launch(THIN_SHADOW_BATCH, p, min(sq.capacity, max_count), self.cut_fn)
 
   def render_inline_fast(  # noqa: PLR0915 (populates/caches direct __constant__ FastLaunchParams)
     self,

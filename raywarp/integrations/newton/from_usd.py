@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Final, cast
 import newton
 import numpy as np
 
+from raywarp._base.extras import require_extra
 from raywarp.cache import paths as cache_paths
 from raywarp.core.pipeline.platform.device import host_copy
 from raywarp.core.pipeline.upload.options import DEFAULT_SCENE_OPTIONS, SceneOptions
@@ -28,6 +29,7 @@ from raywarp.integrations.newton.build import (
   USD_META,
   WORLD_COLORS_META,
   Stage,
+  check_drawn,
   model_shapes,
   shape_rows,
   varying_colors,
@@ -50,6 +52,7 @@ if TYPE_CHECKING:
 
 def _opened(stage: Stage) -> Usd.Stage:
   """`stage` itself, or the stage opened from its path."""
+  require_extra("pxr", extra="usd")
   from pxr import Usd  # noqa: PLC0415  # pxr (the usd extra) on the first stage read only
 
   from raywarp.formats.usd.util import open_stage  # noqa: PLC0415  # imports pxr (the usd extra)
@@ -66,9 +69,10 @@ def _rigid_poses(stage: Stage, paths: list[str]) -> np.ndarray[[int, 7], np.dtyp
 
 def stage_has_lighting(stage: Stage) -> bool:
   """Whether the stage authors any UsdLux light (a DomeLight included), without reading it."""
+  opened = _opened(stage)
   from pxr import UsdLux  # noqa: PLC0415  # pxr (the usd extra) on the first stage read only
 
-  return any(prim.HasAPI(UsdLux.LightAPI) for prim in _opened(stage).Traverse())
+  return any(prim.HasAPI(UsdLux.LightAPI) for prim in opened.Traverse())
 
 
 def _body_world(model: newton.Model) -> np.ndarray[[int], np.dtype[np.int32]]:
@@ -607,6 +611,7 @@ def load_usd(  # noqa: PLR0913  # the model, its stage and keyword-only options
     )
   rows = shape_rows(model, adapter.shapes, merge_worlds=merge_worlds, non_usd=True)
   host = _load_stage(stage, options=options, usd=usd, cache=cache, cache_key=cache_key)
+  check_drawn(model, adapter.shapes, host.report, missing_files=options.missing_files, non_usd=True)
   nusd = host.ninstance
   nusd_env = host.nenv
   nusd_light = len(host.lights)

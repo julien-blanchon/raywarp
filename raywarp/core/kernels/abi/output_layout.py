@@ -73,6 +73,8 @@ OUT_DEPTH_RADIAL: Final = 1 << 24
 OUT_SEG_SEMANTIC: Final = 1 << 25
 OUT_MISS_INF: Final = 1 << 26
 OUT_MISS_FAR: Final = 1 << 27
+# The internal HDR image lies in the memory of a float32 "hdr" output, each pixel in its own.
+OUT_HDR_WIDE: Final = 1 << 28
 # Groups of bits the kernels test together: the hit outputs, the guides, the recorded surface
 # outputs, every first-hit output (the pixel centre's surface is evaluated for them), the
 # outputs whose pixel-centre values come from the full shading (direct / indirect).
@@ -246,7 +248,7 @@ def layout_of(out: Outputs) -> OutputLayout:
   if out.depth is not None:
     bits |= (OUT_DEPTH_RADIAL if out.depth.convention == "radial" else 0) | _MISS_BITS[MISS_DEPTHS[out.depth.miss]]
   if isinstance(out.hdr, FloatOutput) and out.hdr.sqrt:
-    bits |= OUT_HDR_SQRT
+    bits |= OUT_HDR_SQRT | (OUT_HDR_WIDE if out.hdr.over == "float32" else 0)
   # Every float16-capable buffer is an output's (`is_kind`); an output not requested: float32.
   half = sum(bit for k, bit in HALF_BITS.items() if is_kind(k) and _precision(out.spec(k)) == "float16")
   return OutputLayout(bits=bits, half=half)

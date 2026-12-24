@@ -24,6 +24,9 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
 # Faces of see-through surfaces a camera ray crosses at most.
 MAX_FACES: Final = 32
+# From this face on, a solid no longer reflects a camera ray back inside: it leaves straight on.
+# Glass walls guide some rays along for more reflections than are worth following.
+FREE_FROM_FACE: Final = 8
 # Stop compositing translucent layers once the remaining weight cannot change an 8-bit pixel.
 MIN_THROUGHPUT: Final = 1.0 / 255.0
 # The cone widening per unit alpha of a rough thin-walled transmissive layer: both interfaces of a
@@ -238,7 +241,7 @@ def _push_medium(
 
 
 @wp.func(inline=True)
-def _remove_medium(
+def remove_medium(
   # In:
   stack: MediumStack,
   inst: int,
@@ -262,19 +265,6 @@ def _remove_medium(
     out.prio1 = -1
     return out, True
   return out, False
-
-
-@wp.func(inline=True)
-def exit_medium_ior(
-  # In:
-  stack: MediumStack,
-  inst: int,
-) -> float:
-  """Returns the refractive index `n_out` outside `inst` when exiting it from `stack` (`1.0` for
-  air)."""
-  after, _found = _remove_medium(stack, inst)
-  n_out, _s, _p, _i = active_medium(after)
-  return n_out
 
 
 @wp.func(inline=True)
@@ -327,7 +317,7 @@ def nested_dielectric_step_tir(
       return stack, wp.normalize(direction + 2.0 * cosi * normal), spread + 2.0 * alpha, True, True
     out_dir = wp.normalize(eta * direction + (eta * cosi - wp.sqrt(k)) * normal)
     return pushed, out_dir, spread + wp.abs(1.0 - eta) * alpha, True, False
-  after, found = _remove_medium(stack, instance_id)
+  after, found = remove_medium(stack, instance_id)
   if found and active_inst != instance_id:
     return after, direction, spread, False, False
   n_out, _s_out, _p_out, _i_out = active_medium(after)
@@ -339,29 +329,6 @@ def nested_dielectric_step_tir(
     return stack, wp.normalize(direction + 2.0 * cosi * n), spread + 2.0 * alpha, True, True
   out_dir = wp.normalize(eta * direction + (eta * cosi - wp.sqrt(k)) * n)
   return after, out_dir, spread + wp.abs(1.0 - eta) * alpha, True, False
-
-
-@wp.func
-def nested_dielectric_step(
-  # In:
-  stack: MediumStack,
-  instance_id: int,
-  ior_hit: float,
-  sigma_hit: wp.vec3,
-  prio_hit: int,
-  normal: wp.vec3,
-  roughness: float,
-  direction: wp.vec3,
-  spread: float,
-) -> tuple[MediumStack, wp.vec3, float, bool]:
-  """Advances a ray across a nested dielectric interface using a 2-slot priority stack.
-
-  Returns `(new_stack, new_direction, new_spread, is_real_interface)`.
-  """
-  new_stack, out_dir, new_spread, is_real, _is_tir = nested_dielectric_step_tir(
-    stack, instance_id, ior_hit, sigma_hit, prio_hit, normal, roughness, direction, spread
-  )
-  return new_stack, out_dir, new_spread, is_real
 
 
 @wp.struct

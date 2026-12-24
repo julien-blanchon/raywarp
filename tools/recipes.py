@@ -27,7 +27,6 @@ RECIPES: Final[dict[str, Mapping[str, object]]] = {
   },
   # The base of a stage authored for RTX (`raywarp/formats/usd/render_settings.py`).
   "rtx_look": {
-    "gi.normal_bias": 0.3,
     "lighting.max_exact": None,
     "lighting.light_grid_cell": 0.5,
     "reflections.max_exact": None,

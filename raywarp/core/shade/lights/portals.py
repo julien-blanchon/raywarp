@@ -12,7 +12,6 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.shade.lights import area as area_lights
-from raywarp.core.shade.materials.texture import orthonormal_basis
 
 if TYPE_CHECKING:
   from shape_extensions import IntVar
@@ -22,7 +21,6 @@ wp.set_module_options({"enable_backward": False})
 # Fraction of diffuse GI bounce rays guided through light portals with MIS.
 PORTAL_SAMPLE_PROB: Final = 0.25
 _INV_FOUR_PI: Final = 1.0 / (4.0 * 3.141592653589793)
-_INV_PI: Final = 1.0 / 3.141592653589793
 
 
 @wp.struct
@@ -200,68 +198,6 @@ def _portal_mixture_pdf_with_gen(
         if sa > 1.0e-7:
           pdf += inv_n / sa
   return pdf
-
-
-@wp.func
-def sample_hemisphere_mis(
-  # Model:
-  table: PortalTable,
-  # In:
-  origin: wp.vec3,
-  normal: wp.vec3,
-  u_pick: float,
-  u1: float,
-  u2: float,
-) -> tuple[wp.vec3, float]:
-  """25% portal / 75% cosine-weighted hemisphere MIS direction sampler for diffuse bounce rays.
-
-  Returns `(direction, weight)` where `weight = (cos(theta) / pi) / pdf_mix` so multiplying
-  outgoing radiance by `albedo * weight` yields an unbiased estimator (1.0 when `nportal == 0`).
-  """
-  if table.nportal <= 0:
-    r = wp.sqrt(wp.clamp(u1, 0.0, 1.0))
-    phi = wp.static(2.0 * wp.pi) * u2
-    x = r * wp.cos(phi)
-    y = r * wp.sin(phi)
-    z = wp.sqrt(wp.max(0.0, 1.0 - x * x - y * y))
-    t1, t2 = orthonormal_basis(normal)
-    return wp.normalize(t1 * x + t2 * y + normal * z), 1.0
-
-  p_portal = wp.static(PORTAL_SAMPLE_PROB)
-  p_cos = 1.0 - p_portal
-  d = wp.vec3(0.0, 0.0, 1.0)
-  used_portal = bool(False)
-  gen_idx = int(-1)
-  gen_pdf = float(0.0)
-  if u_pick < p_portal:
-    idx = wp.clamp(int((u_pick / p_portal) * float(table.nportal)), 0, table.nportal - 1)
-    d_p, pdf_one = sample_portal(table.portals[idx], origin, wp.vec2(u1, u2))
-    if pdf_one <= 0.0:
-      # Coplanar / degenerate portal: return zero weight so the mixture stays unbiased
-      # (falling back to cosine with weight 1.0 biases the estimator by up to +25%).
-      return d_p, 0.0
-    d = d_p
-    used_portal = True
-    gen_idx = idx
-    gen_pdf = pdf_one
-  if not used_portal:
-    r = wp.sqrt(wp.clamp(u1, 0.0, 1.0))
-    phi = wp.static(2.0 * wp.pi) * u2
-    x = r * wp.cos(phi)
-    y = r * wp.sin(phi)
-    z = wp.sqrt(wp.max(0.0, 1.0 - x * x - y * y))
-    t1, t2 = orthonormal_basis(normal)
-    d = wp.normalize(t1 * x + t2 * y + normal * z)
-
-  cos_t = wp.dot(normal, d)
-  if cos_t <= 1.0e-6:
-    return d, 0.0
-  pdf_cos = cos_t * wp.static(_INV_PI)
-  pdf_p = _portal_mixture_pdf_with_gen(table, origin, d, gen_idx, gen_pdf)
-  pdf_mix = p_portal * pdf_p + p_cos * pdf_cos
-  if pdf_mix <= 1.0e-9:
-    return d, 0.0
-  return d, pdf_cos / pdf_mix
 
 
 @wp.func

@@ -19,7 +19,7 @@ from raywarp.core.kernels.abi import rays as trace
 from raywarp.core.pipeline import warmup
 from raywarp.core.pipeline.platform import tuning
 from raywarp.core.pipeline.platform.device import host_copy
-from raywarp.core.trace.accel import bounds, query
+from raywarp.core.trace.accel import bounds
 from raywarp.core.trace.accel.bvh import SceneBvh
 
 if TYPE_CHECKING:
@@ -27,7 +27,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.platform.device import DeviceCaps
-  from raywarp.core.pipeline.warmup import FirstFrame, Warmup
+  from raywarp.core.pipeline.warmup import Warmup
   from raywarp.core.pipeline.worlds.sharing import Layout
   from raywarp.core.shade.gi.volume import GiRays
   from raywarp.core.trace.backend import GridTracer
@@ -83,34 +83,19 @@ class SoftwareBackend:
     return True
 
   @staticmethod
-  def tracer(f: trace.TraceFeatures, cull: bool) -> trace.Tracer:
-    """The software queries of `f` (`query.software_tracer`)."""
-    return query.software_tracer(f, cull=cull)
-
-  @staticmethod
-  def first_frame_kernels(f: Features, model: CameraModel, caps: DeviceCaps) -> FirstFrame:  # noqa: ARG004 (TraceBackend)
-    """The scene BVH refit's bounds, mesh trace frames (`mesh_frames`), and universal software
-    thin-trace kernels (`thin_software._make_*`)."""
+  def first_frame_kernels(f: Features, model: CameraModel, caps: DeviceCaps) -> list[wp.Kernel]:  # noqa: ARG004 (TraceBackend)
+    """The scene BVH refit's bounds, mesh trace frames (`mesh_frames`), and the
+    ray batches of the bake and the light grid (`thin_software._make_*`)."""
     from raywarp.core.trace.optix import thin_software  # noqa: PLC0415
 
     default: list[wp.Kernel] = [warmup.kernel(bounds.instance_bounds)]
     if f.mesh_frames:
       default.append(warmup.kernel(trace.mesh_trace_frames))
-    default.append(thin_software._make_primary_kernel(f.alpha_cutout))  # noqa: SLF001
-    if f.any_rgb:
-      if f.glossy > 0 or f.transparency or f.gi:
-        default.append(thin_software._make_closest_kernel(f.alpha_cutout))  # noqa: SLF001
-      if f.shadows or f.culling or f.gi:
-        default.append(
-          thin_software._make_shadow_kernel(f.alpha_cutout, f.translucent_shadows)  # noqa: SLF001
-        )
-    return warmup.FirstFrame(default=tuple(default))
-
-  @staticmethod
-  def hardware_probes(f: Features) -> bool:
-    """Routes GI placement, probe, and Relight rays through `WavefrontRenderer` +
-    `SoftwareThinTracer` with zero per-scene legacy compiles."""
-    return f.gi
+    if f.gi:
+      default.append(thin_software._make_closest_kernel(f.alpha_cutout))  # noqa: SLF001
+    if f.gi or f.culling:
+      default.append(thin_software._make_shadow_kernel(f.alpha_cutout, f.translucent_shadows))  # noqa: SLF001
+    return default
 
   def configure(self, ctx: FrameContext) -> None:
     """(Re)builds the scene BVH for the renderer's worlds, the mesh BLASes and the mesh-frame
@@ -229,6 +214,12 @@ class SoftwareBackend:
     """Waits for the first frame's Warp modules (`TraceBackend.join_background`)."""
     if self.warm is not None:
       self.warm.join()
+
+  def world_references(self, ctx: FrameContext) -> wp.array[wp.vec3, [int]]:
+    """The references the scene BVH's bounds were fitted with (`TraceBackend.world_references`)."""
+    if ctx.software.bvh is None:
+      raise RuntimeError("SoftwareBackend.world_references before configure (no scene BVH)")
+    return ctx.software.bvh.reference
 
   def close(self) -> None:
     """Waits for a running first-frame compile (`warm`) and releases the wavefront renderer."""

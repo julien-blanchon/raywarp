@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Final, cast, final
 
 import warp as wp
 
-from raywarp._warp_compat import struct_vars
+from raywarp._warp_private import struct_vars
 from raywarp.core.kernels.abi.features import Features
 from raywarp.core.kernels.abi.structs import lens_coefficients
 from raywarp.core.kernels.generic import device_generic

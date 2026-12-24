@@ -8,6 +8,7 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Literal
 
 import numpy as np
@@ -561,18 +562,33 @@ def test_contiguous_worker_slices_and_thread_cap(tmp_path: Path, monkeypatch: py
       os.close(w_fd)
 
 
-def test_nvenc_encode_waits_on_stream_event_and_worker_handles_sigterm() -> None:
-  """`NvencEncoder.encode` synchronizes via `self.stream.wait_event(ready)` (not host-blocking
-  `wp.synchronize_event`), and `video/worker.py` installs a SIGTERM handler raising `SystemExit`
-  so `finally: encoder.abort()` kills child ffmpeg processes."""
-  import inspect
+def test_nvenc_encode_waits_for_the_frame_on_its_stream(monkeypatch: pytest.MonkeyPatch) -> None:
+  """The encoder's stream waits for the frame's copy, before the encode and without blocking the
+  host; the slot is released once the stream is empty."""
+  from raywarp.video import encoders
+
+  calls: list[str] = []
+
+  class Session:
+    def Encode(self, frame: object) -> bytes:
+      calls.append(f"encode {frame}")
+      return b""
+
+  monkeypatch.setattr(wp, "synchronize_event", lambda event: calls.append("host wait"))
+  monkeypatch.setattr(wp, "synchronize_stream", lambda stream: calls.append("drain"))
+  enc = object.__new__(encoders.NvencEncoder)
+  enc.stream = SimpleNamespace(wait_event=lambda event: calls.append(f"wait {event}"))  # type: ignore[assignment]
+  enc.sessions = [Session()]
+  enc.inputs = [["slot 0"], ["slot 1"]]  # type: ignore[list-item]
+  enc.encode(1, "copied")  # type: ignore[arg-type]
+  assert calls == ["wait copied", "encode slot 1", "drain"]
+
+
+def test_the_worker_exits_on_sigterm() -> None:
+  """As `SystemExit`, so that its `finally` ends the ffmpeg processes."""
   import signal
 
-  from raywarp.video import encoders, worker
-
-  src = inspect.getsource(encoders.NvencEncoder.encode)
-  assert "self.stream.wait_event(ready)" in src
-  assert "wp.synchronize_event" not in src
+  from raywarp.video import worker
 
   with pytest.raises(SystemExit) as exc:
     worker._on_sigterm(signal.SIGTERM, None)

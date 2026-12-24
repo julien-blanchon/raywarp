@@ -9,13 +9,13 @@ time, `trace/optix/mesh_inputs.face_normals`).
 
 from __future__ import annotations
 
-import concurrent.futures
-import os
 from collections.abc import Sequence
 from typing import Final
 
 import numpy as np
 import warp as wp
+
+from raywarp._base.threads import parallel_map
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -24,7 +24,7 @@ _SNORM16: Final = 32767.0
 # Sign bit of a 16-bit two's complement code, and the code range (2^15, 2^16).
 _SIGN16: Final = 32768
 _RANGE16: Final = 65536
-# snorm15 scale / sign / range for 15-bit v coordinate in `pack_tangent` (bit 31 = handedness).
+# snorm15 scale / sign / range for 15-bit v coordinate of a tangent (bit 31 = handedness).
 _SNORM15: Final = 16383.0
 _SIGN15: Final = 16384
 _RANGE15: Final = 32768
@@ -122,34 +122,14 @@ def unpack_unit(
 
 
 @wp.func
-def pack_unit_or_zero(
-  # In:
-  n: wp.vec3,
-) -> wp.uint32:
-  """Packs a unit direction (or `PACKED_ZERO` for a zero/degenerate normal)."""
-  if wp.length_sq(n) <= 1.0e-24:
-    return wp.uint32(0x8000) | (wp.uint32(0x8000) << wp.uint32(16))
-  return pack_unit(n)
-
-
-@wp.func
 def unpack_unit_or_zero(
   # In:
   packed: wp.uint32,
 ) -> wp.vec3:
-  """Unpacks a vertex normal from `pack_unit_or_zero` (`PACKED_ZERO` -> zero vector)."""
+  """Unpacks a vertex normal from its octahedral code (`PACKED_ZERO` -> zero vector)."""
   if packed == (wp.uint32(0x8000) | (wp.uint32(0x8000) << wp.uint32(16))):
     return wp.vec3(0.0)
   return unpack_unit(packed)
-
-
-@wp.func
-def _snorm15(
-  # In:
-  x: wp.float32,
-) -> wp.uint32:
-  """X in [-1, 1] as a 15-bit two's complement snorm (low 15 bits)."""
-  return wp.uint32(wp.int32(wp.round(x * wp.static(_SNORM15))) & 0x7FFF)
 
 
 @wp.func
@@ -165,26 +145,12 @@ def _from_snorm15(
 
 
 @wp.func
-def pack_tangent(
-  # In:
-  t: wp.vec4,
-) -> wp.uint32:
-  """Packs tangent `(tx, ty, tz, handedness)` into 32 bits: snorm16 u (bits 0..15), snorm15 v
-  (bits 16..30), bit 31 = 1 when handedness < 0. Zero tangents encode `0x8000` in bits 0..15."""
-  sign = wp.where(t[3] < 0.0, wp.uint32(1) << wp.uint32(31), wp.uint32(0))
-  d = wp.vec3(t[0], t[1], t[2])
-  if wp.length_sq(d) <= 1.0e-24:
-    return wp.uint32(_ZERO_LO16) | sign
-  uv = oct_encode(d)
-  return _snorm16(uv[0]) | (_snorm15(uv[1]) << wp.uint32(16)) | sign
-
-
-@wp.func
 def unpack_tangent(
   # In:
   packed: wp.uint32,
 ) -> wp.vec4:
-  """Unpacks `pack_tangent` into `(tx, ty, tz, handedness)` (zero direction if sentinel)."""
+  """Unpacks a tangent into `(tx, ty, tz, handedness)`: snorm16 u (bits 0..15), snorm15 v (bits
+  16..30), bit 31 = 1 when handedness < 0; `0x8000` in bits 0..15 is a zero direction."""
   w = wp.where((packed & (wp.uint32(1) << wp.uint32(31))) != wp.uint32(0), -1.0, 1.0)
   if (packed & wp.uint32(0xFFFF)) == wp.uint32(_ZERO_LO16):
     return wp.vec4(0.0, 0.0, 0.0, w)
@@ -207,9 +173,8 @@ def unpack_uv(
 # --- Vectorized host packers (NumPy) -------------------------------------------------------------
 
 
-# Minimum vector count to parallelize host octahedral packing across CPU threads.
-_OCT_PARALLEL_MIN: Final = 65_536
-_OCT_MAX_THREADS: Final = 8
+# Vectors a worker thread packs at a time.
+_OCT_CHUNK: Final = 1 << 17
 
 
 def _oct_encode_f32(d: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
@@ -245,13 +210,7 @@ def pack_normals_host(normals: np.ndarray) -> np.ndarray:
   out = np.empty(n, dtype=np.uint32)
   if not n:
     return out
-  threads = min(_OCT_MAX_THREADS, os.cpu_count() or 1)
-  if n >= _OCT_PARALLEL_MIN and threads > 1:
-    step = (n + threads - 1) // threads
-    with concurrent.futures.ThreadPoolExecutor(threads) as pool:
-      list(pool.map(lambda s: _pack_normals_chunk(d[s : s + step], out[s : s + step]), range(0, n, step)))
-    return out
-  _pack_normals_chunk(d, out)
+  parallel_map(lambda s: _pack_normals_chunk(d[s : s + _OCT_CHUNK], out[s : s + _OCT_CHUNK]), range(0, n, _OCT_CHUNK))
   return out
 
 
@@ -267,19 +226,13 @@ def _pack_tangents_chunk(t: np.ndarray, out: np.ndarray) -> None:
 
 
 def pack_tangents_host(tangents: np.ndarray) -> np.ndarray:
-  """Packs `(N, 4)` tangents `(tx, ty, tz, handedness)` into `(N,)` uint32 (`pack_tangent`)."""
+  """Packs `(N, 4)` tangents `(tx, ty, tz, handedness)` into `(N,)` uint32 (`unpack_tangent`)."""
   t = np.asarray(tangents, dtype=np.float32).reshape(-1, 4)
   n = len(t)
   out = np.empty(n, dtype=np.uint32)
   if not n:
     return out
-  threads = min(_OCT_MAX_THREADS, os.cpu_count() or 1)
-  if n >= _OCT_PARALLEL_MIN and threads > 1:
-    step = (n + threads - 1) // threads
-    with concurrent.futures.ThreadPoolExecutor(threads) as pool:
-      list(pool.map(lambda s: _pack_tangents_chunk(t[s : s + step], out[s : s + step]), range(0, n, step)))
-    return out
-  _pack_tangents_chunk(t, out)
+  parallel_map(lambda s: _pack_tangents_chunk(t[s : s + _OCT_CHUNK], out[s : s + _OCT_CHUNK]), range(0, n, _OCT_CHUNK))
   return out
 
 
@@ -343,16 +296,8 @@ def pack_uvs_host(
     if len(ranges) > 0:
       ranges[:] = rng
     return q, ranges
-  threads = min(_OCT_MAX_THREADS, os.cpu_count() or 1)
-  if m >= _OCT_PARALLEL_MIN and len(groups) >= 4 and threads > 1:
-    with concurrent.futures.ThreadPoolExecutor(threads) as pool:
-      group_ranges = list(pool.map(lambda g: _encode_uv_segment(pts[g[0] : g[1]], q[g[0] : g[1]]), groups))
-    for (_, _, g_ids), rng in zip(groups, group_ranges, strict=True):
-      for idx in g_ids:
-        ranges[idx] = rng
-  else:
-    for start, end, g_ids in groups:
-      rng = _encode_uv_segment(pts[start:end], q[start:end])
-      for idx in g_ids:
-        ranges[idx] = rng
+  encoded = parallel_map(lambda g: _encode_uv_segment(pts[g[0] : g[1]], q[g[0] : g[1]]), groups)
+  for (_, _, g_ids), rng in zip(groups, encoded, strict=True):
+    for idx in g_ids:
+      ranges[idx] = rng
   return q, ranges

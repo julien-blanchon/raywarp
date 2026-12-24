@@ -13,7 +13,7 @@ from rw_helpers import bind, new_stage, preview_material, quad
 
 pytest.importorskip("pxr")
 
-from pxr import Gf, UsdGeom, UsdPhysics
+from pxr import Gf, Sdf, UsdGeom, UsdPhysics, UsdShade
 
 import raywarp as rw
 import raywarp.formats.usd
@@ -104,6 +104,35 @@ def test_instance_inherits_binding_from_outside_prototype(tmp_path):
   by_path = {s.instances.paths[int(s.instances.prim[i])]: i for i in range(s.ninstance)}
   np.testing.assert_allclose(s.materials.base_color[s.instances.material[by_path["/World/I/Geo"]]], [0, 1, 0])
   assert s.materials.names[int(s.instances.material[by_path["/World/J/Geo"]])] == "<fallback>"
+
+
+def test_every_prim_under_a_missing_material_is_reported(tmp_path):
+  """Prims share the binding of their group, resolved once; one that names no material is reported
+  for each of them."""
+  stage = new_stage(tmp_path)
+  group = UsdGeom.Xform.Define(stage, "/G").GetPrim()
+  UsdShade.MaterialBindingAPI.Apply(group).GetDirectBindingRel().SetTargets(["/Looks/None"])
+  quad(stage, "/G/A")
+  quad(stage, "/G/B")
+  assert load(stage).report.dropped["formats.usd.binding.unresolved"] == 2
+
+
+def test_an_example_inside_a_prototype_is_its_place_in_the_file(tmp_path):
+  """USD numbers its prototypes anew at every opening: a report names the first instance instead,
+  through nested ones."""
+  group = new_stage(tmp_path, "group.usda")
+  mesh = quad(group, "/Part/Geo")
+  UsdGeom.PrimvarsAPI(mesh).CreatePrimvar("unread", Sdf.ValueTypeNames.Float).Set(1.0)
+  part = group.DefinePrim("/Group/P")
+  part.GetReferences().AddInternalReference("/Part")
+  part.SetInstanceable(True)
+  group.Save()
+  stage = new_stage(tmp_path)
+  for path in ("/World/J", "/World/I"):
+    prim = stage.DefinePrim(path)
+    prim.GetReferences().AddReference("./group.usda", "/Group")
+    prim.SetInstanceable(True)
+  assert load(stage).report.examples["Mesh.primvars:unread"] == "/World/I/P/Geo"
 
 
 def test_a_missing_stage_file_raises_file_not_found(tmp_path):

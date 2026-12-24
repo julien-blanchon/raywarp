@@ -65,7 +65,9 @@ class Transparency:
   Attributes:
     enabled: composite translucent layers front to back; "auto" = on when the scene has a
       translucent instance, material or texture, or `instance.color` / `material.base_color` are
-      declared per world (C).
+      declared per world. False: clear glass is not there, for every ray and output; colored
+      liquids and dark glass are solids (`derive.materials.glass_off`), alpha-blended
+      surfaces are opaque (C; rebuilds the probes and the light grid).
     max_layers: surfaces a camera ray lights: the first ones and always the one it ends on.
       Between them, further see-through surfaces tint and bend the ray but add no reflection
       (a pane's or a solid's exit face is no layer). R: a change re-bakes the GI probes, whose
@@ -114,9 +116,9 @@ class GI:
       lost half of its light; a bake-time cost only with `update_every` 0; the bake traces them
       once); the static bake (distance moments) traces `shade.gi.volume.STATIC_RAYS` per probe in
       sets of `rays` (R; rebuilds the volume).
-    normal_bias: lookup offset along the normal, fraction of the probe spacing (R; rebuilds).
     update_every: 0 = bake once at the first render (frozen); N = one more update every N
-      renders (R).
+      renders. The updates refine the stored light for good: neither 0 again nor
+      `Renderer.reset_worlds` undoes them (R).
     bake_updates: bounces of the initial bake: its first update traces the rays, each other one
       lights their hits again from the previous one (no ray traced) (R; rebuilds the volume).
     relight: when a world of continuous randomisation (one shared volume tinted per world) whose
@@ -132,7 +134,6 @@ class GI:
   max_probes: int = runtime_field(32768, rebuild="gi", ge=1)
   bounds: Box | None = runtime_field(None, rebuild="gi")  # noqa: RUF009  # a dataclasses.field
   rays: int = runtime_field(1024, rebuild="gi", ge=1, le=16384)
-  normal_bias: float = runtime_field(0.1, rebuild="gi", ge=0, lt=math.inf)
   update_every: int = runtime_field(0, ge=0)
   bake_updates: int = runtime_field(8, rebuild="gi", ge=1)
   relight: GIRelight = runtime_field("on_change")  # noqa: RUF009  # a dataclasses.field

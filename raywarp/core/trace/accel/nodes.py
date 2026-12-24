@@ -7,11 +7,9 @@ Our traversals read nodes through native accessors (`native.bvh_lowers` / `bvh_u
 gets through `BUILD_OPTIONS` (`query.module_options`). The unordered walk uses Warp's depth-major
 CUDA shared-stack layout for blocks <=128; CPU and larger blocks keep the local vector.
 
-The private packed-node contract is verified for the Warp release families `VALIDATED_WARP`.
-Kernel selection rejects other families before compilation; widening the set requires the
-private-contract tests (every private Warp symbol raywarp uses, the node-access parity on CPU
-and CUDA) and moving the package's warp-lang cap with it. Named C++ fields avoid copying a
-descriptor layout into Python.
+The private packed-node contract is verified for the Warp releases of `_warp_versions.py`; adding
+one requires the private-contract tests (every private Warp symbol raywarp uses, the node-access
+parity on CPU and CUDA). Named C++ fields avoid copying a descriptor layout into Python.
 
 Both single-tree and two-tree scene queries use these accessors: Warp 1.18's public query can
 overflow its stack on depth-32 SAH trees, so it is no alternative path.
@@ -22,23 +20,6 @@ from __future__ import annotations
 from typing import Final
 
 import warp as wp
-
-# The Warp release families (major.minor) whose private contracts were verified; the package caps
-# warp-lang below the family after the last one.
-# 1.19 is excluded: its float32 texture sampling is 36-46 % slower on sm_120 (warp#2258).
-VALIDATED_WARP: Final = ("1.18", "1.20")
-
-
-def require_compatible() -> None:
-  """Raises RuntimeError for a warp-lang outside `VALIDATED_WARP` (the direct node traversal reads
-  Warp's private BVH contracts), before a kernel selects it."""
-  if ".".join(wp.__version__.split(".")[:2]) not in VALIDATED_WARP:
-    families = ", ".join(f"{s}.x" for s in VALIDATED_WARP)
-    raise RuntimeError(
-      f"direct Warp BVH traversal requires a validated warp-lang ({families}); found {wp.__version__}. "
-      "Install a validated Warp version (pip install raywarp resolves one)."
-    )
-
 
 _PREAMBLE: Final = r"""
 // The mesh queries' stack depth (a test builds them with a smaller one to exercise a full stack).

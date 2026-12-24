@@ -382,7 +382,7 @@ def _ortho(n: int) -> np.ndarray:
     ({"sensor.bits": 17}, "sensor.bits"),
     ({"sensor.edge_threshold": 0.0}, "sensor.edge_threshold"),
     ({"atmosphere.haze": float("inf")}, "atmosphere.haze"),
-    ({"gi.normal_bias": float("inf")}, "gi.normal_bias"),
+    ({"gi.spacing": float("inf")}, "gi.spacing"),
     ({"gi.bounds": ((0.0, 0.0, 0.0), (float("inf"), 1.0, 1.0))}, "finite"),
   ],
 )

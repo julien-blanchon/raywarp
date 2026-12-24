@@ -1,9 +1,5 @@
-"""Shadow-budget estimator helpers used by the Wavefront shading kernels (`wf_common`,
-`wf_secondary`): tracks the strongest untraced caster (`keep_untraced`), blends the traced/untraced
-ratio estimate (`ratio_estimate`), and computes the luminance visibility share (`visible_share`) for
-the light-grid far field; the inline rich tier's display-exposure shadow-ray culling
-(`imperceptible`).
-"""
+"""The shadow budget (`shadows.max_casters`): the strongest casters of a point (`CasterSlots`), the
+estimate of the light behind the others (`ratio_estimate`)."""
 
 from __future__ import annotations
 
@@ -21,25 +17,24 @@ wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 # the plain ratio (FLOOR 0) turned those points pitch black with the shadow edges of K lights.
 BUDGET_REMAINDER_FLOOR: Final = 0.5
 
-# Displayed luminance below which a light's shadow ray is skipped (its light folded in unshadowed):
-# about 0.33/255 of display white.
-CULL_DISPLAY_LUMINANCE: Final = 1.0e-4
+# Shadow rays a budget can hold (`shadows.max_casters`).
+SLOTS: Final = 8
 
 
-# Shadow rays a budget can hold.
-SLOTS: Final = 4
-
-
+SlotLights = wp.types.vector(length=SLOTS, dtype=wp.int32)
+SlotLuminances = wp.types.vector(length=SLOTS, dtype=wp.float32)
 SlotColors = wp.types.matrix(shape=(SLOTS, 3), dtype=wp.float32)
 
 
 @wp.struct
 class CasterSlots:
   """The strongest casters of a point (light id, -1: none; luminance; unshadowed light), the weakest
-  of them, and the strongest caster left out (`next_*`)."""
+  of them, and the strongest caster left out (`next_*`). Only the first `count` slots are used:
+  OptiX knows the count when it compiles, and drops the others."""
 
-  light: wp.vec4i
-  y: wp.vec4
+  count: int
+  light: SlotLights
+  y: SlotLuminances
   c: SlotColors
   weakest: int
   weakest_y: float
@@ -50,11 +45,11 @@ class CasterSlots:
 
 @wp.func(inline=True)
 def no_casters(budget: int) -> CasterSlots:
-  """Empty slots for `budget` casters: the others are never the weakest."""
+  """Empty slots for `budget` casters."""
   slots = CasterSlots()
+  slots.count = budget
   for k in range(wp.static(SLOTS)):
     slots.light[k] = -1
-    slots.y[k] = wp.where(k < budget, 0.0, 3.4e38)
   slots.next_light = -1
   return slots
 
@@ -67,7 +62,7 @@ def offer(slots: wp.ref[CasterSlots], light: int, c: wp.vec3) -> None:
   out_c = c
   if out_y > slots.weakest_y:
     for k in range(wp.static(SLOTS)):
-      if k == slots.weakest:
+      if k < slots.count and k == slots.weakest:
         y = out_y
         out_light = slots.light[k]
         out_y = slots.y[k]
@@ -78,7 +73,7 @@ def offer(slots: wp.ref[CasterSlots], light: int, c: wp.vec3) -> None:
     slots.weakest = 0
     slots.weakest_y = slots.y[0]
     for k in range(1, wp.static(SLOTS)):
-      if slots.y[k] < slots.weakest_y:
+      if k < slots.count and slots.y[k] < slots.weakest_y:
         slots.weakest = k
         slots.weakest_y = slots.y[k]
   if out_light >= 0 and out_y > slots.next_y:
@@ -89,11 +84,11 @@ def offer(slots: wp.ref[CasterSlots], light: int, c: wp.vec3) -> None:
 
 @wp.func(inline=True)
 def slot(slots: wp.ref[CasterSlots], k: int) -> tuple[int, wp.vec3]:
-  """Light and unshadowed light of slot `k`, or of the caster left out (k = SLOTS)."""
+  """Light and unshadowed light of slot `k`, or of the caster left out (k = `count`)."""
   light = slots.next_light
   c = slots.next_c
   for i in range(wp.static(SLOTS)):
-    if i == k:
+    if i < slots.count and i == k:
       light = slots.light[i]
       c = wp.vec3(slots.c[i, 0], slots.c[i, 1], slots.c[i, 2])
   return light, c
@@ -126,7 +121,7 @@ def held(slots: wp.ref[CasterSlots]) -> wp.vec3:
   """Unshadowed light of the casters in the slots."""
   total = wp.vec3(0.0)
   for k in range(wp.static(SLOTS)):
-    if slots.light[k] >= 0:
+    if k < slots.count and slots.light[k] >= 0:
       total = total + wp.vec3(slots.c[k, 0], slots.c[k, 1], slots.c[k, 2])
   return total
 
@@ -169,16 +164,3 @@ def visible_share(
   casters do."""
   y = color.luminance(unshadowed)
   return wp.where(y > 0.0, wp.clamp(color.luminance(shaded) / wp.max(y, 1.0e-30), 0.0, 1.0), 1.0)
-
-
-@wp.func(inline=True)
-def imperceptible(
-  # In:
-  c: wp.vec3,
-  shown: float,
-) -> bool:
-  """Whether unshadowed light `c` shows below `CULL_DISPLAY_LUMINANCE` at the exposure the frame is
-  displayed at, `shown` (`ambient.display_exposure`: under automatic exposure the metered one, not
-  the world's reference exposure, which culled the sun's shadows of a scene in physical units;
-  0 before the world's first metering: nothing is culled)."""
-  return shown > 0.0 and color.luminance(c) * shown < wp.static(CULL_DISPLAY_LUMINANCE)

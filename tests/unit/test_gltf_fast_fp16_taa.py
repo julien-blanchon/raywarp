@@ -380,7 +380,8 @@ def test_taa_fp16_history_halves_vram_clamps_half_max_and_stays_stable() -> None
     hdr.assign(hdr_init)
     tmp.frame.fill_(f)
     tmp.count.fill_(f)
-    taa.run(out, out, tmp, exp, lenses, lenses)
+    taa.run(out, tmp, exp, lenses, lenses)
+  taa.write_hdr(out, hdr, tmp, lenses, wp.zeros(0, dtype=int, device=dev))
 
   hist_np = taa.history.numpy()
   out_np = hdr.numpy()

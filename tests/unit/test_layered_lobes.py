@@ -9,7 +9,7 @@ import pytest
 import warp as wp
 
 from raywarp.core.shade.environment import ibl
-from raywarp.core.shade.materials import brdf, material, uv_maps
+from raywarp.core.shade.materials import brdf, material
 
 wp.set_module_options({"enable_backward": False})
 
@@ -170,26 +170,3 @@ def test_coat_transmittance_and_fresnel_average():
   rp = ((ct - 1.5 * mu) / (ct + 1.5 * mu)) ** 2
   # The fit (Kulla & Conty 2017) is within 3 % of the exact integral (0.0895 vs 0.0918).
   assert favg == pytest.approx(float(np.sum(0.5 * (rs + rp) * mu) * 2 / 20000), rel=3e-2)
-
-
-def test_reoriented_normal_mapping():
-  @wp.kernel
-  def k(base: wp.array[wp.vec3], detail: wp.array[wp.vec3], out: wp.array[wp.vec3]):
-    i = wp.tid()
-    out[i] = uv_maps.reoriented_normal(base[i], detail[i])
-
-  rng = np.random.default_rng(3)
-  base = _unit(rng, 64)
-  flat = np.tile([0.0, 0.0, 1.0], (64, 1))
-  detail = _unit(rng, 64)
-  for b, d, expect in ((base, flat, base), (flat, detail, detail)):
-    out = wp.zeros(64, dtype=wp.vec3, device="cpu")
-    args = [wp.array(x.astype(np.float32), dtype=wp.vec3, device="cpu") for x in (b, d)]
-    wp.launch(k, dim=64, inputs=args, outputs=[out], device="cpu")
-    np.testing.assert_allclose(out.numpy(), expect, atol=2e-5)
-  # A detail normal turns with the base: its angle to the base equals its angle to +z.
-  out = wp.zeros(64, dtype=wp.vec3, device="cpu")
-  args = [wp.array(x.astype(np.float32), dtype=wp.vec3, device="cpu") for x in (base, detail)]
-  wp.launch(k, dim=64, inputs=args, outputs=[out], device="cpu")
-  r = out.numpy() / np.linalg.norm(out.numpy(), axis=1, keepdims=True)
-  np.testing.assert_allclose(np.einsum("ij,ij->i", r, base), detail[:, 2], atol=2e-4)

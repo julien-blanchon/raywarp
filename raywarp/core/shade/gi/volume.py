@@ -66,6 +66,10 @@ ROTATIONS: Final = 256
 PROBE_BAND: Final = 64
 # Fewest ambient-cube texel rows per CPU band of the cube's resample (`ProbeVolume.refresh`).
 CUBE_ROW_BAND: Final = 8
+# Heights of the probe box past it over which a ground loses the light of what is in it
+# (`probes.beyond`). Nearest, of 1/5 to 1/2, to probes on the ground itself: a lone box in the sun
+# and under a sky, a robot among small cubes.
+FADE_HEIGHTS: Final = 1.0 / 3.0
 # Most ray results held at once (20 B each: 80 MB); the groups of an update are traced in chunks.
 RAY_BUDGET: Final = 1 << 22
 # Survey points per axis of the free-path survey (`free_path`), and the fewest enclosed ones that
@@ -408,8 +412,7 @@ class ProbeVolume:
     spacing: target probe spacing [m] (gi.spacing, or `target_spacing`); it grows until the grid
       has at most gi.max_probes probes.
     cell: largest ambient-cube texel [m] (`cube.subdivision`): the derived spacing / SUBDIV.
-    settings: the renderer's GI settings: max_probes, rays (per probe per update), normal_bias
-      (lookup offset along the normal, as a fraction of the smallest probe spacing).
+    settings: the renderer's GI settings: max_probes, rays (per probe per update).
     scale: map units per radiance unit (`Volume.scale`): the exposure, so the float16 maps hold
       display-relative values.
     device: where the maps and buffers live and the launches run.
@@ -445,7 +448,7 @@ class ProbeVolume:
     self.ngroup = self.groups.ngroup
     # Groups traced per launch: their ray results fit RAY_BUDGET rays.
     self.chunk = max(1, min(self.ngroup, RAY_BUDGET // max(self.nprobe * self.rays, 1)))
-    self.struct = self._volume(lo, step, normal_bias=settings.normal_bias, scale=scale)
+    self.struct = self._volume(lo, step, scale=scale, open_ground=settings.bounds is None)
     # Ray results of an update (one chunk of groups) and lazy 2-cascade filter buffers.
     self.ray_radiance: wp.array[wp.vec4, [int, int]] | None = None
     self.ray_sky: wp.array[float, [int, int]] | None = None
@@ -475,7 +478,7 @@ class ProbeVolume:
     lobes.count = wp.zeros(ntexel, dtype=wp.int32, device=self.device)
     return lobes
 
-  def _volume(self, lo: Point, step: Point, *, normal_bias: float, scale: float) -> Volume:
+  def _volume(self, lo: Point, step: Point, *, scale: float, open_ground: bool) -> Volume:
     """The `Volume` struct of the grid (probe (0, 0, 0) at the centre of the first cell, `step`
     [m] from `lo`): zeroed maps (one set of irradiance maps per group), no offsets, every probe
     active."""
@@ -484,8 +487,6 @@ class ProbeVolume:
     vol.origin = wp.vec3(*(lo + 0.5 * step))
     vol.spacing = wp.vec3(*step)
     vol.counts = wp.vec3i(*self.counts)
-    smallest = min(step.tolist())
-    vol.normal_bias = normal_bias * smallest
     vol.max_distance = _MAX_DISTANCE_CELLS * math.hypot(*step.tolist())
     vol.scale = scale
     vol.nprobe = self.nprobe
@@ -508,9 +509,12 @@ class ProbeVolume:
     )
     vol.cube = self.cube.struct
     vol.relight = no_relight(dev)
+    half = 0.5 * step * np.asarray(self.counts)
+    vol.centre, vol.half = wp.vec3(*(lo + half)), wp.vec3(*half)
+    vol.inv_fade = 1.0 / (FADE_HEIGHTS * 2.0 * float(half[2]))
+    vol.open_fade = vol.inv_fade if open_ground else 0.0
     extras = GiExtras()
     extras.ao = self.cube.ao
-    extras.has_ao = 1
     vol.extras = wp.array([extras], dtype=GiExtras, device=dev)
     return vol
 

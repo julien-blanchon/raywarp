@@ -14,15 +14,15 @@ SIZE = 48
 SCALES = pytest.mark.parametrize("scale", [1.0, 2 / 3])
 
 
-def _scene() -> rw.GpuScene[None]:
-  """A white wire, half a pixel wide, and a white ball in front of a dark wall."""
+def _scene(light: tuple[float, float, float] = (0.5, 0.5, 0.5)) -> rw.GpuScene[None]:
+  """A white wire, half a pixel wide, and a white ball in front of a dark wall, lit by the sky."""
   b = rw.SceneBuilder()
   dark, white = (b.add_material(rw.Material(base_color=(c, c, c), specular_roughness=0.9)) for c in (0.1, 0.9))
   b.add_instance("box", size=(9.0, 0.1, 9.0), xform=np.c_[np.eye(3), [0.0, 2.0, 0.0]], material=dark, path="wall")
   tilt = np.array([[np.cos(0.1), 0.0, np.sin(0.1)], [0.0, 1.0, 0.0], [-np.sin(0.1), 0.0, np.cos(0.1)]])
   b.add_instance("box", size=(3.0, 0.011, 0.011), xform=np.c_[tilt, [0.0, 0.0, 0.6]], material=white, path="wire")
   b.add_instance("sphere", size=(0.3, 0.0, 0.0), xform=np.c_[np.eye(3), [0.0, 0.0, -0.3]], material=white, path="ball")
-  sky = np.full((8, 16, 3), 0.5, np.float32)
+  sky = np.full((8, 16, 3), light, np.float32)
   return rw.upload(b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0)))
 
 
@@ -55,6 +55,8 @@ def _renderer(
   shadows: bool = False,
   light: tuple[str, ...] = (),
   nworld: int = 1,
+  brighter: float = 0.0,
+  outputs: rw.Outputs | None = None,
 ) -> rw.Renderer[None]:
   """One view of the scene per world: TAA of images traced at `scale`, or 8x8 samples per pixel."""
   settings = rw.RenderSettings().replace(
@@ -66,7 +68,9 @@ def _renderer(
       "shadows.enabled": shadows,
       "exposure.mode": "auto",
       "exposure.adaptation": "locked",
+      "exposure.compensation": brighter,
       "performance.traversal": "software",
+      "outputs": outputs or rw.Outputs.of("rgb"),
     }
   )
   r = rw.Renderer(
@@ -121,6 +125,122 @@ def test_a_still_wall_of_ribs_finer_than_a_pixel_stays_calm() -> None:
       frames = np.stack([_frame(r) for _ in range(64)])[48:]
   sparks = np.abs(np.diff(frames, axis=0)).mean(-1) > 32
   assert sparks.mean() < 0.06
+
+
+@SCALES
+def test_a_speck_finer_than_a_pixel_never_fills_its_pixel(scale: float) -> None:
+  """One sample in many hits it. Such a sample must not be all a new average shows, nor end the
+  average of a pixel that was calm."""
+  b = rw.SceneBuilder()
+  dark, light = (b.add_material(rw.Material(base_color=(c, c, c), specular_roughness=0.9)) for c in (0.02, 0.8))
+  b.add_instance("box", size=(9.0, 0.1, 9.0), xform=np.c_[np.eye(3), [0.0, 0.2, 0.0]], material=light, path="ball")
+  pixel = 2 * 2.5 * np.tan(np.radians(22.5)) / SIZE
+  for i in range(49):
+    speck = np.c_[np.eye(3), [6.3 * pixel * (i % 7 - 3), 0.0, 6.3 * pixel * (i // 7 - 3)]]
+    b.add_instance("box", size=(0.15 * pixel, 0.02, 0.15 * pixel), xform=speck, material=dark, path=f"speck{i}")
+  sky = np.full((8, 16, 3), 0.5, np.float32)
+  with wp.ScopedDevice("cpu"):
+    scene = rw.upload(b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0)))
+    with _renderer(scene, taa=True, scale=scale) as r:
+      frames = np.stack([_frame(r) for _ in range(48)]).mean(-1)
+  assert frames.min() > 0.5 * np.median(frames)
+
+
+@SCALES
+def test_red_light_stays_red(scale: float) -> None:
+  """A new average moves a sample unlike all around it toward them: that must not make a color which
+  neither has."""
+  with wp.ScopedDevice("cpu"):
+    scene = _scene(light=(0.5, 0.0, 0.0))
+    with _renderer(scene, taa=True, scale=scale, outputs=rw.Outputs.of("hdr")) as r:
+      for _ in range(3):
+        r.render()
+        red, green, blue = np.moveaxis(required(r.outputs.hdr).numpy()[0, 0], -1, 0)
+        assert red.max() > 0.1
+        assert max(green.max(), blue.max()) < 1e-6
+
+
+def test_bright_dots_stay_when_a_shadow_falls_on_them() -> None:
+  """The new light starts new averages. A dot of one pixel is then unlike all around it, but its
+  past says that it belongs there."""
+  b = rw.SceneBuilder()
+  dark, light = (b.add_material(rw.Material(base_color=(c, c, c), specular_roughness=0.9)) for c in (0.02, 0.8))
+  b.add_instance("box", size=(9.0, 0.1, 9.0), xform=np.c_[np.eye(3), [0.0, 0.1, 0.0]], material=dark, path="floor")
+  b.add_instance("sphere", size=(0.35, 0.0, 0.0), xform=np.c_[np.eye(3), np.zeros(3)], material=dark, path="ball")
+  pixel = 2 * 2.5 * np.tan(np.radians(22.5)) / SIZE
+  for x, z in ((-3.5, -3.5), (-3.5, 3.5), (3.5, -3.5), (3.5, 3.5)):
+    dot = np.c_[np.eye(3), [x * pixel, 0.0, z * pixel]]
+    b.add_instance("box", size=(0.6 * pixel, 0.002, 0.6 * pixel), xform=dot, material=light, path=f"dot{x}{z}")
+  sun = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 0.0, -1.0, 0.0], [0.0, 1.0, 0.0, 0.0]])  # along +y, as the view
+  b.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=3.0, angle=0.1, xform=sun))
+  b.add_environment(rw.scene.EnvironmentLight(intensity=0.3))
+  dots = np.ix_([20, 27], [20, 27])
+  with wp.ScopedDevice("cpu"), _renderer(rw.upload(b.build()), taa=True, shadows=True) as r:
+    ball = r.per_world.columns("instance.pos", "ball")
+    ball.assign(np.array([[[3.0, -4.0, 0.0]]], np.float32))
+    before = [_frame(r)[dots] for _ in range(48)][-1]
+    ball.assign(np.array([[[0.0, -4.0, 0.0]]], np.float32))
+    after = np.stack([_frame(r)[dots] for _ in range(48)])
+  assert after[-1].max() < 0.9 * before.min()
+  assert after.min() > 0.9 * after[-1].min()
+
+
+def test_edges_do_not_flash_while_the_camera_creeps() -> None:
+  """At a small part of a pixel per frame the first sample beyond an edge comes after many on this
+  side. It looks like new light, and must not fill its pixel for a frame."""
+  b = rw.SceneBuilder()
+  dark, light = (b.add_material(rw.Material(base_color=(c, c, c), specular_roughness=0.9)) for c in (0.03, 0.8))
+  b.add_instance("box", size=(9.0, 0.1, 9.0), xform=np.c_[np.eye(3), [0.0, 0.2, 0.0]], material=light, path="ball")
+  tilt = np.array([[np.cos(0.1), 0.0, np.sin(0.1)], [0.0, 1.0, 0.0], [-np.sin(0.1), 0.0, np.cos(0.1)]])
+  for i in range(-3, 4):
+    b.add_instance("box", size=(3.0, 0.01, 0.06), xform=np.c_[tilt, [0.0, 0.09, 0.3 * i]], material=dark, path=f"bar{i}")
+  sky = np.full((8, 16, 3), 0.5, np.float32)
+  pixel = 2 * 2.6 * np.tan(np.radians(22.5)) / SIZE
+
+  def step(r: rw.Renderer[None], i: int) -> np.ndarray:
+    """The frame of a camera that went `i` times 0.05 pixels up."""
+    pose = np.array([[[0.0, -2.5, 0.05 * pixel * i, np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)]]], np.float32)
+    r.camera_pose.assign(pose)
+    return _frame(r).mean(-1)
+
+  with wp.ScopedDevice("cpu"):
+    scene = rw.upload(b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0)))
+    with _renderer(scene, taa=True) as r:
+      for _ in range(40):
+        step(r, 0)
+      frames = np.stack([step(r, i) for i in range(32)])
+  before, now, after = frames[:-2], frames[1:-1], frames[2:]
+  flash = (np.minimum(before, after) - now > 60) | (now - np.maximum(before, after) > 60)
+  assert flash.mean() < 0.0005, f"{flash.sum((1, 2))}"
+
+
+def test_the_edges_of_dark_bars_before_a_bright_window_stay_straight_while_the_camera_moves() -> None:
+  """The window is many times brighter than white: in an average of few samples one sample of it
+  outweighs the others, and single pixels stick out of the edges."""
+  b = rw.SceneBuilder()
+  dark, light = (b.add_material(rw.Material(base_color=(c, c, c), specular_roughness=0.9)) for c in (0.01, 0.9))
+  b.add_instance("box", size=(9.0, 0.1, 9.0), xform=np.c_[np.eye(3), [0.0, 2.0, 0.0]], material=light, path="ball")
+  tilt = np.array([[np.cos(0.1), 0.0, np.sin(0.1)], [0.0, 1.0, 0.0], [-np.sin(0.1), 0.0, np.cos(0.1)]])
+  for i in range(-3, 4):
+    b.add_instance("box", size=(0.08, 0.02, 3.0), xform=np.c_[tilt, [0.4 * i, 0.0, 0.0]], material=dark, path=f"bar{i}")
+  sky = np.full((8, 16, 3), 0.5, np.float32)
+  pixel = 2 * 2.5 * np.tan(np.radians(22.5)) / SIZE
+
+  def step(r: rw.Renderer[None], i: int) -> np.ndarray:
+    """The frame of a camera that went `i` times 0.4 pixels to the right."""
+    pose = np.array([[[0.4 * pixel * i, -2.5, 0.0, np.sqrt(0.5), 0.0, 0.0, np.sqrt(0.5)]]], np.float32)
+    r.camera_pose.assign(pose)
+    return _frame(r)
+
+  with wp.ScopedDevice("cpu"):
+    scene = rw.upload(b.build().with_lighting(rw.Lighting(envmap=sky, envmap_intensity=1.0)))
+    with _renderer(scene, taa=False, brighter=4.0) as r:
+      truth = np.stack([step(r, i) for i in range(16, 28)])
+    with _renderer(scene, taa=True, brighter=4.0) as r:
+      error = (np.stack([step(r, i) for i in range(28)])[16:] - truth).mean(-1)
+  inner = np.s_[:, 1:-1, 1:-1]
+  around = sum(np.roll(error, (y, x), (1, 2)) for y in (-1, 0, 1) for x in (-1, 0, 1)) / 9
+  assert (np.abs(error - around)[inner] > 48).mean() < 0.04
 
 
 @SCALES

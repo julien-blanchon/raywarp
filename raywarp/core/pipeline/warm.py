@@ -8,14 +8,7 @@ what the configuration's first frame would, keeping every result in the caches:
   into Warp's kernel cache when missing) and the
   OptiX modules the frame binds are created into OptiX's disk cache (`Renderer.wait_compiles`);
 - `frame`: one frame: the structures (GAS cache), the bakes (light grid, GI,
-  environment prefilter: the bake cache) and the launch;
-- `nearby` (with `nearby=N`): the modules of the settings one change away from the
-  configuration's (`Renderer.nearby_modules`: the output sets given, every compile-time field over
-  its domain, at most N modules, the plan's count and estimated seconds in the result), after the
-  frame, several at once: OptiX modules created into OptiX's disk cache from bundled or cached PTX
-  only (never NVRTC), so that a later settings change binds a module OptiX serves from its cache;
-  on the software traversal the Warp modules of those settings' first frames (each output set's
-  render kernels among them), compiled into Warp's kernel cache when missing.
+  environment prefilter: the bake cache) and the launch.
 
 The scene's own preparation is the setup's usual code, run before: an adapter's load converts a
 USD stage into the `.rayw` cache (`raywarp.formats.usd.load(..., cache=True)`), `upload` encodes

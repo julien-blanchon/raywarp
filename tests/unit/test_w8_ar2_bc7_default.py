@@ -31,7 +31,6 @@ FAKE_CUDA_CAPS = DeviceCaps(
   pinned=True,
   device_textures=True,
   parallel_launch=True,
-  blackwell_rtx=False,
 )
 
 

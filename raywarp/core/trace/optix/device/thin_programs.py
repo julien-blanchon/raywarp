@@ -1,9 +1,7 @@
-"""The wavefront renderer's OptiX programs: a raygen traces a batch of rays and stores the hits,
-Warp kernels shade them.
+"""The OptiX programs of ray batches: the bake of the indirect light, the light grid and the ray
+queries. A raygen traces a batch of rays and stores the hits, Warp kernels read them.
 
-- `__raygen__primary`, `__raygen__primary_distortion`, `__raygen__primary_bundle`: camera rays of
-  pinhole and orthographic, distorted, and per-pixel-ray cameras.
-- `__raygen__trace_closest_batch`: closest hits (reflections, translucent layers, GI).
+- `__raygen__trace_closest_batch`: closest hits.
 - `__raygen__trace_shadow_batch`: shadow rays, with colour through translucent surfaces.
 
 They depend on no setting. `ThinLaunchParams` stays under OptiX's 8,192 B, so scene tables are read
@@ -20,7 +18,6 @@ import warp as wp
 from raywarp._base.types import TWO_SIDED, ShapeType
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels import native
-from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_NONE, Features
 from raywarp.core.kernels.abi.rays import (
@@ -32,27 +29,19 @@ from raywarp.core.kernels.abi.rays import (
   offset_floor,
   ray_offset,
 )
-from raywarp.core.kernels.abi.structs import Cameras
 from raywarp.core.kernels.abi.tables import batched, in_table, instance_rgba, instance_visible
 from raywarp.core.kernels.abi.toggles import Toggles
 from raywarp.core.kernels.wf_common import (
   CL_FLAG_UNCULLED,
   FLAG_SHIFT,
-  SH_FLAG_BUDGET,
   SH_FLAG_DIRECT,
-  SH_FLAG_INDIRECT,
   SH_FLAG_SHADOW_AOV,
-  SH_FLAG_SOFT,
   SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
   THIN_ALPHA_CUTOUT,
   THIN_BAKE_MASK,
   THIN_BOX,
-  THIN_CENTRED_FIRST,
   THIN_CULL,
-  THIN_DIRECT_SHADOW,
-  THIN_LEAVE_GLASS,
-  THIN_LIGHT_LINKING,
   THIN_MESH,
   THIN_PLANES,
   THIN_SHARED,
@@ -63,31 +52,20 @@ from raywarp.core.kernels.wf_common import (
   WORLD_MASK,
   ClosestBatch,
   ShadowBatch,
-  VisBuffer,
   WavefrontGeo,
   encode_vis_hit,
-  wf_atomic_add_vec2,
-  wf_atomic_or_u32,
 )
-from raywarp.core.post.temporal.state import PrevCamera
-from raywarp.core.shade.lights import linking
-from raywarp.core.shade.lights.linking import LightLinks
 from raywarp.core.shade.materials.octahedral import pack_unit, unpack_unit
-from raywarp.core.shade.shadows import penumbra as shadow_penumbra
 from raywarp.core.trace.accel import cutout
 from raywarp.core.trace.accel.instances import closer, culled
 from raywarp.core.trace.accel.primitives import (
-  RAY_TOL_REL,
-  ray_capsule,
   ray_cylinder,
   ray_ellipsoid,
   ray_plane,
-  ray_sphere,
 )
 from raywarp.core.trace.optix.device import hits, intrinsics
 from raywarp.core.trace.optix.device import trace as rt_trace
 from raywarp.core.trace.optix.device.program_module import ProgramModule
-from raywarp.core.trace.rays import camera, primary
 
 
 class SceneFlags(Protocol):
@@ -175,15 +153,9 @@ def intersection_name(gtype: int, *, shared: bool = False, shadow: bool = False)
 
 
 # The ray-generation programs.
-THIN_PRIMARY: Final = "__raygen__primary"
-THIN_PRIMARY_DISTORTION: Final = "__raygen__primary_distortion"
-THIN_PRIMARY_BUNDLE: Final = "__raygen__primary_bundle"
 THIN_CLOSEST_BATCH: Final = "__raygen__trace_closest_batch"
 THIN_SHADOW_BATCH: Final = "__raygen__trace_shadow_batch"
 THIN_RAYGENS: Final = (
-  THIN_PRIMARY,
-  THIN_PRIMARY_DISTORTION,
-  THIN_PRIMARY_BUNDLE,
   THIN_CLOSEST_BATCH,
   THIN_SHADOW_BATCH,
 )
@@ -260,92 +232,24 @@ def thin_geo_from(geo: WavefrontGeo) -> ThinGeo:
 
 
 @wp.struct
-class ThinShadowBatch:
-  """Slim shadow-batch struct embedded in `ThinLaunchParams` (`-228 B` vs `ShadowBatch`: omits
-  host/filter-only `primary_scale`, `soft_filter`, `soft_unsh`, `soft_geom`, `soft_pix_info`)."""
-
-  ray0: wp.array1d[wp.vec4]
-  weight: wp.array1d[wp.vec3]
-  meta: wp.array1d[wp.vec3i]
-  count: wp.array1d[wp.int32]
-  capacity: wp.int32
-  accum_hdr: wp.array1d[wp.vec3]
-  accum_direct: wp.array1d[wp.vec3]
-  accum_indirect: wp.array1d[wp.vec3]
-  budget_vis: wp.array1d[wp.vec3]
-  shadow_aov: wp.array1d[wp.float32]
-  soft_pen_param: wp.array1d[wp.vec4]
-  soft_pix_dst: wp.array1d[wp.int32]
-  soft_accum: wp.array1d[wp.vec3]
-  soft_pen_acc: wp.array1d[wp.vec2]
-  soft_state_bits: wp.array1d[wp.uint32]
-
-
-def thin_shadow_batch_from(sq: ShadowBatch) -> ThinShadowBatch:
-  """Copies the trace-side shadow queue fields from `ShadowBatch` into `ThinShadowBatch`."""
-  ts = ThinShadowBatch()
-  ts.ray0 = sq.ray0
-  ts.weight = sq.weight
-  ts.meta = sq.meta
-  ts.count = sq.count
-  ts.capacity = sq.capacity
-  ts.accum_hdr = sq.accum_hdr
-  ts.accum_direct = sq.accum_direct
-  ts.accum_indirect = sq.accum_indirect
-  ts.budget_vis = sq.budget_vis
-  ts.shadow_aov = sq.shadow_aov
-  ts.soft_pen_param = sq.soft_pen_param
-  ts.soft_pix_dst = sq.soft_pix_dst
-  ts.soft_accum = sq.soft_accum
-  ts.soft_pen_acc = sq.soft_pen_acc
-  ts.soft_state_bits = sq.soft_state_bits
-  return ts
-
-
-@wp.struct
 class ThinLaunchParams:
-  """Fixed `__constant__` launch parameters (~4.1 KB, well below OptiX's 8192 B cliff) shared by
-  every thin-trace OptiX program with zero global-memory struct indirection."""
+  """The launch parameters of every ray-batch program, in OptiX's constant memory."""
 
   geo: ThinGeo
-  cams: Cameras
-  prev_camera_ptr: wp.uint64
-  prev_count_ptr: wp.uint64
-  jitter_ptr: wp.uint64
-  light_links_ptr: wp.uint64
-  shadow_light_idx_ptr: wp.uint64
-  shadow_light_idx_len: int
   curve_instance: wp.array1d[int]
   prim_code: wp.array2d[int]
   shared_curve_instance: wp.array1d[int]
   shared_prim_code: wp.array2d[int]
   face_normal: wp.array1d[wp.uint32]
-  vis: VisBuffer
   closest_batch: ClosestBatch
-  shadow_batch: ThinShadowBatch
+  shadow_batch: ShadowBatch
   offset: wp.int64
-  world_offset: int
-  chunk_worlds: int
-  ray_offset: int
-  chunk_nray: int
-  nworld: int
-  spp: int
   trace_flags: int
-  launch_stride: int
 
 
 def thin_params_size() -> int:
   """Byte size of `ThinLaunchParams` (checked <= `THIN_PARAMS_LIMIT` < 8192 B)."""
   return wp.types.type_size_in_bytes(ThinLaunchParams)
-
-
-def thin_raygen_name(model: primary.CameraModel) -> str:
-  """Primary raygen entrypoint name in the fixed thin module for camera model `model`."""
-  if model == primary.DISTORTION:
-    return THIN_PRIMARY_DISTORTION
-  if model == primary.BUNDLE:
-    return THIN_PRIMARY_BUNDLE
-  return THIN_PRIMARY
 
 
 def thin_anyhit_programs() -> frozenset[str]:
@@ -360,42 +264,6 @@ def thin_anyhit_programs() -> frozenset[str]:
       "__anyhit__curve_shared_shadow",
     }
   )
-
-
-@wp.func(inline=True)
-def _thin_pixel(
-  # Model:
-  cams: Cameras,
-  # In:
-  worldid: int,
-  rayid: int,
-) -> camera.Pixel:
-  """Reconstructs `camera.Pixel` directly from `__constant__` `cams` (no `OutputArrays` needed)."""
-  pix = camera.Pixel()
-  pix.camid = -1
-  loc = camera.locate_ray(cams, camera.order_rows(cams.order[0]), rayid)
-  if loc[0] == -1:
-    return pix
-  camid = loc[0]
-  px = loc[1]
-  py = loc[2]
-  pix.camid = camid
-  pix.worldid = worldid
-  pix.lens = cams.lens[camid]
-  pix.want_rgb = True
-  pix.want_depth = False
-  pix.want_seg = False
-  pix.width = cams.camera_res[camid][0]
-  pix.height = cams.camera_res[camid][1]
-  pix.px = px
-  pix.py = py
-  pix.pixelid = py * pix.width + px
-  pix.fovy = batched(cams.camera_fovy, worldid, camid)
-  pix.intrinsics = batched(cams.camera_intrinsics, worldid, camid)
-  pix.distortion = batched(cams.camera_distortion, worldid, camid)
-  pix.rot = cams.camera_rot[worldid, camid]
-  pix.pos = cams.camera_pos[worldid, camid]
-  return pix
 
 
 @wp.func(inline=True)
@@ -455,6 +323,7 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   cut_cylinder_fn = cutout.make_cut_away((int(ShapeType.CYLINDER),), compact=True, live_uv=True, world_uv=True, bound=bound)
   triangle_hit = rt_trace.make_triangle_hit(has_mesh=True, has_box=True, compact=True, bound=bound)
   refine_box = rt_trace.make_refine_box(compact=True, bound=bound)
+  refine_sphere = rt_trace.make_refine_sphere(compact=True, bound=bound)
 
   @wp.func(inline=True)
   def _cut_plane(geo: ThinGeo, worldid: int, gi: int, normal: wp.vec3, dist: float, point: wp.vec3, direction: wp.vec3) -> bool:
@@ -571,51 +440,6 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
     return t
 
   @wp.func(inline=True)
-  def _thin_leave_hit(
-    # Model:
-    geo: ThinGeo,
-    # In:
-    trace_flags: int,
-    worldid: int,
-    gi: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    hit: Hit,
-  ) -> Hit:
-    """Analytic solid-glass exit face query."""
-    gtype = geo.instance_type[gi]
-    if gtype != int(ShapeType.SPHERE) and gtype != int(ShapeType.BOX) and gtype != int(ShapeType.CAPSULE):
-      return hit
-    if (trace_flags & wp.static(THIN_CULL)) != 0:
-      if (trace_flags & wp.static(THIN_TWO_SIDED)) != 0:
-        bits = geo.instance_twosided[gi]
-        if (bits & wp.static(TWO_SIDED)) == 0:
-          return hit
-      else:
-        return hit
-    pos, rot = _thin_pose(geo, worldid, gi)
-    size = batched(geo.instance_size, worldid, gi)
-    d = float(-1.0)
-    n = wp.vec3(0.0)
-    if gtype == int(ShapeType.SPHERE):
-      d, n = ray_sphere(pos, size[0] * size[0], origin, direction)
-    elif gtype == int(ShapeType.BOX):
-      d, n = rt_trace._box_exit(pos, rot, size, origin, direction)
-    else:
-      d, n = ray_capsule(pos, rot, size, origin, direction)
-    tol = wp.static(RAY_TOL_REL) * wp.max(hit.dist, 1.0)
-    tie = wp.abs(d - hit.dist) <= tol and (hit.instance_id < 0 or gi > hit.instance_id)
-    if d >= 0.0 and (d < hit.dist - tol or tie):
-      hit.instance_id = gi
-      hit.dist = d
-      hit.normal = n
-      hit.bary_u = 0.0
-      hit.bary_v = 0.0
-      hit.face_id = -1
-      hit.mesh_id = -1
-    return hit
-
-  @wp.func(inline=True)
   def _trace_closest(
     # Model:
     geo: ThinGeo,
@@ -667,6 +491,7 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
           cell = triangle_hit(geo, worldid, r, no_hit(max_dist))
           if (trace_flags & wp.static(THIN_BOX)) != 0:
             cell = refine_box(geo, worldid, origin, direction, r.primitive // 2, cell)
+          cell = refine_sphere(geo, worldid, origin, direction, cell)
           hit = _thin_merge_hit(hit, cell)
 
     if (trace_flags & wp.static(THIN_PLANES)) != 0 and plane.instance_id >= 0:
@@ -756,148 +581,6 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
         )
     return t
 
-  @wp.func(inline=True)
-  def _trace_any_t(
-    # Model:
-    geo: ThinGeo,
-    # In:
-    trace_flags: int,
-    worldid: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    max_dist: float,
-  ) -> tuple[bool, float]:
-    """Runtime-gated occlusion query returning `(occluded, world_t_block)` (`-1.0` on miss)."""
-    cull = (trace_flags & wp.static(THIN_CULL)) != 0
-    anyhit = (trace_flags & wp.static(THIN_ALPHA_CUTOUT)) != 0
-    shared_world = anyhit or (trace_flags & wp.static(THIN_SHARED_VISIBLE)) != 0
-    vis_bits = wp.where((trace_flags & wp.static(THIN_BAKE_MASK)) != 0, wp.static(rt_trace.BAKE_RAY_MASK), 255)
-    base_mask = wp.where(cull, vis_bits | wp.static(rt_trace.RAY_MASK_CULL), vis_bits & ~wp.static(rt_trace.RAY_MASK_CULL))
-    mask = wp.uint32(base_mask & ~wp.static(rt_trace.NO_SHADOW_BITS))
-
-    if (trace_flags & wp.static(THIN_PLANES)) != 0:
-      if _thin_planes_any(geo, trace_flags, worldid, origin, direction, max_dist) != -1:
-        return True, -1.0
-    if (trace_flags & wp.static(THIN_SHARED)) != 0:
-      if rt_trace.shared_span(geo.rt_cell, origin, direction, max_dist):
-        sw = worldid + wp.static(rt_trace.SHARED_RAY)
-        if shared_world:
-          th = native.optix_trace_any_world_t(geo.rt_shared, origin, direction, 0.0, max_dist, mask, sw)
-        else:
-          th = native.optix_trace_any_t(geo.rt_shared, origin, direction, 0.0, max_dist, mask, sw)
-        if th >= 0.0:
-          return True, th
-    if (trace_flags & wp.static(THIN_WORLD)) != 0:
-      span = rt_trace.clip_to_cell(geo.rt_cell, worldid, origin, direction, max_dist)
-      if span[0] <= span[1]:
-        scale = rt_trace.world_scale(geo.rt_cell, worldid)
-        start = rt_trace.to_cell(geo.rt_cell, worldid, origin + span[0] * direction)
-        tmax = (span[1] - span[0]) * scale
-        if anyhit:
-          th = native.optix_trace_any_world_t(geo.rt_handle, start, direction, 0.0, tmax, mask, worldid)
-        else:
-          th = native.optix_trace_any_t(geo.rt_handle, start, direction, 0.0, tmax, mask, worldid)
-        if th >= 0.0:
-          return True, span[0] + th / wp.max(scale, 1.0e-12)
-    return False, -1.0
-
-  @wp.func(inline=True)
-  def _trace_shadow_t(
-    # Model:
-    geo: ThinGeo,
-    # In:
-    trace_flags: int,
-    worldid: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    max_dist: float,
-  ) -> tuple[wp.vec3, float]:
-    """Runtime-gated translucent shadow query returning `(transmittance, world_t_block)`."""
-    cull = (trace_flags & wp.static(THIN_CULL)) != 0
-    cull_flag = wp.uint32(wp.where(cull, wp.static(rt_trace.RAY_FLAG_CULL_BACK_FACING_TRIANGLES), 0))
-    vis_bits = wp.where((trace_flags & wp.static(THIN_BAKE_MASK)) != 0, wp.static(rt_trace.BAKE_RAY_MASK), 255)
-    base_mask = wp.where(cull, vis_bits | wp.static(rt_trace.RAY_MASK_CULL), vis_bits & ~wp.static(rt_trace.RAY_MASK_CULL))
-    mask = wp.uint32(base_mask & ~wp.static(rt_trace.NO_SHADOW_BITS))
-
-    t = wp.vec3(1.0)
-    if (trace_flags & wp.static(THIN_PLANES)) != 0:
-      t = _thin_planes_shadow(geo, trace_flags, worldid, origin, direction, max_dist)
-      if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
-        return t, -1.0
-    if (trace_flags & wp.static(THIN_SHARED)) != 0:
-      if rt_trace.shared_span(geo.rt_cell, origin, direction, max_dist):
-        res = intrinsics.optix_trace_shadow_t(
-          geo.rt_shared, origin, direction, 0.0, max_dist, cull_flag, mask, worldid + wp.static(rt_trace.SHARED_RAY), t
-        )
-        t = wp.vec3(res[0], res[1], res[2])
-        if res[3] >= 0.0:
-          return wp.vec3(0.0), res[3]
-        if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
-          return t, -1.0
-    if (trace_flags & wp.static(THIN_WORLD)) != 0:
-      span = rt_trace.clip_to_cell(geo.rt_cell, worldid, origin, direction, max_dist)
-      if span[0] <= span[1]:
-        scale = rt_trace.world_scale(geo.rt_cell, worldid)
-        start = rt_trace.to_cell(geo.rt_cell, worldid, origin + span[0] * direction)
-        res = intrinsics.optix_trace_shadow_t(
-          geo.rt_handle, start, direction, 0.0, (span[1] - span[0]) * scale, cull_flag, mask, worldid, t
-        )
-        t = wp.vec3(res[0], res[1], res[2])
-        if res[3] >= 0.0:
-          return wp.vec3(0.0), span[0] + res[3] / wp.max(scale, 1.0e-12)
-    return t, -1.0
-
-  # --- 3 primary raygen programs (all in the ONE fixed thin module) ---
-  pinhole_ray, _pc = primary.make_camera_rays(primary.PINHOLE)
-  dist_ray, _dc = primary.make_camera_rays(primary.DISTORTION)
-  bundle_ray, _bc = primary.make_camera_rays(primary.BUNDLE)
-
-  def _define_primary(name: str, ray_fn) -> None:
-    @programs.program(name)
-    def raygen_primary(p: ThinLaunchParams):
-      """Primary visibility raygen: traces 1 ray per sample slot and writes 16 B `VisBuffer`."""
-      slot = int(p.offset + wp.int64(native.optix_launch_index()))
-      n_aa = p.spp
-      spp2 = n_aa * n_aa
-      total = p.chunk_worlds * p.chunk_nray * spp2
-      if slot >= total:
-        return
-      pix_idx = slot // spp2
-      sub = slot - pix_idx * spp2
-      w_local = pix_idx // p.chunk_nray
-      local_ray = pix_idx - w_local * p.chunk_nray
-      unit = p.world_offset + w_local
-      rayid = p.ray_offset + local_ray
-      worldid, rayid = camera.launch_ids(p.cams, p.nworld, unit, rayid)
-      if worldid < 0:
-        encode_vis_hit(p.vis, slot, no_hit(0.0))
-        return
-      pix = _thin_pixel(p.cams, worldid, rayid)
-      if pix.camid == -1:
-        encode_vis_hit(p.vis, slot, no_hit(0.0))
-        return
-      if pix.lens.rolling_shutter > 0.0 and p.prev_count_ptr != wp.uint64(0):
-        nw = p.cams.camera_pos.shape[0]
-        nc = p.cams.camera_pos.shape[1]
-        prev_cnt = wp.array(ptr=p.prev_count_ptr, dtype=int, shape=(nw, nc))
-        if prev_cnt[worldid, pix.camid] > 0:
-          prev_cam = wp.array(ptr=p.prev_camera_ptr, dtype=PrevCamera, shape=(nw, nc))[worldid, pix.camid]
-          pix = camera.rolling_shutter_pixel(pix, prev_cam.pos, prev_cam.rot, True)
-      if p.jitter_ptr != wp.uint64(0) and (pix.lens.wants & wp.static(kernel_structs.WANT_RGB)) != 0:
-        pix.jitter = wp.array(ptr=p.jitter_ptr, dtype=wp.vec2, shape=(p.cams.camera_pos.shape[0],))[worldid]
-      centred = n_aa > 1 and (p.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
-      if sub == 0 and (n_aa == 1 or centred):
-        origin, direction, max_dist, _axis = ray_fn(p.cams, pix, 1, 0, 0)
-      else:
-        origin, direction, max_dist, _axis = ray_fn(p.cams, pix, n_aa, sub % n_aa, sub // n_aa)
-      hit = _trace_closest(p.geo, p.trace_flags, worldid, origin, direction, max_dist, True)
-      encode_vis_hit(p.vis, slot, hit)
-
-  _define_primary(THIN_PRIMARY, pinhole_ray)
-  _define_primary(THIN_PRIMARY_DISTORTION, dist_ray)
-  _define_primary(THIN_PRIMARY_BUNDLE, bundle_ray)
-
-  # --- Stage 3B/3C/GI/Area batched closest-hit raygen ---
   @programs.program(THIN_CLOSEST_BATCH)
   def raygen_closest_batch(p: ThinLaunchParams):
     """Traces one batched closest-hit ray (`ClosestBatch`) into `ClosestBatch.vis`."""
@@ -912,262 +595,45 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
       return
     origin = wp.vec3(r0[0], r0[1], r0[2])
     direction = p.closest_batch.direction[i]
-    meta = p.closest_batch.meta[i]
-    wf = meta[0]
+    wf = p.closest_batch.meta[i]
     worldid = wf & wp.static(WORLD_MASK)
     flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
     allow_cull = (flags & wp.static(CL_FLAG_UNCULLED)) == 0
     hit = _trace_closest(p.geo, p.trace_flags, worldid, origin, direction, max_dist, allow_cull)
-    inside = meta[1]
-    if inside >= 0 and (p.trace_flags & wp.static(THIN_LEAVE_GLASS)) != 0:
-      hit = _thin_leave_hit(p.geo, p.trace_flags, worldid, inside, origin, direction, hit)
     encode_vis_hit(p.closest_batch.vis, i, hit)
 
-  @wp.func(inline=True)
-  def _thin_planes_shadow_linked(
-    geo: ThinGeo,
-    trace_flags: int,
-    light_links_ptr: wp.uint64,
-    light_idx: int,
-    allow_translucent: bool,
-    worldid: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    max_dist: float,
-  ) -> wp.vec3:
-    t = wp.vec3(1.0)
-    link_on = (trace_flags & wp.static(THIN_LIGHT_LINKING)) != 0 and light_links_ptr != wp.uint64(0) and light_idx >= 0
-    for k in range(geo.plane_ids.shape[0]):
-      gi = geo.plane_ids[k]
-      if link_on:
-        links = wp.array(ptr=light_links_ptr, dtype=LightLinks, shape=(1,))[0]
-        if not linking.shadow_linked(links, light_idx, gi):
-          continue
-      d, _n = _thin_plane_hit(geo, trace_flags, worldid, gi, origin, direction, True, True)
-      if d >= 0.0 and d < max_dist and casts_shadow(geo, gi):
-        if allow_translucent:
-          pt = geo.instance_shadow_transmit[gi]
-          if wp.max(pt[0], wp.max(pt[1], pt[2])) <= 0.0:
-            return wp.vec3(0.0)
-          t = wp.cw_mul(t, pt)
-        else:
-          return wp.vec3(0.0)
-    return t
-
-  @wp.func(inline=True)
-  def _trace_shadow_linked(
-    geo: ThinGeo,
-    trace_flags: int,
-    light_links_ptr: wp.uint64,
-    light_idx: int,
-    allow_translucent: bool,
-    worldid: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    max_dist: float,
-  ) -> tuple[wp.vec3, float]:
-    """Single-pass hardware OptiX any-hit `shadowLink` shadow query returning `(vis, t_block)`."""
-    cull = (trace_flags & wp.static(THIN_CULL)) != 0
-    cull_flag = wp.uint32(wp.where(cull, wp.static(rt_trace.RAY_FLAG_CULL_BACK_FACING_TRIANGLES), 0))
-    vis_bits = wp.where((trace_flags & wp.static(THIN_BAKE_MASK)) != 0, wp.static(rt_trace.BAKE_RAY_MASK), 255)
-    base_mask = wp.where(cull, vis_bits | wp.static(rt_trace.RAY_MASK_CULL), vis_bits & ~wp.static(rt_trace.RAY_MASK_CULL))
-    mask = wp.uint32(base_mask & ~wp.static(rt_trace.NO_SHADOW_BITS))
-
-    t = wp.vec3(1.0)
-    if (trace_flags & wp.static(THIN_PLANES)) != 0:
-      t = _thin_planes_shadow_linked(
-        geo, trace_flags, light_links_ptr, light_idx, allow_translucent, worldid, origin, direction, max_dist
-      )
-      if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
-        return t, -1.0
-    if (trace_flags & wp.static(THIN_SHARED)) != 0:
-      if rt_trace.shared_span(geo.rt_cell, origin, direction, max_dist):
-        res = intrinsics.optix_trace_shadow_linked_t(
-          geo.rt_shared,
-          origin,
-          direction,
-          0.0,
-          max_dist,
-          cull_flag,
-          mask,
-          worldid + wp.static(rt_trace.SHARED_RAY),
-          t,
-          light_idx,
-          allow_translucent,
-        )
-        t = wp.vec3(res[0], res[1], res[2])
-        if res[3] >= 0.0:
-          return wp.vec3(0.0), res[3]
-        if wp.max(t[0], wp.max(t[1], t[2])) <= 0.0:
-          return t, -1.0
-    if (trace_flags & wp.static(THIN_WORLD)) != 0:
-      span = rt_trace.clip_to_cell(geo.rt_cell, worldid, origin, direction, max_dist)
-      if span[0] <= span[1]:
-        scale = rt_trace.world_scale(geo.rt_cell, worldid)
-        start = rt_trace.to_cell(geo.rt_cell, worldid, origin + span[0] * direction)
-        res = intrinsics.optix_trace_shadow_linked_t(
-          geo.rt_handle,
-          start,
-          direction,
-          0.0,
-          (span[1] - span[0]) * scale,
-          cull_flag,
-          mask,
-          worldid,
-          t,
-          light_idx,
-          allow_translucent,
-        )
-        t = wp.vec3(res[0], res[1], res[2])
-        if res[3] >= 0.0:
-          return wp.vec3(0.0), span[0] + res[3] / wp.max(scale, 1.0e-12)
-    return t, -1.0
-
-  @wp.func(inline=True)
-  def _shadow_eval_vis(
-    geo: ThinGeo,
-    trace_flags: int,
-    light_links_ptr: wp.uint64,
-    light_idx: int,
-    worldid: int,
-    flags: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    max_dist: float,
-  ) -> wp.vec3:
-    """Evaluates occlusion or translucent transmittance for one batched shadow ray."""
-    allow_trans = (flags & wp.static(SH_FLAG_TRANSLUCENT)) != 0
-    if (trace_flags & wp.static(THIN_LIGHT_LINKING)) != 0 and light_idx >= 0:
-      t, _tb = _trace_shadow_linked(
-        geo, trace_flags, light_links_ptr, light_idx, allow_trans, worldid, origin, direction, max_dist
-      )
-      if allow_trans and (flags & wp.static(SH_FLAG_TINTED)) == 0:
-        return wp.vec3(t[0])
-      return t
-    vis = wp.vec3(0.0)
-    if allow_trans:
-      t = _trace_shadow(geo, trace_flags, worldid, origin, direction, max_dist)
-      if (flags & wp.static(SH_FLAG_TINTED)) != 0:
-        vis = t
-      else:
-        vis = wp.vec3(t[0])
-    else:
-      if not _trace_any(geo, trace_flags, worldid, origin, direction, max_dist):
-        vis = wp.vec3(1.0)
-    return vis
-
-  @wp.func(inline=True)
-  def _shadow_eval_vis_t(
-    geo: ThinGeo,
-    trace_flags: int,
-    light_links_ptr: wp.uint64,
-    light_idx: int,
-    worldid: int,
-    flags: int,
-    origin: wp.vec3,
-    direction: wp.vec3,
-    max_dist: float,
-  ) -> tuple[wp.vec3, float]:
-    """Evaluates visibility and world blocker distance for one penumbra-filtered shadow ray."""
-    allow_trans = (flags & wp.static(SH_FLAG_TRANSLUCENT)) != 0
-    if (trace_flags & wp.static(THIN_LIGHT_LINKING)) != 0 and light_idx >= 0:
-      t, tb = _trace_shadow_linked(
-        geo, trace_flags, light_links_ptr, light_idx, allow_trans, worldid, origin, direction, max_dist
-      )
-      if allow_trans and (flags & wp.static(SH_FLAG_TINTED)) == 0:
-        return wp.vec3(t[0]), tb
-      return t, tb
-    if allow_trans:
-      t, tb = _trace_shadow_t(geo, trace_flags, worldid, origin, direction, max_dist)
-      vis = t if (flags & wp.static(SH_FLAG_TINTED)) != 0 else wp.vec3(t[0])
-      return vis, tb
-    occ, tb = _trace_any_t(geo, trace_flags, worldid, origin, direction, max_dist)
-    return wp.vec3(0.0) if occ else wp.vec3(1.0), tb
-
-  @wp.func(inline=True)
-  def _thin_scatter_soft(sq: ThinShadowBatch, idx: int, weight: wp.vec3, vis: wp.vec3, t_blk: float):
-    """OptiX-safe atomic scatter into Wavefront penumbra per-pixel accumulators."""
-    if idx >= sq.soft_pix_dst.shape[0]:
-      return
-    pix_dst = sq.soft_pix_dst[idx]
-    if pix_dst < 0:
-      return
-    vis_hi = wp.max(vis[0], wp.max(vis[1], vis[2]))
-    bits = wp.uint32(shadow_penumbra.SOFT_BIT_ANY)
-    if vis_hi < 0.999:
-      bits = bits | wp.uint32(shadow_penumbra.SOFT_BIT_DARK)
-    if vis_hi > 0.001:
-      bits = bits | wp.uint32(shadow_penumbra.SOFT_BIT_LIT)
-    wf_atomic_or_u32(sq.soft_state_bits, pix_dst, bits)
-    if vis_hi > 0.0:
-      wp.atomic_add(sq.soft_accum, pix_dst, wp.cw_mul(weight, vis))
-    if vis_hi < 0.999:
-      pp = sq.soft_pen_param[idx]
-      c_lum = pp[0]
-      if c_lum > 0.0:
-        d_lit = pp[1]
-        is_dir = d_lit < 0.0
-        pen_px, occ_w = shadow_penumbra.penumbra_px(vis, t_blk, is_dir, wp.max(d_lit, 0.0), pp[2], pp[3])
-        if occ_w > 0.001:
-          pw = c_lum * occ_w
-          wf_atomic_add_vec2(sq.soft_pen_acc, pix_dst, wp.vec2(pen_px * pw, pw))
-
-  # --- Stage 3A batched shadow raygen (1 ray/thread, direct-indexed or compacted, 40 B) ---
   @programs.program(THIN_SHADOW_BATCH)
   def raygen_shadow_batch(p: ThinLaunchParams):
-    """Traces one 40 B shadow ray (`ShadowBatch`) and scatters visibility into accumulators."""
+    """Traces one ray of `ShadowBatch` and adds the light that arrives to its row."""
     i = int(p.offset + wp.int64(native.optix_launch_index()))
-    direct = (p.trace_flags & wp.static(THIN_DIRECT_SHADOW)) != 0
-    if direct:
-      if i >= p.shadow_batch.capacity:
-        return
-    else:
-      n = wp.min(p.shadow_batch.count[0], p.shadow_batch.capacity)
-      if i >= n:
-        return
+    if i >= wp.min(p.shadow_batch.count[0], p.shadow_batch.capacity):
+      return
     r0 = p.shadow_batch.ray0[i]
     max_dist = r0[3]
     if max_dist <= 0.0:
       return
     origin = wp.vec3(r0[0], r0[1], r0[2])
-    weight = p.shadow_batch.weight[i]
     meta = p.shadow_batch.meta[i]
-    wf = meta[0]
-    worldid = wf & wp.static(WORLD_MASK)
-    flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
-    dst = meta[1]
+    worldid = meta[0] & wp.static(WORLD_MASK)
+    flags = (meta[0] >> wp.static(FLAG_SHIFT)) & 0xFF
+    row = meta[1]
     direction = unpack_unit(wp.cast(meta[2], wp.uint32))
-    li = int(-1)
-    if (
-      (p.trace_flags & wp.static(THIN_LIGHT_LINKING)) != 0
-      and p.shadow_light_idx_ptr != wp.uint64(0)
-      and i < p.shadow_light_idx_len
-    ):
-      li = wp.array(ptr=p.shadow_light_idx_ptr, dtype=wp.int32, shape=(p.shadow_light_idx_len,))[i]
-    if (flags & wp.static(SH_FLAG_SOFT)) != 0:
-      vis, t_blk = _shadow_eval_vis_t(p.geo, p.trace_flags, p.light_links_ptr, li, worldid, flags, origin, direction, max_dist)
-      _thin_scatter_soft(p.shadow_batch, i, weight, vis, t_blk)
-    else:
-      vis = _shadow_eval_vis(p.geo, p.trace_flags, p.light_links_ptr, li, worldid, flags, origin, direction, max_dist)
+    vis = wp.vec3(1.0)
+    if (flags & wp.static(SH_FLAG_TRANSLUCENT)) != 0:
+      vis = _trace_shadow(p.geo, p.trace_flags, worldid, origin, direction, max_dist)
+      if (flags & wp.static(SH_FLAG_TINTED)) == 0:
+        vis = wp.vec3(vis[0])
+    elif _trace_any(p.geo, p.trace_flags, worldid, origin, direction, max_dist):
+      return
     if vis[0] == 0.0 and vis[1] == 0.0 and vis[2] == 0.0:
       return
-    contrib = wp.cw_mul(weight, vis)
-    if direct:
-      p.shadow_batch.accum_hdr[dst] = p.shadow_batch.accum_hdr[dst] + contrib
-      if (flags & wp.static(SH_FLAG_DIRECT)) != 0:
-        p.shadow_batch.accum_direct[dst] = p.shadow_batch.accum_direct[dst] + contrib
-      return
-    if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
-      wp.atomic_add(p.shadow_batch.budget_vis, dst, contrib)
-      return
+    light = wp.cw_mul(p.shadow_batch.weight[i], vis)
     if (flags & wp.static(SH_FLAG_SHADOW_AOV)) != 0:
-      wp.atomic_add(p.shadow_batch.shadow_aov, dst, (contrib[0] + contrib[1] + contrib[2]) * wp.static(1.0 / 3.0))
+      wp.atomic_add(p.shadow_batch.shadow_aov, row, (light[0] + light[1] + light[2]) * wp.static(1.0 / 3.0))
       return
-    wp.atomic_add(p.shadow_batch.accum_hdr, dst, contrib)
+    wp.atomic_add(p.shadow_batch.accum_hdr, row, light)
     if (flags & wp.static(SH_FLAG_DIRECT)) != 0:
-      wp.atomic_add(p.shadow_batch.accum_direct, dst, contrib)
-    if (flags & wp.static(SH_FLAG_INDIRECT)) != 0:
-      wp.atomic_add(p.shadow_batch.accum_indirect, dst, contrib)
+      wp.atomic_add(p.shadow_batch.accum_direct, row, light)
 
   # --- Fixed miss and closest-hit programs ---
   @programs.program("__miss__render")
@@ -1238,19 +704,6 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
     return hidden, worldid, gi
 
   @wp.func(inline=True)
-  def _thin_shadow_unlinked(p: ThinLaunchParams, gi: int) -> bool:
-    """True when `gi` does NOT cast shadows for the current linked shadow ray (`p0 >> 16`)."""
-    if (p.trace_flags & wp.static(THIN_LIGHT_LINKING)) == 0 or p.light_links_ptr == wp.uint64(0):
-      return False
-    if gi >= wp.static(rt_trace.FLEX_INSTANCE):
-      return False
-    sh_li = intrinsics.optix_payload_shadow_light()
-    if sh_li < 0:
-      return False
-    links = wp.array(ptr=p.light_links_ptr, dtype=LightLinks, shape=(1,))[0]
-    return not linking.shadow_linked(links, sh_li, gi)
-
-  @wp.func(inline=True)
   def _shadow_attenuate_hit(geo: ThinGeo, gi: int) -> bool:
     """Attenuate shadow payload when `gi` is a translucent caster; returns True if attenuated."""
     if not intrinsics.optix_payload_shadow_translucent():
@@ -1272,7 +725,7 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   def anyhit_triangle_shadow(p: ThinLaunchParams):
     native.optix_payload_type_shadow()
     hidden, _w, gi = _anyhit_triangle_hidden(p.geo, p.face_normal, p.trace_flags)
-    if hidden or _thin_shadow_unlinked(p, gi):
+    if hidden:
       native.optix_ignore_intersection()
     elif gi < wp.static(rt_trace.FLEX_INSTANCE) and _shadow_attenuate_hit(p.geo, gi):
       native.optix_ignore_intersection()
@@ -1346,7 +799,7 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   def anyhit_curve_shadow(p: ThinLaunchParams):
     native.optix_payload_type_shadow()
     hidden, _w, gi = _anyhit_curve_hidden(p.geo, p.curve_instance, p.trace_flags, False)
-    if hidden or _thin_shadow_unlinked(p, gi) or _shadow_attenuate_hit(p.geo, gi):
+    if hidden or _shadow_attenuate_hit(p.geo, gi):
       native.optix_ignore_intersection()
 
   @programs.program("__anyhit__curve_shared")
@@ -1360,7 +813,7 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
   def anyhit_curve_shared_shadow(p: ThinLaunchParams):
     native.optix_payload_type_shadow()
     hidden, _w, gi = _anyhit_curve_hidden(p.geo, p.shared_curve_instance, p.trace_flags, True)
-    if hidden or _thin_shadow_unlinked(p, gi) or _shadow_attenuate_hit(p.geo, gi):
+    if hidden or _shadow_attenuate_hit(p.geo, gi):
       native.optix_ignore_intersection()
 
   # --- Shared custom-primitive intersection helper (inlined directly, zero global struct copy) ---
@@ -1445,7 +898,7 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
       if d < 0.0:
         return
       if wp.static(shadow):
-        if _thin_shadow_unlinked(p, gi) or _shadow_attenuate_hit(p.geo, gi):
+        if _shadow_attenuate_hit(p.geo, gi):
           return
       native.optix_report_intersection(d, n, gi)
 

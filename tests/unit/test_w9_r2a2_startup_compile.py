@@ -24,7 +24,6 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import warp as wp
-from fixtures.optix_codegen import cuda_source
 
 import raywarp as rw
 from raywarp.core.pipeline import bake_keys
@@ -32,7 +31,6 @@ from raywarp.core.pipeline.upload import meshes as mesh_upload
 from raywarp.core.shade.gi import groups as gi_groups
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.optix import api, gas
-from raywarp.core.trace.optix.device import thin_fast_rich_programs
 from raywarp.scene import Camera, InstanceKind, Light, Material, SceneBuilder, Slot, TextureRef
 from raywarp.scene.model import ies as ies_io
 from raywarp.scene.model.lights import Shaping
@@ -112,16 +110,6 @@ def _textured_scene(
   b.add_environment(rw.scene.EnvironmentLight(intensity=0.4))
   b.add_camera("main", Camera(xform=_tx((0.0, -3.0, 1.5)), focal_length=24.0))
   return b.build()
-
-
-def test_each_rich_program_that_lights_holds_every_light_feature() -> None:
-  """One program serves plain, IES, many-light and light-linked scenes. The glass walk only follows
-  rays: it lights nothing."""
-  for program in thin_fast_rich_programs.RICH_RAYGENS:
-    source = cuda_source(thin_fast_rich_programs.build_rich(program))
-    for feature in ("trace_shadow_linked", "rank_top", "ies_lib"):
-      lights = program != thin_fast_rich_programs.RICH_GLASS_WALK
-      assert (feature in source) == lights, f"{program}: {feature} should be {'in' if lights else 'out of'} the program"
 
 
 # ---------------------------------------------------------------------------

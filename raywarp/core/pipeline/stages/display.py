@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, final
 
+import warp as wp
+
 from raywarp.core.pipeline.worlds.tables import PerWorldTables
 from raywarp.core.post.aa.taa import Taa
 from raywarp.core.post.display import deferred
@@ -19,7 +21,7 @@ from raywarp.core.shade.ao import contact
 from raywarp.core.trace import frame_structs
 
 if TYPE_CHECKING:
-  import warp as wp
+  from collections.abc import Callable
 
   from raywarp.core.kernels.abi.structs import OutputArrays
   from raywarp.core.outputs.render_outputs import Buffers
@@ -62,6 +64,7 @@ class Display:
     self.imaging: deferred.Imaging | None = None
     self.taa: Taa | None = None
     self.proxies: contact.ProxySet | None = None
+    self.ambient: wp.array[wp.float16, [int, int]] | None = None  # while anything moves
     self.sensor: effects.Sensor | None = None
     self._scene, self._layout, self._rig = scene, layout, rig
     self._per_world, self._tables = per_world, tables
@@ -111,16 +114,19 @@ class Display:
     elif self.taa is None or self.taa.traced_sizes != trace_sizes:
       self.taa = Taa(self._rig.device, self._nworld, trace_sizes, self._rig.sizes)
     if not deferred_on:
-      self.imaging = self.proxies = self._handoff = None
+      self.imaging = self.proxies = self.ambient = self._handoff = None
       return
     if self.imaging is None or self.imaging.traced_sizes != trace_sizes:
       self.imaging = deferred.Imaging(self._rig.device, self._nworld, trace_sizes, self._rig.sizes)
     self.imaging.configure(settings, need_exposed=self.sensor is not None and self.sensor.pixel_color_on)
     if settings.contact_ao() <= 0.0:
-      self.proxies = None
+      self.proxies = self.ambient = None
     elif self.proxies is None or self._proxies_sizes != trace_sizes:
       self.proxies = contact.ProxySet(self._scene, self._layout, self._nworld, trace_sizes)
       self._proxies_sizes = list(trace_sizes)
+      pixels = sum(w * h for w, h in trace_sizes)
+      device = self._rig.device
+      self.ambient = wp.zeros((self._nworld, pixels), dtype=wp.float16, device=device) if self.proxies.count else None
       if self.proxies.raw_count > contact.MAX_PROXIES:
         kind = f"gpu.contact_ao(under the {contact.MAX_PROXIES} largest moving shapes of a view)"
         self._scene.report.approx(kind, f"{self.proxies.raw_count} moving shapes")
@@ -192,10 +198,18 @@ class Display:
     self._handoff = None
     self._lut_done = False
 
-  def run_deferred(self, ctx: FrameContext, frame: Frame, upscale: Upscale | None, *, meter: bool) -> None:
+  def run_deferred(
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    upscale: Upscale | None,
+    *,
+    meter: bool,
+    references: Callable[[FrameContext], wp.array[wp.vec3, [int]]],
+  ) -> None:
     """Writes the display color from the traced linear image of the frame (`ctx`: at the outputs'
     resolution; `upscale`: the smaller traced images); `meter`: with the automatic exposure's
-    metering."""
+    metering; `references`: `TraceBackend.world_references`."""
     imaging = self.imaging
     if imaging is None:
       self.skip_deferred()
@@ -207,7 +221,7 @@ class Display:
     images, rig = (ctx.buffers, self._rig) if upscale is None else (upscale.buffers, upscale.rig)
     out = ctx.buffers.struct(ctx.output_tables())
     traced = images.struct(ctx.output_tables())
-    ao = self._contact_ao(frame)
+    ao = self._contact_ao(ctx, frame, rig, references)
     fused = None
     if (
       deferred.can_fuse_taa(settings, sensor_pixel_on=pixels, per_world_aberration="sensor.aberration" in self._declared)
@@ -218,7 +232,7 @@ class Display:
 
     def antialiased() -> deferred.Source:
       """Runs the TAA; the source of its image."""
-      return self._antialiased(imaging, ctx, frame, traced, out, rig, ao=ao)
+      return self._antialiased(imaging, ctx, frame, traced, rig)
 
     separate = self.taa is not None and fused is None
     self._handoff = imaging.run(
@@ -226,9 +240,10 @@ class Display:
       frame_structs.environment(ctx, frame),
       out,
       ao,
+      traced=traced,
+      jitter=ctx.history.struct.jitter if separate and ctx.history is not None else None,
       intrinsics=frame.camera_intrinsics,
       pre_display=antialiased if separate else None,
-      pre_display_applied_ao=ao is not None and separate,
       fused_taa=fused,
       lut=self.lut if self._lut_done else None,
       handoff_lut=self.lut if sensor_lut else None,
@@ -256,28 +271,19 @@ class Display:
     ctx: FrameContext,
     frame: Frame,
     traced: OutputArrays,
-    out: OutputArrays,
     rig: CameraRig,
-    *,
-    ao: tuple[float, contact.Proxies] | None,
   ) -> deferred.Source:
-    """The TAA over the linear image of `traced`, of cameras `rig`, after the contact AO `ao`; the
-    source of its image, which a requested "hdr" output of `out` gets too."""
+    """The TAA over the linear image of `traced`, of cameras `rig`; the source of its image."""
     if self.taa is None or ctx.history is None:
       raise RuntimeError("TAA needs the temporal history")
-    if ao is not None:
-      contact.bin_proxies(ao[1], rig.lens, rig.res, rig.device)
     self.taa.run(
       traced,
-      out,
       ctx.history.struct,
       frame.exposure,
       rig.lens,
       self._rig.lens,
       auto_scale=imaging.auto.scale if imaging.auto is not None else None,
       worlds=ctx.tables.launch_worlds,
-      write_back=self._settings.outputs.hdr is not None,
-      ao=ao,
     )
     return deferred.source(
       kind=deferred.exposure_source.HDR_TAA_SQRT16,
@@ -290,12 +296,27 @@ class Display:
       taa_frame=ctx.history.struct.frame,
     )
 
-  def _contact_ao(self, frame: Frame) -> tuple[float, contact.Proxies] | None:
+  def _contact_ao(
+    self,
+    ctx: FrameContext,
+    frame: Frame,
+    rig: CameraRig,
+    references: Callable[[FrameContext], wp.array[wp.vec3, [int]]],
+  ) -> tuple[float, contact.Proxies] | None:
     """The contact AO's strength and the frame's proxies in each camera's view (None: off, or
-    nothing moves)."""
+    nothing moves). `rig`: the cameras of the traced images."""
     if self.proxies is None or not self.proxies.count:
       return None
-    return float(self._settings.contact_ao()), self.proxies.gather(frame, self._rig.pos, self._rig.rot)
+    proxies = self.proxies.gather(frame, rig.lens, ctx.camera_model, self._rig.pos, self._rig.rot, references(ctx))
+    return float(self._settings.contact_ao()), proxies
+
+  def write_hdr(self, ctx: FrameContext) -> None:
+    """Fills a requested "hdr" output with TAA's average (`ctx`: at the outputs' resolution). Until
+    then its memory holds the traced image, which nothing reads after this."""
+    if self.taa is None or ctx.history is None or self._settings.outputs.hdr is None:
+      return
+    out = ctx.buffers.struct(ctx.output_tables())
+    self.taa.write_hdr(out, ctx.buffers.flat["hdr"], ctx.history.struct, self._rig.lens, ctx.tables.launch_worlds)
 
   def run_sensor(self, ctx: FrameContext, frame: Frame, seed: wp.array[wp.int32, [1]]) -> None:
     """The sensor effects and the LUT over the outputs (`ctx`: at their resolution)."""

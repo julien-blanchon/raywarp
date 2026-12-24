@@ -18,7 +18,7 @@ def test_parse_ptx_vprintf_and_local_accounting() -> None:
   .version 8.5
   .target sm_89
   .address_size 64
-  .visible .entry __raygen__primary(
+  .visible .entry __raygen__trace_closest_batch(
     .param .u64 p0
   )
   {
@@ -34,7 +34,7 @@ def test_parse_ptx_vprintf_and_local_accounting() -> None:
   assert m.total_local_bytes == 0
   assert len(m.entries) == 1
   e = m.entries[0]
-  assert e.entry_name == "__raygen__primary"
+  assert e.entry_name == "__raygen__trace_closest_batch"
   assert e.local_bytes == 0
   assert e.reg_decls == 48
   assert e.ptx_insns == 3
@@ -60,16 +60,16 @@ def test_parse_ptx_vprintf_and_local_accounting() -> None:
 
 
 def test_check_violations_flags_regressions() -> None:
-  """`check_violations` flags non-zero `vprintf`, `.local` in `optix_thin`, and reg-cap overflow."""
+  """`check_violations` flags `vprintf`, `.local` in `optix_thin_*`, and too many registers."""
   dummy_mod = wp.get_module(__name__)
   spec_optix = ptx_audit.TargetSpec(
-    name="optix_thin", kind="ptx_only", loader=lambda: dummy_mod, max_local_bytes=0, require_zero_local=True
+    name="optix_thin_closest", kind="ptx_only", loader=lambda: dummy_mod, max_local_bytes=0, require_zero_local=True
   )
-  spec_wf = ptx_audit.TargetSpec(name="wf_finalize_fast", kind="cubin+ptx", loader=lambda: dummy_mod, max_registers=64)
-  specs = {"optix_thin": spec_optix, "wf_finalize_fast": spec_wf}
+  spec_wf = ptx_audit.TargetSpec(name="sw_shadow", kind="cubin+ptx", loader=lambda: dummy_mod, max_registers=64)
+  specs = {"optix_thin_closest": spec_optix, "sw_shadow": spec_wf}
 
   bad_optix = ptx_audit.ModuleAuditResult(
-    target="optix_thin",
+    target="optix_thin_closest",
     module_name="raywarp_optix_thin",
     arch=89,
     kind="ptx_only",
@@ -89,14 +89,14 @@ def test_check_violations_flags_regressions() -> None:
       total_local_bytes=32,
       entries=(
         ptx_audit.PtxEntryMetrics(
-          entry_name="__raygen__primary", local_bytes=32, smem_bytes=0, ptx_insns=10, reg_decls=16, vprintf_calls=1
+          entry_name="__raygen__trace_closest_batch", local_bytes=32, smem_bytes=0, ptx_insns=10, reg_decls=16, vprintf_calls=1
         ),
       ),
     ),
   )
   bad_wf = ptx_audit.ModuleAuditResult(
-    target="wf_finalize_fast",
-    module_name="wf_finalize_fast",
+    target="sw_shadow",
+    module_name="sw_shadow",
     arch=89,
     kind="cubin+ptx",
     compile_ptx_s=0.5,
@@ -112,15 +112,15 @@ def test_check_violations_flags_regressions() -> None:
   )
   viols = ptx_audit.check_violations([bad_optix, bad_wf], specs)
   assert any("vprintf" in v for v in viols)
-  assert any("optix_thin" in v and ".local" in v for v in viols)
-  assert any("wf_finalize_fast" in v and "72 > cap 64" in v for v in viols)
+  assert any("optix_thin_closest" in v and ".local" in v for v in viols)
+  assert any("sw_shadow" in v and "72 > cap 64" in v for v in viols)
 
 
 @pytest.mark.slow
 def test_offline_aot_audit_wf_and_optix_thin(tmp_path: Path) -> None:
   """Real offline AOT compilation (`arch=89`) audits CUBIN + PTX, asserts 0 `vprintf` and 0 B
-  `.local` in `optix_thin`, and writes structured JSON output."""
-  targets = ["wf_common", "wf_finalize_fast"]
+  `.local` in `optix_thin_*`, and writes structured JSON output."""
+  targets = ["wf_common", "sw_shadow"]
   has_optix = intrinsics.include_dir() is not None
   if has_optix:
     targets += ptx_audit.OPTIX_TARGETS
@@ -136,9 +136,9 @@ def test_offline_aot_audit_wf_and_optix_thin(tmp_path: Path) -> None:
   assert data["arch"] == 89
 
   by_target = {m["target"]: m for m in data["modules"]}
-  fin = by_target["wf_finalize_fast"]
+  fin = by_target["sw_shadow"]
   assert fin["vprintf_calls"] == 0
-  assert 0 < fin["max_registers"] <= 64
+  assert 0 < fin["max_registers"] <= 80
   assert fin["total_sass_insns"] > 0
   assert fin["compile_total_s"] > 0.0
   assert len(fin["cubin_kernels"]) == 1
@@ -154,4 +154,4 @@ def test_offline_aot_audit_wf_and_optix_thin(tmp_path: Path) -> None:
       assert thin["vprintf_calls"] == 0
       assert thin["max_local_bytes"] == 0
       assert thin["ptx"]["total_local_bytes"] == 0
-    assert sum(len(by_target[name]["ptx"]["entries"]) for name in ptx_audit.OPTIX_TARGETS) == 24
+    assert sum(len(by_target[name]["ptx"]["entries"]) for name in ptx_audit.OPTIX_TARGETS) == 21

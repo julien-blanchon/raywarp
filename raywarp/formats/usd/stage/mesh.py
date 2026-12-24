@@ -64,9 +64,8 @@ IGNORED_PREFIXES: Final = (
 )
 
 type Points = np.ndarray[[int, 3], np.dtype[np.float32]]
-type Corners = np.ndarray[[int, 3], np.dtype[np.int64]]  # per-triangle corner indices
-type Faces = np.ndarray[[int], np.dtype[np.int64]]
-type CornerIndex = np.ndarray[[int, 3], np.dtype[np.int32]]
+type Faces = np.ndarray[[int], np.dtype[np.int32]]
+type CornerIndex = np.ndarray[[int, 3], np.dtype[np.int32]]  # per-triangle corner indices
 type Uvs = np.ndarray[[int, 2], np.dtype[np.float32]]
 type Normals = np.ndarray[[int, 3], np.dtype[np.float32]]
 type Rgba = np.ndarray[[int, 4], np.dtype[np.float32]]
@@ -101,8 +100,8 @@ class MeshNeeds:
 class Topology:
   """A triangulated polygon mesh: triangles, their face corners and source faces."""
 
-  tris: Corners  # (T, 3) vertex indices
-  corners: Corners  # (T, 3) face-corner indices (faceVarying data)
+  tris: CornerIndex  # (T, 3) vertex indices
+  corners: CornerIndex  # (T, 3) face-corner indices (faceVarying data)
   tri_face: Faces  # (T,) source face
 
 
@@ -139,7 +138,7 @@ class MeshData:
   display_opacity: float | None
 
 
-def _corner_index(interp: str, indices: Faces | None, nvalues: int, topo: Topology) -> Corners | None:
+def _corner_index(interp: str, indices: Faces | None, nvalues: int, topo: Topology) -> CornerIndex | None:
   """(T, 3) indices into a primvar's value pool, or None if the sizes do not match."""
   if interp in ("vertex", "varying"):
     base, expected = topo.tris, int(topo.tris.max()) + 1 if len(topo.tris) else 0
@@ -170,7 +169,7 @@ def _primvar(api: UsdGeom.PrimvarsAPI, name: str, time: Time) -> Primvar | None:
     return None
   indices = pv.GetIndices(time) if pv.IsIndexed() else None
   v = np.asarray(values, np.float32)
-  return Primvar(v.reshape(len(v), -1), pv.GetInterpolation(), None if indices is None else np.asarray(indices, dtype=np.int64))
+  return Primvar(v.reshape(len(v), -1), pv.GetInterpolation(), None if indices is None else np.asarray(indices, dtype=np.int32))
 
 
 def material_subsets(prim: Usd.Prim, time: Time, report: LoadReport) -> list[tuple[Usd.Prim, Faces]]:
@@ -192,7 +191,7 @@ def material_subsets(prim: Usd.Prim, time: Time, report: LoadReport) -> list[tup
       continue
     faces = subset.GetIndicesAttr().Get(time)
     if faces is not None and len(faces):
-      subsets.append((sub, np.asarray(faces, dtype=np.int64)))
+      subsets.append((sub, np.asarray(faces, dtype=np.int32)))
   return subsets
 
 
@@ -219,7 +218,7 @@ def _uv_set(read: _Read, names: tuple[str, ...]) -> tuple[Uvs | None, CornerInde
     if idx is None:
       report.drop(f"Mesh.primvars:{name}.size_mismatch", prim)
       continue
-    return np.ascontiguousarray(pv.values[:, :2], dtype=np.float32), idx.astype(np.int32), name
+    return np.ascontiguousarray(pv.values[:, :2], dtype=np.float32), idx, name
   return None, None, None
 
 
@@ -262,11 +261,11 @@ def _topology(mesh: UsdGeom.Mesh, time: Time, prim: Usd.Prim, report: LoadReport
     report.drop("Mesh.empty", prim)
     return None
   p = np.asarray(points, dtype=np.float32)
-  if not (np.isfinite(p.min()) and np.isfinite(p.max())):
+  if not (math.isfinite(p.min()) and math.isfinite(p.max())):
     report.drop("Mesh.points.non_finite", prim)
     return None
-  c = np.asarray(counts, dtype=np.int64)
-  idx = np.asarray(indices, dtype=np.int64)
+  c = np.asarray(counts, dtype=np.int32)
+  idx = np.asarray(indices, dtype=np.int32)
   if np.any(c < 0) or int(c.sum()) != len(idx) or (len(idx) and (int(idx.max()) >= len(p) or int(idx.min()) < 0)):
     report.drop("Mesh.invalid_topology", prim)
     return None
@@ -298,12 +297,12 @@ def _normals(read: _Read, mesh: UsdGeom.Mesh, p: Points) -> tuple[Normals | None
     if idx is None:
       report.drop("Mesh.normals.size_mismatch", prim)
     else:
-      normals, normal_idx = np.ascontiguousarray(pv.values, dtype=np.float32).reshape(-1, 3), idx.astype(np.int32)
+      normals, normal_idx = np.ascontiguousarray(pv.values, dtype=np.float32).reshape(-1, 3), idx
   scheme = mesh.GetSubdivisionSchemeAttr().Get()
   if scheme != UsdGeom.Tokens.none:
     report.approx(f"Mesh.subdivisionScheme.{scheme}(cage)", prim)
     if normals is None:
-      normals, normal_idx = geometry.smooth_normals(p, topo.tris), topo.tris.astype(np.int32)
+      normals, normal_idx = geometry.smooth_normals(p, topo.tris), topo.tris
   return normals, normal_idx
 
 
@@ -383,7 +382,7 @@ def read_mesh(
   _report_primvars(api, {used_uv, used_uv1, wanted.color}, prim, report)
   return MeshData(
     points=p,
-    tris=topo.tris.astype(np.int32),
+    tris=topo.tris,
     normals=normals,
     normal_idx=normal_idx,
     uvs=uvs,
@@ -402,9 +401,6 @@ def read_mesh(
 
 def report_attributes(prim: Usd.Prim, consumed: set[str], report: LoadReport) -> None:
   """Reports every attribute of `prim` with an authored value that the adapter does not read."""
-  type_name = prim.GetTypeName()
-  for attr in valued_attributes(prim):
-    name = attr.GetName()
-    if name in consumed or name.startswith(("primvars:", *IGNORED_PREFIXES)):
-      continue
-    report.drop(f"{type_name}.{name}", prim)
+  prefixes = ("primvars:", *IGNORED_PREFIXES)
+  for attr in valued_attributes(prim, lambda name: name in consumed or name.startswith(prefixes)):
+    report.drop(f"{prim.GetTypeName()}.{attr.GetName()}", prim)

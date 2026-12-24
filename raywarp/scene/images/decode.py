@@ -17,13 +17,16 @@ import dataclasses
 import io
 import re
 from collections.abc import Callable, Hashable
-from typing import Final, Literal
+from typing import TYPE_CHECKING, Final, Literal
 
 import numpy as np
 
 from raywarp.scene.images import exr, files, hdr, mips
 from raywarp.scene.images.mips import Transfer, ceil_div, decode_lut
 from raywarp.scene.model.types import PIXEL_DTYPES, Array, LinearRGBA, PixelType, Texels, pixel_itemsize
+
+if TYPE_CHECKING:
+  from PIL import Image
 
 # Extensions decoded with Pillow, Radiance HDR (hdr.py) and OpenEXR (exr.py).
 PIL_EXTENSIONS: Final = frozenset({".png", ".jpg", ".jpeg", ".tga", ".bmp", ".tif", ".tiff", ".gif", ".webp"})
@@ -249,8 +252,7 @@ _ARRAY_CHANNELS: Final = (1, 2, 3, 4)
 # box filter's float32 pad); OpenEXR (planes, the float32 stack, the RGBA copy); Pillow 8-bit
 # (the decoded image, its mode conversion and the array: 4 bytes per channel; JPEG downscales
 # decode smaller: over-estimated) and 16-bit grey (the float64 rescale and its 8-bit copy); arrays
-# downscaled through float32 (a copy and the mean); an 8-bit color image downscaled in linear light
-# adds `mips.reduce_u8_work`.
+# downscaled through float32 (a copy and the mean). `mips.reduce_u8` works in one row of sums.
 _HDR_WORK: Final = 48
 _F32_BYTES: Final = 4
 _EXR_WORK: Final = 48
@@ -302,8 +304,7 @@ def _probe_array(source: ImageSource, a: Array) -> ImageInfo:
     pixel = PixelType.F32
   info = _scaled(w, h, c, pixel=pixel, max_size=source.max_size, work_per_texel=0, file_bytes=0)
   if info.factor > 1:  # downscaled through float32 copies of the whole array
-    linear = mips.reduce_u8_work(w, h, c) if pixel == PixelType.U8 and source.transfer != "linear" else 0
-    return dataclasses.replace(info, decode_work=w * h * c * _ARRAY_WORK_PER_CHANNEL + linear)
+    return dataclasses.replace(info, decode_work=w * h * c * _ARRAY_WORK_PER_CHANNEL)
   return info
 
 
@@ -347,10 +348,7 @@ def _probe_file(source: ImageSource) -> ImageInfo:
     wide = im.mode in _WIDE_GREY
     work = _WIDE_GREY_WORK if wide else _PIL_WORK_PER_CHANNEL * max(channels, len(im.getbands()))
   pixel = PixelType.F32 if wide else PixelType.U8
-  info = _scaled(w, h, channels, pixel=pixel, max_size=source.max_size, work_per_texel=work, file_bytes=size)
-  if not wide and info.factor > 1 and _numpy_reduce(source.transfer, channels):
-    return dataclasses.replace(info, decode_work=info.decode_work + mips.reduce_u8_work(w, h, channels))
-  return info
+  return _scaled(w, h, channels, pixel=pixel, max_size=source.max_size, work_per_texel=work, file_bytes=size)
 
 
 def _probe_udim(source: ImageSource, udim: UdimSet) -> ImageInfo:
@@ -359,17 +357,12 @@ def _probe_udim(source: ImageSource, udim: UdimSet) -> ImageInfo:
   first = _probe_file(ImageSource(path=udim.tiles[0][1], transfer=source.transfer))
   cols, rows = udim.grid
   factor = _reduction(cols * first.width, rows * first.height, source.max_size)
-  reduce_work = (
-    mips.reduce_u8_work(first.width, first.height, first.channels)
-    if factor > 1 and first.pixel == PixelType.U8 and _numpy_reduce(source.transfer, first.channels)
-    else 0
-  )
   return dataclasses.replace(
     first,
     width=cols * ceil_div(first.width, factor),
     height=rows * ceil_div(first.height, factor),
     factor=factor,
-    decode_work=first.decode_work * cols * rows + reduce_work,
+    decode_work=first.decode_work * cols * rows,
   )
 
 
@@ -443,8 +436,8 @@ def encode(values: Array, encoding: Encoding, channels: int) -> Array:
 
 
 def _decode_pixels(source: ImageSource, info: ImageInfo) -> Array:
-  """Decoded (height, width, channels) pixels in the stored type of `info`; RGB stays RGB
-  (`_stored` pads it)."""
+  """Decoded (height, width, channels) pixels in the stored type of `info`; an RGB
+  array stays RGB (`_stored` pads it)."""
   if source.derived is not None:
     d = source.derived
     inputs = [decode_linear(src, info.width, info.height) for src in d.sources]
@@ -576,8 +569,20 @@ def _decode_pil(info: ImageInfo, data: bytes, *, transfer: mips.Transfer) -> Arr
         if factor > 1 and ceil_div(im.size[1], factor) == target[1]
         else im.resize(target, Image.Resampling.BOX)
       )
+    if mode == "RGB":
+      return _padded_rgb(im)
     pixels = np.asarray(im)
     return pixels[..., None] if pixels.ndim == _GREY_NDIM else pixels  # grey: (h, w, 1)
+
+
+def _padded_rgb(im: Image.Image) -> Texels:
+  """(h, w, 4) texels of an RGB image, alpha 255: Pillow holds RGB with a fourth byte, 255 but for a
+  few formats (a planar TIFF's is 0)."""
+  texels = np.frombuffer(im.tobytes("raw", "RGBX"), np.uint8).reshape(im.height, im.width, _RGBA)
+  if not np.all(texels.view("<u4") >= 255 << 24):
+    texels = texels.copy()
+    texels[..., 3] = 255
+  return texels
 
 
 def _stored(pixels: Array, shape: tuple[int, int, int], dtype: np.dtype) -> Texels:

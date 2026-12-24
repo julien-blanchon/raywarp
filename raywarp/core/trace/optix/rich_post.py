@@ -1,7 +1,7 @@
 """Plain Warp post-processing and auxiliary kernels for inline rich rendering.
 
 - `make_zero_optix_refl_queue`: 1-thread reset for the reflection and layer queues
-- `make_resolve_glass_refl`: compacted Pass 3 resolve for reflective glass pixels
+- `make_resolve_pixels`: writes the pixels whose light several launches summed
 - `make_precompute_rolling_shutter`: per-scanline camera pose SLERP
 - `make_write_rich_motion`: TAA motion/history pass from primary `(vis_inst, vis_t)`
 - `make_filter_soft_shadows` & `launch_filter_soft_shadows`: edge-only contact-hardening penumbra
@@ -31,6 +31,7 @@ from raywarp.core.post.grading.transform import make_display
 from raywarp.core.post.temporal import state as temporal_state
 from raywarp.core.shade.materials.octahedral import oct_decode
 from raywarp.core.shade.shadows import penumbra as shadow_penumbra
+from raywarp.core.trace.optix.device.thin_fast_rich_programs import RQ_NOTHING
 from raywarp.core.trace.rays import camera, primary
 
 if TYPE_CHECKING:
@@ -52,42 +53,33 @@ def make_zero_optix_refl_queue() -> wp.Kernel:
 
 
 @functools.cache
-def make_resolve_glass_refl() -> wp.Kernel:
-  """Compacted Pass 3 resolve kernel for reflective glass pixels: reads `(rad, covered)` from
-  `r_slot`-indexed chunked `glass_accum` sequentially (100% coalesced) for ONLY the `count[1]`
-  reflective pixels emitted by `__raygen__fast_glass`, writes
-  HDR/display, and self-zeroes each consumed slot. With several samples per pixel it writes the
-  mean after the last one."""
+def make_resolve_pixels() -> wp.Kernel:
+  """Writes HDR and display of the pixels that waited for shadow or reflection rays: their slot of
+  `pixel_sum` holds their light and coverage. With several samples per pixel it writes the mean
+  after the last one."""
   show_pixel = display.make_show_pixel(make_display(graded=False))
 
   @wp.kernel(**wf_kernel_options(max_registers=64))
-  def resolve_glass_refl(
+  def resolve_pixels(
     cams: Cameras,
     env: EnvironmentArrays,
-    count: wp.array1d[int],
     resolve_pix: wp.array1d[wp.vec2ui],
-    glass_accum: wp.array1d[wp.float32],
-    res_cap: int,
+    pixel_sum: wp.array1d[wp.vec4],
     sums: wp.array1d[wp.vec4],
     sample: int,
     samples: int,
     out: OutputArrays,
   ):
-    n_res = wp.min(count[1], res_cap)
     idx = wp.tid()
-    if idx >= n_res:
-      return
     pid = resolve_pix[idx]
+    if pid[0] == wp.uint32(wp.static(RQ_NOTHING)):
+      return
     worldid = int(pid[0] & wp.uint32(0x3FFFFF))
     camid = int(pid[0] >> wp.uint32(22))
     adr = int(pid[1])
-    base = wp.int64(idx) * wp.int64(4)
-    rad = wp.vec3(glass_accum[base + wp.int64(0)], glass_accum[base + wp.int64(1)], glass_accum[base + wp.int64(2)])
-    cov = glass_accum[base + wp.int64(3)]
-    glass_accum[base + wp.int64(0)] = 0.0
-    glass_accum[base + wp.int64(1)] = 0.0
-    glass_accum[base + wp.int64(2)] = 0.0
-    glass_accum[base + wp.int64(3)] = 0.0
+    stored = pixel_sum[idx]
+    rad = wp.vec3(stored[0], stored[1], stored[2])
+    cov = stored[3]
     if samples > 1:
       mean = display.add_sample(sums, worldid * cams.nray + adr, sample, samples, rad, cov)
       if sample + 1 < samples:
@@ -97,7 +89,7 @@ def make_resolve_glass_refl() -> wp.Kernel:
     res = cams.camera_res[camid]
     show_pixel(cams, env, out, worldid, camid, adr, cams.lens[camid].adr, res[0] * res[1], rad, cov)
 
-  return resolve_glass_refl
+  return resolve_pixels
 
 
 @functools.cache
@@ -149,20 +141,19 @@ def make_precompute_rolling_shutter() -> wp.Kernel:
 
 
 @functools.cache
-def make_write_rich_motion() -> wp.Kernel:
+def make_write_rich_motion(model: primary.CameraModel) -> wp.Kernel:
   """Tiny Warp motion/history kernel for `thin_fast_rich` TAA frames.
 
-  Supports both whole-world chunked `vis_inst` (`unit_offset >= 0`, indexed by
-  `local_unit * nray + adr`) and legacy unchunked `vis_inst` (`unit_offset < 0`, indexed by
-  `worldid * nray + adr`). When `vis_t` is empty (`vis_t.shape[0] == 0`), recovers exact
-  `hit.dist` directly from `out.depth` so `_rich_vis_t` (`-512 MiB` @ 512w) is never allocated."""
+  `vis_inst` holds the worlds of one launch, from world unit `unit_offset` on (`local_unit * nray +
+  adr`). When `vis_t` is empty (`vis_t.shape[0] == 0`), recovers exact `hit.dist` directly from
+  `out.depth` so `_rich_vis_t` (`-512 MiB` @ 512w) is never allocated. `model`: the rays of the
+  renderer's cameras; each model has its own kernel, so a pinhole's carries no lens code."""
   motion_f = dataclasses.replace(WAVEFRONT_FEATURES, motion=True)
-  wh_pinhole = temporal_state.make_write_history(motion_f, primary.PINHOLE)
-  wh_dist = temporal_state.make_write_history(motion_f, primary.DISTORTION)
-  pinhole_ray, _pc = primary.make_camera_rays(primary.PINHOLE, ray_dof=False)
-  dist_ray, _dc = primary.make_camera_rays(primary.DISTORTION, ray_dof=False)
+  write_history = temporal_state.make_write_history(motion_f, model)
+  camera_ray, _cone = primary.make_camera_rays(model, ray_dof=False)
 
-  @wp.kernel(**wf_kernel_options(max_registers=64))
+  # 80 registers: at 64 it spilled 46 KB a block into shared memory, and few blocks ran at once.
+  @wp.kernel(**wf_kernel_options(max_registers=None), cuda_max_registers=80)
   @concrete(geo=WavefrontGeo)
   def write_rich_motion(
     geo: WavefrontGeo,
@@ -176,13 +167,12 @@ def make_write_rich_motion() -> wp.Kernel:
     nray: int,
     single_w: int,
     single_h: int,
-    cam_model: int,
     unit_offset: int,
     out: OutputArrays,
     tmp: temporal_state.Temporal,
   ):
     local_unit, rayid = wp.tid()
-    unit = local_unit + unit_offset if unit_offset >= 0 else local_unit
+    unit = local_unit + unit_offset
     worldid = camera.launch_world(cams, unit)
     if worldid < 0:
       return
@@ -194,13 +184,12 @@ def make_write_rich_motion() -> wp.Kernel:
       px = rem - py * single_w
       pix = camera.pixel_at(cams, out, True, worldid, cam, px, py)
     else:
-      loc = camera.locate_ray(cams, camera.order_rows(cams.order[0]), rayid)
+      loc = camera.locate_ray(cams, rayid)
       if loc[0] == -1:
         return
       pix = camera.pixel_at(cams, out, True, worldid, loc[0], loc[1], loc[2])
     adr = camera.buffer_index(pix)
-    buf_row = local_unit if unit_offset >= 0 else worldid
-    slot = buf_row * nray + adr
+    slot = local_unit * nray + adr
     inst_id = vis_inst[slot]
     ray_pix = pix
     if rs_stride > 0 and rs_pos.shape[0] > 0:
@@ -209,10 +198,7 @@ def make_write_rich_motion() -> wp.Kernel:
       ray_pix.rot = rs_rot[rslot]
     if (tmp.flags & wp.static(temporal_state.TEMPORAL_TAA)) != 0 and (pix.lens.wants & wp.static(kernel_structs.WANT_RGB)) != 0:
       ray_pix.jitter = tmp.jitter[worldid]
-    if cam_model != 0:
-      origin, direction, max_dist, depth_axis = dist_ray(cams, ray_pix, 1, 0, 0)
-    else:
-      origin, direction, max_dist, depth_axis = pinhole_ray(cams, ray_pix, 1, 0, 0)
+    origin, direction, max_dist, depth_axis = camera_ray(cams, ray_pix, 1, 0, 0)
     if inst_id == -1 and max_dist <= 0.0:
       direction = wp.vec3(0.0)
     hit_dist = float(0.0)
@@ -227,10 +213,7 @@ def make_write_rich_motion() -> wp.Kernel:
       hit_dist = wp.max(eye_d - camera.near_ray_dist(depth_axis, ray_pix.lens.znear), 0.0)
     hit = no_hit(hit_dist)
     hit.instance_id = inst_id
-    if cam_model != 0:
-      wh_dist(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
-    else:
-      wh_pinhole(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
+    write_history(geo, out, tmp, ray_pix, worldid, adr, hit, origin, direction, depth_axis)
 
   return write_rich_motion
 

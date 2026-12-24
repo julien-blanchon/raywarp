@@ -11,9 +11,7 @@ traversal's structures into its `SoftwareScene`). The contract, in frame order:
   `scene`, else why not), `preferred(caps)` (traversal="auto" picks it on that device: the
   device's capability decides, never the scene), what the Renderer resolves differently for it
   (`mesh_frames`, `supersamples`) and the Warp kernels of its own that a frame
-  launches (`first_frame_kernels`, compiled ahead by `core/pipeline/warmup.py`; without
-  the software probe-ray kernel where its hardware traces the probes, `hardware_probes`);
-- `tracer(f, cull)`: the ray queries (`trace.Tracer`) kernel bodies call, specialised on `f`;
+  launches (`first_frame_kernels`, compiled ahead by `core/pipeline/warmup.py`);
 - `configure(ctx)` after the Features changed, `prepare(ctx, wait=)` (compiles, structure builds;
   `wait=False` from the constructor), then per frame `refit(ctx, frame)` and
   `launch(ctx, frame, seed)` (the Inputs of a software launch, for the post passes, or None);
@@ -25,12 +23,11 @@ traversal's structures into its `SoftwareScene`). The contract, in frame order:
 - `close()` releases what the backend holds.
 
 `BACKENDS` lists the registered backends in traversal="auto" order and `select` resolves the
-setting, with no fallback: "auto" takes the first backend the device prefers that can trace the
-scene (OptiX on a GPU with RT cores; the software traversal on the CPU, on GPUs without RT cores
-(A100, H100) and for the geometry OptiX does not trace: dim-1 deformables), and raises when
-the device's preferred backend cannot run there (an RT-core GPU without driver OptiX); a named
-backend that cannot render the scene raises. The backend that runs is `Features.traversal`. A new
-backend implements the Protocol and is added to `BACKENDS`.
+setting, with no fallback: "auto" takes the first backend the device prefers (OptiX on a GPU with
+RT cores; the software traversal on the CPU and on GPUs without RT cores (A100, H100)), and raises
+when it cannot run there (an RT-core GPU without driver OptiX) or cannot trace the scene (OptiX and
+ropes, dim-1 deformables); a named backend that cannot render the scene raises. The backend that
+runs is `Features.traversal`. A new backend implements the Protocol and is added to `BACKENDS`.
 """
 
 from __future__ import annotations
@@ -49,7 +46,7 @@ if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
   from raywarp.core.pipeline.gpu_scene.gpu_scene import GpuScene
   from raywarp.core.pipeline.platform.device import DeviceCaps
-  from raywarp.core.pipeline.warmup import FirstFrame, Warmup
+  from raywarp.core.pipeline.warmup import Warmup
   from raywarp.core.pipeline.worlds.sharing import Layout
   from raywarp.core.shade.gi.volume import GiRays
   from raywarp.core.shade.lights.flood import Pass
@@ -101,15 +98,9 @@ class TraceBackend(Protocol):
     ...
 
   @staticmethod
-  def first_frame_kernels(f: Features, model: CameraModel, caps: DeviceCaps) -> FirstFrame:
+  def first_frame_kernels(f: Features, model: CameraModel, caps: DeviceCaps) -> list[wp.Kernel]:
     """The backend's own Warp kernels that a frame of `f` launches with cameras of model `model`
     on the device of `caps` (`warmup.first_frame`)."""
-    ...
-
-  @staticmethod
-  def hardware_probes(f: Features) -> bool:
-    """Whether every GI probe ray of build `f` (bake and updates, also inside a capture) is traced
-    by this backend's hardware (`gi_tracer`): no software probe-ray kernel loads."""
     ...
 
   def configure(self, ctx: FrameContext) -> None:
@@ -160,6 +151,11 @@ class TraceBackend(Protocol):
     (`stages/geometry.py`)."""
     ...
 
+  def world_references(self, ctx: FrameContext) -> wp.array[wp.vec3, [int]]:
+    """(nworld,) each world's reference position in the frame just traced (`accel.reach.reference`):
+    an instance too far from it is not drawn."""
+    ...
+
   def join_background(self) -> None:
     """Waits, without device work, for what `prepare(wait=False)` started in the background (the
     first frame's Warp modules, OptiX modules created ahead); failures are left to the render."""
@@ -190,15 +186,14 @@ def named(traversal: str) -> type[TraceBackend]:
 def select(traversal: str, scene: GpuScene, caps: DeviceCaps) -> type[TraceBackend]:
   """The backend of the `traversal` setting for `scene` on the device of `caps` (no fallback).
 
-  "auto": the first registered backend the device prefers (`preferred`) that can trace the scene
-  (a scene the preferred backend cannot trace goes to the next one: the software traversal traces
-  everything, and a warning names the geometry); it must then run on the device. A named backend
-  renders the scene or raises.
+  "auto": the first registered backend the device prefers (`preferred`), which renders the scene or
+  raises, like a named one. Where the preferred backend cannot run anyway, a scene it could not
+  trace goes to the software traversal (which traces everything), with a warning.
 
   Raises:
-    ValueError: a named backend that cannot run on the device or trace the scene; "auto" whose
-      pick for the scene cannot run on the device (an RT-core GPU without driver OptiX or the OptiX
-      SDK headers: install them, or set performance.traversal="software").
+    ValueError: the backend cannot run on the device (an RT-core GPU without driver OptiX or the
+      OptiX SDK headers: install them, or set performance.traversal="software") or trace the scene
+      (the message names the geometry; performance.traversal="software" traces it).
   """
   if traversal != "auto":
     backend = named(traversal)
@@ -210,14 +205,20 @@ def select(traversal: str, scene: GpuScene, caps: DeviceCaps) -> type[TraceBacke
   for backend in BACKENDS:
     if not backend.preferred(caps):
       continue
-    if (reason := backend.scene_reason(scene)) is not None:
+    reason, untraced = backend.device_reason(caps), backend.scene_reason(scene)
+    if untraced is not None:
+      if reason is None:
+        raise ValueError(
+          f'traversal="auto" picks "{backend.name}" on {caps.alias}, but {untraced}, which it cannot trace. '
+          'To render the whole scene with the slower software tracer, set performance.traversal="software" and prepare '
+          "it once with `raywarp warmup`."
+        )
       warnings.warn(
-        f"raywarp: {reason}, which {backend.name} cannot trace, so the whole scene uses the slower software tracer. "
-        'Remove it, or set performance.traversal="software" to accept this.',
+        f"raywarp: {untraced}, which {backend.name} cannot trace, so the whole scene uses the slower software tracer. "
+        'Set performance.traversal="software" to accept this.',
         stacklevel=2,
       )
       continue
-    reason = backend.device_reason(caps)
     if reason is not None:
       raise ValueError(
         f'traversal="auto" picks "{backend.name}" on {caps.alias} (by its capabilities), but it cannot run: '

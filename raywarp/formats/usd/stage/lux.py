@@ -24,11 +24,11 @@ instancing transforms (`emit_light`).
 from __future__ import annotations
 
 import dataclasses
-import functools
 import math
 import os
 import warnings
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Final, TypedDict
 
 import numpy as np
@@ -379,18 +379,18 @@ def _ies(builder: SceneBuilder, report: LoadReport, prim: Usd.Prim, time: Time) 
     report.drop("DistantLight.ies(no angular profile)", prim)
     return ""
   try:
-    return _read_ies(path, os.path.getmtime(holder))
+    if not files.is_packaged(path):
+      tilt = ies_lib.tilt_file(Path(path).read_text("latin-1"), os.path.dirname(path))
+      builder.dependencies |= {tilt} if tilt else set()
+    return _read_ies(path)
   except (ies_lib.IesError, ValueError, OSError) as e:
-    report.drop("ShapingAPI.ies.invalid", f"{prim.GetPath()}: {e}")
+    report.drop("ShapingAPI.ies.invalid", f"{util.describe(prim)}: {e}")
     return ""
 
 
-@functools.lru_cache(maxsize=64)
-def _read_ies(path: str, mtime: float) -> str:
+def _read_ies(path: str) -> str:
   """An IES file's checked text (`scene.model.ies.read` or packaged `files.read`, then gridded
-  once: `ies_profile.profile`), read once per (path, modification time): a fixture used by many
-  lights."""
-  del mtime
+  once: `ies_profile.profile`)."""
   if files.is_packaged(path):
     raw = files.read(path).decode("latin-1")
     lines = raw.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -685,7 +685,7 @@ def _resampled_texture(  # noqa: PLR0913  # the reader's context, then the textu
   builder.dependencies.add(files.container(file))
   texels, space, error = dome_formats.read_linear(file, cs)
   if texels is None:
-    report.drop(decode.report_key(error), f"{file}: {error}")
+    report.unreadable_file(file, error, name=decode.report_key(error))
     return NO_TEXTURE
   try:
     latlong = dome_formats.to_latlong(texels, fmt, where=f"DomeLight {prim.GetPath()}")

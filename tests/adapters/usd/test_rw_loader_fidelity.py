@@ -442,3 +442,26 @@ def test_concurrent_writers_of_one_file_use_their_own_temporary_file(tmp_path):
     scenes = list(pool.map(lambda _: _small_scene().build(path), range(8)))
   assert all(len(s.instances) == 1 for s in scenes)
   assert sorted(p.name for p in tmp_path.iterdir()) == ["s.rayw"]
+
+
+def test_a_reader_always_finds_the_file_while_it_is_replaced(tmp_path):
+  """The new `.rayw` takes the name of the old one in one step."""
+  import concurrent.futures
+
+  path = tmp_path / "s.rayw"
+  _small_scene().build(path)
+  with concurrent.futures.ThreadPoolExecutor(1) as pool:
+    writes = pool.submit(lambda: [_small_scene().build(path) for _ in range(20)])
+    while not writes.done():
+      rayw.read_header(path)
+  writes.result()
+  assert [p.name for p in tmp_path.iterdir()] == ["s.rayw"]
+
+
+def test_a_directory_is_not_replaced(tmp_path):
+  """A directory with the name of the file stays, and the write raises."""
+  path = tmp_path / "s.rayw"
+  path.mkdir()
+  with pytest.raises(IsADirectoryError):
+    _small_scene().build(path)
+  assert path.is_dir()

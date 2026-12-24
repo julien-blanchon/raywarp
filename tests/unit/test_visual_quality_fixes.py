@@ -7,7 +7,6 @@ import warp as wp
 
 from raywarp.core.kernels.abi.structs import lens_coefficients
 from raywarp.core.pipeline.gpu_scene.deformables import Deformables, Part
-from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import kernels as gi_kernels
 from raywarp.core.shade.lights import ltc
 from raywarp.core.shade.materials.octahedral import unpack_unit
@@ -18,35 +17,6 @@ from raywarp.core.trace.rays import camera
 def test_gi_min_front_threshold() -> None:
   """GI front-facing visibility threshold stays at the calibrated `0.30` value."""
   assert gi_kernels.MIN_FRONT == 0.30
-
-
-@wp.kernel
-def _test_ao_trilinear_kernel(
-  ao_vol: wp.array4d[wp.uint8],
-  c: gi_cube.Cube,
-  q: wp.vec3,
-  direction: wp.vec3,
-  out: wp.array[float],
-):
-  out[0] = gi_cube.directional_ao_at(ao_vol, c, q, direction)
-
-
-def test_gi_directional_ao_trilinear() -> None:
-  """`directional_ao_at` smoothly interpolates across surrounding `ao_vol` texels."""
-  ao_np = np.zeros((2, 2, 2, 6), dtype=np.uint8)
-  ao_np[:, :, 1, 0] = 255  # +X face bright on i=1, dark on i=0
-  ao_vol = wp.array(ao_np, dtype=wp.uint8, device="cpu")
-  c = gi_cube.CubeTexture((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (2, 2, 2), 1, wp.get_device("cpu")).struct
-  out = wp.zeros(1, dtype=float, device="cpu")
-  # Halfway between texel centres i=0 (0.5) and i=1 (1.5) -> q.x = 1.0 -> exact 0.5 average.
-  wp.launch(
-    _test_ao_trilinear_kernel,
-    dim=1,
-    inputs=[ao_vol, c, wp.vec3(1.0, 0.5, 0.5), wp.vec3(1.0, 0.0, 0.0)],
-    outputs=[out],
-    device="cpu",
-  )
-  np.testing.assert_allclose(float(out.numpy()[0]), 0.5, atol=1e-4)
 
 
 @wp.kernel

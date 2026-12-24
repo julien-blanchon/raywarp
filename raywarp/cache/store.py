@@ -115,7 +115,6 @@ def listing(local: Path, url: str, sha256: str | None) -> Listing:
         return Listing.parse(data)
     except (OSError, ValueError, KeyError, TypeError):
       pass
-    path.unlink(missing_ok=True)
   _download(f"{url}/{FILES}", path, None, compressed=False)  # a pin is checked below
   data = path.read_bytes()
   if sha256 is not None and hashlib.sha256(data).hexdigest() != sha256:

@@ -11,6 +11,7 @@ from typing import ClassVar, Final, final, override
 import numpy as np
 import numpy.typing as npt
 
+from raywarp.scene.images.loops import content
 from raywarp.scene.model.material import INPUTS, Material, OpenPbrExtras, RaywarpExt
 from raywarp.scene.model.table import F32, F64, I8, I16, I32, I64, U8, U32, StringTable, Table, record_columns
 from raywarp.scene.model.types import (
@@ -471,7 +472,7 @@ def texel_digest(levels: Sequence[Array]) -> np.ndarray[[int], np.dtype[np.uint8
   for level in levels:
     contiguous = np.ascontiguousarray(level)
     h.update(f"{contiguous.dtype.str}{contiguous.shape}".encode())
-    h.update(contiguous.data)
+    h.update(content(contiguous))
   return np.frombuffer(h.digest(), np.uint8)
 
 

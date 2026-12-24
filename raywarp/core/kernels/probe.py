@@ -26,7 +26,6 @@ CAMERA_ONLY: Final = frozenset(
     "anisotropy",
     "any_rgb",
     "backface_culling",
-    "block_dim",
     "budget",
     "env_background",
     "fog",
@@ -34,7 +33,6 @@ CAMERA_ONLY: Final = frozenset(
     "headlight",
     "hit_light_cap",
     "light_cap",
-    "max_registers",
     "motion",
     "out_word",
     "reflection_shadows",
@@ -66,7 +64,6 @@ _RELIGHT_AXES: Final = {
   "visibility": True,
   "planes": PLANES_SOME,
   "flex_materials": True,
-  "ordered_traversal": False,
   "mesh_frames": False,
 }
 

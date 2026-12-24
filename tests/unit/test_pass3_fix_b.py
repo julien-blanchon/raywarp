@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -242,45 +241,6 @@ def test_dispatch_routing_light_cap_and_1spp_sun_disc() -> None:
     # Active light_cap < nlight (2 < 4) must route OptiX inline tier to "rich"!
     ctx_cap = dataclasses.replace(ctx, effective=dataclasses.replace(eff_sun1, light_cap=2))
     assert optix_dispatch.inline_fast_tier(ctx_cap, out_bits=out_bits) == "rich"
-
-
-def test_refl_mult_holds_multi_layer_clearcoated_glass(monkeypatch: pytest.MonkeyPatch) -> None:
-  """The reflect queue holds two entries (base and coat) per layer of clearcoated glass."""
-  from raywarp.core.trace.software_backend import SoftwareBackend
-
-  monkeypatch.setattr("raywarp.core.trace.optix.wavefront.inline_fast_tier", lambda *_a, **_kw: "none")
-  # Multi-layer clearcoated glass: ReflectQueue must hold >= 2 * max_layers per sample.
-  b2 = rw.SceneBuilder()
-  gmat = b2.add_material(
-    rw.Material(
-      base_color=(1.0, 1.0, 1.0),
-      specular_roughness=0.05,
-      transmission_weight=0.9,
-      coat_weight=0.8,
-      coat_roughness=0.05,
-    )
-  )
-  for k in range(3):
-    b2.add_instance("box", material=gmat, size=(2.0, 2.0, 0.02), xform=np.c_[np.eye(3), [0.0, 0.0, -0.2 * k]])
-  b2.add_light(rw.Light(kind=rw.scene.LightKind.DISTANT, intensity=20.0, xform=np.c_[np.eye(3), [0.0, 0.0, 3.0]]))
-  gpu2 = rw.upload(b2.build(), device="cpu")
-  cfg2 = rw.RenderSettings(
-    outputs=rw.Outputs.of("rgb", "hdr", "direct"),
-    exposure=rw.settings.Exposure(mode="manual", ev100=2.0),
-    transparency=rw.settings.Transparency(enabled=True, max_layers=4),
-    reflections=rw.settings.Reflections(enabled=True),
-    gi=NO_GI,
-    environment=rw.settings.Environment(enabled=False),
-    performance=rw.settings.Performance(traversal="software"),
-  )
-  with rw.Renderer(gpu2, nworld=1, cameras=[rw.CameraSpec(fovy=45.0)], resolution=(16, 16), settings=cfg2) as r2:
-    r2.camera_pose.assign(_cam_pose())
-    r2.render()
-    assert isinstance(r2._backend, SoftwareBackend)
-    wf2 = r2._backend._wavefront  # noqa: SLF001
-    assert wf2 is not None
-    # 16x16 = 256 samples, clearcoat (2) * max_layers (4) = 8x -> capacity >= 256 * 8 = 2048.
-    assert wf2.scratch.reflect_queue.capacity >= 256 * 8
 
 
 def test_reflection_directional_light_not_attenuated_when_shadows_disabled() -> None:
@@ -574,13 +534,10 @@ def test_blend_alpha_zero_holes_pass_through_aovs_while_solid_glass_keeps_aovs()
 
 
 # ---------------------------------------------------------------------------
-# 6. P2 Dead-weight cleanup & bit 13 reservation
+# 6. Flag bits
 # ---------------------------------------------------------------------------
 
 
-def test_p2_orphaned_queries_deleted_and_bit13_reserved() -> None:
-  """Orphaned `core/kernels/abi/queries.py` is deleted and bit 13 is reserved in `toggles.py`."""
-  root = Path(rw.__file__).resolve().parent
-  assert not (root / "core" / "kernels" / "abi" / "queries.py").exists()
-  assert toggles.THIN_TINTED_SHADOWS == (1 << 13)
+def test_the_tinted_shadow_flag_is_no_toggle() -> None:
+  """The thin rays' flag and the feature toggles share a word."""
   assert (toggles.ALL & toggles.THIN_TINTED_SHADOWS) == 0

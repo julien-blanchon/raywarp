@@ -34,9 +34,11 @@ import warp as wp
 
 from raywarp._base.types import NO_SHADOW, ShapeType, TexRole, tex_affine, uv_xform
 from raywarp.core.pipeline.derive.fields import DeriveInputs
+from raywarp.core.pipeline.derive.materials import glass_off
 from raywarp.core.pipeline.gpu_scene.binding import Binding, InstancePoses, Slots, StaticPoses
 from raywarp.core.pipeline.gpu_scene.gpu_scene import (
   Capabilities,
+  GlassOff,
   GpuEnvironment,
   GpuHeadlight,
   GpuScene,
@@ -150,7 +152,7 @@ class _Shapes:
     meshes: the core meshes.
     instances: how each instance reads its mesh.
     plan: the host-side plan of `instances`.
-    meshes_key: their key in the asset cache.
+    meshes_key: their key in the asset cache; `meshes_content`: the same without the device.
   """
 
   poses: InstancePoses
@@ -162,6 +164,7 @@ class _Shapes:
   instances: MeshInstances
   plan: mesh_upload.MeshPlan
   meshes_key: str
+  meshes_content: str
 
 
 def _names(scene: Scene) -> list[str]:
@@ -191,7 +194,7 @@ def _shapes(
   sizes = mesh_upload.primitive_sizes(inst.kind, inst.size, xf.stretch, report=report, paths=paths)
   hm = scene.meshes
   second_set = bool(np.any(plans.uv_set == 1) and np.any(np.asarray(hm.uv1_num)[plan.used] > 0))
-  digests = mesh_upload.table_digests(hm)
+  digests = assets.mesh_digests(hm)
   content = mesh_upload.meshes_key(digests, plan.used, second_set=second_set)
   key = f"{device.alias}:{content}"
   core_meshes = functools.partial(mesh_upload.core_meshes, hm, plan.used, second_set=second_set, digests=digests)
@@ -213,6 +216,7 @@ def _shapes(
     instances=instances,
     plan=plan,
     meshes_key=key,
+    meshes_content=content,
   )
 
 
@@ -297,13 +301,22 @@ def _tables(
   }
 
 
+def _glass_off(scene: Scene, tables: PreparedMaterials, device: wp.Device) -> GlassOff | None:
+  """The material colors with `transparency.enabled=False` (None: no transmissive material)."""
+  factor = glass_off(scene.materials, tables.derived, tables.optics.volume)
+  if factor is None:
+    return None
+  row = functools.partial(_row, dtype=wp.vec4, shape=(4,), device=device)
+  return GlassOff(factor=row(factor), color=row(tables.derived.base * factor))
+
+
 def _layer_tables(
-  scene: Scene, tables: PreparedMaterials, shapes: _Shapes, caps: Capabilities, assets: AssetCache
+  scene: Scene, tables: PreparedMaterials, shapes: _Shapes, caps: Capabilities, assets: AssetCache, device: wp.Device
 ) -> LayerTables:
   """The layered lobes' static tables; the meshes' vertex tangents only for anisotropy."""
   layers = tables.derived.layers
   anisotropic = caps.layers.anisotropy or (caps.prepared_materials is not None and caps.prepared_materials.layers.anisotropy)
-  tangents = functools.partial(mesh_upload.vertex_tangents, scene, shapes.plan)
+  tangents = functools.partial(mesh_upload.cached_tangents, scene, shapes.plan, shapes.meshes_content, device)
   return LayerTables(
     coat_darkening=layers.coat_darkening,
     wrap=layers.wrap,
@@ -579,7 +592,8 @@ def _upload[S](
     instance_names=names,
     instance_labels=inst.label_of() if np.any(np.asarray(inst.label) >= 0) else [],
     report=report,
-    layers=_layer_tables(scene, tables, shapes, caps, assets),
+    layers=_layer_tables(scene, tables, shapes, caps, assets, device),
+    glass_off=_glass_off(scene, tables, device),
     portals=lit.portals,
     light_link_mask=light_link_mask,
     shadow_link_mask=shadow_link_mask,

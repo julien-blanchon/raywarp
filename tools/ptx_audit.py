@@ -1,4 +1,4 @@
-"""Offline PTX/CUBIN codegen regression audit for Wavefront, OptiX Thin, and Software BVH modules.
+"""Offline PTX/CUBIN codegen regression audit for the kernels and OptiX programs of ray batches.
 
 Compiles key Warp/OptiX modules offline via `wp.compile_aot_module(..., arch=89)` (zero GPU or
 external CUDA CLI tools required: parses real `.cubin` ELF64 sections and `.ptx` text in pure
@@ -12,7 +12,7 @@ Python) and reports / asserts:
 Usage:
   python -m tools.ptx_audit --arch 89
   python -m tools.ptx_audit --arch 89 --suite fast --json /tmp/audit.json
-  python -m tools.ptx_audit --arch 89 --targets wf_finalize_fast,optix_thin_primary --json-stdout
+  python -m tools.ptx_audit --arch 89 --targets sw_closest,optix_thin_closest --json-stdout
 """
 
 from __future__ import annotations
@@ -456,7 +456,6 @@ def _load_thin_program(program: str) -> wp.Module:
 
 def default_targets(*, include_optix: bool = True) -> dict[str, TargetSpec]:
   """Returns the registry of key Wavefront + OptiX Thin + Software BVH audit targets."""
-  from raywarp.core.kernels import wf_finalize, wf_primary, wf_secondary
   from raywarp.core.trace.optix import thin_software
 
   targets: dict[str, TargetSpec] = {
@@ -465,57 +464,16 @@ def default_targets(*, include_optix: bool = True) -> dict[str, TargetSpec]:
       kind="cubin+ptx",
       loader=lambda: _load_static_module("raywarp.core.kernels.wf_common"),
     ),
-    "wf_geometry_only": TargetSpec(
-      name="wf_geometry_only",
-      kind="cubin+ptx",
-      loader=lambda: wf_primary.make_shade_geometry_only().module,
-      max_registers=48,
-    ),
-    "wf_finalize_fast": TargetSpec(
-      name="wf_finalize_fast",
-      kind="cubin+ptx",
-      loader=lambda: wf_finalize.make_finalize_chunk_fast().module,
-      max_registers=64,
-    ),
-    "wf_finalize_full": TargetSpec(
-      name="wf_finalize_full",
-      kind="cubin+ptx",
-      loader=lambda: wf_finalize.make_finalize_chunk().module,
-      max_registers=64,
-    ),
-    "wf_primary_fast": TargetSpec(
-      name="wf_primary_fast",
-      kind="cubin+ptx",
-      loader=lambda: wf_primary.make_shade_primary_fast().module,
-      max_registers=128,
-    ),
-    "wf_primary_full": TargetSpec(
-      name="wf_primary_full",
-      kind="cubin+ptx",
-      loader=lambda: wf_primary.make_shade_primary().module,
-    ),
-    "wf_reflect_fast": TargetSpec(
-      name="wf_reflect_fast",
-      kind="cubin+ptx",
-      loader=lambda: wf_secondary.make_shade_reflection_fast().module,
-      max_registers=128,
-    ),
-    "sw_primary": TargetSpec(
-      name="sw_primary",
-      kind="cubin+ptx",
-      loader=lambda: thin_software._make_primary_kernel(False, False, False).module,
-      max_registers=128,
-    ),
     "sw_closest": TargetSpec(
       name="sw_closest",
       kind="cubin+ptx",
-      loader=lambda: thin_software._make_closest_kernel(False, False, False).module,
+      loader=lambda: thin_software._make_closest_kernel(False).module,
       max_registers=128,
     ),
     "sw_shadow": TargetSpec(
       name="sw_shadow",
       kind="cubin+ptx",
-      loader=lambda: thin_software._make_shadow_kernel(False, False, False, False).module,
+      loader=lambda: thin_software._make_shadow_kernel(False, False).module,
       max_registers=80,
     ),
   }
@@ -532,31 +490,8 @@ def default_targets(*, include_optix: bool = True) -> dict[str, TargetSpec]:
 
 
 SUITES: Final[dict[str, tuple[str, ...]]] = {
-  "fast": ("wf_common", "wf_geometry_only", "wf_finalize_fast", *OPTIX_TARGETS),
-  "core": (
-    "wf_common",
-    "wf_geometry_only",
-    "wf_finalize_fast",
-    "wf_primary_fast",
-    "wf_reflect_fast",
-    *OPTIX_TARGETS,
-    "sw_primary",
-    "sw_closest",
-    "sw_shadow",
-  ),
-  "full": (
-    "wf_common",
-    "wf_geometry_only",
-    "wf_finalize_fast",
-    "wf_finalize_full",
-    "wf_primary_fast",
-    "wf_primary_full",
-    "wf_reflect_fast",
-    *OPTIX_TARGETS,
-    "sw_primary",
-    "sw_closest",
-    "sw_shadow",
-  ),
+  "fast": ("wf_common", *OPTIX_TARGETS),
+  "full": ("wf_common", *OPTIX_TARGETS, "sw_closest", "sw_shadow"),
 }
 
 
@@ -634,7 +569,7 @@ def check_violations(results: list[ModuleAuditResult], specs: dict[str, TargetSp
 def run_audit(
   *,
   arch: int = 89,
-  suite: str = "core",
+  suite: str = "full",
   targets: list[str] | None = None,
   workers: int = 4,
   require_optix: bool = False,
@@ -720,7 +655,7 @@ def main(argv: list[str] | None = None) -> int:
   """CLI entrypoint for `python -m tools.ptx_audit`."""
   parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
   parser.add_argument("--arch", type=int, default=89, help="Target CUDA SM architecture (default: 89)")
-  parser.add_argument("--suite", choices=sorted(SUITES), default="core", help="Target suite to audit (default: core)")
+  parser.add_argument("--suite", choices=sorted(SUITES), default="full", help="Target suite to audit (default: full)")
   parser.add_argument("--targets", type=str, default=None, help="Comma-separated target names (overrides --suite)")
   parser.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1), help="Parallel NVRTC worker threads")
   parser.add_argument("--json", type=Path, default=None, dest="json_path", help="Write JSON report to this path")

@@ -1,0 +1,133 @@
+#usda 1.0
+(
+    defaultPrim = "World"
+    metersPerUnit = 1
+    upAxis = "Z"
+    doc = """A box, a cylinder and a ball that move (`Golden.moving`) on a floor and a box in the air, under a plain sky without a sun: contact AO."""
+)
+
+def Xform "World"
+{
+    def Material "Grey"
+    {
+        token outputs:surface.connect = </World/Grey/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.6, 0.6, 0.6)
+            float inputs:roughness = 0.8
+            token outputs:surface
+        }
+    }
+
+    def Material "Red"
+    {
+        token outputs:surface.connect = </World/Red/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.7, 0.2, 0.15)
+            float inputs:roughness = 0.8
+            token outputs:surface
+        }
+    }
+
+    def Material "Green"
+    {
+        token outputs:surface.connect = </World/Green/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.2, 0.55, 0.2)
+            float inputs:roughness = 0.8
+            token outputs:surface
+        }
+    }
+
+    def Material "Blue"
+    {
+        token outputs:surface.connect = </World/Blue/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.2, 0.3, 0.75)
+            float inputs:roughness = 0.8
+            token outputs:surface
+        }
+    }
+
+    def Material "Yellow"
+    {
+        token outputs:surface.connect = </World/Yellow/Surface.outputs:surface>
+
+        def Shader "Surface"
+        {
+            uniform token info:id = "UsdPreviewSurface"
+            color3f inputs:diffuseColor = (0.75, 0.6, 0.15)
+            float inputs:roughness = 0.8
+            token outputs:surface
+        }
+    }
+
+    def Cube "Floor" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double size = 1
+        double3 xformOp:translate = (0, 0, -0.025)
+        float3 xformOp:scale = (8, 8, 0.05)
+        uniform token[] xformOpOrder = ["xformOp:translate", "xformOp:scale"]
+        rel material:binding = </World/Grey>
+    }
+
+    def Cube "Box" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double size = 0.4
+        double3 xformOp:translate = (-0.75, 0, 0.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Red>
+    }
+
+    def Cylinder "Cylinder" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 0.2
+        double height = 0.4
+        double3 xformOp:translate = (-0.05, 0, 0.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Green>
+    }
+
+    def Sphere "Ball" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double radius = 0.2
+        double3 xformOp:translate = (0.55, -0.1, 0.2)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Blue>
+    }
+
+    def Cube "Floating" (
+        prepend apiSchemas = ["MaterialBindingAPI"]
+    )
+    {
+        double size = 0.3
+        double3 xformOp:translate = (0.95, 0.35, 0.35)
+        uniform token[] xformOpOrder = ["xformOp:translate"]
+        rel material:binding = </World/Yellow>
+    }
+
+    def DomeLight "Sky"
+    {
+        float inputs:intensity = 300
+        color3f inputs:color = (1, 1, 1)
+    }
+}

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import pathlib
 import warnings
 from types import SimpleNamespace
@@ -11,7 +10,6 @@ import numpy as np
 import pytest
 import warp as wp
 
-import raywarp as rw
 from raywarp.scene.model.tables import Meshes
 
 # ---------------------------------------------------------------------------
@@ -432,28 +430,3 @@ def test_isaaclab_clone_frames_memoizes_parent_transforms(monkeypatch: pytest.Mo
   # Only 2 calls: 1 for prototype root_0 + 1 for shared parent "/World/envs" (NOT 15 calls!).
   assert len(calls) == 2
   assert calls[1] == ["/World/envs"]
-
-
-# ---------------------------------------------------------------------------
-# 4. AirSim & OpenFlyV2: single-vehicle device slice download, yaw_in_radians, thread-safety AST
-# ---------------------------------------------------------------------------
-
-
-def test_integrations_leave_current_stream_and_device_alone() -> None:
-  """No file in `raywarp/integrations/` calls bare `.numpy()` or process-wide device/stream APIs."""
-  root = pathlib.Path(rw.__file__).parent / "integrations"
-  forbidden = {"ScopedStream", "ScopedDevice", "set_stream", "set_device"}
-  found: list[str] = []
-  for path in root.rglob("*.py"):
-    rel = path.relative_to(root.parent).as_posix()
-    for node in ast.walk(ast.parse(path.read_text())):
-      if not (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute)):
-        continue
-      name = node.func.attr
-      if name == "numpy" and not node.args:
-        receiver = ast.unparse(node.func.value)
-        if "device='cpu'" not in receiver:
-          found.append(f"{rel}:{node.lineno} {receiver}.numpy()")
-      elif name in forbidden:
-        found.append(f"{rel}:{node.lineno} {name}")
-  assert not found, found

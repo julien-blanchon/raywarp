@@ -1,8 +1,8 @@
 """The instances of a `SceneBuilder`: chunks of validated instances, expanded at build.
 
-`SceneBuilder.add_instances` checks the values; this pool keeps one chunk per call (a
-PointInstancer adds thousands at once, a stage walk one per shape) with its shared values once,
-and expands them into the `Instances` columns in one pass per column (`table`).
+`SceneBuilder.add_instances` / `add_shapes` check the values; this pool keeps the shared values
+of a chunk (the instances of one shape added together) once, and expands them into the
+`Instances` columns in one pass per column (`table`).
 """
 
 from __future__ import annotations
@@ -19,12 +19,11 @@ from raywarp.scene.model.types import Array, Column, InstanceKind, MaterialId, M
 
 
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
-class InstanceChunk:
-  """Validated columns shared by N instances added at once (`SceneBuilder.add_instances`).
+class InstanceShape:
+  """The validated values the instances of a chunk share.
 
   Attributes:
     kind: their shape.
-    xforms: (N, 3, 4) float32 world transforms.
     mesh: their mesh (NO_MESH for primitives).
     material: their material (NO_MATERIAL: none).
     size: (3,) primitive sizes.
@@ -35,7 +34,6 @@ class InstanceChunk:
   """
 
   kind: InstanceKind
-  xforms: np.ndarray[[int, 3, 4], np.dtype[np.float32]]
   mesh: MeshId
   material: MaterialId
   size: np.ndarray[[3], np.dtype[np.float64]]
@@ -56,7 +54,9 @@ class InstancePool:
 
   def __init__(self) -> None:
     """An empty pool."""
-    self._added: list[InstanceChunk] = []
+    self._added: list[InstanceShape] = []  # per chunk: its shared values
+    self._counts: list[int] = []  # per chunk: its instances
+    self._xforms: list[np.ndarray[[int, 3, 4], np.dtype[np.float32]]] = []
     self._bodies: list[int] = []  # per chunk: its body id
     self._prims: list[Column[np.int32]] = []
     self._label_ids: list[Column[np.int32]] = []
@@ -69,15 +69,29 @@ class InstancePool:
     """Number of instances."""
     return self._count
 
-  def add(self, chunk: InstanceChunk, *, paths: Sequence[str] | None, body: str | None, labels: Sequence[str] | None) -> range:
-    """Appends the instances of `chunk` with their prim `paths`, rigid `body` and semantic `labels`
-    ("" or None: none); their indices.
+  def add(  # noqa: PLR0913  # the columns of the instances
+    self,
+    shapes: Sequence[InstanceShape],
+    counts: Sequence[int],
+    xforms: np.ndarray[[int, 3, 4], np.dtype[np.float32]],
+    *,
+    paths: Sequence[str] | None,
+    bodies: Sequence[str | None],
+    labels: Sequence[str] | None,
+  ) -> range:
+    """Appends chunks: `counts[i]` instances of `shapes[i]` on rigid body `bodies[i]`; `xforms`,
+    prim `paths` and semantic `labels` ("" or None: none) per instance. Returns their indices.
 
     Raises:
       TypeError: for one string as `paths` / `labels`.
-      ValueError: when `paths` / `labels` do not hold one entry per instance.
+      ValueError: when `counts` / `bodies` do not hold one entry per chunk, or `counts` in total,
+        `paths` or `labels` one per instance.
     """
-    count, start = len(chunk.xforms), self._count
+    count, start = len(xforms), self._count
+    if not len(shapes) == len(counts) == len(bodies) or sum(counts) != count:
+      raise ValueError(
+        f"{len(shapes)} shapes, {len(counts)} counts of {sum(counts)} instances and {len(bodies)} bodies for {count} transforms"
+      )
     if isinstance(labels, str):
       raise TypeError(f"labels is a sequence of one string for each of the instances, got the string {labels!r}")
     # Both checked before either pool row is added (a failed call leaves the pool unchanged).
@@ -85,14 +99,16 @@ class InstancePool:
     label_ids = self._labels.ids(None if labels is None else [s or None for s in labels], count, "labels", rows="instances")
     self._prims.append(prims)
     self._label_ids.append(label_ids)
-    self._bodies.append(self.bodies.add(body or None))
-    self._added.append(chunk)
+    self._bodies.extend(self.bodies.add(body or None) for body in bodies)
+    self._added.extend(shapes)
+    self._counts.extend(counts)
+    self._xforms.append(xforms)
     self._count += count
     return range(start, start + count)
 
   def xforms(self) -> np.ndarray[[int, 3, 4], np.dtype[np.float32]]:
     """The (N, 3, 4) transforms of the instances added so far (float32, as stored)."""
-    return np.concatenate([c.xforms for c in self._added]) if self._added else np.zeros((0, 3, 4), np.float32)
+    return np.concatenate(self._xforms) if self._xforms else np.zeros((0, 3, 4), np.float32)
 
   def table(self) -> Instances:
     """The `Instances` table of every instance added."""
@@ -100,7 +116,7 @@ class InstancePool:
     if not self._added:
       return Instances.from_columns(dict.fromkeys(Instances.SCHEMA), names)
     added = self._added
-    counts = np.array([len(c.xforms) for c in added], np.int64)
+    counts = np.array(self._counts, np.int64)
 
     def each[T: np.generic](values: list[int], dtype: type[T]) -> Column[T]:
       """A per-chunk value repeated for each of its instances."""

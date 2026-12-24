@@ -167,7 +167,6 @@ def test_optix_trace_flags_bits_are_disjoint() -> None:
     "FAST_MAX_REGISTERS",
     "FAST_SHADOW_BUDGET_MAX",
     "RICH_MAX_REGISTERS",
-    "RICH_MAX_SHADOW_SAMPLES",
     "RICH_LIGHT_CAP_MAX",
     "RICH_CAM_OPENCV",
     "RICH_CAM_FTHETA",

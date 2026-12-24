@@ -14,9 +14,7 @@ from __future__ import annotations
 import ctypes
 import dataclasses
 import gc
-import inspect
 import logging
-import re
 from types import SimpleNamespace
 from typing import Final, cast
 
@@ -24,7 +22,8 @@ import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import internal_module, make_scene, no_default_device, recipe, required
+from conftest import make_scene, no_default_device, optix_build, recipe, required
+from fixtures import feature_scenes as fs
 from fixtures import optix_fake
 from fixtures.optix_codegen import cuda_source
 
@@ -259,7 +258,7 @@ def test_instance_ids_are_the_instances(monkeypatch):
 
 
 def _bare_thin_pipeline() -> thin_optix.OptixThinPipeline:
-  """`OptixThinPipeline` launch state on CPU without OptiX objects (`launch`/`trace` only)."""
+  """`OptixThinPipeline` launch state on CPU without OptiX objects (`launch` only)."""
   pipe = object.__new__(thin_optix.OptixThinPipeline)
   pipe.device = CPU
   pipe._destroyed = False
@@ -267,7 +266,6 @@ def _bare_thin_pipeline() -> thin_optix.OptixThinPipeline:
   pipe._params_size = thin_programs.thin_params_size()
   pipe._params_buf = {}
   pipe._stored = {}
-  pipe._eager_slot = None
   pipe._raygen_records = {}
   pipe._hit_programs = {}
   prog = thin_programs.THIN_CLOSEST_BATCH
@@ -284,17 +282,17 @@ def test_launch_chunks_stay_under_optix_limit(monkeypatch):
   pipe = _bare_thin_pipeline()
   prog = thin_programs.THIN_CLOSEST_BATCH
   p = thin_programs.ThinLaunchParams()
-  p.nworld = 7
+  p.trace_flags = 7
   count = (1 << 31) + 5
   with no_default_device():
     pipe.launch(prog, p, count)
   limit = pipeline.MAX_LAUNCH
   assert fake.launches == [limit, limit, 5]
   mirror = type(struct_mirror(p))
-  slot = (prog, 3, 0, 0)
+  slot = (prog, 3, False)
   copies = [mirror.from_buffer_copy(row.tobytes()) for row in pipe._params_buf[slot].numpy()]
   assert [c.offset for c in copies] == [0, limit, 1 << 31]
-  assert [c.nworld for c in copies] == [7, 7, 7]
+  assert [c.trace_flags for c in copies] == [7, 7, 7]
 
 
 class _SizedContext(optix_fake.FakeContext):
@@ -428,12 +426,11 @@ def test_static_cut_out_materials_and_out_of_range_ids():
 @pytest.mark.usefixtures("_cpu_device")
 @pytest.mark.parametrize("count", [0, -1])
 def test_no_launch_without_indices(monkeypatch, count):
-  """No index, no launch: `OptixThinPipeline.launch` and `trace` skip non-positive counts."""
+  """No index, no launch: `OptixThinPipeline.launch` skips non-positive counts."""
   fake, _ctx = optix_fake.install(monkeypatch)
   pipe = _bare_thin_pipeline()
   prog = thin_programs.THIN_CLOSEST_BATCH
   pipe.launch(prog, thin_programs.ThinLaunchParams(), count)
-  pipe.trace(optix_fake.STREAM, prog, count)
   assert fake.launches == [] and pipe._params_buf == {}
 
 
@@ -502,9 +499,8 @@ def test_payload_semantics_match_the_trace_layout():
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_unchanged_launch_parameters_are_stored_once(monkeypatch):
-  """`OptixThinPipeline.launch` copies the parameters only when they changed: captures always
-  record the copy into the capture slot, subsequent unchanged eager calls dirty-skip again, and an
-  unpaired `trace` (graph replay) invalidates the capture slot."""
+  """`OptixThinPipeline.launch` copies the parameters only when they changed: a capture
+  always records the copy, into a buffer of its own."""
   optix_fake.install(monkeypatch)
   pipe = _bare_thin_pipeline()
   prog = thin_programs.THIN_CLOSEST_BATCH
@@ -516,7 +512,7 @@ def test_unchanged_launch_parameters_are_stored_once(monkeypatch):
     pipe.launch(prog, p, 128)
     pipe.launch(prog, p, 128)
     assert len(copies) == 1
-    p.nworld = 2
+    p.trace_flags = 2
     pipe.launch(prog, p, 128)
     pipe.launch(prog, p, 192)  # other count
     assert len(copies) == 3
@@ -526,10 +522,9 @@ def test_unchanged_launch_parameters_are_stored_once(monkeypatch):
     assert len(copies) == 4
     pipe.launch(prog, p, 192)  # unchanged eager slot still dirty-skips
     assert len(copies) == 4
-    pipe.trace(optix_fake.STREAM, prog, 192)  # unpaired trace (graph replay) on capture slot
-    assert pipe._stored[(prog, 1, -1, -1)] is None
+    assert pipe._stored[(prog, 1, True)] is None  # a capture's copy is never taken as current
   c = struct_mirror(p)
-  np.testing.assert_array_equal(pipe._params_buf[(prog, 1, 0, 0)].numpy()[:, type(c).nworld.offset // 4], [2])
+  np.testing.assert_array_equal(pipe._params_buf[(prog, 1, False)].numpy()[:, type(c).trace_flags.offset // 4], [2])
 
 
 @pytest.mark.usefixtures("_cpu_device")
@@ -544,15 +539,16 @@ def test_a_launch_of_more_chunks_keeps_the_captured_parameter_buffer(monkeypatch
   with no_default_device():
     with monkeypatch.context() as m:
       m.setattr(DeviceCaps, "capturing", lambda self: True)
-      pipe.launch(prog, p, limit)  # one chunk, recorded by a capture
-    captured = pipe._params_buf[(prog, 1, -1, -1)]
+      replays = []
+      pipe.launch(prog, p, limit, lambda _pipe, make_launch: replays.append(make_launch()))  # one chunk, captured
+    captured = pipe._params_buf[(prog, 1, True)]
     pipe.launch(prog, p, limit + 16)  # two chunks (eager slot)
-    pipe.trace(optix_fake.STREAM, prog, limit)
-  two = pipe._params_buf[(prog, 2, 0, 0)]
-  assert pipe._params_buf[(prog, 1, -1, -1)] is captured and two.shape[0] == 2
+    replays[0](optix_fake.STREAM)
+  two = pipe._params_buf[(prog, 2, False)]
+  assert pipe._params_buf[(prog, 1, True)] is captured and two.shape[0] == 2
   one_at, two_at = captured.ptr, two.ptr
   assert one_at is not None and two_at is not None
-  assert fake.launch_params == [one_at, two_at, two_at + pipe._params_size, one_at]
+  assert fake.launch_params == [two_at, two_at + pipe._params_size, one_at]
 
 
 @pytest.mark.parametrize(
@@ -562,8 +558,7 @@ def test_store_words_copies_thin_launch_params(device):
   """`params.store_words`: one kernel writes chunk i's copy of `ThinLaunchParams` with its 64-bit
   `offset` field at i * chunk (the bytes OptiX reads)."""
   p = thin_programs.ThinLaunchParams()
-  p.nworld = 77
-  p.launch_stride = 1024
+  p.trace_flags = 77
   words, nword, offset_word = params.store_inputs(p)
   chunk = 1 << 30
   out = wp.zeros((5, nword), dtype=wp.uint32, device=device)
@@ -610,7 +605,6 @@ def test_optix_support_reports_the_driver(monkeypatch, tmp_path, reason):
     pinned=True,
     device_textures=True,
     parallel_launch=True,
-    blackwell_rtx=False,
   )
   assert caps.optix.available == (reason is None) and caps.optix.reason == reason
 
@@ -723,21 +717,12 @@ def _headers(tmp_path, monkeypatch):
   monkeypatch.setattr(optix_device, "INCLUDE_DIR", tmp_path)
 
 
-def _function_body(source: str, prefix: str) -> str:
-  """Extract one generated device function, excluding explanatory source comments."""
-  match = re.search(r"static (?:WP_FORCEINLINE )?CUDA_CALLABLE [^\n]* " + re.escape(prefix) + r"_\d+\(", source)
-  assert match is not None, prefix
-  start = source.index("\n{", match.start())
-  end = source.index("\n}\n", start)
-  return re.sub(r"//[^\n]*", "", source[start:end])
-
-
 @pytest.mark.usefixtures("_headers")
 def test_thin_programs_generate_cuda_source():
-  """The thin programs' modules generate valid CUDA source with all raygens, hit/miss/anyhit
-  programs, custom primitive intersections, and cached cell offsets (no `world_offset_`)."""
+  """The thin programs' modules generate CUDA source and hold every raygen, hit, miss and any-hit
+  program and every custom primitive's intersections."""
   modules = [thin_programs.build_thin(name) for name in (*thin_programs.THIN_RAYGENS, HIT_PROGRAMS)]
-  source = "\n".join(cuda_source(module) for module in modules)
+  assert all(cuda_source(module) for module in modules)
   names = {name for module in modules for name in module.kernels}
   required_names = {
     *thin_programs.THIN_RAYGENS,
@@ -753,13 +738,6 @@ def test_thin_programs_generate_cuda_source():
       for shadow in (False, True):
         required_names.add(thin_programs.intersection_name(t, shared=shared, shadow=shadow))
   assert required_names <= names
-  assert "mjpbr_optix::trace_closest(" in source
-  assert "mjpbr_optix::trace_shadow(" in source
-  assert "mjpbr_optix::launch_index(" in source
-  body = _function_body(source, "to_cell")
-  assert "cell_offset_" in body
-  assert "world_offset_" not in body
-  assert "world_offset_" not in source
 
 
 @pytest.mark.usefixtures("_headers")
@@ -948,7 +926,6 @@ def test_bake_is_conservative(name):
   """Leaf cards, a tiled fence, soft-edged decals: every micro-triangle the bake resolves agrees
   with the alpha test at every checked point (OPAQUE: kept, TRANSPARENT: discarded), and some are
   resolved."""
-  fs = internal_module("feature_scenes")
   rig = fs.load(name, device="cpu")
   scene = rig.gpu
   host = omm_sources.host_tables(scene)
@@ -1001,9 +978,8 @@ _CUT = {"glass": "/World/Leaf*", "cutouts": "/World/Leaf*"}
 def _renderer(name: str, recipe_name: str, *, per_world: rw.PerWorld | None, **settings: object):
   """A 2-world 128^2 OptiX Renderer of feature scene `name` at recipe `recipe_name` (with the
   scene's settings and `settings` over it)."""
-  fs = internal_module("feature_scenes")
   rig = fs.load(name, res=(8, 8), device="cuda:0")
-  over = {**dict(fs.FEATURES[name].settings), "outputs": rw.Outputs.of("rgb", "hdr"), "performance.traversal": "optix"}
+  over = {**fs.FEATURES[name].settings, "outputs": rw.Outputs.of("rgb", "hdr"), "performance.traversal": "optix"}
   r = rw.Renderer(
     rig.gpu,
     nworld=2,
@@ -1018,17 +994,20 @@ def _renderer(name: str, recipe_name: str, *, per_world: rw.PerWorld | None, **s
   return rig
 
 
+def _has_micromaps(r: rw.Renderer[None]) -> bool:
+  return required(optix_build(r).scene).has_omm
+
+
 def _sequence(rig, name: str) -> list[tuple[np.ndarray, np.ndarray]]:
-  """(rgb, hdr) of four steps: the views; the camera moved along the scene's path; the cut-out
+  """(rgb, hdr) of four steps: the views; the cameras at another place; the cut-out
   instances moved in world 1 only; back to the views (the instances reset)."""
-  fs = internal_module("feature_scenes")
   out = []
   cut = rig.r.per_world.columns("instance.pos", _CUT[name])
   start = cut.numpy().copy()
   views = fs.FEATURES[name].views
   for step in range(4):
     if step == 1:
-      rig.set_views([fs.FEATURES[name].camera(0.35)] * len(views))
+      rig.set_views([fs.FEATURES[name].moved] * len(views))
     if step == 2:
       moved = start.copy()
       moved[1] += np.array([-0.15, 0.1, 0.05], np.float32)
@@ -1054,7 +1033,7 @@ def test_micromaps_render_identical_pixels(name, recipe_name):
     with tuning.override(opacity_micromaps=micromaps):
       rig = _renderer(name, recipe_name, per_world=rw.PerWorld(pose=[_CUT[name]]))
       frames[micromaps] = _sequence(rig, name)
-    assert rig.r._backend.optix.scene.has_omm == micromaps
+    assert _has_micromaps(rig.r) == micromaps
     rig.r.close()
   for (rgb0, hdr0), (rgb1, hdr1) in zip(frames[False], frames[True], strict=True):
     np.testing.assert_array_equal(rgb1, rgb0)
@@ -1067,7 +1046,7 @@ def test_per_world_cutoff_has_no_micromaps():
   turn opaque (cutoff 0) while world 0's stay cut out."""
   rig = _renderer("cutouts", "balanced", per_world=rw.PerWorld(material=["alpha_cutoff"]))
   rig.render()
-  assert not rig.r._backend.optix.scene.has_omm
+  assert not _has_micromaps(rig.r)
   cut = rig.r.per_world["material.alpha_cutoff"]
   values = cut.numpy()
   values[1] = 0.0
@@ -1088,7 +1067,7 @@ def test_micromaps_match_software():
     rig.render()
     out[traversal] = rig.hdr()[0].reshape(-1, 3)
     if traversal == "optix":
-      assert rig.r._backend.optix.scene.has_omm
+      assert _has_micromaps(rig.r)
     rig.r.close()
   diff = np.abs(out["optix"] - out["software"]).max(-1) / np.maximum(out["software"].max(-1), 1e-3)
   assert np.mean(diff > 0.02) < 0.01
@@ -1098,7 +1077,6 @@ def test_bake_is_stored_on_disk_by_content(monkeypatch, tmp_path):
   """A second process's bake of the same cut-out (same texels, texture content, alpha test and
   levels) loads the stored micromaps (no micro-state launch) and they equal the computed ones; a
   changed cutoff misses."""
-  fs = internal_module("feature_scenes")
   monkeypatch.setenv("RAYWARP_CACHE_DIR", str(tmp_path))
   cpu = wp.get_device("cpu")
   scene = fs.load("cutouts", device="cpu").gpu
@@ -1123,7 +1101,6 @@ def test_bake_cache_keys_the_texture_and_keeps_the_last_cap(monkeypatch):
   """`omm.micromaps` bakes once per (meshes, texture, device, source): the same call is a hit, a
   new level cap replaces the old cap's entry, a texture replaced under the same index is baked
   again, and a collected texture drops its entries."""
-  fs = internal_module("feature_scenes")
   import gc
 
   builds: list[omm_bake.Bake] = []
@@ -1837,14 +1814,3 @@ def test_mujoco_omm_allowed_and_keeps_instance_flag_none(monkeypatch):
     per_world=rw.PerWorld(material=["alpha_cutoff"]),
   )
   assert not omm_sources.allowed(s_pw.r.context())
-
-
-@pytest.mark.usefixtures("_cpu_device")
-def test_same_surface_checks_opacity_without_shadow_transmit():
-  """`wf_common.make_is_translucent` does not depend on `instance_shadow_transmit` (which is zero
-  when `shadows.translucent="off"` in FAST) and detects translucent instances directly."""
-  from raywarp.core.kernels import wf_common
-
-  src = inspect.getsource(wf_common.make_is_translucent)
-  assert "instance_shadow_transmit" not in src
-  assert "is_translucent" in src

@@ -57,7 +57,7 @@ class Conversion:
     uv: the mesh UV primvars it reads.
     ops: its textures.
     report: what the conversion reported.
-    deps: [file, mtime_ns, size] of the files it was made from (`Stats`).
+    deps: [file, mtime_ns, size, ctime_ns] of the files it was made from (`Stats`).
   """
 
   material: Material
@@ -163,9 +163,10 @@ def replay(ctx: ShadeContext, prim: Where, conversion: Conversion, images: Image
   mat = dataclasses.replace(mat, textures=tuple((slot, _placed(ref, ids)) for slot, ref in mat.textures), extras=extras)
   for path in conversion.report.missing:
     ctx.report.missing.setdefault(path, ctx.report.describe(prim))
-  ctx.report.merge(conversion.report)
+  # The example is the prim read now, not the one of the same shading that was converted.
   for name in (*conversion.report.dropped, *conversion.report.approximated):
     ctx.report.examples.setdefault(name, ctx.report.describe(prim))
+  ctx.report.merge(conversion.report)
   return mat, MeshNeeds(conversion.uv)
 
 
@@ -214,14 +215,14 @@ class Stats:
   taken: dict[str, list[Json]] = dataclasses.field(default_factory=dict)
 
   def of(self, file: str) -> list[Json]:
-    """[file, mtime_ns, size] of a file (a packaged one: its package's); -1, -1 when missing (a
-    would-be module or resource: one appearing later is a change)."""
+    """[file, mtime_ns, size, ctime_ns] of a file (a packaged one: its package's); -1s when
+    missing (a would-be module or resource: one appearing later is a change)."""
     if file not in self.taken:
       try:
         st = Path(files.container(file)).stat()
-        self.taken[file] = [file, st.st_mtime_ns, st.st_size]
+        self.taken[file] = [file, st.st_mtime_ns, st.st_size, st.st_ctime_ns]
       except OSError:
-        self.taken[file] = [file, -1, -1]
+        self.taken[file] = [file, -1, -1, -1]
     return self.taken[file]
 
 

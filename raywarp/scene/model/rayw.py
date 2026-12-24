@@ -18,7 +18,8 @@ object count.
 Freshness (any adapter): a cached scene records what it was built from in its metadata, a
 `CacheKey` (adapter, source file name, options, the digest of the converter's code, the versions
 of the libraries it reads with) and its `Dependency` list (every file read, missing
-ones included, with mtime and size, relative to the source's directory). `load_cached`
+ones included, with mtime and size, relative to the source's directory; a file still in its place on
+disk also with its change time, `Dependency.same`). `load_cached`
 compares both, the files through one listing per directory (`list_files`: a network mount serves a
 listing in one round trip, a stat each in one of their own). Read on another machine, a cached scene
 stays fresh where its sources sit at another path but keep their names, sizes and mtimes.
@@ -26,7 +27,6 @@ stays fresh where its sources sit at another path but keep their names, sizes an
 
 from __future__ import annotations
 
-import concurrent.futures
 import contextlib
 import dataclasses
 import functools
@@ -44,7 +44,8 @@ from typing import BinaryIO, Final, Literal, Self, final
 
 import numpy as np
 
-from raywarp.cache.paths import DEFAULT_DIR, cache_dir, hold, remove_stale, tmp_name
+from raywarp._base.threads import waiting_map
+from raywarp.cache.paths import DEFAULT_DIR, cache_dir, hold, place, remove_stale, tmp_name
 from raywarp.scene.model.types import ALIGN, Array, Json, itemsize
 
 MAGIC: Final = b"RAYW"
@@ -125,7 +126,7 @@ class Writer:
     data = json.dumps({**header, "version": VERSION, "arrays": self.layout}, separators=(",", ":")).encode()
     self._file.write(data + _TRAILER.pack(self._end, len(data), END))
     self._file.close()
-    self.tmp.replace(self.path)
+    place(self.tmp, self.path)
 
 
 def read_header(path: str | os.PathLike[str]) -> dict[str, Json]:
@@ -185,7 +186,7 @@ def load(path: str | os.PathLike[str]) -> tuple[dict[str, Array], dict[str, Json
     if bin_version != VERSION or header.get("version") != VERSION:
       raise ValueError(f"{path}: .rayw version ({bin_version}, {header.get('version')}) (expected {VERSION})")
     hold(file)  # as long as the map lives
-    mm = np.memmap(file, dtype=np.uint8, mode="r")
+    mm = np.asarray(np.memmap(file, dtype=np.uint8, mode="r"))  # a plain array: slicing a `memmap` costs 5 us
   return _views(path, header, data_end, mm), header
 
 
@@ -337,41 +338,51 @@ def cache_file(
 @final
 @dataclasses.dataclass(slots=True, frozen=True, kw_only=True)
 class Dependency:
-  """A file a scene was read from: absolute path, mtime and size (-1, -1: missing when read)."""
+  """A file a scene was read from: absolute path, mtime and size (-1, -1: missing when read), inode
+  and change time."""
 
   path: str
   mtime_ns: int
   size: int
+  inode: int = 0
+  ctime_ns: int = 0
+
+  @staticmethod
+  def of(path: str, st: os.stat_result) -> Dependency:
+    """The file at `path` as `st` found it (not a regular file: missing)."""
+    if not stat.S_ISREG(st.st_mode):
+      return Dependency(path=path, mtime_ns=-1, size=-1)
+    return Dependency(path=path, mtime_ns=st.st_mtime_ns, size=st.st_size, inode=st.st_ino, ctime_ns=st.st_ctime_ns)
+
+  def same(self, now: Dependency) -> bool:
+    """Whether the file did not change until `now`: same size and mtime, and, for the same inode, no
+    write since (a tool may restore the mtime, never the change time; a copy has its own inode)."""
+    return (self.mtime_ns, self.size) == (now.mtime_ns, now.size) and (self.inode != now.inode or self.ctime_ns == now.ctime_ns)
 
   def to_json(self, root: Path) -> list[Json]:
-    """[path, mtime_ns, size]: the path relative to `root` for a file under it, else absolute (a
-    file outside the source's tree is the same file wherever the tree is mounted)."""
+    """[path, mtime_ns, size, inode, ctime_ns]: the path relative to `root` for a file under
+    it, else absolute (a file outside the source's tree is the same file wherever the tree is
+    mounted)."""
+    state: list[Json] = [self.mtime_ns, self.size, self.inode, self.ctime_ns]
     try:
       relative = os.path.relpath(self.path, root)
     except ValueError:
-      return [self.path, self.mtime_ns, self.size]
+      return [self.path, *state]
     inside = relative != os.pardir and not relative.startswith(os.pardir + os.sep)
-    return [relative if inside else self.path, self.mtime_ns, self.size]
+    return [relative if inside else self.path, *state]
 
 
 def _stat(path: str) -> Dependency:
   """The `Dependency` of `path` now (a missing or non-regular file is -1, -1)."""
   try:
-    st = Path(path).stat()
+    return Dependency.of(path, Path(path).stat())
   except OSError:
     return Dependency(path=path, mtime_ns=-1, size=-1)
-  if not stat.S_ISREG(st.st_mode):
-    return Dependency(path=path, mtime_ns=-1, size=-1)
-  return Dependency(path=path, mtime_ns=st.st_mtime_ns, size=st.st_size)
 
 
 def stat_files(paths: Iterable[str]) -> list[Dependency]:
   """`Dependency` of every path (sorted, unique), stat-ed in parallel (one synchronous pass)."""
-  unique = sorted(set(paths))
-  if len(unique) <= 1:
-    return [_stat(p) for p in unique]
-  with concurrent.futures.ThreadPoolExecutor(min(STAT_THREADS, len(unique))) as pool:
-    return list(pool.map(_stat, unique))
+  return waiting_map(_stat, sorted(set(paths)), STAT_THREADS)
 
 
 def record(meta: dict[str, Json], key: CacheKey, dependencies: Iterable[str], *, since_ns: int) -> None:
@@ -399,8 +410,9 @@ def recorded_dependencies(meta: Mapping[str, Json], root: Path) -> list[Dependen
   out: list[Dependency] = []
   for row in rows:
     match row:
-      case [str(path), int(mtime), int(size)] if type(mtime) is int and type(size) is int:
-        out.append(Dependency(path=os.path.normpath(os.path.join(root, path)), mtime_ns=mtime, size=size))
+      case [str(path), int(mtime), int(size), int(inode), int(ctime)] if not any(isinstance(n, bool) for n in row):
+        full = os.path.normpath(os.path.join(root, path))
+        out.append(Dependency(path=full, mtime_ns=mtime, size=size, inode=inode, ctime_ns=ctime))
   return out
 
 
@@ -422,47 +434,39 @@ def unchanged(meta: dict[str, Json], key: CacheKey, verify: Verify = "files") ->
     recorded = [d for d in recorded if d.path == source]
     if len(recorded) != 1:
       return False
-  return all(state == d for d, state in zip(recorded, list_files(d.path for d in recorded), strict=True))
+  return all(d.same(now) for d, now in zip(recorded, list_files(d.path for d in recorded), strict=True))
 
 
 def list_files(paths: Iterable[str]) -> list[Dependency]:
-  """`Dependency` of every path (in order), read from one listing per directory, the directories
-  listed in parallel.
+  """`Dependency` of every path (in order): one listing per directory, then a stat of each file
+  wanted, the listings and the stats each in parallel.
 
-  A network file system (FUSE bucket mounts) serves a listing with its entries' attributes in one
-  round trip but each first stat of a file in a round trip of its own, which it does not overlap:
-  904 files in 6 directories take 0.25 s listed and ~16 s stat-ed on a bucket mount.
+  A listing tells which files are missing and lets a file system prepare their attributes (a FUSE
+  bucket mount: 904 files in 0.25 s instead of ~16 s). A mount that does not answers a stat in
+  100-300 ms: in parallel, 300 files take 3 s instead of 30.
   """
   wanted = list(paths)
   by_dir: dict[str, set[str]] = {}
   for p in wanted:
     by_dir.setdefault(os.path.dirname(p), set()).add(os.path.basename(p))
-  if not by_dir:
-    return []
-  workers = min(STAT_THREADS, len(by_dir))
-  with concurrent.futures.ThreadPoolExecutor(workers) as pool:
-    listed = dict(zip(by_dir, pool.map(_listing, by_dir.items()), strict=True))
-  missing = (-1, -1)
-  out: list[Dependency] = []
-  for p in wanted:
-    mtime, size = listed[os.path.dirname(p)].get(os.path.basename(p), missing)
-    out.append(Dependency(path=p, mtime_ns=mtime, size=size))
-  return out
+  listed = [entry for entries in waiting_map(_listing, list(by_dir.items()), STAT_THREADS) for entry in entries]
+  found = {d.path: d for d in waiting_map(_entry_stat, listed, STAT_THREADS)}
+  return [found.get(p, Dependency(path=p, mtime_ns=-1, size=-1)) for p in wanted]
 
 
-def _listing(item: tuple[str, set[str]]) -> dict[str, tuple[int, int]]:
-  """The (mtime_ns, size) by name of the regular files among `names` in `directory` (symbolic
-  links followed, as `_stat`); a directory that cannot be listed holds none."""
+def _listing(item: tuple[str, set[str]]) -> list[os.DirEntry[str]]:
+  """The entries of a directory whose name is in a set (none when it cannot be listed)."""
   directory, names = item
-  out: dict[str, tuple[int, int]] = {}
   try:
     with os.scandir(directory) as entries:
-      for entry in entries:
-        if entry.name in names:
-          with contextlib.suppress(OSError):
-            st = entry.stat()
-            if stat.S_ISREG(st.st_mode):
-              out[entry.name] = (st.st_mtime_ns, st.st_size)
+      return [entry for entry in entries if entry.name in names]
   except OSError:
-    pass
-  return out
+    return []
+
+
+def _entry_stat(entry: os.DirEntry[str]) -> Dependency:
+  """`_stat` of a listed file (symbolic links followed)."""
+  try:
+    return Dependency.of(entry.path, entry.stat())
+  except OSError:
+    return Dependency(path=entry.path, mtime_ns=-1, size=-1)

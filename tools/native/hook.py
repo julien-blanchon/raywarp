@@ -1,9 +1,9 @@
 """raywarp's native build hook: the OptiX SDK headers and the NVIDIA MDL SDK, bundled in the
-installed `raywarp/_native/`.
+installed `raywarp/_native/`, and the compiled host loops of `raywarp/scene/images/loops/`.
 
 setuptools runs `BuildNative` as the `build_ext` command (pyproject.toml:
 `[tool.setuptools.cmdclass]` and the `_pymdlsdk` entry of `ext-modules`) for wheel builds, sdist
-installs and editable installs (`uv sync`). It fetches the pinned NVIDIA artifacts below, checks
+installs and editable installs (`uv sync`). It fetches the pinned artifacts below, checks
 every sha256 (a mismatch is fatal), and writes:
 
   _native/optix/include/       the `include/` directory of NVIDIA/optix-dev at OPTIX_COMMIT, plus
@@ -20,6 +20,7 @@ every sha256 (a mismatch is fatal), and writes:
                                driver for its GPU baker; the loader preloads the stub only where no
                                driver is installed (raywarp bakes on the CPU)
   _native/BUILD.json           what was built: versions, platform, the build key
+  scene/images/loops/loops.bin  loops.cpp compiled with the pinned xxhash.h
 
 Environment:
   RAYWARP_NATIVE_ARCHIVES  a directory of pre-fetched artifacts (file names = `Artifact.name`):
@@ -53,6 +54,8 @@ from pathlib import Path, PurePosixPath
 from typing import IO, Final, override
 
 from setuptools import Extension
+from setuptools._distutils.ccompiler import new_compiler
+from setuptools._distutils.sysconfig import customize_compiler
 from setuptools.command.build_ext import build_ext
 
 MDL_SDK_VERSION: Final = "2026.0.2"
@@ -62,6 +65,8 @@ MDL_SDK_COMMIT: Final = "1b9592c1b086b691b44d1a30eee4827d1ff55b8c"
 # NVIDIA/optix-dev tag v9.0.0 (OptiX ABI 9.0: driver R580 and newer).
 OPTIX_VERSION: Final = "9.0.0"
 OPTIX_COMMIT: Final = "fff65c2a7c592f1ea5f1661ad7d2381cf965f9bd"
+# Cyan4973/xxHash tag v0.8.4 (one header, BSD-2: raywarp/scene/images/loops/LICENSE.xxhash.txt).
+XXHASH_COMMIT: Final = "c87183a77d67f7d37e3d2d1b7eaac5e7c695e4f0"
 # Bumped when the build below changes what it produces (part of the build key).
 REVISION: Final = 1
 # CPython 3.12's stable ABI (requires-python).
@@ -119,6 +124,11 @@ OPTIX_HEADERS: Final = Artifact(
   f"https://github.com/NVIDIA/optix-dev/archive/{OPTIX_COMMIT}.tar.gz",
   "d5239da7ad098ae24afc6651d0cd3020ab0346a575ff4935a60e5494fd0bbe28",
 )
+XXHASH: Final = Artifact(
+  f"xxhash-{XXHASH_COMMIT[:12]}-xxhash.h",
+  f"https://raw.githubusercontent.com/Cyan4973/xxHash/{XXHASH_COMMIT}/xxhash.h",
+  "3dc8d161e867a62d3417f7885b55fdaded8b7b497e2f165d05c94f4fe24f2ca4",
+)
 # The binding's sources (src/prod/bindings/mdl_python), the examples' library loader it includes,
 # and the MDL module the SDK's examples ship (not in the release archives).
 BINDING_DIR: Final = "src/prod/bindings/mdl_python"
@@ -142,6 +152,12 @@ _GCC_LINK: Final = ("-s", "-static-libstdc++", "-static-libgcc", "-Wl,--exclude-
 _CLANG: Final = ("-std=c++17", "-stdlib=libc++", "-O2", "-g0", "-fvisibility=hidden", "-w")
 _MSVC: Final = ("/std:c++17", "/O2", "/EHsc", "/bigobj", "/w")
 _MSVC_DEFINES: Final = ("MI_PLATFORM_WINDOWS", "WIN_NT", "_CRT_SECURE_NO_WARNINGS", "_SCL_SECURE_NO_WARNINGS")
+# The host loops: their source, and how they are compiled. No fused multiply-add on any compiler:
+# the results must not depend on the machine.
+LOOPS: Final = HERE.parents[1] / "raywarp/scene/images/loops/loops.cpp"
+LOOPS_ARGS: Final = ("-std=c++17", "-O3", "-g0", "-fPIC", "-fvisibility=hidden", "-fno-math-errno", "-ffp-contract=off")
+LOOPS_LINK: Final = {"linux": _GCC_LINK}
+LOOPS_MSVC_ARGS: Final = ("/std:c++17", "/O2", "/EHsc", "/fp:precise")
 
 
 def _linux(release: Artifact, *defines: str) -> Platform:
@@ -433,6 +449,32 @@ def stage_optix(native: Path) -> None:
     raise NativeBuildError(f"{OPTIX_HEADERS.name} holds no include/optix.h")
 
 
+def build_loops(package: Path) -> None:
+  """`package`/scene/images/loops/loops.bin: LOOPS compiled for this machine (cached by inputs)."""
+  source = hashlib.sha256(LOOPS.read_bytes()).hexdigest()
+  windows = sys.platform == "win32"
+  args = LOOPS_MSVC_ARGS if windows else LOOPS_ARGS
+  link = LOOPS_LINK.get(sys.platform, ())
+  inputs = (source, XXHASH.sha256, args, link, sys.platform, platform.machine(), os.environ.get("ARCHFLAGS"))
+  cached = cache_dir() / "build" / f"loops-{hashlib.sha256(repr(inputs).encode()).hexdigest()}.bin"
+  if not cached.is_file():
+    cached.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=cached.parent, prefix=".partial-") as temp:
+      work = Path(temp)
+      shutil.copyfile(fetch(XXHASH), work / "xxhash.h")
+      (work / "source.h").write_text(f'#define RW_SOURCE "{source}"\n')
+      compiler = new_compiler()
+      customize_compiler(compiler)
+      objects = compiler.compile([str(LOOPS)], output_dir=str(work), include_dirs=[str(work)], extra_postargs=list(args))
+      compiler.link_shared_object(objects, str(work / "loops.bin"), extra_postargs=list(link), target_lang="c++")
+      (work / "loops.bin").replace(cached)
+  target = package / LOOPS.relative_to(HERE.parents[1] / "raywarp").with_name("loops.bin")
+  target.parent.mkdir(parents=True, exist_ok=True)
+  partial = target.with_name(f"{target.name}.{os.getpid()}.partial")  # (a process may have the old one loaded)
+  shutil.copyfile(cached, partial)
+  partial.replace(target)
+
+
 def stage_mdl(native: Path, plat: Platform, include: Path) -> None:
   """`native`/mdl: the release's libraries and licences, core_definitions.mdl; the release's
   include/ to `include` (compile only, not installed)."""
@@ -543,6 +585,7 @@ class BuildNative(build_ext):
       stage_optix(self._native)
       stage_mdl(self._native, plat, self._include)
       stamp.write_text(json.dumps(record, indent=2) + "\n")
+    build_loops(self._native.parent)
     super().run()
 
   @override
@@ -616,7 +659,7 @@ def main() -> None:
   p.add_argument("--platform", action="append", choices=sorted(names), help="release platforms (default: all)")
   args = parser.parse_args()
   wanted = [names[n].release for n in args.platform or sorted(names)]
-  for artifact in [OPTIX_HEADERS, *SOURCE_ARTIFACTS.values(), *wanted]:
+  for artifact in [OPTIX_HEADERS, XXHASH, *SOURCE_ARTIFACTS.values(), *wanted]:
     path = args.dir / artifact.name
     if path.is_file():
       verify(path, artifact)

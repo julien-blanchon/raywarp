@@ -1,14 +1,14 @@
 """The `performance` settings group: which kernel build serves the scene, which ray traversal
 backend runs, and when the acceleration structures rebuild; none of it changes the pixels. Pure
-launch tuning (block size, register caps, BVH builder, micromaps, validation cadence) is not in
-settings: `core/pipeline/platform/tuning.py`."""
+launch tuning (BVH builder, micromaps, validation cadence) is not in settings:
+`core/pipeline/platform/tuning.py`."""
 
 from __future__ import annotations
 
 import dataclasses
 from typing import Literal, final
 
-from raywarp.settings.fields import RenderOrderName, runtime_field, validate
+from raywarp.settings.fields import runtime_field, validate
 
 
 @final
@@ -18,12 +18,10 @@ class Performance:
 
   Attributes:
     traversal: "software" (Warp BVH), "optix" (hardware ray tracing) or "auto": OptiX on GPUs
-      with RT cores, the software traversal on the CPU, on GPUs without RT cores (A100, H100) and
-      for scenes with geometry OptiX does not trace (dim-1 deformables: segments). No fallback: a
-      named backend that cannot render the scene, or "auto" on an RT-core GPU without driver OptiX,
-      raises. The backend that runs: `Renderer.features.traversal` (C).
-    render_order: the thread-to-pixel assignment (`types.RenderOrder`): "auto" (per frame,
-      from the cameras), "tiled", "world" or "mixed"; never changes pixels (R).
+      with RT cores, the software traversal on the CPU and on GPUs without RT cores (A100, H100).
+      No fallback: a backend that cannot render the scene raises (OptiX does not trace ropes, dim-1
+      deformables: set "software"), as does "auto" on an RT-core GPU without driver OptiX. The
+      backend that runs: `Renderer.features.traversal` (C).
     rebuild_every: rebuild the scene acceleration structures from the current poses every this
       many frames (0: refit only; topology from the first frame's poses): the software scene BVH
       (in place, on the device's schedule: graph-capturable) and the per-world OptiX structures
@@ -38,7 +36,6 @@ class Performance:
   """
 
   traversal: Literal["auto", "software", "optix"] = "auto"
-  render_order: RenderOrderName = runtime_field("auto")  # noqa: RUF009  # a dataclasses.field
   rebuild_every: int = runtime_field(64, ge=0)
 
   def __post_init__(self) -> None:

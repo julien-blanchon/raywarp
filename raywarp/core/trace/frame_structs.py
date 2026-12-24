@@ -18,11 +18,11 @@ from typing import TYPE_CHECKING, final
 import warp as wp
 
 from raywarp._base.types import MaterialUvMapping
+from raywarp._warp_private import struct_vars
 from raywarp.core.build.variants import tiers
 from raywarp.core.kernels.abi import rays, toggles
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.pipeline.frame import ATTRIBUTES
-from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.shade.environment import ibl
 from raywarp.core.shade.lights import grid as light_grid
 from raywarp.core.shade.lights import ltc, punctual
@@ -58,7 +58,7 @@ class Inputs:
 @functools.cache
 def _frame_members(struct: type) -> tuple[str, ...]:
   """The members of a Warp struct type named like a `Frame` field."""
-  return tuple(name for name in ATTRIBUTES.values() if name in bake_cache.struct_vars(struct))
+  return tuple(name for name in ATTRIBUTES.values() if name in struct_vars(struct))
 
 
 def fill(struct: object, f: Frame) -> None:

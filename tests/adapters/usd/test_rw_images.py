@@ -239,3 +239,20 @@ def test_udim_probe_decode_work_and_bilinear_resize(tmp_path: Path) -> None:
   assert not err
   # Tile (1, 1) sits at top-right: rows [0:4], cols [4:8].
   np.testing.assert_array_equal(atlas[0, 4:8, 0], [0, 64, 191, 255])
+
+
+def test_rgb_texels_are_opaque_whatever_pillow_keeps_in_the_fourth_byte():
+  """RGB pixels are read with Pillow's fourth byte: alpha is 255 also where that byte is not (merged
+  or resized channels: 0)."""
+  Image = pytest.importorskip("PIL.Image")
+  pixels = np.random.default_rng(0).integers(0, 256, (5, 7, 4), np.uint8)
+  images = {
+    "packed": Image.fromarray(pixels[..., :3], "RGB"),
+    "from_alpha": Image.fromarray(pixels, "RGBA").convert("RGB"),
+    "cmyk": Image.fromarray(pixels, "CMYK").convert("RGB"),
+    "planes": Image.merge("RGB", [Image.fromarray(pixels[..., k], "L") for k in range(3)]),
+  }
+  for name, image in images.items():
+    texels = imaging._padded_rgb(image)
+    np.testing.assert_array_equal(texels[..., :3], np.asarray(image), err_msg=name)
+    assert (texels[..., 3] == 255).all(), name

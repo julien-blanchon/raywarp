@@ -32,7 +32,8 @@ if TYPE_CHECKING:
 # The PTX's CUDA architecture: the first GPUs with RT cores. OptiX compiles the PTX for the GPU it
 # runs on, so one PTX serves every GPU at full speed.
 ARCH: Final = 75
-# The PTX files a release ships (`tools/release/optix_programs.py`; a source tree has none).
+# The PTX files a release ships, in a folder for each Warp release of `_warp_versions.py`
+# (`tools/release/optix_programs.py`; a source tree has none).
 SHIPPED: Final = Path(raywarp.data.__file__).parent / "optix"
 
 
@@ -60,8 +61,8 @@ def start(source: ProgramSource) -> Ptx:
     ptx = _PTX.get(source)
     if ptx is None or (ptx.done() and ptx.exception() is not None):
       ptx = _PTX[source] = concurrent.futures.Future()
-      # A daemon: leaving the program does not wait for a compile.
-      threading.Thread(target=_prepare, args=(ptx, source), name="rw_optix_ptx", daemon=True).start()
+      # Not a daemon: a process that ends inside NVRTC crashes, so leaving waits for the compile.
+      threading.Thread(target=_prepare, args=(ptx, source), name="rw_optix_ptx").start()
     return ptx
 
 
@@ -97,10 +98,15 @@ def _prepare(ptx: Ptx, source: ProgramSource) -> None:
     ptx.set_exception(error)
 
 
+def shipped_file(name: str) -> Path:
+  """Where a release keeps the PTX named `name` for the installed Warp."""
+  return SHIPPED / wp.config.version / f"{name}.ptx.xz"
+
+
 def _load(module: wp.Module, name: str) -> Compiled:
   """The PTX named `name`: shipped with raywarp, else cached, else compiled from `module` (by one
   process at a time)."""
-  shipped = SHIPPED / f"{name}.ptx.xz"
+  shipped = shipped_file(name)
   if shipped.exists():
     return Compiled(lzma.decompress(shipped.read_bytes()), shipped)
   root = cache_dir()

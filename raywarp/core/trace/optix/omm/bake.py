@@ -55,11 +55,24 @@ def level_cap(levels: list[np.ndarray[[int], np.dtype[np.int64]]]) -> int:
 def face_levels(
   meshes: Meshes, source: CutSource, tex: wp.Texture2D, *, device: wp.Device
 ) -> np.ndarray[[int], np.dtype[np.int64]]:
-  """The subdivision level `micro_levels` picks for each face of `source`'s mesh (before a cap)."""
+  """The subdivision level `micro_levels` picks for each face of `source`'s mesh (before a cap),
+  from the bake cache when it holds them (kind "omm_levels", keyed by what the kernel reads)."""
   nface = len(meshes.faces[source.mesh])
-  levels = wp.zeros(max(nface, 1), dtype=int, device=device)
-  wp.launch(micro_levels, dim=nface, inputs=[*_mesh_model(meshes), tex, *_uv_args(source)], outputs=[levels], device=device)
-  return host_copy(levels)[:nface].astype(np.int64)
+
+  def compute() -> tuple[np.ndarray[[int], np.dtype[np.int64]], bake_cache.Bake]:
+    levels = wp.zeros(max(nface, 1), dtype=int, device=device)
+    wp.launch(micro_levels, dim=nface, inputs=[*_mesh_model(meshes), tex, *_uv_args(source)], outputs=[levels], device=device)
+    host = host_copy(levels)[:nface]
+    return host.astype(np.int64), {"levels": host.astype(np.int8)}
+
+  def restore(stored: bake_cache.Bake) -> np.ndarray[[int], np.dtype[np.int64]] | None:
+    levels = stored.get("levels")
+    if levels is None or levels.dtype != np.int8 or levels.shape != (nface,):
+      return None
+    return levels.astype(np.int64)
+
+  read = (tex, source.texcoord, source.uv_xform, source.repeat, source.mesh, *_mesh_model(meshes))
+  return bake_cache.cached(bake_cache.key("omm_levels", device, host=read), compute, restore)
 
 
 @final

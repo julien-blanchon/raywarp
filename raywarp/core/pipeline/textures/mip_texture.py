@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Final, NamedTuple, final, override
 import numpy as np
 import warp as wp
 
-from raywarp._warp_compat import warp_runtime
+from raywarp._warp_private import warp_runtime
 from raywarp.core.pipeline.platform.device import stream_handle
 from raywarp.core.pipeline.textures import _cuda_driver as cuda
 from raywarp.core.pipeline.textures.cache import BLOCK_BYTES, BCFormat, StoredCompression

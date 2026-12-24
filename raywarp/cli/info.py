@@ -35,7 +35,10 @@ def run(args: argparse.Namespace) -> int:
   from raywarp.core.pipeline.platform.device import driver_version, has_rt_cores  # noqa: PLC0415
 
   arch = _detect_arch(args.device)
+  wp.init()  # sets the kernel cache folder
   print(f"warp           {wp.config.version}")
+  print(f"raywarp cache  {cache_dir() or 'off (caching disabled)'}")
+  print(f"warp cache     {wp.config.kernel_cache_dir or 'off'}")
   if not arch:
     print("device         CPU (no CUDA device): the software traversal; kernels compile on first use")
     return 0
@@ -47,8 +50,6 @@ def run(args: argparse.Namespace) -> int:
   print(f"RT cores       {'yes' if rt else 'no'}")
   print(f"OptiX          {'available' if optix is None else f'unavailable: {optix}'}")
   print(f"traversal      auto -> {'optix' if rt and optix is None else 'software'}")
-  print(f"raywarp cache  {cache_dir() or 'off (caching disabled)'}")
-  print(f"warp cache     {wp.config.kernel_cache_dir or 'off'}")
   return 0
 
 

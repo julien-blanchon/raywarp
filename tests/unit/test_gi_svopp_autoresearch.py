@@ -30,14 +30,13 @@ def _eval_ambient_batch(
 
 @wp.kernel
 def _eval_ao_batch(
-  ao_vol: wp.array4d[wp.uint8],
   c: gi_cube.Cube,
   qs: wp.array1d[wp.vec3],
   dirs: wp.array1d[wp.vec3],
   out: wp.array1d[float],
 ):
   i = wp.tid()
-  out[i] = gi_cube.directional_ao_at(ao_vol, c, qs[i], dirs[i])
+  out[i] = gi_cube.directional_ao_tex(c, qs[i], dirs[i])
 
 
 def test_svopp_1cm_thin_wall_zero_leak_and_c0_continuous() -> None:
@@ -222,31 +221,37 @@ def test_compact_solids_rejects_45deg_wall_and_accepts_sofa() -> None:
   assert not cmp_mask[10, 12, 11], "45-degree diagonal wall was falsely marked COMPACT_BIT=1!"
 
 
-def test_hw3d_directional_ao_matches_cpu_trilinear() -> None:
-  """2-fetch HW-3D RGBA8 `ao_pos`/`ao_neg` directional AO matches `ao_vol` trilinear."""
+def test_directional_ao_is_trilinear() -> None:
+  """`directional_ao_tex` interpolates the faces a direction looks at between the 8 texels around a
+  point, and is 1 without an occlusion texture."""
   dev = wp.get_device("cpu")
   ct = gi_cube.CubeTexture((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (2, 2, 2), 6, dev, cell=0.5)
   nz, ny, nx = ct.ao.shape[:3]
   rng = np.random.default_rng(42)
-  ao_np = np.full((nz, ny, nx, 8), 255, dtype=np.uint8)
-  ao_np[..., :6] = rng.integers(40, 256, size=(nz, ny, nx, 6), dtype=np.uint8)
-  ct.ao.assign(ao_np)
+  ao = np.full((nz, ny, nx, 8), 255, dtype=np.uint8)
+  ao[..., :6] = rng.integers(40, 256, size=(nz, ny, nx, 6), dtype=np.uint8)
+  ct.ao.assign(ao)
 
   qs = rng.uniform(0.5, nx - 0.5, size=(16, 3)).astype(np.float32)
   dirs = rng.normal(size=(16, 3)).astype(np.float32)
   dirs /= np.linalg.norm(dirs, axis=1, keepdims=True)
-  q_arr = wp.array(qs, dtype=wp.vec3, device=dev)
-  d_arr = wp.array(dirs, dtype=wp.vec3, device=dev)
-
-  ref = wp.zeros(16, dtype=float, device=dev)
-  assert ct.struct.has_ao_tex == 0
-  wp.launch(_eval_ao_batch, dim=16, inputs=[ct.ao, ct.struct, q_arr, d_arr], outputs=[ref], device=dev)
+  inputs = [wp.array(qs, dtype=wp.vec3, device=dev), wp.array(dirs, dtype=wp.vec3, device=dev)]
+  got = wp.zeros(16, dtype=float, device=dev)
+  wp.launch(_eval_ao_batch, dim=16, inputs=[ct.struct, *inputs], outputs=[got], device=dev)
+  np.testing.assert_array_equal(got.numpy(), 1.0)
 
   ct.set_ao()
-  assert ct.struct.has_ao_tex == 1
-  got = wp.zeros(16, dtype=float, device=dev)
-  wp.launch(_eval_ao_batch, dim=16, inputs=[ct.ao, ct.struct, q_arr, d_arr], outputs=[got], device=dev)
-  np.testing.assert_allclose(got.numpy(), ref.numpy(), atol=1.5e-2)
+  want = np.zeros(16)
+  for n, (q, d) in enumerate(zip(qs, dirs, strict=True)):
+    base = np.floor(q - 0.5).astype(int)
+    t = q - 0.5 - base
+    faces = [2 * a + int(d[a] < 0.0) for a in range(3)]
+    for corner in np.ndindex(2, 2, 2):
+      x, y, z = np.minimum(base + np.array(corner), [nx - 1, ny - 1, nz - 1])
+      weight = np.prod(np.where(corner, t, 1.0 - t))
+      want[n] += weight * float(ao[z, y, x, faces] @ d**2) / 255.0
+  wp.launch(_eval_ao_batch, dim=16, inputs=[ct.struct, *inputs], outputs=[got], device=dev)
+  np.testing.assert_allclose(got.numpy(), want, atol=1.5e-2)
 
 
 def test_svopp_never_self_clamps_curved_wall_or_curtain() -> None:

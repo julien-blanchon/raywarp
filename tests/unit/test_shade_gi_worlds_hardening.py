@@ -140,7 +140,7 @@ def test_validation_catches_negative_fog_range_and_per_world_bad_material_id() -
   cam = rw.CameraSpec(fovy=45.0)
   pose = wp.transform(wp.vec3(0.0, 0.0, 2.0), wp.quat_identity())
 
-  # Negative fog.range in world 1 raises on next validated frame.
+  # Negative fog.range in world 1 raises.
   with rw.Renderer(
     gpu,
     nworld=2,
@@ -150,7 +150,6 @@ def test_validation_catches_negative_fog_range_and_per_world_bad_material_id() -
   ) as r:
     r.camera_pose.assign([[pose], [pose]])
     r.per_world["fog.range"].assign(np.array([[0.0, 10.0, 0.0], [0.0, 10.0, -0.5]], dtype=np.float32))
-    r.render()
     with pytest.raises(ValueError, match=r"fog\.range"):
       r.render()
 
@@ -165,7 +164,6 @@ def test_validation_catches_negative_fog_range_and_per_world_bad_material_id() -
     ) as r:
       r.camera_pose.assign([[pose], [pose]])
       r.per_world["instance.material"].assign(np.array([[0], [bad_id]], dtype=np.int32))
-      r.render()
       with pytest.raises(ValueError, match=r"instance\.material"):
         r.render()
 

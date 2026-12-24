@@ -29,15 +29,16 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from concurrent.futures import ThreadPoolExecutor
-from typing import TYPE_CHECKING, Final, NamedTuple, final
+from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
 import warp as wp
 
+from raywarp._base.threads import process_cores
 from raywarp.core.pipeline import baked, cameras
 from raywarp.core.pipeline.derive import fields
 from raywarp.core.pipeline.platform import cadence
-from raywarp.core.pipeline.platform.device import device_caps, process_cores
+from raywarp.core.pipeline.platform.device import device_caps
 from raywarp.core.pipeline.worlds import carried_lights, validator_kernels
 from raywarp.core.pipeline.worlds import tables as per_world
 from raywarp.core.post import decals as decals_lib
@@ -83,41 +84,6 @@ class CompileStatus:
   elapsed_s: float
 
 
-@final
-@dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
-class FirstFrame:
-  """The Warp kernels of a frame, by the block size they are launched with.
-
-  Attributes:
-    default: launched with Warp's default block size.
-    render: launched with the renderer's (`Features.block_dim`): the render kernels.
-  """
-
-  default: tuple[wp.Kernel, ...] = ()
-  render: tuple[wp.Kernel, ...] = ()
-
-  def modules(self) -> tuple[list[wp.Module], list[wp.Module]]:
-    """(default, render) Warp modules of the kernels, each once, in listing order."""
-    return _unique(k.module for k in self.default), _unique(k.module for k in self.render)
-
-
-class WarpModule(NamedTuple):
-  """One Warp module a frame loads, at the block size it loads with (None: Warp's default): a unit
-  of a software renderer's nearby warm (`Renderer.nearby_modules`)."""
-
-  module: wp.Module
-  block_dim: int | None
-
-
-def load(device: wp.DeviceLike, units: list[WarpModule], workers: int) -> tuple[int, int, float]:
-  """Loads `units` on `device`, `workers` at a time, the bundled ones fetched first (each compiled
-  into Warp's kernel cache when missing): (loaded, 0, seconds), `nearby.Plan.create`'s shape."""
-  start = time.perf_counter()
-  with ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="rw_module") as pool:
-    list(pool.map(lambda u: _load_module(device, u.module, u.block_dim), units))
-  return len(units), 0, time.perf_counter() - start
-
-
 def _unique(modules: Iterable[wp.Module]) -> list[wp.Module]:
   """`modules` without repeats (each loads on one compile thread)."""
   return list(dict.fromkeys(modules))
@@ -147,13 +113,14 @@ def module_kernels(module: ModuleType) -> tuple[wp.Kernel, ...]:
   return found
 
 
-def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -> FirstFrame:
-  """The kernels of a renderer's first frame (as far as known: see the module doc)."""
+def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -> list[wp.Module]:
+  """The modules of the kernels of a renderer's first frame, each once (as far as known: see the
+  module doc)."""
   f = ctx.features
   own = backend.first_frame_kernels(f, ctx.camera_model, device_caps(ctx.scene.device))
   # Only explicitly listed renderer kernels. A binding's defining module can hold arbitrary
   # simulator/user kernels: sweeping it here races the caller's own Warp launches.
-  default = [*module_kernels(cameras), *own.default]
+  default = [*module_kernels(cameras), *own]
   if ctx.scene.nlight:
     default.append(kernel(light_pack.pack))
   if ctx.carried_lights:
@@ -203,13 +170,13 @@ def first_frame(ctx: FrameContext, backend: TraceBackend | type[TraceBackend]) -
       shininess=fields.reads_shininess(ctx.scene, ctx.per_world_fields),
     )
   )
-  return FirstFrame(default=tuple(default), render=own.render)
+  return _unique(k.module for k in default)
 
 
 def _post_kernels(ctx: FrameContext) -> list[wp.Kernel]:
   """Deferred display, area shadow, TAA, and decal kernels."""
   s = ctx.settings
-  out = list(deferred.first_frame_kernels(s)) if s.deferred_display() else []
+  out = list(deferred.first_frame_kernels(s, ctx.camera_model)) if s.deferred_display() else []
   if s.taa_enabled():
     out.extend(module_kernels(taa_lib))
   if ctx.buffers.layout.has("hdr") and ctx.buffers.layout.has("position") and ctx.buffers.layout.has("normal"):
@@ -284,15 +251,9 @@ def _feature_kernels(
   return out
 
 
-# The modules whose kernels this process has created. `wp.func` (Warp 1.18) keeps its own frame in a
-# local variable: a reference cycle that holds the locals of every caller, here a Renderer and its
-# scene with their device memory, until a garbage collection. New kernels are followed by one.
-_KNOWN_MODULES: Final[set[str]] = set()
-
-
 @final
 class Warmup:
-  """`first_frame`'s modules compiling on background threads (one per block size).
+  """`first_frame`'s modules compiling on a background thread, several at once.
 
   A compile error is kept and raised by `wait`, before the frame launches anything.
   Workers finish before interpreter teardown, including when no first frame is rendered:
@@ -301,50 +262,43 @@ class Warmup:
   """
 
   def __init__(self, ctx: FrameContext, backend: TraceBackend, after: Warmup | None) -> None:
-    """Starts the compile threads of a renderer's first-frame modules (see `first_frame`).
+    """Starts the compile thread of a renderer's first-frame modules (see `first_frame`).
 
     `after`: an earlier warm-up of the same renderer not waited for (its Features changed
-    meanwhile): these threads wait for it first, so that no module loads on two threads.
+    meanwhile): this thread waits for it first, so that no module loads on two threads.
     """
-    default, render = first_frame(ctx, backend).modules()
-    self.modules = default + render
-    new = {m.name for m in self.modules} - _KNOWN_MODULES
-    if new:
-      _KNOWN_MODULES.update(new)
-      gc.collect()  # see `_KNOWN_MODULES`
+    self.modules = first_frame(ctx, backend)
+    # `wp.func` (Warp 1.18) keeps its own frame in a local variable: a cycle that holds the locals
+    # of every caller, here a Renderer and its scene with their device memory. Nothing else refers
+    # to that frame, so no collection leaves it: it is still among the youngest objects.
+    gc.collect(0)
     self._after = after
     self._errors: list[Exception] = []
     self.started = time.perf_counter()
-    # The modules loaded so far (`status`; set by the loader threads).
+    # The modules loaded so far (`status`; set by the loader thread).
     self.loaded: set[str] = set()
-    device = ctx.scene.device
-    self._threads = [
-      threading.Thread(target=self._load, args=(device, mods, block_dim), name="rw_warmup", daemon=False)
-      for mods, block_dim in ((render, ctx.features.block_dim), (default, None))
-      if mods
-    ]
-    for t in self._threads:
-      t.start()
+    self._thread = threading.Thread(target=self._load, args=(ctx.scene.device,), name="rw_warmup", daemon=False)
+    self._thread.start()
 
-  def _load(self, device: wp.DeviceLike, mods: list[wp.Module], block_dim: int | None) -> None:
-    """One compile thread: after the earlier warm-up, loads `mods` into Warp's local cache (errors
-    kept for `wait`)."""
+  def _load(self, device: wp.DeviceLike) -> None:
+    """The compile thread: after the earlier warm-up, loads the modules into Warp's local cache
+    (errors kept for `wait`)."""
     if self._after is not None:
       self._after.join()
     try:
-      self._run(device, mods, block_dim)
-      self.loaded.update(m.name for m in mods)
+      self._run(device, self.modules)
+      self.loaded.update(m.name for m in self.modules)
     except Exception as e:  # noqa: BLE001 (any compile error: raised again by `wait`, on the caller's thread)
       self._errors.append(e)
 
   @staticmethod
-  def _run(device: wp.DeviceLike, mods: list[wp.Module], block_dim: int | None) -> None:
+  def _run(device: wp.DeviceLike, mods: list[wp.Module]) -> None:
     """Loads distinct modules `mods` on parallel threads (`_load_module`)."""
     if len(mods) == 1:
-      _load_module(device, mods[0], block_dim)
+      _load_module(device, mods[0])
       return
     with ThreadPoolExecutor(max_workers=MAX_WORKERS, thread_name_prefix="rw_module") as pool:
-      futures = [pool.submit(_load_module, device, mod, block_dim) for mod in mods]
+      futures = [pool.submit(_load_module, device, mod) for mod in mods]
       for future in futures:
         future.result()
 
@@ -354,17 +308,16 @@ class Warmup:
     return pending, len(self.modules), time.perf_counter() - self.started
 
   def join(self) -> None:
-    """Blocks until its threads (and the earlier warm-up's) are done, errors or not."""
+    """Blocks until its thread (and the earlier warm-up's) is done, errors or not."""
     if self._after is not None:
       self._after.join()
-    for t in self._threads:
-      t.join()
+    self._thread.join()
 
   def wait(self) -> None:
-    """Blocks until every listed module is loaded (and the earlier warm-up's threads are done).
+    """Blocks until every listed module is loaded (and the earlier warm-up's thread is done).
 
     Raises:
-      Exception: the first compile error of its threads (Warp's build error; the earlier
+      Exception: the first compile error of its thread (Warp's build error; the earlier
         warm-up's are not raised: its Features are no longer the renderer's).
     """
     self.join()
@@ -378,7 +331,7 @@ def start(ctx: FrameContext, backend: TraceBackend, after: Warmup | None = None)
   return Warmup(ctx, backend, after)
 
 
-def _load_module(device: wp.DeviceLike, module: wp.Module, block_dim: int | None) -> None:
+def _load_module(device: wp.DeviceLike, module: wp.Module) -> None:
   """Loads `module` on `device` (`wp.force_load`; a module loads on one thread at a time:
   `module_lock`)."""
-  wp.force_load(device=device, modules=[module], block_dim=block_dim, max_workers=0)
+  wp.force_load(device=device, modules=[module], max_workers=0)

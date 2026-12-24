@@ -5,6 +5,9 @@ from __future__ import annotations
 
 import dataclasses
 import lzma
+import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -75,9 +78,9 @@ def test_a_program_compiles_once_and_again_only_when_its_code_changes(
 
 
 def test_a_shipped_program_does_not_compile(compiled: list[str]) -> None:
-  ptx.SHIPPED.mkdir()
   name = ptx.key(_Source(4).define())
-  (ptx.SHIPPED / f"{name}.ptx.xz").write_bytes(lzma.compress(b"// shipped"))
+  ptx.shipped_file(name).parent.mkdir(parents=True)
+  ptx.shipped_file(name).write_bytes(lzma.compress(b"// shipped"))
   assert ptx.get(_Source(4)) == b"// shipped" and not compiled
 
 
@@ -92,6 +95,27 @@ def test_a_failed_compile_raises_and_is_tried_again(compiled: list[str], monkeyp
     ptx.get(_Source(3))
   monkeypatch.setattr(ptx, "compile_ptx", working)
   assert ptx.get(_Source(3)) == b"// ptx" and len(compiled) == 1
+
+
+def test_leaving_waits_for_a_running_compile(tmp_path: Path) -> None:
+  """A process that ended inside NVRTC crashed in one run of three."""
+  script = """
+import time
+from raywarp.core.trace.optix import ptx
+from raywarp.core.trace.optix.device.thin_fast_programs import FAST_PBR_TEX, FastPrograms
+
+def slow(module):
+  print("compiling", flush=True)
+  time.sleep(1)
+  print("compiled", flush=True)
+  return b"// ptx"
+
+ptx.compile_ptx = slow
+ptx.start(FastPrograms(FAST_PBR_TEX))
+"""
+  env = {**os.environ, "RAYWARP_CACHE_DIR": str(tmp_path)}
+  done = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, timeout=120, check=True)
+  assert done.stdout.splitlines()[-2:] == ["compiling", "compiled"]
 
 
 def test_a_module_holds_a_raygen_alone_or_every_hit_program() -> None:

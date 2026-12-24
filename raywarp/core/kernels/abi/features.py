@@ -56,10 +56,6 @@ class Features:
 
   shape_types: tuple[int, ...]
   traversal: str
-  ordered_traversal: bool
-  max_registers: int
-  # Threads per block of the render kernels (launch and CUDA module option).
-  block_dim: int
   backface_culling: bool
   # Samples per pixel side (aa.spp); on a supersampling backend (OptiX) 1 or 2: supersampled, the
   # factor run-time data (`trace/optix/supersample.factor`, `Lens.scale`).
@@ -186,7 +182,7 @@ class Features:
   refraction: bool
   # Solid glass on analytic primitives (spheres, boxes, capsules, ellipsoids, cylinders; the glass
   # class; an OptiX build's word bit, `toggles.GLASS_SHAPES`): an OptiX camera ray inside a
-  # sphere, capsule or box leaves it through its analytic exit face (`Tracer.leave`: OptiX's
+  # sphere, capsule or box leaves it through its analytic exit face (OptiX's
   # curves report no hit from inside, and one trace orders a box's exit face flush with another
   # surface arbitrarily), and past the layer budget inside one sees the ambient light ahead
   # (`pixel._make_through_ambient`), not the background (both backends; the software traversal
@@ -220,10 +216,10 @@ class Features:
   # render module defines (`toggles.DEFINED`); 0: none.
   bound: int = 0
   # A software build's word (`tiers.word`): the bound classes its render modules compile on
-  # (`toggles.preamble`; the served class set, `tiers.served`). 0 on OptiX (a value per module).
+  # (the served class set, `tiers.served`). 0 on OptiX (a value per module).
   word: int = 0
   # A software build's output word (`output_layout.OutputLayout.word`), which its render
-  # modules define (`toggles.preamble`, `out_on`). 0 on OptiX (a value per module).
+  # modules define (`toggles.out_on`). 0 on OptiX (a value per module).
   out_word: int = 0
   # A tier build resolved without the scene (`core/build/variants/tiers.py` SCENE_FREE): its OptiX
   # programs are compiled for the geometry kinds of its shape types
@@ -247,8 +243,8 @@ class Features:
     return self.motion
 
 
-# The ray-query layout fields (`Features.trees`), the software traversal's order and the live
-# material UV mappings (the software geometry struct's layout, `frame_structs.geometry`) an OptiX
+# The ray-query layout fields (`Features.trees`) and the live material UV mappings (the software
+# geometry struct's layout, `frame_structs.geometry`) an OptiX
 # tier build resolves for every scene (`tiers.BOUND_FREE`: the deformables' order is the scene's).
 _TREE_FIELDS: Final = (
   "world_tree",
@@ -256,7 +252,6 @@ _TREE_FIELDS: Final = (
   "compact_poses",
   "visibility",
   "planes",
-  "ordered_traversal",
   "flex_materials",
   "live_material_uv",
 )
@@ -270,22 +265,12 @@ def software_view(build: Features, scene: Features) -> Features:
   visibility, warm-up): with the ray-query layout of `scene` (Features specialised on the scene).
   An OptiX tier build compiles every structure, plane loop, pose indexing and visibility table
   (`tiers.BOUND_FREE`, folded per module); the software traversal has no bound values, so its
-  helper kernels keep the scene's trees (a BVH it lacks is never traversed), traversal order,
-  deformable materials and live material UV mappings, and read the other bits of the word at run
+  helper kernels keep the scene's trees (a BVH it lacks is never traversed), deformable
+  materials and live material UV mappings, and read the other bits of the word at run
   time (`Lights.bits`, the
   material carrier's, `Environment.bits`)."""
   trees = {name: getattr(scene, name) for name in _TREE_FIELDS}
   return dataclasses.replace(build, **trees, bound=build.bound & ~_SCENE_BITS)
-
-
-# The groups of `Features` fields core/build/variants/resolve.py resolves together (one function
-# each).
-class TuningFeatures(TypedDict):
-  """`Features` fields of `Performance` (`_tuning`)."""
-
-  block_dim: int
-  max_registers: int
-  ordered_traversal: bool
 
 
 class LightFeatures(TypedDict):

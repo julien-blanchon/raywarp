@@ -63,6 +63,63 @@ def test_same_size_edit_rebuilds(tmp_path):
   assert not _warm(rw.formats.usd.load(src, cache=cache))
 
 
+_STAGE = """#usda 1.0
+(subLayers = [@later.usda@, @broken.usda@])
+def Sphere "ball" (prepend apiSchemas = ["MaterialBindingAPI"]) {
+  rel material:binding = </wood>
+}
+def "part" (references = @part.usda@) {
+}
+def SphereLight "lamp" (prepend apiSchemas = ["ShapingAPI"]) {
+  asset inputs:shaping:ies:file = @lamp.ies@
+}
+def Material "wood" {
+  token outputs:surface.connect = </wood/s.outputs:surface>
+  def Shader "s" {
+    uniform token info:id = "UsdPreviewSurface"
+    color3f inputs:diffuseColor.connect = </wood/t.outputs:rgb>
+    token outputs:surface
+  }
+  def Shader "t" {
+    uniform token info:id = "UsdUVTexture"
+    asset inputs:file = @wood.<UDIM>.png@
+    float3 outputs:rgb
+  }
+}
+"""
+_LAYER = '#usda 1.0\n(defaultPrim = "B")\ndef Cube "B" {}\n'
+_PNG = np.zeros((4, 4, 3), np.uint8)
+
+
+@pytest.mark.parametrize(
+  "edit",
+  [
+    lambda d: (d / "later.usda").write_text(_LAYER),
+    lambda d: (d / "broken.usda").write_text(_LAYER),
+    lambda d: (d / "part.usda").write_text(_LAYER),
+    lambda d: write_png(d / "wood.1002.png", _PNG),
+    lambda d: (d / "lamp.tlt").write_text("1\n2\n0 90\n1 0.5\n"),
+  ],
+  ids=["missing sublayer", "broken sublayer", "missing reference", "new UDIM tile", "IES tilt file"],
+)
+def test_a_file_the_stage_only_names_indirectly_rebuilds(tmp_path, edit):
+  src = tmp_path / "scene.usda"
+  src.write_text(_STAGE)
+  (tmp_path / "broken.usda").write_text("not a stage")
+  write_png(tmp_path / "wood.1001.png", _PNG)
+  (tmp_path / "lamp.tlt").write_text("1\n2\n0 90\n1 1.0\n")
+  (tmp_path / "lamp.ies").write_text("IESNA:LM-63-2002\nTILT=lamp.tlt\n1 1000 1 2 1 1 2 0 0 0\n1 1 10\n0 90\n0\n100 50\n")
+  options = rw.SceneOptions(missing_files="report")
+
+  def load() -> rw.Scene:
+    return rw.formats.usd.load(src, cache=tmp_path / "cache", options=options)
+
+  load()
+  assert _warm(load())
+  edit(tmp_path)
+  assert not _warm(load())
+
+
 def test_explicit_cache_file_is_keyed_by_source_and_options(tmp_path):
   """B26: an explicit `cache="x.rayw"` was reused whatever the source and options."""
   _, src, _ = _scene(tmp_path)
@@ -224,10 +281,11 @@ def test_an_edit_decodes_only_the_changed_images(tmp_path):
     bind(stage.GetPrimAtPath(f"/Q{i}"), material)
   (src.parent / "broken.png").write_bytes(b"\x89PNG\r\n\x1a\n")
   stage.Save()
-  first = rw.formats.usd.load(src, cache=cache, mips=True)
+  accept = rw.SceneOptions(missing_files="report")
+  first = rw.formats.usd.load(src, cache=cache, mips=True, options=accept)
   assert first.report.counts["images.decoded"] == 3
   paint("b.png")
-  again = rw.formats.usd.load(src, cache=cache, mips=True)
+  again = rw.formats.usd.load(src, cache=cache, mips=True, options=accept)
   assert again.report.counts["images.decoded"] == 2 and again.report.dropped == first.report.dropped
-  fresh = rw.formats.usd.load(src, cache=tmp_path / "other", mips=True)
+  fresh = rw.formats.usd.load(src, cache=tmp_path / "other", mips=True, options=accept)
   assert {k: v.tobytes() for k, v in again.arrays().items()} == {k: v.tobytes() for k, v in fresh.arrays().items()}

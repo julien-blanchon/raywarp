@@ -849,3 +849,28 @@ def test_renders_the_bodies_newtons_mujoco_solver_steps():
     solver.step(s0, s1, control, None, 0.005)
     s0, s1 = s1, s0
   np.testing.assert_allclose(top(), 0.4, atol=0.02)
+
+
+def test_a_gaussian_raises_unless_accepted():
+  """A visible shape raywarp does not draw was left out with a warning naming its type only."""
+  builder = newton.ModelBuilder()
+  builder.add_shape_sphere(-1, radius=0.5)
+  splat = newton.Gaussian(np.zeros((1, 3), np.float32))
+  builder.add_shape_gaussian(-1, gaussian=splat, label="statue")
+  model = builder.finalize(device="cpu")
+  with pytest.raises(ValueError, match=r"1 shape.*statue \(GAUSSIAN\).*missing_files=\"report\""):
+    rw_newton.scene(model)
+  host = rw_newton.load(model, options=rw.SceneOptions(missing_files="report"))
+  assert host.ninstance == 1 and host.report.dropped["newton.shape_type:GAUSSIAN"] == 1
+  assert host.report.examples["newton.shape_type:GAUSSIAN"] == "statue"
+  assert rw_newton.load(model, adapter=rw_newton.Options(shapes=[0])).ninstance == 1  # not selected
+
+
+def test_a_hidden_gaussian_loads_among_all_shapes():
+  """The headless viewer loads every shape, also hidden ones: it raised, asking to hide them."""
+  builder = newton.ModelBuilder()
+  builder.add_shape_sphere(-1, radius=0.5)
+  hidden = newton.ModelBuilder.ShapeConfig(is_visible=False)
+  builder.add_shape_gaussian(-1, gaussian=newton.Gaussian(np.zeros((1, 3), np.float32)), cfg=hidden)
+  host = rw_newton.load(builder.finalize(device="cpu"), adapter=rw_newton.Options(shapes=range(2)))
+  assert host.ninstance == 1 and host.report.dropped["newton.shape_type:GAUSSIAN"] == 1

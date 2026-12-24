@@ -337,3 +337,25 @@ def test_a_second_read_converts_only_what_changed(tmp_path, monkeypatch):
   (tmp_path / "M1.mdl").write_text(SIN_BODY.format(name="M1", k=9.0))
   third = raywarp.formats.usd.read(tmp_path / "scene.usda", mdl_cache=cache)
   assert jobs == [1] and third.report.counts["mdl.disk_cached"] == 2
+
+
+def test_a_library_module_is_kept_until_one_appears_beside_the_stage(tmp_path, monkeypatch):
+  """A module found on a library path (`OmniPBR.mdl`) was looked for beside the stage in vain: its
+  bake is in the disk cache all the same; one appearing there is a change."""
+  library, scene = tmp_path / "library", tmp_path / "scene"
+  library.mkdir()
+  scene.mkdir()
+  monkeypatch.setenv("MDL_USER_PATH", str(library))
+  write_png(library / "t.png", (np.arange(16).astype(np.uint8).reshape(4, 4) * 16).astype(np.uint8))
+  (library / "M.mdl").write_text(SIN_BODY.format(name="M", k=1.0))
+  stage = new_stage(scene)
+  bind(quad(stage, "/Q"), _shader(stage, "/Looks/M", "M.mdl", "M"))
+  stage.Save()
+  first, second = _images(scene, tmp_path / "cache"), _images(scene, tmp_path / "cache")
+  assert "mdl.disk_cached" not in first[1].report.counts and second[1].report.counts["mdl.disk_cached"] == 1
+  assert second[1].materials == first[1].materials
+  np.testing.assert_array_equal(second[0][0], first[0][0])
+  write_png(scene / "t.png", np.full((4, 4), 128, np.uint8))
+  (scene / "M.mdl").write_text(SIN_BODY.format(name="M", k=5.0))
+  third = _images(scene, tmp_path / "cache")
+  assert "mdl.disk_cached" not in third[1].report.counts and not np.array_equal(third[0][0], first[0][0])

@@ -6,7 +6,8 @@ from typing import cast
 import numpy as np
 import pytest
 import warp as wp
-from conftest import internal_module, required
+from conftest import required
+from fixtures import feature_scenes as fs
 
 import raywarp as rw
 from raywarp._base.records import record_field
@@ -140,7 +141,6 @@ def test_classic_directional_light_ignores_attenuation(scene):
 def test_env_sun_follows_its_world_environment():
   """B16: the dome's sun (env_sun) turns with the world's env.yaw, scales with env.intensity and
   is off in a world showing no map of its own (env.id); it used to light every world as world 0."""
-  fs = internal_module("feature_scenes")
   per_world = rw.PerWorld(env=["yaw", "intensity"])
   rig = fs.load("environment", settings={**_HDR, "gi.enabled": False}, res=(16, 16), nworld=3, per_world=per_world)
   r = rig.r
@@ -501,7 +501,6 @@ def test_light_cap_leaves_a_small_area_light_table_whole():
   """lighting.max_exact=2 under the four LTC lights of lights_area: a table the small light form
   takes is shaded whole whatever the cap (ranking four lights costs more than it saves), so the
   capped render is the uncapped one, with no cheap estimate."""
-  fs = internal_module("feature_scenes")
   base = {"outputs": rw.Outputs.of("rgb", "hdr")}
   full = fs.load("lights_area", settings=base, res=(48, 36))
   capped = fs.load("lights_area", settings={**base, "lighting.max_exact": 2}, res=(48, 36))

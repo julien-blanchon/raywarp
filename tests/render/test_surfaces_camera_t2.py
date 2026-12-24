@@ -40,7 +40,7 @@ from raywarp.core.post.sensor.isp import (
   jpeg_8x8_flat,
   jpeg_quant_tables,
 )
-from raywarp.core.shade.materials import brdf, maps, texture, uv_frame
+from raywarp.core.shade.materials import brdf
 from raywarp.core.trace.optix.device.params import PARAMS_LIMIT
 from raywarp.core.trace.optix.device.thin_programs import THIN_PARAMS_LIMIT, ThinLaunchParams
 from raywarp.core.trace.rays import camera
@@ -161,7 +161,7 @@ def _eval_nested_water_in_glass(
   water_ext = wp.vec3(0.4, 0.1, 0.05)
 
   # Step 0: Enter glass wall (priority 2, ior 1.5) from air (1.0).
-  stack, d, sp, real0 = layer.nested_dielectric_step(stack, 1, 1.5, glass_ext, 2, n_enter, 0.0, d, sp)
+  stack, d, sp, real0, _tir = layer.nested_dielectric_step_tir(stack, 1, 1.5, glass_ext, 2, n_enter, 0.0, d, sp)
   out_sin_x[0] = d[0]
   out_real[0] = 1 if real0 else 0
   ior0, _s0, _p0, _i0 = layer.active_medium(stack)
@@ -169,7 +169,7 @@ def _eval_nested_water_in_glass(
   out_absorb[0] = layer.medium_absorb(stack, 0.5, wp.vec3(1.0))
 
   # Step 1: Enter water inside glass wall (priority 1 < glass priority 2 -> false interface!).
-  stack, d, sp, real1 = layer.nested_dielectric_step(stack, 2, 1.333, water_ext, 1, n_enter, 0.0, d, sp)
+  stack, d, sp, real1, _tir = layer.nested_dielectric_step_tir(stack, 2, 1.333, water_ext, 1, n_enter, 0.0, d, sp)
   out_sin_x[1] = d[0]
   out_real[1] = 1 if real1 else 0
   ior1, _s1, _p1, _i1 = layer.active_medium(stack)
@@ -177,7 +177,7 @@ def _eval_nested_water_in_glass(
   out_absorb[1] = layer.medium_absorb(stack, 0.5, wp.vec3(1.0))
 
   # Step 2: Exit inner glass wall -> transitions from glass (1.5) to water (1.333)!
-  stack, d, sp, real2 = layer.nested_dielectric_step(stack, 1, 1.5, glass_ext, 2, n_exit, 0.0, d, sp)
+  stack, d, sp, real2, _tir = layer.nested_dielectric_step_tir(stack, 1, 1.5, glass_ext, 2, n_exit, 0.0, d, sp)
   out_sin_x[2] = d[0]
   out_real[2] = 1 if real2 else 0
   ior2, _s2, _p2, _i2 = layer.active_medium(stack)
@@ -185,7 +185,7 @@ def _eval_nested_water_in_glass(
   out_absorb[2] = layer.medium_absorb(stack, 1.0, wp.vec3(1.0))
 
   # Step 3: Exit water -> transitions from water (1.333) to air (1.0).
-  stack, d, sp, real3 = layer.nested_dielectric_step(stack, 2, 1.333, water_ext, 1, n_exit, 0.0, d, sp)
+  stack, d, sp, real3, _tir = layer.nested_dielectric_step_tir(stack, 2, 1.333, water_ext, 1, n_exit, 0.0, d, sp)
   out_sin_x[3] = d[0]
   out_real[3] = 1 if real3 else 0
   ior3, _s3, _p3, _i3 = layer.active_medium(stack)
@@ -210,16 +210,16 @@ def _eval_nested_equal_priority(
   s = layer.empty_medium_stack()
   d = d0
   sp = float(0.0)
-  s, d, sp, r0 = layer.nested_dielectric_step(s, 1, 1.5, ext, 0, n_enter, 0.0, d, sp)
+  s, d, sp, r0, _tir = layer.nested_dielectric_step_tir(s, 1, 1.5, ext, 0, n_enter, 0.0, d, sp)
   out_sin_a[0] = d[0]
   out_real_a[0] = 1 if r0 else 0
-  s, d, sp, r1 = layer.nested_dielectric_step(s, 2, 1.333, ext, 0, n_enter, 0.0, d, sp)
+  s, d, sp, r1, _tir = layer.nested_dielectric_step_tir(s, 2, 1.333, ext, 0, n_enter, 0.0, d, sp)
   out_sin_a[1] = d[0]
   out_real_a[1] = 1 if r1 else 0
-  s, d, sp, r2 = layer.nested_dielectric_step(s, 2, 1.333, ext, 0, n_exit, 0.0, d, sp)
+  s, d, sp, r2, _tir = layer.nested_dielectric_step_tir(s, 2, 1.333, ext, 0, n_exit, 0.0, d, sp)
   out_sin_a[2] = d[0]
   out_real_a[2] = 1 if r2 else 0
-  s, d, sp, r3 = layer.nested_dielectric_step(s, 1, 1.5, ext, 0, n_exit, 0.0, d, sp)
+  s, d, sp, r3, _tir = layer.nested_dielectric_step_tir(s, 1, 1.5, ext, 0, n_exit, 0.0, d, sp)
   out_sin_a[3] = d[0]
   out_real_a[3] = 1 if r3 else 0
 
@@ -227,16 +227,16 @@ def _eval_nested_equal_priority(
   s = layer.empty_medium_stack()
   d = d0
   sp = float(0.0)
-  s, d, sp, r0 = layer.nested_dielectric_step(s, 1, 1.5, ext, 0, n_enter, 0.0, d, sp)
+  s, d, sp, r0, _tir = layer.nested_dielectric_step_tir(s, 1, 1.5, ext, 0, n_enter, 0.0, d, sp)
   out_sin_b[0] = d[0]
   out_real_b[0] = 1 if r0 else 0
-  s, d, sp, r1 = layer.nested_dielectric_step(s, 2, 1.333, ext, 0, n_enter, 0.0, d, sp)
+  s, d, sp, r1, _tir = layer.nested_dielectric_step_tir(s, 2, 1.333, ext, 0, n_enter, 0.0, d, sp)
   out_sin_b[1] = d[0]
   out_real_b[1] = 1 if r1 else 0
-  s, d, sp, r2 = layer.nested_dielectric_step(s, 1, 1.5, ext, 0, n_exit, 0.0, d, sp)
+  s, d, sp, r2, _tir = layer.nested_dielectric_step_tir(s, 1, 1.5, ext, 0, n_exit, 0.0, d, sp)
   out_sin_b[2] = d[0]
   out_real_b[2] = 1 if r2 else 0
-  s, d, sp, r3 = layer.nested_dielectric_step(s, 2, 1.333, ext, 0, n_exit, 0.0, d, sp)
+  s, d, sp, r3, _tir = layer.nested_dielectric_step_tir(s, 2, 1.333, ext, 0, n_exit, 0.0, d, sp)
   out_sin_b[3] = d[0]
   out_real_b[3] = 1 if r3 else 0
 
@@ -270,79 +270,6 @@ def test_nested_dielectric_water_in_glass_in_air() -> None:
   np.testing.assert_array_equal(real_a.numpy(), [1, 1, 1, 1])
   np.testing.assert_allclose(sin_b.numpy(), [0.5 / 1.5, 0.5 / 1.333, 0.5 / 1.333, 0.5], atol=1e-4)
   np.testing.assert_array_equal(real_b.numpy(), [1, 1, 0, 1])
-
-
-# ---------------------------------------------------------------------------
-# 7. Triplanar & Hex-Tiling UV helpers
-# ---------------------------------------------------------------------------
-
-
-@wp.kernel
-def _eval_triplanar_and_hex(
-  tex: wp.Texture2D,
-  norm_tex: wp.Texture2D,
-  normal: wp.vec3,
-  pos: wp.vec3,
-  out_3tap: wp.array1d[wp.vec4],
-  out_1tap: wp.array1d[wp.vec4],
-  out_whiteout: wp.array1d[wp.vec3],
-  out_hex: wp.array1d[wp.vec4],
-):
-  tid = wp.tid()
-  out_3tap[tid] = uv_frame.triplanar_sample_3tap(tex, 0, pos, normal, 1.0, 4.0, 0.0)
-  # Hash per tid for unbiased Monte-Carlo 1-tap stochastic triplanar check.
-  h = wp.uint32(tid) * wp.uint32(1597334677) + wp.uint32(1664525)
-  h = (h ^ (h >> wp.uint32(13))) * wp.uint32(1274126177)
-  u = wp.float32(h & wp.uint32(0xFFFF)) * wp.static(1.0 / 65536.0)
-  uv1, _t1, _b1, _d1 = uv_frame.triplanar_stochastic_1tap(pos, normal, 1.0, 4.0, u, wp.identity(3, float))
-  out_1tap[tid] = texture.sample_layout(tex, 0, uv1, 0.0)
-  out_whiteout[tid] = uv_frame.triplanar_whiteout_normal(norm_tex, 0, pos, normal, 1.0, 4.0, 0.0)
-  # Sample Hex-Tiling across consecutive tile periods (u = 0.25 + tid, v = 0.35).
-  out_hex[tid] = maps.hex_tile_sample(tex, 0, wp.vec2(0.25 + float(tid), 0.35), 0.0, 2.0)
-
-
-def test_triplanar_and_hex_sampling() -> None:
-  """Tests 3-tap Whiteout & unbiased 1-tap triplanar and Hex-Tiling helpers."""
-  dev = wp.get_device("cpu")
-  # High-contrast 16x16 gradient/checker texture & tilted normal map.
-  ys, xs = np.mgrid[0:16, 0:16]
-  tex_np = np.zeros((16, 16, 4), dtype=np.float32)
-  tex_np[:, :, 0] = xs / 15.0
-  tex_np[:, :, 1] = ys / 15.0
-  tex_np[:, :, 2] = ((xs // 4 + ys // 4) % 2).astype(np.float32)
-  tex_np[:, :, 3] = 1.0
-  norm_np = np.zeros((16, 16, 4), dtype=np.float32)
-  norm_np[:, :, 0] = 0.6
-  norm_np[:, :, 1] = 0.55
-  norm_np[:, :, 2] = 0.98
-  norm_np[:, :, 3] = 1.0
-  tex_wp = wp.Texture2D(tex_np, device=dev)
-  norm_wp = wp.Texture2D(norm_np, device=dev)
-
-  n_samples = 512
-  out_3 = wp.zeros(n_samples, dtype=wp.vec4, device=dev)
-  out_1 = wp.zeros(n_samples, dtype=wp.vec4, device=dev)
-  out_wn = wp.zeros(n_samples, dtype=wp.vec3, device=dev)
-  out_hex = wp.zeros(n_samples, dtype=wp.vec4, device=dev)
-  n_diag = wp.normalize(wp.vec3(1.0, 1.0, 1.0))
-  wp.launch(
-    _eval_triplanar_and_hex,
-    dim=n_samples,
-    inputs=[tex_wp, norm_wp, n_diag, wp.vec3(0.37, 0.71, 0.19)],
-    outputs=[out_3, out_1, out_wn, out_hex],
-    device=dev,
-  )
-  # Stochastic 1-tap mean matches deterministic 3-tap triplanar (unbiased).
-  np.testing.assert_allclose(out_1.numpy().mean(axis=0), out_3.numpy()[0], atol=0.05)
-  # Whiteout blended normal is unit-length and finite.
-  wn = out_wn.numpy()[0]
-  assert np.all(np.isfinite(wn))
-  wn_norm = math.sqrt(float(np.sum(wn * wn)))
-  assert abs(wn_norm - 1.0) < 1e-4
-  # Hex-Tiling breaks exact periodic tiling across adjacent integer UV shifts.
-  hex_rgb = out_hex.numpy()[:16, :3]
-  hex_std = float(hex_rgb.std())
-  assert hex_std > 0.03, f"Hex-Tiling stayed periodic: std={hex_std}"
 
 
 # ---------------------------------------------------------------------------

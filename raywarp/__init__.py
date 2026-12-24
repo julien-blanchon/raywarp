@@ -46,6 +46,7 @@ if _TYPE_CHECKING:
   from raywarp.core.post.grading.lut import load_cube_lut as load_cube_lut
   from raywarp.core.post.grading.lut import lut_preset as lut_preset
   from raywarp.core.sensors.lidar import LidarConfig as LidarConfig
+  from raywarp.core.sensors.lidar import LidarNoise as LidarNoise
   from raywarp.core.sensors.lidar import LidarPattern as LidarPattern
   from raywarp.core.sensors.lidar import LidarSensor as LidarSensor
   from raywarp.scene import Light as Light
@@ -59,6 +60,7 @@ if _TYPE_CHECKING:
   from raywarp.settings import QUALITY as QUALITY
   from raywarp.settings import Outputs as Outputs
   from raywarp.settings import RenderSettings as RenderSettings
+  from raywarp.settings.surfaces import TextureStorage as TextureStorage
 
 # Public exports imported lazily on first access (`__getattr__`, PEP 562): `import raywarp`
 # and `raywarp --help` stay near-instant without eagerly loading NumPy, Warp, or GPU kernels.
@@ -72,6 +74,7 @@ _LAZY: dict[str, tuple[str, str | None]] = {
   "GpuScene": ("raywarp.core.pipeline.gpu_scene.gpu_scene", "GpuScene"),
   "Headlight": ("raywarp.scene.lighting.rig", "Headlight"),
   "LidarConfig": ("raywarp.core.sensors.lidar", "LidarConfig"),
+  "LidarNoise": ("raywarp.core.sensors.lidar", "LidarNoise"),
   "LidarPattern": ("raywarp.core.sensors.lidar", "LidarPattern"),
   "LidarSensor": ("raywarp.core.sensors.lidar", "LidarSensor"),
   "Light": ("raywarp.scene", "Light"),
@@ -88,6 +91,7 @@ _LAZY: dict[str, tuple[str, str | None]] = {
   "SceneBuilder": ("raywarp.scene", "SceneBuilder"),
   "SceneOptions": ("raywarp.core.pipeline.upload.options", "SceneOptions"),
   "StaleBinding": ("raywarp.core.pipeline.gpu_scene.binding", "StaleBinding"),
+  "TextureStorage": ("raywarp.settings.surfaces", "TextureStorage"),
   "load_cube_lut": ("raywarp.core.post.grading.lut", "load_cube_lut"),
   "lut_preset": ("raywarp.core.post.grading.lut", "lut_preset"),
   "make_decal": ("raywarp.core.post.decals", "make_decal"),

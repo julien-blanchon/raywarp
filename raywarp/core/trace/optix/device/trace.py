@@ -19,9 +19,10 @@ and rays start inside it. Two identical worlds then hold the same cell coordinat
 offsets, which are multiples of that spacing: differences of two cell points (the analytic hit
 programs' ray minus centre, `hits.py`) are exact (Sterbenz) and equal in both worlds. Only
 OptiX's own world-to-instance transform of a ray (its hardware triangle test) still rounds at
-the offset's magnitude: box hits are re-solved here in scene coordinates (`refine_box`); mesh
-triangle hits keep that float noise (distances and barycentrics within a few spacings, and a
-grazing silhouette ray can hit in one world and miss in another).
+the offset's magnitude: box hits are re-solved here in scene coordinates (`refine_box`), and
+sphere hits (`refine_sphere`), whose distance the entry into the cell rounds; mesh triangle hits
+keep that float noise (distances and barycentrics within a few spacings, and a grazing
+silhouette ray can hit in one world and miss in another).
 The price: cell coordinates sit at |x| in [b, 2b) instead of around 0, a spacing of b · 2^-23
 cell units (1 world: 2.4e-7 of the cell's extent; 512 worlds: 1.9e-6).
 
@@ -59,7 +60,7 @@ from raywarp.core.kernels.abi.rays import FLEX_HIT, Hit, OptixFields, instance_p
 from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials.octahedral import unpack_unit
-from raywarp.core.trace.accel.primitives import RAY_TOL_REL
+from raywarp.core.trace.accel.primitives import RAY_TOL_REL, ray_sphere
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
@@ -460,6 +461,41 @@ def make_refine_box(*, compact: bool, bound: int = 0):
     return hit
 
   return refine_box
+
+
+@specialize
+def make_refine_sphere(*, compact: bool, bound: int = 0):
+  """refine_sphere(geo, worldid, origin, direction, hit): a per-world sphere hit gets the distance
+  and normal of the scene-space ray, for the reason of `make_refine_box`. Other instances' hits
+  are returned unchanged. `bound`: Features.bound (`instance_pose`)."""
+  pose = instance_pose(compact=compact, bound=bound)
+  gate = toggles.bound_on(bound)
+
+  @wp.func
+  @device_generic
+  def refine_sphere[G: OptixFields](
+    # In:
+    geo: G,
+    worldid: int,
+    origin: wp.vec3,
+    direction: wp.vec3,
+    hit: Hit,
+  ) -> Hit:
+    """`hit` with a sphere hit's own distance and normal (see `make_refine_sphere`)."""
+    gi = hit.instance_id
+    if gi < 0 or not gate(geo.bits, wp.static(toggles.SHAPE_SPHERE)):
+      return hit
+    if geo.instance_type[gi] != int(ShapeType.SPHERE):
+      return hit
+    pos, _rot = pose(geo, worldid, gi)
+    radius = batched(geo.instance_size, worldid, gi)[0]
+    t, n = ray_sphere(pos, radius * radius, origin, direction)
+    if t > 0.0:
+      hit.dist = t
+      hit.normal = n
+    return hit
+
+  return refine_sphere
 
 
 @wp.func(inline=True)

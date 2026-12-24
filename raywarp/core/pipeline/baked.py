@@ -36,14 +36,14 @@ from raywarp.core.kernels.abi.features import software_view
 from raywarp.core.pipeline import bake_keys
 from raywarp.core.pipeline.derive import fields as derived_fields
 from raywarp.core.pipeline.frame import ATTRIBUTES, Frame, fields_changing, public_name
-from raywarp.core.pipeline.gpu_scene.gpu_scene import shadow_transmit
+from raywarp.core.pipeline.gpu_scene.gpu_scene import scene_tables, shadow_transmit
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
 from raywarp.core.shade import gi as gi_lib
 from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import groups as gi_groups
 from raywarp.core.shade.lights import grid as light_grid
-from raywarp.core.shade.lights import pack
+from raywarp.core.shade.lights import linking, pack
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import deformable_bvh
 from raywarp.core.trace.optix import gi_rays
@@ -271,6 +271,7 @@ class Baked:
       pos,
       radius,
       *bake_keys.shapes(ctx),
+      *linking.leaving_out(scene.shadow_link_mask, scene.inst_shadow_link_mask),
     )
     key = bake_cache.key("light_grid", scene.device, bake_keys.trace_inputs(ctx, grid_frame), bake_keys.world0(lit), host=host)
 
@@ -302,6 +303,7 @@ class Baked:
       dynamic_lights=tuple(sorted({*ctx.dynamic_lights, *ctx.carried_lights})),
       flood_dark=ctx.emission_varies,
       allow_far=not ctx.tables.linking_active,
+      unblocked=linking.leaving_out(ctx.scene.shadow_link_mask, ctx.scene.inst_shadow_link_mask),
     )
 
   def _consume_reset_pending(self, ctx: FrameContext, frame: Frame) -> bool:
@@ -447,7 +449,7 @@ class Baked:
     # The shared tables written in place: the source's live slots and the declared per-world ones
     # (one row with one world: `Renderer.per_world`).
     live = frozenset(name.replace(".", "_") for name in ctx.scene.binding.slots(None)) | _declared_inputs(ctx)
-    see_host, see, walls_see = _see_through_split(ctx)
+    see_host, see, walls_see = _see_through_split(ctx, frame)
     # A relit volume is baked with the authored inputs, the groups with their worlds' own.
     source = self._authored_frame(ctx, frame) if relit else frame
     self.grid_for(ctx, frame, backend)
@@ -539,14 +541,14 @@ class Baked:
     """Keeps the update buffers after `_bake` with periodic updates, else releases them."""
     if ctx.settings.gi.update_every <= 0:
       vol.release()
-    elif geo is None:
-      # Restored from disk cache with periodic GI updates enabled: prepare the probe geometry /
-      # BVH, staging/ray buffers, and Wavefront OptiX pipeline eagerly on frame 0 so frame 1
-      # inside a CUDA graph capture does not trigger host_copy, allocations, or pipeline builds.
+      return
+    # The updates may run in a recorded graph, where nothing can be read back, allocated or linked.
+    if geo is None:  # restored from the disk: nothing was probed
       self._probe_geometry(ctx, frame, backend, traverse=False, refit=False)
       vol.prepare_update()
-      if hasattr(rays, "prepare"):
-        rays.prepare(vol.chunk * vol.nprobe * vol.rays)
+    # After a bake too: one that lit no surface has launched no shadow ray.
+    if hasattr(rays, "prepare"):
+      rays.prepare(vol.chunk * vol.nprobe * vol.rays)
 
   def _probe_inputs(
     self, ctx: FrameContext, frame: Frame, geo: trace.SoftwareGeometry, backend: TraceBackend
@@ -648,6 +650,7 @@ class Baked:
     (`FrameContext.per_world_starts`), else (undeclared simulator state) world 0's row at the
     first GI bake (`_authored`: a table first seen now is taken from this frame)."""
     rows: dict[str, AnyDeviceArray] = {}
+    tables = scene_tables(ctx.scene, glass=ctx.settings.shows_glass)
     for name, table in gi_lib.per_world_inputs(frame, _declared_inputs(ctx)):
       kept = self._authored.get(name)
       if kept is None or kept.shape[1:] != table.shape[1:] or kept.dtype != table.dtype:
@@ -655,7 +658,7 @@ class Baked:
         kept = next(
           (
             row
-            for row in (ctx.scene.tables.get(field), ctx.per_world_starts.get(field))
+            for row in (tables.get(field), ctx.per_world_starts.get(field))
             if row is not None and row.shape == (1, *table.shape[1:]) and row.dtype == table.dtype
           ),
           None,
@@ -824,10 +827,12 @@ def _bake_dynamic(ctx: FrameContext, frame: Frame) -> np.ndarray[[int], np.dtype
 
 def _see_through_split(
   ctx: FrameContext,
+  frame: Frame,
 ) -> tuple[np.ndarray[[int], np.dtype[np.int32]], wp.array[wp.int32, [int]], wp.array[wp.int32, [int]]]:
   """Splits GI placement transparency into dynamic instances vs window glass:
-  - `see_through_dynamic` (moving / per-world instances): passed to `walls_kernel` and sight tests
-    so window glass acts as a solid GI barrier that stops outdoor-sky leaks across windows.
+  - `see_through_dynamic` (moving / per-world instances, `_varying_cutouts`): passed to
+    `walls_kernel` and sight tests so window glass acts as a solid GI barrier that stops
+    outdoor-sky leaks across windows.
   - `see_through_all` (`see_through_dynamic | see_through_glass`): passed to probe radiance rays,
     relocation surveys and static distance rays so sunlight and sky light still enter through glass.
 
@@ -835,11 +840,23 @@ def _see_through_split(
   """
   see_glass = np.any(shadow_transmit(ctx.scene) > 0.0, axis=1)
   see_dynamic = np.zeros_like(see_glass)
-  see_dynamic[: ctx.scene.ninstance] = _dynamic(ctx.layout)
+  see_dynamic[: ctx.scene.ninstance] = _dynamic(ctx.layout) | _varying_cutouts(ctx, frame)
   see_all = (see_glass | see_dynamic).astype(np.int32)
   see_dyn = see_dynamic.astype(np.int32)
   dev = ctx.scene.device
   return see_all, wp.array(see_all, dtype=wp.int32, device=dev), wp.array(see_dyn, dtype=wp.int32, device=dev)
+
+
+def _varying_cutouts(ctx: FrameContext, frame: Frame) -> np.ndarray[[int], np.dtype[np.bool_]]:
+  """(ninstance,) the instances with a cut-out material (in any world) where the cut-outs may differ
+  per world: the worlds share the probes' places and walls, which must not depend on whose holes
+  world 0 has (each world's probe rays see its own). A host read of the two tables then."""
+  n = ctx.scene.ninstance
+  if not frame_structs.opacity_varies(ctx, frame):
+    return np.zeros(n, bool)
+  tested = np.any(host_copy(frame_structs.alpha_cutoffs(ctx, frame)) > 0.0, axis=0)
+  material = host_copy(frame.instance_material)[:, :n]
+  return np.any((material >= 0) & tested[np.maximum(material, 0)], axis=0)
 
 
 def _light_power(ctx: FrameContext) -> np.ndarray[[int], np.dtype[np.float32]]:

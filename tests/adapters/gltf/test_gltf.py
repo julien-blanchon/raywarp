@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import struct
+
 import numpy as np
 import pytest
 
-pygltflib = pytest.importorskip("pygltflib", reason="needs the gltf extra")
+pygltflib = pytest.importorskip("pygltflib", reason="needs pygltflib")
 from fixtures.gltf import quad_glb
 
 import raywarp as rw
 import raywarp.formats.gltf
+from raywarp import cli
 from raywarp.formats.gltf import to_scene
 
 
@@ -554,3 +557,17 @@ def test_khr_mesh_quantization_with_webp_and_strided_integer_attributes(tmp_path
   np.testing.assert_allclose(np.linalg.norm(m.normals, axis=-1), 1.0, atol=1e-5)
   gpu = rw.upload(s, device="cpu")
   assert gpu.ninstance == 1
+
+
+@pytest.mark.parametrize(
+  "data", [b"", b"plain text", b"\xff\xfe\x00", b"glTF" + struct.pack("<IIII", 2, 24, 4, 0x4E4F534A) + b"{]  "]
+)
+@pytest.mark.parametrize("suffix", [".glb", ".gltf"])
+def test_a_damaged_file_is_named(tmp_path, data, suffix):
+  bad = tmp_path / f"bad{suffix}"
+  bad.write_bytes(data)
+  message = rf"bad\{suffix}: not a glTF file, or a damaged one"
+  with pytest.raises(ValueError, match=message):
+    rw.formats.gltf.load(bad, cache=None)
+  with pytest.raises(SystemExit, match=message):
+    cli.main(["convert", str(bad), str(tmp_path / "out.xml")])

@@ -64,8 +64,7 @@ def test_warmup_lists_the_first_frame_modules():
     performance=rw.settings.Performance(traversal="software"),
   )
   ctx, backend = s.r.context(), s.r._backend
-  default, render = warmup.first_frame(ctx, backend).modules()
-  names = {m.name for m in default + render}
+  names = {m.name for m in warmup.first_frame(ctx, backend)}
   assert "raywarp.core.pipeline.cameras" in names  # the camera poses, every frame
   for part in ("bounds", "flood", "history"):
     assert any(part in n for n in names), (part, names)
@@ -79,8 +78,8 @@ def test_warmup_lists_the_validation_kernels():
   serially)."""
   s = make_scene(_XML, cam_res=(16, 16), performance=rw.settings.Performance(traversal="software"))
   assert s.r.layout.nshared
-  default, _ = warmup.first_frame(s.r.context(), s.r._backend).modules()
-  assert "raywarp.core.pipeline.worlds.validator_kernels" in {m.name for m in default}
+  modules = warmup.first_frame(s.r.context(), s.r._backend)
+  assert "raywarp.core.pipeline.worlds.validator_kernels" in {m.name for m in modules}
 
 
 def test_warmup_lists_the_relight_and_rebuild_modules():
@@ -89,12 +88,11 @@ def test_warmup_lists_the_relight_and_rebuild_modules():
   kw = {"cam_res": (8, 8), "nworld": 2, "gi": rw.settings.GI(enabled=True)}
   sw = rw.settings.Performance(traversal="software")
   dr = make_scene(_XML, per_world=rw.PerWorld(material=["color"], pose=["*"]), performance=sw, **kw)
-  default, _ = warmup.first_frame(dr.r.context(), dr.r._backend).modules()
-  names = {m.name for m in default}
+  names = {m.name for m in warmup.first_frame(dr.r.context(), dr.r._backend)}
   assert "raywarp.core.shade.gi.relight" in names and "raywarp.core.shade.gi.slots" in names, names
   assert "raywarp.core.trace.accel.lbvh" in names  # the default rebuild cadence
   plain = make_scene(_XML, performance=sw, **kw)  # no per-world input, no world BVH
-  names = {m.name for m in warmup.first_frame(plain.r.context(), plain.r._backend).modules()[0]}
+  names = {m.name for m in warmup.first_frame(plain.r.context(), plain.r._backend)}
   assert not any("relight" in n for n in names) and "raywarp.core.trace.accel.lbvh" not in names
 
 
@@ -132,8 +130,7 @@ def test_cold_optix_build_compiles_each_program_once(tmp_path, monkeypatch):
 def _warm_names(**kw) -> list[str]:
   """The warm-up's module names (with repeats) for a software renderer of `_XML` with `kw`."""
   s = make_scene(_XML, performance=rw.settings.Performance(traversal="software"), **kw)
-  default, render = warmup.first_frame(s.r.context(), s.r._backend).modules()
-  return [m.name for m in default + render]
+  return [m.name for m in warmup.first_frame(s.r.context(), s.r._backend)]
 
 
 def test_warmup_lists_each_module_once_and_only_modules_with_kernels():
@@ -166,7 +163,7 @@ def test_warmup_compile_error_is_raised_by_wait(monkeypatch):
   """A compile error on a warm-up thread is raised by `wait` (it was dropped)."""
   s = make_scene(_XML, cam_res=(16, 16), performance=rw.settings.Performance(traversal="software"))
 
-  def failing(device, mods, block_dim):
+  def failing(device, mods):
     raise RuntimeError("compile failed")
 
   monkeypatch.setattr(warmup.Warmup, "_run", staticmethod(failing))
@@ -192,7 +189,7 @@ def test_backend_close_drains_owned_warmup_threads(monkeypatch, backend_name):
   backend = SoftwareBackend() if backend_name == "software" else OptixBackend()
   entered, release, close_started = threading.Event(), threading.Event(), threading.Event()
 
-  def blocked(device, mods, block_dim):
+  def blocked(device, mods):
     entered.set()
     if not release.wait(3):
       raise RuntimeError("test did not release compilation")
@@ -218,7 +215,7 @@ def test_backend_close_drains_owned_warmup_threads(monkeypatch, backend_name):
         release.set()
       future.result(timeout=3)
     assert backend.warm is None
-    assert all(not worker.is_alive() for pending in (first, last) for worker in pending._threads)
+    assert all(not pending._thread.is_alive() for pending in (first, last))
     backend.close()
   finally:
     release.set()

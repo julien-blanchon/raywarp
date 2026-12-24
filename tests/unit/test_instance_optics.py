@@ -117,7 +117,6 @@ def test_glass_shapes_resolve_from_solid_glass_spheres_and_boxes_on_optix() -> N
     pinned=True,
     device_textures=True,
     parallel_launch=True,
-    blackwell_rtx=True,
   )
   optix_dev.__dict__["optix"] = OptixSupport(available=True, reason=None)
   sw_dev = DeviceCaps(
@@ -129,7 +128,6 @@ def test_glass_shapes_resolve_from_solid_glass_spheres_and_boxes_on_optix() -> N
     pinned=True,
     device_textures=True,
     parallel_launch=True,
-    blackwell_rtx=False,
   )
   sw_dev.__dict__["optix"] = OptixSupport(available=False, reason="no RT cores")
   s_optix = rw.RenderSettings(performance=rw.settings.Performance(traversal="optix"))

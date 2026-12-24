@@ -1,7 +1,7 @@
-"""First-hit outputs beyond depth / seg (`make_write_hit`), shared across Wavefront Stage 2 shading.
+"""First-hit outputs beyond depth / seg (`make_write_hit`), used by the pixel programs.
 
 Writes semantic id, position, uv, material id, and geometric normal directly from the primary hit,
-plus helpers `split_lighting` and `emission_term`.
+plus the helper `split_lighting`.
 """
 
 from __future__ import annotations
@@ -23,11 +23,10 @@ from raywarp.core.kernels.abi.output_layout import (
 )
 from raywarp.core.kernels.abi.rays import FLEX_HIT, GeometryFields, Hit
 from raywarp.core.kernels.abi.structs import OutputRich, i32s
-from raywarp.core.kernels.abi.tables import batched, emission_radiance, material_id
+from raywarp.core.kernels.abi.tables import batched, material_id
 from raywarp.core.kernels.abi.toggles import out_half, out_on
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.shade.materials.flex import flex_uv
-from raywarp.core.shade.materials.material import Surface
 from raywarp.core.trace.accel.cutout import make_hit_uv
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
@@ -124,15 +123,3 @@ def make_write_hit(f: Features):
       put3(out, out_half(out.half, wp.static(OUT_NORMAL)), out.table.normal, worldid, adr, n)
 
   return write_hit
-
-
-@wp.func
-def emission_term(
-  # In:
-  surface: Surface,
-  exposure: float,
-  relative: int,
-) -> wp.vec3:
-  """The emission a shaded surface adds to its radiance, the emission output
-  (`emission_radiance`)."""
-  return emission_radiance(surface.emissive, exposure, relative)

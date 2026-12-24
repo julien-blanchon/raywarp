@@ -24,13 +24,13 @@ def test_dependency_on_another_drive_stays_absolute(tmp_path: Path, monkeypatch:
   """`Dependency.to_json` where no relative path exists (Windows drives)."""
   from raywarp.scene.model import rayw
 
-  dep = rayw.Dependency(path="/other/file.png", mtime_ns=123, size=45)
+  dep = rayw.Dependency(path="/other/file.png", mtime_ns=123, size=45, inode=6, ctime_ns=7)
 
   def _cross_drive(*_args: object, **_kwargs: object) -> str:
     raise ValueError("path is on mount 'D:', start on mount 'C:'")
 
   monkeypatch.setattr(os.path, "relpath", _cross_drive)
-  assert dep.to_json(tmp_path) == ["/other/file.png", 123, 45]
+  assert dep.to_json(tmp_path) == ["/other/file.png", 123, 45, 6, 7]
 
 
 def test_video_protocol_write_exact_and_validation(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -341,7 +341,8 @@ def test_viewer_session_close_clears_loaded() -> None:
 
 def test_viewer_stream_joins_reader_and_server_echoes_ws_protocol() -> None:
   """Stream.run joins its reader thread and ViewerServer echoes Sec-WebSocket-Protocol."""
-  from raywarp.viewer import websocket as ws_proto
+  from fixtures.viewer_client import new_key
+
   from raywarp.viewer.scenes import catalogue
   from raywarp.viewer.server import TOKEN_HEADER, WS_PROTOCOL, RenderThread, ViewerServer
   from raywarp.viewer.session import Options, Session
@@ -395,7 +396,7 @@ def test_viewer_stream_joins_reader_and_server_echoes_ws_protocol() -> None:
           f"Host: {host}:{port}\r\n"
           "Upgrade: websocket\r\n"
           "Connection: Upgrade\r\n"
-          f"Sec-WebSocket-Key: {ws_proto.new_key()}\r\n"
+          f"Sec-WebSocket-Key: {new_key()}\r\n"
           "Sec-WebSocket-Version: 13\r\n" + "".join(f"{k}: {v}\r\n" for k, v in extra.items()) + "\r\n"
         )
         sock.sendall(req.encode())

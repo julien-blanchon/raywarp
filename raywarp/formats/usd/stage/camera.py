@@ -14,23 +14,18 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Mapping
 from typing import Final, Literal, final
 
 import numpy as np
 from pxr import Gf, Usd, UsdGeom
 
-from raywarp.core.pipeline.gpu_scene.gpu_scene import CameraSpec
+from raywarp.formats.usd import util
 from raywarp.formats.usd.stage import mesh as usd_mesh
 from raywarp.formats.usd.util import Matrix4, Time, as_float, floats, valued_attributes
 from raywarp.scene.build.builder import SceneBuilder
 from raywarp.scene.model.report import LoadReport
-from raywarp.scene.model.scene import Scene
-from raywarp.scene.model.types import Camera, Json, Projection
+from raywarp.scene.model.types import CAMERA_LENS_META, Camera, Json, Projection
 from raywarp.scene.model.xform import orthonormalize
-
-# `Scene.meta` key storing parsed `OmniLensDistortion*` parameters by camera name (in `.rayw`).
-CAMERA_LENS_META: Final = "usd.camera_lens"
 
 _LENS_PREFIX: Final = "omni:lensdistortion:"
 _LENS_MODEL_ATTR: Final = f"{_LENS_PREFIX}model"
@@ -84,24 +79,6 @@ class LensDistortion:
   resolution: tuple[int, int]
   coefficients: tuple[float, ...]
 
-  def to_camera_spec(
-    self,
-    *,
-    mount: str | None = None,
-    znear: float | None = None,
-    zfar: float | None = None,
-    exposure: float = 0.0,
-  ) -> CameraSpec:
-    """Converts these lens parameters to a `CameraSpec` with OpenCV intrinsics and distortion."""
-    k = ((self.fx, 0.0, self.cx), (0.0, self.fy, self.cy), (0.0, 0.0, 1.0))
-    if self.model == "opencv_fisheye":
-      return CameraSpec.from_opencv_fisheye(
-        k, self.resolution, d=self.coefficients, mount=mount, znear=znear, zfar=zfar, exposure=exposure
-      )
-    return CameraSpec.from_opencv(
-      k, self.resolution, distortion=self.coefficients, mount=mount, znear=znear, zfar=zfar, exposure=exposure
-    )
-
   def to_json(self) -> dict[str, Json]:
     """JSON representation stored under `Scene.meta[CAMERA_LENS_META]`."""
     return {
@@ -113,39 +90,6 @@ class LensDistortion:
       "resolution": [self.resolution[0], self.resolution[1]],
       "coefficients": [float(c) for c in self.coefficients],
     }
-
-  @staticmethod
-  def from_json(data: Mapping[str, Json]) -> LensDistortion:
-    """Reconstructs `LensDistortion` from `Scene.meta[CAMERA_LENS_META]`."""
-    model = data.get("model")
-    if model not in ("opencv_pinhole", "opencv_fisheye"):
-      raise ValueError(f"unknown lens distortion model {model!r}")
-    res = data.get("resolution")
-    coeffs = data.get("coefficients")
-    if not isinstance(res, list) or len(res) != 2:
-      raise ValueError(f"invalid lens distortion resolution {res!r}")
-    raw_w, raw_h = res
-    if not isinstance(raw_w, int) or isinstance(raw_w, bool) or not isinstance(raw_h, int) or isinstance(raw_h, bool):
-      raise ValueError(f"invalid lens distortion resolution {res!r}")
-    if not isinstance(coeffs, list) or not all(isinstance(v, (int, float)) for v in coeffs):
-      raise ValueError(f"invalid lens distortion coefficients {coeffs!r}")
-    fx, fy, cx, cy = data.get("fx"), data.get("fy"), data.get("cx"), data.get("cy")
-    if (
-      not isinstance(fx, (int, float))
-      or not isinstance(fy, (int, float))
-      or not isinstance(cx, (int, float))
-      or not isinstance(cy, (int, float))
-    ):
-      raise ValueError("invalid lens distortion intrinsics")
-    return LensDistortion(
-      model=model,
-      fx=float(fx),
-      fy=float(fy),
-      cx=float(cx),
-      cy=float(cy),
-      resolution=(raw_w, raw_h),
-      coefficients=tuple(float(v) for v in coeffs if isinstance(v, (int, float))),
-    )
 
 
 @final
@@ -163,40 +107,6 @@ class StageCamera:
   exposure: float  # stops
   lens: LensDistortion | None = None
 
-  def to_camera_spec(self, *, mount: str | None = None, scale: float = 1.0) -> CameraSpec:
-    """Builds a `CameraSpec` from this camera (OpenCV / fisheye distortion when authored)."""
-    znear = self.clip[0] * scale
-    zfar = self.clip[1] * scale if math.isfinite(self.clip[1]) else 0.0
-    if self.lens is not None:
-      return self.lens.to_camera_spec(mount=mount, znear=znear, zfar=zfar, exposure=self.exposure)
-    if self.orthographic:
-      aperture_scale = 0.1 * scale
-      return CameraSpec(
-        fovy=self.aperture[1] * aperture_scale,
-        sensor_size=(self.aperture[0] * aperture_scale, self.aperture[1] * aperture_scale),
-        conform="fit",
-        projection="orthographic",
-        znear=znear,
-        zfar=zfar,
-        mount=mount,
-        exposure=self.exposure,
-      )
-    f = self.focal_length
-    has_offset = self.offset[0] != 0.0 or self.offset[1] != 0.0
-    intrinsics = (f, f, self.offset[0], -self.offset[1]) if has_offset else None
-    fovy = float(np.degrees(2.0 * np.arctan2(0.5 * self.aperture[1], f)))
-    return CameraSpec(
-      fovy=fovy,
-      intrinsics=intrinsics,
-      sensor_size=self.aperture,
-      conform="fit",
-      projection="perspective",
-      znear=znear,
-      zfar=zfar,
-      mount=mount,
-      exposure=self.exposure,
-    )
-
 
 # Authored-value defaults (UsdGeom.Camera's own: tenths of a scene unit, the clipping range in
 # scene units) that replace an invalid value.
@@ -209,7 +119,7 @@ def _valid(report: LoadReport, prim: Usd.Prim, attr: str, value: float, *, ok: b
   """`value` when `ok`, else `default`, the replacement reported (`Camera.<attr>.clamped`)."""
   if ok:
     return value
-  report.approx(f"Camera.{attr}.clamped", f"{prim.GetPath()}: {value} (read as {default})")
+  report.approx(f"Camera.{attr}.clamped", f"{util.describe(prim)}: {value} (read as {default})")
   return default
 
 
@@ -243,7 +153,7 @@ def _exposure(report: LoadReport, prim: Usd.Prim, schema: UsdGeom.Camera, time: 
   scale = float(schema.ComputeLinearExposureScale(time))
   if math.isfinite(scale) and scale > 0.0:
     return float(np.log2(scale))
-  report.approx("Camera.exposure.clamped", f"{prim.GetPath()}: linear scale {scale} (read as 0 stops)")
+  report.approx("Camera.exposure.clamped", f"{util.describe(prim)}: linear scale {scale} (read as 0 stops)")
   return 0.0
 
 
@@ -567,34 +477,3 @@ def emit_camera(builder: SceneBuilder, report: LoadReport, spec: StageCamera, wo
     lenses[name] = spec.lens.to_json()
     builder.meta[CAMERA_LENS_META] = lenses
   report.count("cameras")
-
-
-def camera_spec(scene: Scene, name: str) -> CameraSpec:
-  """Builds a `CameraSpec` for USD camera `name` in `scene`, applying any parsed
-  `OmniLensDistortion*` parameters preserved in `scene.meta[CAMERA_LENS_META]`."""
-  cam = scene.camera(name)
-  raw_lenses = scene.meta.get(CAMERA_LENS_META)
-  if isinstance(raw_lenses, dict):
-    entry = raw_lenses.get(name)
-    if isinstance(entry, dict):
-      return LensDistortion.from_json(entry).to_camera_spec(
-        mount=name, znear=float(cam.near), zfar=float(cam.far), exposure=float(cam.exposure)
-      )
-  ortho = cam.projection == int(Projection.ORTHOGRAPHIC)
-  has_offset = cam.horizontal_offset != 0.0 or cam.vertical_offset != 0.0
-  intrinsics = (
-    (float(cam.focal_length), float(cam.focal_length), float(cam.horizontal_offset), -float(cam.vertical_offset))
-    if has_offset and not ortho
-    else None
-  )
-  return CameraSpec(
-    fovy=float(cam.vertical_aperture) if ortho else cam.fovy,
-    intrinsics=intrinsics,
-    sensor_size=(float(cam.horizontal_aperture), float(cam.vertical_aperture)),
-    conform="fit",
-    projection="orthographic" if ortho else "perspective",
-    znear=float(cam.near),
-    zfar=float(cam.far),
-    mount=name,
-    exposure=float(cam.exposure),
-  )

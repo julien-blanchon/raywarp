@@ -27,7 +27,7 @@ from raywarp.core.shade.shadows import budget as shadow_budget
 
 wp.set_module_options({"enable_backward": False, "default_grid_stride": False})
 
-# Maximum top-K exact lights ranked inline in OptiX & SW rich (`BALANCED=4`, `QUALITY=8`, `refl=2`).
+# The most lights a hit ranks and shades in full (`lighting.max_exact`, `reflections.max_exact`).
 LIGHT_CAP_MAX: Final = 8
 TopLightIds = wp.types.vector(length=LIGHT_CAP_MAX, dtype=int)
 TopLightStrengths = wp.types.vector(length=LIGHT_CAP_MAX, dtype=float)
@@ -254,21 +254,6 @@ def hot_estimate[L: RichLightFields](
     if (flags & wp.static(punctual.HOT_CONED)) != 0 and cos_theta <= b[3]:
       att = att * punctual.cone_factor(punctual.fetch(lit, worldid, li), cos_theta)
   return wp.vec3(b[0], b[1], b[2]) * (att * nol)
-
-
-@wp.func(inline=True)
-@device_generic
-def light_estimate[L: RichLightFields](
-  lit: L,
-  worldid: int,
-  li: int,
-  point: wp.vec3,
-  normal: wp.vec3,
-) -> wp.vec3:
-  """Convenience wrapper around `hot_estimate` for single-light lookups."""
-  hot_row = punctual.table_row(worldid, lit.hot.shape[0])
-  spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
-  return hot_estimate(lit, hot_row, worldid, li, spotted, lit.falloff_floor, point, normal)
 
 
 @wp.func(inline=True)

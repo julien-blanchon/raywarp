@@ -16,7 +16,8 @@ import mujoco_warp as mjw
 import numpy as np
 import pytest
 import warp as wp
-from conftest import NO_GI, internal_module, required, whole_table
+from conftest import NO_GI, required, whole_table
+from fixtures import feature_scenes as fs
 
 import raywarp as rw
 import raywarp.integrations.mujoco
@@ -92,16 +93,18 @@ def _images[S](r: rw.Renderer[S], sim: S | None = None) -> np.ndarray:
 def test_b4_translucent_shadow_mode_changes_with_update_settings():
   """B4: switching shadows.translucent between "transmittance" and "clear" in place renders as a
   Renderer built with the new mode (the colored pane's shadow is untinted with "clear")."""
-  fs = internal_module("feature_scenes")
   views = [((0.5, 0.05 - 1e-3, 0.3), (0.5, 0.05, 0.0), 12.0)]
   base = {"outputs": rw.Outputs.of("hdr"), "performance.traversal": "software", "gi.enabled": False}
   rig = fs.load("glass", settings={**base, "shadows.translucent": "transmittance"}, res=(8, 8), views=views, device="cpu")
-  tinted = rig.render().hdr.numpy().copy()
+  rig.render()
+  tinted = rig.hdr().copy()
   rig.r.update_settings(**{"shadows.translucent": "clear"})
-  changed = rig.render().hdr.numpy()
+  rig.render()
+  changed = rig.hdr()
   assert not np.array_equal(changed, tinted)  # the view sees the pane's shadow
   fresh = fs.load("glass", settings={**base, "shadows.translucent": "clear"}, res=(8, 8), views=views, device="cpu")
-  np.testing.assert_array_equal(changed, fresh.render().hdr.numpy())
+  fresh.render()
+  np.testing.assert_array_equal(changed, fresh.hdr())
 
 
 def _panel_scene() -> rw.GpuScene[None]:
@@ -277,10 +280,10 @@ def test_p1_first_render_waits_for_the_warmup_before_launching(monkeypatch):
   running = []  # one entry per compile thread still running
   run = warmup.Warmup._run
 
-  def slow_run(device: wp.DeviceLike, mods: list[wp.Module], block_dim: int | None) -> None:
+  def slow_run(device: wp.DeviceLike, mods: list[wp.Module]) -> None:
     running.append(1)
     time.sleep(0.3)
-    run(device, mods, block_dim)
+    run(device, mods)
     running.pop()
 
   monkeypatch.setattr(warmup.Warmup, "_run", staticmethod(slow_run))
@@ -304,11 +307,11 @@ def test_first_render_waits_for_a_replaced_warmup(monkeypatch):
   calls = []
   run = warmup.Warmup._run
 
-  def slow_run(device: wp.DeviceLike, mods: list[wp.Module], block_dim: int | None) -> None:
+  def slow_run(device: wp.DeviceLike, mods: list[wp.Module]) -> None:
     calls.append(1)
     running.append(1)
     time.sleep(1.0 if len(calls) <= 1 else 0.05)  # the constructor's warmup is the slow one
-    run(device, mods, block_dim)
+    run(device, mods)
     running.pop()
 
   monkeypatch.setattr(warmup.Warmup, "_run", staticmethod(slow_run))

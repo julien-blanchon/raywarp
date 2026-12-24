@@ -23,27 +23,14 @@ from typing import Final, final
 import warp as wp
 
 from raywarp._base.types import MAXVAL as MJ_MAXVAL
-from raywarp.core.kernels.abi.output_layout import (
-  OUT_DEPTH,
-  OUT_DEPTH_RADIAL,
-  OUT_MISS_FAR,
-  OUT_MISS_INF,
-  OUT_SEG,
-  OUT_SEG_SEMANTIC,
-  put1,
-)
-from raywarp.core.kernels.abi.rays import FLEX_HIT, GeometryFields, Hit
-from raywarp.core.kernels.abi.structs import CameraFields, Cameras, OutputArrays, i32s
-from raywarp.core.kernels.abi.tables import batched
-from raywarp.core.kernels.abi.toggles import out_half, out_on
+from raywarp.core.kernels.abi.rays import GeometryFields
+from raywarp.core.kernels.abi.structs import BundleFields, CameraFields, Cameras, OutputArrays
 from raywarp.core.kernels.generic import device_generic, specialize
 from raywarp.core.trace.rays.camera import (
   Pixel,
   _sample_offset,
-  buffer_index,
   camera_frame_ray,
   distorted_frame_ray_valid,
-  eye_distance,
   make_camera_ray,
   near_ray_dist,
   thin_lens_ray,
@@ -214,7 +201,7 @@ bundle_ray_core: Final = _bundle_ray_core
 
 @wp.func(inline=True)
 @device_generic
-def bundle_ray[C: Cameras](
+def bundle_ray[C: BundleFields](
   # Model:
   cams: C,
   # In:
@@ -268,7 +255,7 @@ def _bundle_cone_core(
 
 @wp.func(inline=True)
 @device_generic
-def bundle_cone[C: Cameras](
+def bundle_cone[C: BundleFields](
   # Model:
   cams: C,
   # In:
@@ -352,7 +339,7 @@ def make_bundle_primary_ray(*, ray_dof: bool = True):
 
   @wp.func
   @device_generic
-  def _bundle_primary_ray[C: Cameras](
+  def _bundle_primary_ray[C: BundleFields](
     # Model:
     cams: C,
     # In:
@@ -407,45 +394,3 @@ def make_camera_rays(model: CameraModel, *, ray_dof: bool = True):
   if model.bundle:
     return make_bundle_primary_ray(ray_dof=ray_dof), bundle_cone
   return make_pinhole_rays(distortion=model.distortion, ray_dof=ray_dof)
-
-
-@wp.func
-def write_geometry(
-  # Out:
-  out: OutputArrays,
-  # In:
-  worldid: wp.int32,
-  pix: Pixel,
-  hit: Hit,
-  depth_axis: wp.vec3,
-) -> None:
-  """Writes the depth and segment id of a camera ray's first hit (the miss values without one).
-
-  The conventions are the output word's (`output_layout`): a hit's segment id is its row of the
-  id table (`OutputTable.segment_id`: the scene's ids, or the instance index without them), with
-  `OUT_SEG_SEMANTIC` the table's class ids (0 on a miss, flex: `OutputTable.flex_segment`);
-  `OUT_DEPTH_RADIAL` the distance along the ray (else planar); `OUT_MISS_INF` / `OUT_MISS_FAR` the
-  depth of a miss (inf, the camera's zfar; else 0); a float16 depth buffer.
-  """
-  adr = buffer_index(pix)
-  if pix.want_seg and out_on(out.bits, wp.static(OUT_SEG)):
-    semantic = out_on(out.bits, wp.static(OUT_SEG_SEMANTIC))
-    seg = wp.where(semantic, 0, -1)
-    if hit.instance_id == wp.static(FLEX_HIT):
-      seg = out.table.flex_segment + wp.where(semantic, 0, hit.mesh_id)
-    elif hit.instance_id != -1:
-      seg = batched(out.table.segment_id, worldid, hit.instance_id)
-    i32s(out, out.table.seg)[worldid, adr] = seg
-  if pix.want_depth and out_on(out.bits, wp.static(OUT_DEPTH)):
-    depth = wp.float32(0.0)
-    if out_on(out.bits, wp.static(OUT_MISS_INF)):
-      depth = wp.inf
-    elif out_on(out.bits, wp.static(OUT_MISS_FAR)):
-      depth = wp.where(pix.lens.zfar > 0.0, pix.lens.zfar, wp.inf)
-    if hit.instance_id != -1:
-      # From the eye: the ray started on the near plane (`make_camera_rays`).
-      dist = eye_distance(hit.dist, depth_axis, pix.lens.znear)
-      # Planar depth: the distance projected onto the optical axis (-z in the camera frame;
-      # along the ray for bundles, `make_camera_rays`).
-      depth = wp.where(out_on(out.bits, wp.static(OUT_DEPTH_RADIAL)), dist, dist * -depth_axis[2])
-    put1(out, out_half(out.half, wp.static(OUT_DEPTH)), out.table.depth, worldid, adr, depth)

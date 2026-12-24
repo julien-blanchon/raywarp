@@ -57,6 +57,7 @@ from raywarp.core.pipeline.textures.formats import (
   normal_mip_chain,
   pack_channels,
   reduced,
+  select_channels,
   srgb8_mip_chain,
   unit_normals,
   widen_roughness,
@@ -284,7 +285,7 @@ def host_texture(  # noqa: PLR0913 (keyword-only build options)
   elif srgb8 and kept != (0,):  # the texture unit's sRGB read: one color channel, else RGBA
     alpha = NCOLOR if NCOLOR in kept else TEX_LAYOUT_ONE
     kept, layout = (0, 1, 2, NCOLOR), layout_code((0, 1, 2, alpha))
-  stored = np.ascontiguousarray(rgba[..., list(kept)])
+  stored = select_channels(rgba, kept)
   ncolor = sum(1 for c in kept if c < NCOLOR)
   cover = None if coverage is None else bake_cache.texture_digest(coverage)
   height, width = stored.shape[:2]

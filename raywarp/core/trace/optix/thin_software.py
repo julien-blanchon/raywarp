@@ -17,65 +17,51 @@ accumulation.
 from __future__ import annotations
 
 import functools
-import sys
 from typing import TYPE_CHECKING, Final, final
 
 import warp as wp
 
-from raywarp._base.types import NO_SHADOW, ShapeType
+from raywarp._base.identity import Same
+from raywarp._base.types import ShapeType
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.features import PLANES_SOME
 from raywarp.core.kernels.abi.rays import (
-  FLEX_HIT,
   AlphaTest,
   FlexPart,
   SoftwareGeometry,
   no_hit,
   software_geometry_type,
+  widen,
 )
-from raywarp.core.kernels.abi.structs import Cameras
-from raywarp.core.kernels.abi.tables import batched
 from raywarp.core.kernels.generic import concrete
 from raywarp.core.kernels.wf_common import (
-  CAM_DISTORTION,
-  CAM_PINHOLE,
   CL_FLAG_UNCULLED,
   FLAG_SHIFT,
-  SH_FLAG_BUDGET,
   SH_FLAG_DIRECT,
-  SH_FLAG_INDIRECT,
   SH_FLAG_SHADOW_AOV,
-  SH_FLAG_SOFT,
   SH_FLAG_TINTED,
   SH_FLAG_TRANSLUCENT,
   THIN_ALPHA_CUTOUT,
   THIN_BAKE_MASK,
-  THIN_CENTRED_FIRST,
   THIN_CULL,
   THIN_TRANSLUCENT_SHADOWS,
   WF_MODULE_OPTIONS,
   WORLD_MASK,
   ClosestBatch,
   ShadowBatch,
-  VisBuffer,
-  WavefrontChunk,
   WavefrontGeo,
-  _apply_jitter,
-  _apply_rolling_shutter,
-  _scatter_soft_shadow_hit,
   encode_vis_hit,
 )
 from raywarp.core.kernels.wf_common import (
-  wf_atomic_add_f32 as _atomic_add_f32,
+  warp_atomic_add_vec3 as _atomic_add_vec3,
 )
 from raywarp.core.kernels.wf_common import (
-  wf_atomic_add_vec3 as _atomic_add_vec3,
+  wf_atomic_add_f32 as _atomic_add_f32,
 )
 from raywarp.core.pipeline.platform.device import device_caps, launch_bands
 from raywarp.core.shade.materials.octahedral import unpack_unit
 from raywarp.core.trace import frame_structs
 from raywarp.core.trace.accel import deformable_bvh, nodes, packed, query
-from raywarp.core.trace.rays import camera, primary
 
 if TYPE_CHECKING:
   from raywarp.core.pipeline.frame import Frame
@@ -86,11 +72,8 @@ wp.set_module_options(dict(WF_MODULE_OPTIONS))
 # Block size for software thin BVH kernels on CUDA: keeps `ordered.py`'s 32-bit `__shared__`
 # `NearStack` (`32 * 64 * (4 + 4) = 16 KiB`) below the 24 KiB SMEM cliff with 0 bank conflicts.
 SW_THIN_BLOCK_DIM: Final = 64
-# Warp-coherent 2D pixel tile dimensions for primary rays (8x4 = 32 threads = 1 warp).
-SW_TILE_W: Final = 8
-SW_TILE_H: Final = 4
-SW_TILE_THREADS: Final = SW_TILE_W * SW_TILE_H
-_SW_DEFAULT_BATCH_LAUNCH_CAP: Final = 524_288
+# Threads of one batch launch; each takes every n-th ray of a longer batch.
+_BATCH_LAUNCH_CAP: Final = 524_288
 _SW_CPU_BAND: Final = 1024
 _SW_CPU_BANDS_PER_CORE: Final = 4
 
@@ -113,272 +96,14 @@ def reset_software_thin_compile_count() -> None:
   _SW_THIN_COMPILE_COUNT[0] = 0
 
 
-def _batch_launch_cap() -> int:
-  """Grid-stride batch launch width cap, respecting `wavefront._BATCH_LAUNCH_CAP` overrides."""
-  wf_mod = sys.modules.get("raywarp.core.trace.optix.wavefront")
-  if wf_mod is not None:
-    return int(getattr(wf_mod, "_BATCH_LAUNCH_CAP", _SW_DEFAULT_BATCH_LAUNCH_CAP))
-  return _SW_DEFAULT_BATCH_LAUNCH_CAP
-
-
 def _sw_module_options() -> dict[str, object]:
   """Warp module options for software thin-trace kernels (`block_dim=64`, direct BVH accessors)."""
-  nodes.require_compatible()
   return {**WF_MODULE_OPTIONS, "block_dim": SW_THIN_BLOCK_DIM, "extra_build_options": nodes.BUILD_OPTIONS}
-
-
-@wp.struct
-class TileDispatch:
-  """Compact 24 B zero-idiv 8x4 warp-coherent pixel-tile dispatch metadata for `sw_trace_primary`
-  (`width == 0`: general linear fallback for multi-camera or partial-image chunks)."""
-
-  width: wp.int32
-  height: wp.int32
-  tiles_img_mul: wp.uint32
-  tiles_x_mul: wp.uint32
-  nray_mul: wp.uint32
-  shifts: wp.int32
-
-
-def _fast_div_params(divisor: int) -> tuple[int, int]:
-  """Precomputed `(mul, shift)` for exact unsigned integer division `floor(n / divisor)` over
-  `0 <= n < 2^31` via `(uint64(n) * mul) >> (31 + shift)` with zero hardware `idiv`."""
-  if divisor <= 1:
-    return 1 << 31, 0
-  shift = (divisor - 1).bit_length()
-  mul = ((1 << (31 + shift)) + divisor - 1) // divisor
-  return mul, shift
-
-
-def _make_tile_dispatch(
-  width: int,
-  height: int,
-  chunk_nray: int,
-) -> tuple[TileDispatch, int]:
-  """Builds a compact `TileDispatch` struct and returns `(td, tiles_per_img * 32)` for an 8x4
-  warp-coherent pixel-tile launch."""
-  tiles_x = (width + SW_TILE_W - 1) // SW_TILE_W
-  tiles_y = (height + SW_TILE_H - 1) // SW_TILE_H
-  tiles_per_img = tiles_x * tiles_y
-  ti_mul, ti_shift = _fast_div_params(tiles_per_img)
-  tx_mul, tx_shift = _fast_div_params(tiles_x)
-  nr_mul, nr_shift = _fast_div_params(chunk_nray)
-  td = TileDispatch()
-  td.width = width
-  td.height = height
-  td.tiles_img_mul = wp.uint32(ti_mul)
-  td.tiles_x_mul = wp.uint32(tx_mul)
-  td.nray_mul = wp.uint32(nr_mul)
-  td.shifts = ti_shift | (tx_shift << 8) | (nr_shift << 16)
-  return td, tiles_per_img * SW_TILE_THREADS
-
-
-@wp.func_native(
-  """
-  const unsigned long long prod = (unsigned long long)(unsigned int)n * (unsigned long long)mul;
-  return (int)(prod >> (31u + (unsigned int)shift));
-  """
-)
-def _u32_div(n: int, mul: wp.uint32, shift: int) -> int:
-  """Exact unsigned integer division `floor(n / d)` via precomputed `(mul, shift)` (zero `idiv`)."""
-  ...
-
-
-@wp.func(inline=True)
-def _pixel_to_rayid(rows: int, px: int, py: int, width: int, height: int) -> int:
-  """Exact inverse of `camera.thread_pixel(rows, index, width, height)` (zero `idiv` for rows
-  1/4/8)."""
-  if rows <= 1:
-    return py * width + px
-  if rows == 4:
-    band = py >> 2
-    y_in = py & 3
-    n = wp.min(4, height - (band << 2))
-    return ((band * width) << 2) + px * n + y_in
-  if rows == 8:
-    band = py >> 3
-    y_in = py & 7
-    n = wp.min(8, height - (band << 3))
-    return ((band * width) << 3) + px * n + y_in
-  band = py // rows
-  y_in = py - band * rows
-  n = wp.min(rows, height - band * rows)
-  return band * width * rows + px * n + y_in
-
-
-@functools.cache
-def _make_primary_kernel(  # noqa: C901, PLR0915  # universal primary trace + 8x4 tile dispatch
-  alpha_cutout: bool,
-) -> wp.Kernel:
-  """Builds the universal Stage 1 software primary visibility kernel for `alpha_cutout`
-  (`block_dim=64`, `cuda_max_registers=128`, 8x4 warp-coherent pixel-tile dispatch with zero extra
-  `idiv`, and `start_offset` for CPU multi-core)."""
-  _SW_THIN_COMPILE_COUNT[0] += 1
-  alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
-  closest_fn, _any = query.make_trace(
-    types=_ALL_SHAPE_TYPES,
-    cull_backfaces=True,
-    ordered=True,
-    trees=_UNIVERSAL_TREES,
-    two_sided=True,
-    alpha=alpha,
-    switches=toggles.BACKFACE_CULLING,
-    bound=_UNIVERSAL_BOUND,
-  )
-  closest = query.widen(closest_fn)
-  pinhole_ray, _pc = primary.make_camera_rays(primary.PINHOLE)
-  dist_ray, _dc = primary.make_camera_rays(primary.DISTORTION)
-  bundle_ray, _bc = primary.make_camera_rays(primary.BUNDLE)
-  mod_opts = _sw_module_options()
-
-  @wp.kernel(
-    module="unique",
-    enable_backward=False,
-    grid_stride=False,
-    cuda_max_registers=128,
-    module_options=mod_opts,
-  )
-  @concrete(geo=_LIVE_SW_GEO)
-  def sw_trace_primary(  # noqa: C901, PLR0915  # 8x4 tiled + linear primary visibility kernel
-    geo: SoftwareGeometry,
-    cams: Cameras,
-    chunk: WavefrontChunk,
-    spp: int,
-    start_offset: int,
-    td: TileDispatch,
-    vis: VisBuffer,
-  ):
-    """Universal software Stage 1 primary visibility trace populating `VisBuffer` (16 B/sample).
-
-    When `td.width > 0`, maps each 32-thread warp to an 8x4 2D pixel tile of one `(world, sub)`
-    using bitshifts and precomputed reciprocal multiplies (zero `idiv` in the tile path) and
-    writes into the exact canonical `VisBuffer` slot for pixel-identical Stage 2/4 parity.
-    """
-    spp2 = spp * spp
-    slot = int(0)
-    worldid = int(-1)
-    camid = int(-1)
-    px = int(0)
-    py = int(0)
-    width = int(0)
-    height = int(0)
-    sub = int(0)
-
-    if td.width > 0:
-      tid = start_offset + wp.tid()
-      warp_id = tid >> 5
-      lane = tid & 31
-      lx = lane & 7
-      ly = lane >> 3
-      tiles_x = (td.width + 7) >> 3
-      tiles_per_img = tiles_x * ((td.height + 3) >> 2)
-      ws = _u32_div(warp_id, td.tiles_img_mul, td.shifts & 0xFF)
-      tile_idx = warp_id - ws * tiles_per_img
-      ty = _u32_div(tile_idx, td.tiles_x_mul, (td.shifts >> 8) & 0xFF)
-      tx = tile_idx - ty * tiles_x
-      px = (tx << 3) | lx
-      py = (ty << 2) | ly
-      if px >= td.width or py >= td.height:
-        return
-      if spp == 1:
-        w_local, sub = ws, 0
-      elif spp == 2:
-        w_local, sub = ws >> 2, ws & 3
-      elif spp == 4:
-        w_local, sub = ws >> 4, ws & 15
-      else:
-        w_local = ws // spp2
-        sub = ws - w_local * spp2
-      if w_local >= chunk.chunk_worlds:
-        return
-      out_unit = chunk.world_offset + w_local
-      worldid = camera.launch_world(cams, out_unit)
-      ord_vec = cams.order[0]
-      rows = camera.order_rows(ord_vec)
-      out_ray = _pixel_to_rayid(rows, px, py, td.width, td.height)
-      group = camera.order_worlds(ord_vec[0])
-      if group == 1:
-        slot = (w_local * chunk.chunk_nray + out_ray) * spp2 + sub
-      else:
-        first = out_unit & (-group)
-        size = wp.min(group, chunk.nunit - first)
-        r = out_ray * size + (out_unit - first)
-        src_u_rel = _u32_div(r, td.nray_mul, (td.shifts >> 16) & 0xFF)
-        src_ray = r - src_u_rel * chunk.chunk_nray
-        src_w_local = first + src_u_rel - chunk.world_offset
-        slot = (src_w_local * chunk.chunk_nray + src_ray) * spp2 + sub
-      if worldid < 0:
-        encode_vis_hit(vis, slot, no_hit(0.0))
-        return
-      camid = 0
-      width = td.width
-      height = td.height
-    else:
-      slot = start_offset + wp.tid()
-      total = chunk.chunk_worlds * chunk.chunk_nray * spp2
-      if slot >= total:
-        return
-      pix_idx = slot // spp2
-      sub = slot - pix_idx * spp2
-      w_local = pix_idx // chunk.chunk_nray
-      local_ray = pix_idx - w_local * chunk.chunk_nray
-      unit = chunk.world_offset + w_local
-      rayid = chunk.ray_offset + local_ray
-      worldid, rayid = camera.launch_ids(cams, chunk.nunit, unit, rayid)
-      if worldid < 0:
-        encode_vis_hit(vis, slot, no_hit(0.0))
-        return
-      loc = camera.locate_ray(cams, camera.order_rows(cams.order[0]), rayid)
-      if loc[0] == -1:
-        encode_vis_hit(vis, slot, no_hit(0.0))
-        return
-      camid = loc[0]
-      px = loc[1]
-      py = loc[2]
-      width = cams.camera_res[camid][0]
-      height = cams.camera_res[camid][1]
-
-    pix = camera.Pixel()
-    pix.camid = camid
-    pix.worldid = worldid
-    pix.lens = cams.lens[camid]
-    pix.width = width
-    pix.height = height
-    pix.px = px
-    pix.py = py
-    pix.pixelid = py * width + px
-    pix.fovy = batched(cams.camera_fovy, worldid, camid)
-    pix.intrinsics = batched(cams.camera_intrinsics, worldid, camid)
-    pix.distortion = batched(cams.camera_distortion, worldid, camid)
-    pix.rot = cams.camera_rot[worldid, camid]
-    pix.pos = cams.camera_pos[worldid, camid]
-    pix = _apply_rolling_shutter(pix, chunk.prev_camera, chunk.prev_count, worldid)
-    pix = _apply_jitter(pix, chunk.jitter, worldid)
-
-    centred = spp > 1 and (chunk.trace_flags & wp.static(THIN_CENTRED_FIRST)) != 0
-    if sub == 0 and (spp == 1 or centred):
-      sd, sx, sy = 1, 0, 0
-    elif spp == 2:
-      sd, sx, sy = 2, sub & 1, sub >> 1
-    elif spp == 4:
-      sd, sx, sy = 4, sub & 3, sub >> 2
-    else:
-      sd, sx, sy = spp, sub % spp, sub // spp
-    if chunk.cam_model == wp.static(CAM_PINHOLE):
-      origin, direction, max_dist, _axis = pinhole_ray(cams, pix, sd, sx, sy)
-    elif chunk.cam_model == wp.static(CAM_DISTORTION):
-      origin, direction, max_dist, _axis = dist_ray(cams, pix, sd, sx, sy)
-    else:
-      origin, direction, max_dist, _axis = bundle_ray(cams, pix, sd, sx, sy)
-    hit = closest(geo, worldid, origin, direction, max_dist)
-    encode_vis_hit(vis, slot, hit)
-
-  return sw_trace_primary
 
 
 @functools.cache
 def _make_closest_kernel(alpha_cutout: bool) -> wp.Kernel:
-  """Builds the universal Stage 3B/3C/GI/Area software closest-hit batch kernel for
+  """Builds the software closest-hit batch kernel for
   `alpha_cutout` (`block_dim=64`, `cuda_max_registers=128`)."""
   _SW_THIN_COMPILE_COUNT[0] += 1
   alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
@@ -402,8 +127,8 @@ def _make_closest_kernel(alpha_cutout: bool) -> wp.Kernel:
     switches=0,
     bound=_UNIVERSAL_BOUND,
   )
-  closest = query.widen(closest_fn)
-  closest_unculled = query.widen(closest_unc_fn)
+  closest = widen(closest_fn)
+  closest_unculled = widen(closest_unc_fn)
   mod_opts = _sw_module_options()
 
   @wp.kernel(
@@ -433,7 +158,7 @@ def _make_closest_kernel(alpha_cutout: bool) -> wp.Kernel:
       else:
         origin = wp.vec3(r0[0], r0[1], r0[2])
         direction = cb.direction[i]
-        wf = cb.meta[i][0]
+        wf = cb.meta[i]
         worldid = wf & wp.static(WORLD_MASK)
         flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
         if (flags & wp.static(CL_FLAG_UNCULLED)) != 0:
@@ -447,15 +172,13 @@ def _make_closest_kernel(alpha_cutout: bool) -> wp.Kernel:
 
 
 @functools.cache
-def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow batch kernel factory)
-  alpha_cutout: bool, translucent: bool
-) -> wp.Kernel:
-  """Builds the universal Stage 3A/GI/Grid/Area software shadow batch kernel for `(alpha_cutout,
+def _make_shadow_kernel(alpha_cutout: bool, translucent: bool) -> wp.Kernel:
+  """Builds the software shadow batch kernel for `(alpha_cutout,
   translucent)` (`block_dim=64`, `cuda_max_registers=80`). Both opaque
   `any_hit` and translucent `shadow_fn` honor runtime `BACKFACE_CULLING` (set from `THIN_CULL`)."""
   _SW_THIN_COMPILE_COUNT[0] += 1
   alpha = AlphaTest(live_uv=True, world_uv=True) if alpha_cutout else None
-  closest_fn, any_fn = query.make_trace(
+  _closest, any_fn = query.make_trace(
     types=_ALL_SHAPE_TYPES,
     cull_backfaces=True,
     ordered=False,
@@ -465,10 +188,9 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
     switches=toggles.BACKFACE_CULLING,
     bound=_UNIVERSAL_BOUND,
   )
-  closest_hit = query.widen(closest_fn)
-  any_hit = query.widen(any_fn)
+  any_hit = widen(any_fn)
   shadow_fn = (
-    query.widen(
+    widen(
       query.make_shadow(
         types=_ALL_SHAPE_TYPES,
         trees=_UNIVERSAL_TREES,
@@ -509,39 +231,13 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
     module_options=mod_opts,
   )
   @concrete(geo=_LIVE_SW_GEO)
-  def sw_trace_shadow_batch(  # noqa: C901 (direct + compacted soft/hard shadow scatter)
+  def sw_trace_shadow_batch(
     geo: SoftwareGeometry,
     sq: ShadowBatch,
-    direct: int,
     start_offset: int,
     stride: int,
   ):
     """Universal software shadow trace (1-to-1 direct or grid-stride thread-safe atomic scatter)."""
-    if direct != 0:
-      i = start_offset + wp.tid()
-      if i >= sq.capacity:
-        return
-      r0 = sq.ray0[i]
-      max_dist = r0[3]
-      if max_dist <= 0.0:
-        return
-      origin = wp.vec3(r0[0], r0[1], r0[2])
-      weight = sq.weight[i]
-      meta = sq.meta[i]
-      wf = meta[0]
-      worldid = wf & wp.static(WORLD_MASK)
-      flags = (wf >> wp.static(FLAG_SHIFT)) & 0xFF
-      dst = meta[1]
-      direction = unpack_unit(wp.cast(meta[2], wp.uint32))
-      vis = _sw_shadow_eval_vis(geo, worldid, flags, origin, direction, max_dist)
-      if vis[0] == 0.0 and vis[1] == 0.0 and vis[2] == 0.0:
-        return
-      contrib = wp.cw_mul(weight, vis)
-      sq.accum_hdr[dst] = sq.accum_hdr[dst] + contrib
-      if (flags & wp.static(SH_FLAG_DIRECT)) != 0:
-        sq.accum_direct[dst] = sq.accum_direct[dst] + contrib
-      return
-
     n = wp.min(sq.count[0], sq.capacity)
     step = wp.max(stride, 1)
     i = start_offset + wp.tid()
@@ -558,26 +254,14 @@ def _make_shadow_kernel(  # noqa: C901, PLR0915 (direct + grid-stride shadow bat
         dst = meta[1]
         direction = unpack_unit(wp.cast(meta[2], wp.uint32))
         vis = _sw_shadow_eval_vis(geo, worldid, flags, origin, direction, max_dist)
-        if (flags & wp.static(SH_FLAG_SOFT)) != 0:
-          t_blk = float(-1.0)
-          if wp.max(vis[0], wp.max(vis[1], vis[2])) <= 0.001:
-            hb = closest_hit(geo, worldid, origin, direction, max_dist)
-            if hb.instance_id != -1:
-              if hb.instance_id == wp.static(FLEX_HIT) or (geo.instance_twosided[hb.instance_id] & wp.static(NO_SHADOW)) == 0:
-                t_blk = hb.dist
-          _scatter_soft_shadow_hit(sq, i, weight, vis, t_blk)
         if vis[0] != 0.0 or vis[1] != 0.0 or vis[2] != 0.0:
           contrib = wp.cw_mul(weight, vis)
-          if (flags & wp.static(SH_FLAG_BUDGET)) != 0:
-            _atomic_add_vec3(sq.budget_vis, dst, contrib)
-          elif (flags & wp.static(SH_FLAG_SHADOW_AOV)) != 0:
+          if (flags & wp.static(SH_FLAG_SHADOW_AOV)) != 0:
             _atomic_add_f32(sq.shadow_aov, dst, (contrib[0] + contrib[1] + contrib[2]) * wp.static(1.0 / 3.0))
           else:
             _atomic_add_vec3(sq.accum_hdr, dst, contrib)
             if (flags & wp.static(SH_FLAG_DIRECT)) != 0:
               _atomic_add_vec3(sq.accum_direct, dst, contrib)
-            if (flags & wp.static(SH_FLAG_INDIRECT)) != 0:
-              _atomic_add_vec3(sq.accum_indirect, dst, contrib)
       i += step
 
   return sw_trace_shadow_batch
@@ -652,7 +336,7 @@ class SoftwareThinTracer:
     """Creates a universal software thin tracer executing on `device`."""
     self.device = device
     self._is_cpu = device_caps(device).kind == "cpu"
-    self._geo_cache: dict[tuple[bool, bool], tuple[Frame, tuple[object, ...], SoftwareGeometry]] = {}
+    self._geo_cache: dict[tuple[bool, bool], tuple[tuple[object, ...], SoftwareGeometry]] = {}
     self._hidden_flex: tuple[int, wp.array[FlexPart, [int]]] | None = None
 
   def _get_hidden_flex(self, ctx: FrameContext) -> wp.array[FlexPart, [int]] | None:
@@ -675,89 +359,36 @@ class SoftwareThinTracer:
     flex_ptr = int(sw.bvh.deformables.parts.ptr or 0) if sw.bvh is not None else 0
     rot_ptr = int(sw.rot_trace.ptr or 0) if sw.rot_trace is not None else 0
     mesh_ptr = int(sw.mesh_bvh_id.ptr or 0)
-    key: tuple[object, ...] = (ctx.generation, id(frame), bvh_id, shared_bvh_id, flex_ptr, rot_ptr, mesh_ptr)
+    key: tuple[object, ...] = (ctx.generation, Same(frame), bvh_id, shared_bvh_id, flex_ptr, rot_ptr, mesh_ptr)
     slot = (bake, cull)
     cached = self._geo_cache.get(slot)
-    if cached is not None and cached[1] == key and frame.same(cached[0]):
-      return cached[2]
+    if cached is not None and cached[0] == key:
+      return cached[1]
     hidden = self._get_hidden_flex(ctx) if bake else None
     sw_geo = _build_universal_sw_geo(ctx, frame, cull=cull, hidden_flex=hidden)
-    self._geo_cache[slot] = (frame, key, sw_geo)
+    self._geo_cache[slot] = (key, sw_geo)
     return sw_geo
 
   def _use_bands(self) -> bool:
     """Whether to fan launches across CPU cores."""
     return self._is_cpu
 
-  def trace_primary(
-    self,
-    ctx: FrameContext,
-    frame: Frame,
-    geo: WavefrontGeo,  # noqa: ARG002
-    cams: Cameras,
-    chunk: WavefrontChunk,
-    vis: VisBuffer,
-    spp: int,
-  ) -> None:
-    """Traces Stage 1 primary visibility rays through universal software BVHs into `vis`."""
-    spp2 = spp * spp
-    total = chunk.chunk_worlds * chunk.chunk_nray * spp2
-    if total <= 0:
-      return
-    td = TileDispatch()
-    launch_n = total
-    sizes = getattr(ctx.cameras, "sizes", ())
-    if (
-      len(sizes) == 1
-      and cams.nrender == 1
-      and chunk.ray_offset == 0
-      and chunk.chunk_nray == sizes[0][0] * sizes[0][1]
-      and (chunk.chunk_worlds == chunk.nunit or chunk.nunit < camera.MIXED_WORLDS)
-    ):
-      w, h = int(sizes[0][0]), int(sizes[0][1])
-      td, tile_threads = _make_tile_dispatch(w, h, chunk.chunk_nray)
-      launch_n = chunk.chunk_worlds * spp2 * tile_threads
-    alpha_cutout = bool(chunk.trace_flags & THIN_ALPHA_CUTOUT)
-    bake = bool(chunk.trace_flags & THIN_BAKE_MASK)
-    cull = bool(chunk.trace_flags & THIN_CULL)
-    k_prim = _make_primary_kernel(alpha_cutout)
-    sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
-    if self._use_bands():
-
-      def _band(a: int, b: int) -> None:
-        wp.launch(k_prim, dim=b - a, inputs=[sw_geo, cams, chunk, spp, a, td, vis], device=self.device)
-
-      launch_bands(
-        k_prim.module, device=self.device, n=launch_n, launch=_band, min_band=_SW_CPU_BAND, per_core=_SW_CPU_BANDS_PER_CORE
-      )
-    else:
-      wp.launch(
-        k_prim,
-        dim=launch_n,
-        inputs=[sw_geo, cams, chunk, spp, 0, td, vis],
-        block_dim=SW_THIN_BLOCK_DIM,
-        device=self.device,
-      )
-
   def trace_closest_batch(
     self,
     ctx: FrameContext,
     frame: Frame,
     geo: WavefrontGeo,  # noqa: ARG002
-    cams: Cameras,  # noqa: ARG002
-    chunk: WavefrontChunk,
+    trace_flags: int,
     cb: ClosestBatch,
     *,
-    max_count: int | None = None,
+    max_count: int,
   ) -> None:
-    """Traces Stage 3B/3C/GI/Area closest-hit batch `cb` through universal software BVHs
+    """Traces closest-hit batch `cb` through the software BVHs
     (zero D2H syncs on CUDA; multi-core banded on CPU)."""
-    alpha_cutout = bool(chunk.trace_flags & THIN_ALPHA_CUTOUT)
-    bake = bool(chunk.trace_flags & THIN_BAKE_MASK)
-    cull = bool(chunk.trace_flags & THIN_CULL)
-    cap_limit = _batch_launch_cap()
-    cap = cb.capacity if max_count is None else min(cb.capacity, max_count)
-    launch_n = min(cap, cap_limit)
+    alpha_cutout = bool(trace_flags & THIN_ALPHA_CUTOUT)
+    bake = bool(trace_flags & THIN_BAKE_MASK)
+    cull = bool(trace_flags & THIN_CULL)
+    launch_n = min(cb.capacity, max_count, _BATCH_LAUNCH_CAP)
     if launch_n <= 0:
       return
     k_closest = _make_closest_kernel(alpha_cutout)
@@ -789,31 +420,26 @@ class SoftwareThinTracer:
     ctx: FrameContext,
     frame: Frame,
     geo: WavefrontGeo,  # noqa: ARG002
-    cams: Cameras,  # noqa: ARG002
-    chunk: WavefrontChunk,
+    trace_flags: int,
     sq: ShadowBatch,
     *,
-    max_count: int | None = None,
-    direct: bool = False,
+    max_count: int,
   ) -> None:
-    """Traces Stage 3A/GI/Grid/Area shadow batch `sq` through universal software BVHs
+    """Traces shadow batch `sq` through the software BVHs
     (zero D2H syncs on CUDA; multi-core banded on CPU; honors `THIN_CULL` & `THIN_BAKE_MASK`)."""
-    alpha_cutout = bool(chunk.trace_flags & THIN_ALPHA_CUTOUT)
-    translucent = bool(chunk.trace_flags & THIN_TRANSLUCENT_SHADOWS)
-    bake = bool(chunk.trace_flags & THIN_BAKE_MASK)
-    cull = bool(chunk.trace_flags & THIN_CULL)
-    cap_limit = _batch_launch_cap()
-    cap = sq.capacity if max_count is None else min(sq.capacity, max_count)
-    launch_n = cap if direct else min(cap, cap_limit)
+    alpha_cutout = bool(trace_flags & THIN_ALPHA_CUTOUT)
+    translucent = bool(trace_flags & THIN_TRANSLUCENT_SHADOWS)
+    bake = bool(trace_flags & THIN_BAKE_MASK)
+    cull = bool(trace_flags & THIN_CULL)
+    launch_n = min(sq.capacity, max_count, _BATCH_LAUNCH_CAP)
     if launch_n <= 0:
       return
     k_shadow = _make_shadow_kernel(alpha_cutout, translucent)
     sw_geo = self._sw_geo(ctx, frame, bake=bake, cull=cull)
-    direct_i = int(direct)
     if self._use_bands():
 
       def _band(a: int, b: int) -> None:
-        wp.launch(k_shadow, dim=b - a, inputs=[sw_geo, sq, direct_i, a, launch_n], device=self.device)
+        wp.launch(k_shadow, dim=b - a, inputs=[sw_geo, sq, a, launch_n], device=self.device)
 
       launch_bands(
         k_shadow.module,
@@ -827,7 +453,7 @@ class SoftwareThinTracer:
       wp.launch(
         k_shadow,
         dim=launch_n,
-        inputs=[sw_geo, sq, direct_i, 0, launch_n],
+        inputs=[sw_geo, sq, 0, launch_n],
         block_dim=SW_THIN_BLOCK_DIM,
         device=self.device,
       )

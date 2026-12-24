@@ -144,11 +144,8 @@ def test_constructor_bound_buffers_allocate_nothing(monkeypatch):
 
 @pytest.mark.skipif(not wp.is_cuda_available(), reason="CUDA required")
 @pytest.mark.parametrize("traversal", ["software", "optix"])
-@pytest.mark.parametrize("order", ["tiled", "world"])
-def test_hwc_device_motion_reset_graph_and_rebinding(
-  traversal: Literal["software", "optix"], order: Literal["tiled", "world"]
-) -> None:
-  """Both raygen index orders preserve full RGB and detect replaced output bindings."""
+def test_hwc_device_motion_reset_graph_and_rebinding(traversal: Literal["software", "optix"]) -> None:
+  """Replays preserve full RGB and detect replaced output bindings."""
   if traversal == "optix" and not device_caps("cuda:0").optix.available:
     pytest.skip("OptiX unavailable")
   xml = XML.replace(
@@ -163,7 +160,7 @@ def test_hwc_device_motion_reset_graph_and_rebinding(
       cameras=["cam", "top"],
       cam_res=(16, 12),
       aa=rw.settings.AntiAliasing(spp=1),
-      performance=rw.settings.Performance(traversal=traversal, render_order=order),
+      performance=rw.settings.Performance(traversal=traversal),
     )
     baseline = prepare(outputs=rw.Outputs(rgb=rw.settings.ColorOutput()))
     candidate = prepare(outputs=rw.Outputs(rgb=RGB3))

@@ -1,9 +1,5 @@
-"""Inline fast-path tier dispatch, scene-capability derivation, and Wavefront struct builders.
-
-Extracted from `wavefront.py` so dispatch gates (`inline_fast_tier`,
-`_rich_cam_model_id`) and Wavefront struct/chunk builders live in a
-focused, acyclic module shared by both `wavefront.py` and `gi_rays.py`.
-"""
+"""Which programs a frame uses (`inline_fast_tier`, `pixel_raygens`), what its scene needs of them,
+and the structs that programs and ray batches read (`build_wavefront_structs`)."""
 
 from __future__ import annotations
 
@@ -15,7 +11,6 @@ import numpy as np
 import warp as wp
 
 from raywarp.core.build.variants import tiers
-from raywarp.core.kernels import wf_secondary
 from raywarp.core.kernels.abi import toggles
 from raywarp.core.kernels.abi.output_layout import (
   OUT_FIRST,
@@ -24,7 +19,6 @@ from raywarp.core.kernels.abi.output_layout import (
 from raywarp.core.kernels.abi.rays import FlexPart
 from raywarp.core.kernels.abi.structs import Cameras, EnvironmentArrays, OutputArrays
 from raywarp.core.kernels.wf_common import (
-  CAM_BUNDLE,
   CAM_DISTORTION,
   CAM_PINHOLE,
   THIN_ALPHA_CUTOUT,
@@ -45,13 +39,12 @@ from raywarp.core.kernels.wf_common import (
   WAVEFRONT_FEATURES,
   ClosestBatch,
   VisBuffer,
-  WavefrontChunk,
   WavefrontGeo,
 )
+from raywarp.core.pipeline.derive.fields import reads_shininess
 from raywarp.core.pipeline.frame import fields_changing
 from raywarp.core.pipeline.platform import bake_cache
 from raywarp.core.pipeline.platform.device import host_copy
-from raywarp.core.post.temporal.state import PrevCamera
 from raywarp.core.shade.lights import punctual
 from raywarp.core.shade.lights.punctual import Lights
 from raywarp.core.shade.materials.material import LayeredMaterials, Materials
@@ -75,64 +68,28 @@ def inline_fast_tier(
   out_bits: int,
   has_reflective: bool = False,
   max_rays_per_caster: int = 1,
-) -> Literal["none", "fast", "rich"]:
-  """Classifies `ctx` into the 2-module OptiX inline fast path:
-  - `"fast"`: core 1-SPP opaque pinhole PBR or geometry-only depth/seg (`raywarp_optix_thin_fast`)
-  - `"rich"`: lazy companion (`raywarp_optix_thin_fast_rich`) for `BALANCED` reflections,
-    `QUALITY` glass/translucent layers, thread-per-sample `aa.spp > 1`, `DISTORTION`/fisheye
-    cameras, extra AOVs (`normal`/`albedo`/`position`/`uv`/`roughness`/`metallic`/`emission`/
-    `semantic`/`material`), or 1-SPP TAA/motion
-  - `"none"`: seamless Wavefront fallback (volumetric fog, area/IES/linked/visible lights,
-    `nlight > 16`, alpha-cutout, deformables, etc.).
-  """
+) -> Literal["fast", "rich"]:
+  """The programs that render `ctx`: `"rich"` (`thin_fast_rich_programs`) handles every frame,
+  `"fast"` (`thin_fast_programs`, OptiX only) is quicker and handles the plain ones: one sample per
+  pixel, a pinhole camera, no reflection, glass, motion or output beyond its own."""
   eff = ctx.effective
   s = ctx.settings
-  if ctx.camera_model == primary.BUNDLE:
-    return "none"
-  has_flex = ctx.scene.deformables.count > 0
-  if has_flex and any(int(d) == 1 for d in ctx.scene.deformables.dim):
-    return "none"
   has_ray_rs = s.sensor.ray_rolling_shutter and s.sensor.rolling_shutter > 0.0
   has_dof_ray = s.post.dof_aperture > 0.0
 
-  is_dist = ctx.camera_model == primary.DISTORTION
+  not_pinhole = ctx.camera_model != primary.PINHOLE
   has_extra_aovs = (out_bits & _RICH_EXTRA_AOV_BITS) != 0
   has_motion = ctx.history is not None or eff.motion
   has_cutout = eff.alpha_cutout or eff.opacity_map
 
   # Geometry-only renders (e.g. Outputs.of("depth") / Outputs.of("depth", "seg")):
   if not eff.any_rgb:
-    if has_motion or is_dist or has_extra_aovs or has_cutout or has_ray_rs or has_dof_ray:
+    if has_motion or not_pinhole or has_extra_aovs or has_cutout or has_ray_rs or has_dof_ray:
       return "rich"
     return "fast"
 
-  if s.aa.spp < 1:
-    return "none"
-  if not eff.unlit and s.reflections.enabled:
-    if s.reflections.shadows not in ("off", "sun") or eff.reflection_shadows > 1:
-      return "none"
   has_light_grid = not eff.unlit and eff.culling
   has_light_linking = not eff.unlit and (eff.light_linking or ctx.tables.linking_active)
-  if not eff.unlit and ctx.scene.nlight > thin_fast_programs.MAX_FAST_LIGHTS and not has_light_grid:
-    return "none"
-  if (
-    not eff.unlit
-    and (
-      eff.light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
-      or eff.hit_light_cap > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX
-    )
-    and (has_light_grid or ctx.scene.nlight > thin_fast_rich_programs.RICH_LIGHT_CAP_MAX)
-  ):
-    return "none"
-
-  if (
-    eff.reflection_shadows > 1
-    or (eff.shadows and eff.budget > thin_fast_programs.FAST_SHADOW_BUDGET_MAX)
-    or eff.shadow_samples > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES
-    or max_rays_per_caster > thin_fast_rich_programs.RICH_MAX_SHADOW_SAMPLES
-  ):
-    return "none"
-
   has_full_glass = eff.transmissive or eff.refraction or eff.glass_shapes
 
   soft_casters = _derive_scene_caps(ctx, _cached_static_scene_caps(ctx)).has_soft_casters
@@ -158,6 +115,7 @@ def inline_fast_tier(
         or has_light_grid
         or has_light_linking
         or (0 < eff.light_cap < ctx.scene.nlight)
+        or (eff.shadows and eff.budget > thin_fast_programs.FAST_SHADOW_BUDGET_MAX)
         or eff.light_panels
         or has_soft_shadows
         or (eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
@@ -179,7 +137,7 @@ def inline_fast_tier(
     or has_full_glass
     or need_refl
     or need_rich_lighting
-    or is_dist
+    or not_pinhole
     or has_extra_aovs
     or has_motion
     or has_dof_ray
@@ -189,19 +147,12 @@ def inline_fast_tier(
   return "fast"
 
 
-def _camera_model_id(model: primary.CameraModel) -> int:
-  """Runtime camera model enum for `WavefrontChunk.cam_model`."""
-  if model == primary.DISTORTION:
-    return CAM_DISTORTION
-  if model == primary.BUNDLE:
-    return CAM_BUNDLE
-  return CAM_PINHOLE
-
-
 def _rich_cam_model_id(ctx: FrameContext) -> int:
   """Bound-folded single-projection camera model id for `thin_fast_rich` so OptiX LLVM compiles
-  ONLY the active lens model (`OPENCV`, `FISHEYE`, `FTHETA`, or `DOUBLE_SPHERE`)."""
-  if ctx.camera_model != primary.DISTORTION:
+  ONLY the active lens model (`OPENCV`, `FISHEYE`, `FTHETA`, `DOUBLE_SPHERE` or `BUNDLE`)."""
+  if ctx.camera_model == primary.BUNDLE:
+    return thin_fast_rich_programs.RICH_CAM_BUNDLE
+  if ctx.camera_model == primary.PINHOLE:
     return CAM_PINHOLE
   projs = {s.projection for s in ctx.cameras.specs}
   if projs == {"fisheye"}:
@@ -227,23 +178,11 @@ def _alloc_closest_batch(cap: int, device: wp.Device, *, count: wp.array1d[wp.in
   cb = ClosestBatch()
   cb.ray0 = wp.zeros(cap, dtype=wp.vec4, device=device)
   cb.direction = wp.zeros(cap, dtype=wp.vec3, device=device)
-  cb.meta = wp.zeros(cap, dtype=wp.vec2i, device=device)
+  cb.meta = wp.zeros(cap, dtype=wp.int32, device=device)
   cb.count = count if count is not None else wp.zeros(1, dtype=wp.int32, device=device)
   cb.capacity = cap
   cb.vis = _alloc_vis(cap, device)
   return cb
-
-
-def _alloc_linked_shadow_state(cap: int, device: wp.Device) -> wf_secondary.LinkedShadowState:
-  """Allocates a fixed-capacity `LinkedShadowState` SoA for 64-bit `shadowLink` walks."""
-  st = wf_secondary.LinkedShadowState()
-  st.origin = wp.zeros(cap, dtype=wp.vec3, device=device)
-  st.direction = wp.zeros(cap, dtype=wp.vec3, device=device)
-  st.remaining = wp.zeros(cap, dtype=wp.float32, device=device)
-  st.vis = wp.zeros(cap, dtype=wp.vec3, device=device)
-  st.active = wp.zeros(cap, dtype=wp.int32, device=device)
-  st.last_inst = wp.zeros(cap, dtype=wp.vec2i, device=device)
-  return st
 
 
 @functools.cache
@@ -271,65 +210,6 @@ def _dummy_int(device_str: str) -> wp.array1d[int]:
 @functools.cache
 def _dummy_int2d(device_str: str) -> wp.array2d[int]:
   return wp.empty((0, 0), dtype=int, device=wp.get_device(device_str))
-
-
-@functools.cache
-def _dummy_prev_camera(device_str: str) -> wp.array2d[PrevCamera]:
-  return wp.empty((0, 0), dtype=PrevCamera, device=wp.get_device(device_str))
-
-
-@functools.cache
-def _dummy_vec2(device_str: str) -> wp.array1d[wp.vec2]:
-  return wp.empty(0, dtype=wp.vec2, device=wp.get_device(device_str))
-
-
-@functools.cache
-def _dummy_f32_1d(device_str: str) -> wp.array1d[wp.float32]:
-  return wp.zeros(1, dtype=wp.float32, device=wp.get_device(device_str))
-
-
-@functools.cache
-def _dummy_i32_1d(device_str: str) -> wp.array1d[wp.int32]:
-  return wp.zeros(1, dtype=wp.int32, device=wp.get_device(device_str))
-
-
-@functools.cache
-def _dummy_u8_2d(device_str: str) -> wp.array2d[wp.uint8]:
-  return wp.empty((0, 0), dtype=wp.uint8, device=wp.get_device(device_str))
-
-
-@functools.cache
-def _dummy_u32_1d(device_str: str) -> wp.array1d[wp.uint32]:
-  return wp.zeros(1, dtype=wp.uint32, device=wp.get_device(device_str))
-
-
-def _new_chunk(
-  device: wp.Device,
-  ctx: FrameContext | None = None,
-  *,
-  shadow_light_idx: wp.array1d[wp.int32] | None = None,
-) -> WavefrontChunk:
-  """Creates a `WavefrontChunk` with temporal, TAA and linking bound."""
-  dev_str = str(wp.get_device(device))
-  chunk = WavefrontChunk()
-  if ctx is not None and ctx.history is not None:
-    tmp = ctx.history.struct
-    chunk.prev_camera = tmp.prev_camera
-    chunk.prev_count = tmp.count
-    chunk.jitter = tmp.jitter if ctx.settings.taa_enabled() else _dummy_vec2(dev_str)
-    chunk.temporal_frame = tmp.frame
-  else:
-    chunk.prev_camera = _dummy_prev_camera(dev_str)
-    chunk.prev_count = _dummy_int2d(dev_str)
-    chunk.jitter = _dummy_vec2(dev_str)
-    chunk.temporal_frame = _dummy_int(dev_str)
-  chunk.shadow_light_idx = shadow_light_idx if shadow_light_idx is not None else _dummy_i32_1d(dev_str)
-  chunk.soft_filter = 0
-  chunk.nray_world = 0
-  chunk.soft_buf = _dummy_u32_1d(dev_str)
-  chunk.unsh_buf = _dummy_u32_1d(dev_str)
-  chunk.soft_meta = _dummy_u32_1d(dev_str)
-  return chunk
 
 
 def _wavefront_word(ctx: FrameContext, scene_flags: SceneFlags | None) -> int:
@@ -360,7 +240,7 @@ def _wavefront_trace_flags(  # noqa: C901 (packs runtime THIN_* bitmask from ctx
   centred: bool,
   bake: bool = False,
 ) -> int:
-  """Runtime `THIN_*` trace bitmask for Stage 1, Stage 3, GI, and light-grid OptiX launches."""
+  """The `THIN_*` flags of a launch (`bake`: of the rays of a bake)."""
   eff = ctx.effective
   flags = 0
   if scene_flags is not None:
@@ -516,14 +396,19 @@ def _derive_scene_caps(ctx: FrameContext, static: _StaticSceneCaps) -> _SceneCap
     max_rays = 1
 
   max_r = ctx.params.reflection_max_roughness
+  live = ctx.per_world_fields | set(ctx.scene.binding.slots(None))
+  # An instance that changes its material takes another of the table, whose lowest roughness counts
+  # already, or none.
+  gloss = live & fields_changing("gloss") - {"instance.material"}
+  no_material = static.has_default_mat or "instance.material" in live
   if not (eff.any_rgb and not eff.unlit and eff.glossy > 0):
     has_refl = False
   elif eff.clearcoat or eff.orm_map:
     has_refl = True
-  elif (ctx.per_world_fields | set(ctx.scene.binding.slots(None))) & fields_changing("gloss"):
+  elif gloss or reads_shininess(ctx.scene, ctx.per_world_fields):
     has_refl = True
   else:
-    has_refl = static.min_roughness < max_r or (0.5 < max_r and static.has_default_mat)
+    has_refl = static.min_roughness < max_r or (0.5 < max_r and no_material)
 
   has_soft_casters = (
     eff.shadows
@@ -552,18 +437,13 @@ def _count_casters_raw(ctx: FrameContext) -> int:
   return min(nlight, base_casters + extra)
 
 
-def _count_casters(ctx: FrameContext) -> int:
-  """Potential shadow-casting light count for `ctx` (cached via `_static_scene_caps`)."""
-  return _cached_static_scene_caps(ctx).n_casters
-
-
 def _max_rays_per_caster(ctx: FrameContext) -> int:
   """Exact upper bound on shadow rays emitted per casting light for `ctx` (1 for hard lights)."""
   return _derive_scene_caps(ctx, _cached_static_scene_caps(ctx)).max_rays_per_caster
 
 
 def _count_dir_casters(ctx: FrameContext, n_casters: int) -> int:
-  """Number of shadow-casting directional lights in `ctx` (the only kind traced in Stage 3B)."""
+  """Number of shadow-casting directional lights in `ctx`."""
   if n_casters <= 0 or ctx.scene.nlight <= 0:
     return 0
   live = ctx.per_world_fields | set(ctx.scene.binding.slots(None))
@@ -679,12 +559,21 @@ def build_wavefront_structs(
   return geo, mats, lit, cams, env, out
 
 
+def casts_shadows(ctx: FrameContext) -> bool:
+  """Whether the frames of `ctx` trace shadow rays to lights."""
+  eff = ctx.effective
+  return eff.any_rgb and not eff.unlit and eff.shadows and ctx.scene.nlight > 0
+
+
 def pixel_raygens(ctx: FrameContext) -> list[str]:
-  """The pixel programs (`RICH_RAYGENS`) the frames of `ctx` launch."""
+  """The pixel programs (`RICH_RAYGENS`) the frames of `ctx` can launch: the reflections' too
+  where no surface sends such a ray yet, since `reflections.max_roughness` changes live."""
   eff = ctx.effective
   seen_glass = eff.any_rgb and (eff.transparency or eff.transmissive or eff.refraction or eff.glass_shapes)
   glass = seen_glass or (eff.any_rgb and eff.shadows and (eff.translucent_shadows or eff.tinted_shadows))
   raygens = [thin_fast_rich_programs.RICH_GLASS if glass else thin_fast_rich_programs.RICH_REFL]
+  if casts_shadows(ctx):
+    raygens.append(thin_fast_rich_programs.RICH_SHADOW)
   if seen_glass:
     raygens.append(thin_fast_rich_programs.RICH_GLASS_WALK)
   if eff.any_rgb and not eff.unlit and eff.glossy > 0:

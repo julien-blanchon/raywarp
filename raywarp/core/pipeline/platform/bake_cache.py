@@ -24,10 +24,12 @@ directory is `cache_dir()` (`RAYWARP_CACHE_DIR`; empty: caching off).
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import functools
 import hashlib
 import operator
+import os
 import re
 import struct
 import threading
@@ -36,16 +38,18 @@ import weakref
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
-from typing import TYPE_CHECKING, Final, Protocol, final
+from typing import TYPE_CHECKING, Final, final
 
 import numpy as np
 import numpy.lib.recfunctions as rfn
 import warp as wp
 
+from raywarp._warp_private import struct_vars
 from raywarp.cache.code_version import code_version
 from raywarp.cache.paths import cache_dir, write_atomic
 from raywarp.cache.prune import keep_under_limit
 from raywarp.core.pipeline.platform.device import device_caps, host_copy
+from raywarp.scene.images.loops import content
 
 if TYPE_CHECKING:
   from raywarp._base.dims import AnyDeviceArray, AnyHostArray
@@ -107,7 +111,7 @@ def array_digest(host: AnyHostArray) -> str:
   a = np.ascontiguousarray(rfn.repack_fields(host, recurse=True) if host.dtype.names else host)
   h = hashlib.blake2b(digest_size=16)
   h.update(repr((str(a.dtype.descr) if a.dtype.names else a.dtype.str, a.shape)).encode())
-  h.update(a.data)
+  h.update(content(a))
   return h.hexdigest()
 
 
@@ -152,7 +156,7 @@ def texture_digest(texels: AnyHostArray, *options: object) -> str:
   """Digest of a texture's texels and creation options (`register_texture`)."""
   h = hashlib.blake2b(digest_size=16)
   h.update(repr((texels.dtype.str, texels.shape, options)).encode())
-  h.update(np.ascontiguousarray(texels).data)
+  h.update(content(np.ascontiguousarray(texels)))
   return h.hexdigest()
 
 
@@ -194,18 +198,6 @@ def _texture(handle: int | wp.Texture) -> str:
   if digest is None:
     raise UncacheableError(f"texture {handle!r} has no registered digest")
   return digest
-
-
-class _StructVar(Protocol):
-  """A field of a Warp struct type (`warp.codegen.Var`: not in the stubs)."""
-
-  type: object
-
-
-def struct_vars(struct: type) -> Mapping[str, _StructVar]:
-  """Field name -> variable of a Warp struct type, in declaration order."""
-  # Warp has no public field table of a struct instance (stub gap WS8 hides the private one).
-  return struct._cls.vars
 
 
 @final
@@ -287,12 +279,12 @@ class Digest:
     # that stores a local struct copies whatever its stack held there).
     a = np.ascontiguousarray(rfn.repack_fields(a, recurse=True) if a.dtype.names else a)
     self.add(str(a.dtype.descr) if a.dtype.names else a.dtype.str, a.shape)  # field names and types, not `|V<n>`
-    self._h.update(a.data)
+    self._h.update(content(a))
     return self
 
   def struct(self, s: object) -> Digest:
     """Hashes every field of a Warp struct instance (nested structs, arrays, textures, scalars)."""
-    for name, var in struct_vars(type(s)).items():
+    for name, var in struct_vars(s).items():
       value = getattr(s, name)
       self.add(name)
       if isinstance(value, wp.array):
@@ -315,7 +307,7 @@ class Digest:
 
 def fields(s: object) -> dict[str, object]:
   """Field name -> value of a Warp struct instance (the table `Digest.struct` hashes)."""
-  return {name: getattr(s, name) for name in struct_vars(type(s))}
+  return {name: getattr(s, name) for name in struct_vars(s)}
 
 
 def _file(kind: str, digest: str) -> Path | None:
@@ -328,7 +320,11 @@ def load(key: Digest | None) -> Bake | None:
   """The stored arrays of a bake, or None (no key, caching off, a miss, or an unreadable file:
   warned, then rebuilt and rewritten by the caller)."""
   path = None if key is None else _file(key.kind, key.hexdigest())
-  return None if path is None else read_arrays(path)
+  found = None if path is None else read_arrays(path)
+  if path is not None and found is not None:
+    with contextlib.suppress(OSError):  # a read-only cache
+      os.utime(path)  # its last use (`cache.prune`)
+  return found
 
 
 def save(key: Digest | None, arrays: Mapping[str, AnyHostArray]) -> None:
@@ -343,12 +339,14 @@ def cached[T](
   key: Digest | None, compute: Callable[[], tuple[T, Mapping[str, AnyHostArray]]], restore: Callable[[Bake], T | None]
 ) -> T:
   """A bake's value: `restore` of its stored arrays (`load`), else the value `compute` returns,
-  whose arrays it stores (`save`). `restore` returns None for arrays it cannot use (computed and
-  stored again)."""
+  whose arrays it stores (`save`). `restore` returns None for arrays it cannot use (warned,
+  computed and stored again)."""
   stored = load(key)
   restored = None if stored is None else restore(stored)
   if restored is not None:
     return restored
+  if key is not None and stored is not None:
+    warnings.warn(f"raywarp cache: unusable {key.kind} entry; rebuilding it", RuntimeWarning, stacklevel=2)
   value, arrays = compute()
   save(key, arrays)
   return value

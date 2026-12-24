@@ -10,17 +10,30 @@ the page's messages (camera, live, refresh, ack) and the server's (frames, statu
 
 from __future__ import annotations
 
+import base64
 import json
+import os
 import select
 import socket
+import struct
 import time
 import urllib.parse
 from typing import BinaryIO, Self, cast
 
 from raywarp.viewer import websocket
-from raywarp.viewer.stream import parse_frame
 
 type Json = dict[str, object]
+
+
+def new_key() -> str:
+  """A client's random `Sec-WebSocket-Key`."""
+  return base64.b64encode(os.urandom(16)).decode()
+
+
+def parse_frame(message: bytes) -> tuple[Json, bytes]:
+  """(info, JPEG) of a frame message (`stream.frame_message`)."""
+  n = struct.unpack(">I", message[:4])[0]
+  return json.loads(message[4 : 4 + n]), message[4 + n :]
 
 
 class StreamClient:
@@ -44,7 +57,7 @@ class StreamClient:
     url = urllib.parse.urlsplit(base)
     sock = socket.create_connection((url.hostname or "127.0.0.1", url.port or 80), timeout=timeout)
     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-    key = websocket.new_key()
+    key = new_key()
     proto = f"Sec-WebSocket-Protocol: raywarp, raywarp-token.{token}\r\n" if token else ""
     request = (
       f"GET /api/stream HTTP/1.1\r\nHost: {url.netloc}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"

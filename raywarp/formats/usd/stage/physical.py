@@ -120,7 +120,7 @@ def _illuminant[R: (Light, EnvironmentLight)](report: LoadReport, prim: Usd.Prim
       report.drop(f"physical:illuminant.{mode}", prim)
       return record
   except (ValueError, TypeError) as e:
-    report.drop("physical:illuminant.invalid", f"{prim.GetPath()}: {e}")
+    report.drop("physical:illuminant.invalid", f"{util.describe(prim)}: {e}")
     return record
   color = tuple(float(c * t) for c, t in zip(record.color, tint, strict=True))
   return dataclasses.replace(record, color=(color[0], color[1], color[2]), enable_color_temperature=False)

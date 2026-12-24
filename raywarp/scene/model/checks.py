@@ -46,7 +46,7 @@ def finite_array(name: str, value: npt.ArrayLike, where: str, *, shape: tuple[in
   a = np.asarray(value, np.float64)
   if shape is not None and a.shape != shape:
     raise ValueError(f"{where}: {name} must have shape {shape}, got {a.shape}")
-  if not np.all(np.isfinite(a)):
+  if not np.isfinite(a).all():
     raise ValueError(f"{where}: {name} must be finite, got {a.tolist() if a.size <= _SHOWN else 'NaN / inf entries'}")
   return a
 
@@ -58,7 +58,7 @@ def color(name: str, value: Sequence[float] | Array, where: str, *, size: int = 
     ValueError: for another size, or a NaN / inf / negative component.
   """
   a = finite_array(name, value, where, shape=(size,))
-  if np.any(a < 0.0):
+  if (a < 0.0).any():
     raise ValueError(f"{where}: {name} must be non-negative, got {a.tolist()}")
   return a
 
@@ -152,13 +152,19 @@ def named[E: enum.IntEnum](
   return found
 
 
+@functools.cache
+def _known_bits(kind: type[enum.IntFlag]) -> int:
+  """Every bit of flag type `kind`."""
+  return functools.reduce(operator.or_, (int(m) for m in kind), 0)
+
+
 def flags[F: enum.IntFlag](name: str, value: SupportsIndex, kind: type[F], *, where: str) -> int:
   """`value` when it sets only bits of flag type `kind`.
 
   Raises:
     ValueError: for a negative value or unknown bits.
   """
-  known = functools.reduce(operator.or_, (int(m) for m in kind), 0)
+  known = _known_bits(kind)
   v = operator.index(value)
   if v < 0 or v & ~known:
     raise ValueError(f"{where}: {name} {v:#x} sets bits outside {kind.__name__} ({known:#x})")
@@ -240,8 +246,8 @@ def _value(name: str, value: float, where: str) -> float:
   return in_range(name, value, where, low=low, high=high)
 
 
-def _color(name: str, value: object, where: str) -> Array:
-  """`value` of color OpenPBR input `name` when an RGB tuple, finite and in its range
+def _color(name: str, value: object, where: str) -> None:
+  """Checks that color OpenPBR input `name` is an RGB tuple, finite and in its range
   (`COLOR_RANGES`).
 
   Raises:
@@ -250,10 +256,10 @@ def _color(name: str, value: object, where: str) -> Array:
   if not isinstance(value, tuple):
     raise ValueError(f"{where}: {name} must be an RGB tuple, got {type(value).__name__} {value!r}")
   low, high = COLOR_RANGES[name]
-  a = finite_array(name, value, where, shape=(3,))
-  if np.any(a < low) or np.any(a > high):
-    raise ValueError(f"{where}: {name} components must be in [{low}, {high}], got {a.tolist()}")
-  return a
+  if len(value) != 3 or not all(map(math.isfinite, value)):  # (three numbers: numpy would be 20 times slower)
+    finite_array(name, value, where, shape=(3,))
+  if not all(low <= v <= high for v in value):
+    raise ValueError(f"{where}: {name} components must be in [{low}, {high}], got {[float(v) for v in value]}")
 
 
 def _ext(ext: RaywarpExt, where: str) -> None:

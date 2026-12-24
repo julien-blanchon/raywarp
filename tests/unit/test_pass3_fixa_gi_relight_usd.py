@@ -11,7 +11,6 @@ import warp as wp
 from PIL import Image
 
 import raywarp as rw
-from raywarp.core.shade.gi import cube as gi_cube
 from raywarp.core.shade.gi import probes as gi_probes
 from raywarp.core.shade.gi import relight as gi_relight
 from raywarp.core.shade.gi import slots as gi_slots
@@ -259,7 +258,6 @@ def test_portal_mis_boundary_samples_have_no_firefly_spike() -> None:
     table: portals_lib.PortalTable,
     origins: wp.array1d[wp.vec3],
     uvs: wp.array1d[wp.vec2],
-    out_hemi_w: wp.array1d[float],
     out_sph_w: wp.array1d[float],
     out_sa: wp.array1d[float],
   ):
@@ -267,9 +265,7 @@ def test_portal_mis_boundary_samples_have_no_firefly_spike() -> None:
     org = origins[i]
     uv = uvs[i]
     # u_pick = 0.05 < PORTAL_SAMPLE_PROB (0.25) -> selects portal 0.
-    _dh, wh = portals_lib.sample_hemisphere_mis(table, org, wp.vec3(0.0, 0.0, 1.0), 0.05, uv[0], uv[1])
     _ds, ws = portals_lib.sample_sphere_mis(table, org, wp.vec3(0.0, 0.0, 1.0), 0.05, uv[0], uv[1])
-    out_hemi_w[i] = wh
     out_sph_w[i] = ws
     out_sa[i] = portals_lib.portal_solid_angle(table.portals[0], org)
 
@@ -295,26 +291,21 @@ def test_portal_mis_boundary_samples_have_no_firefly_spike() -> None:
         origins.append(o)
         uvs.append([u1, u2])
   n = len(origins)
-  out_h = wp.zeros(n, dtype=float, device=dev)
   out_s = wp.zeros(n, dtype=float, device=dev)
   out_sa = wp.zeros(n, dtype=float, device=dev)
   wp.launch(
     _eval_portal_mis,
     dim=n,
     inputs=[table, wp.array(origins, dtype=wp.vec3, device=dev), wp.array(uvs, dtype=wp.vec2, device=dev)],
-    outputs=[out_h, out_s, out_sa],
+    outputs=[out_s, out_sa],
     device=dev,
   )
-  wh = out_h.numpy()
   ws = out_s.numpy()
   sa = out_sa.numpy()
-  assert np.all(np.isfinite(wh)) and np.all(np.isfinite(ws))
+  assert np.all(np.isfinite(ws))
   # Sphere branch: pdf_mix >= 0.25 / sa + 0.75 / (4*pi), so ws <= (1/(4*pi)) / (0.25/sa) = sa / pi!
   upper_s = sa / np.pi + 1e-6
   assert np.all(ws <= upper_s), f"Portal sphere MIS boundary spike: max(ws/upper)={float((ws / upper_s).max()):.2f}"
-  # Hemisphere branch: pdf_cos <= 1/pi, pdf_mix >= 0.25 / sa, so wh <= (1/pi) / (0.25/sa) = 4*sa/pi!
-  upper_h = 4.0 * sa / np.pi + 1e-6
-  assert np.all(wh <= upper_h), f"Portal hemi MIS boundary spike: max(wh/upper)={float((wh / upper_h).max()):.2f}"
 
 
 def test_blend_irradiance_drops_light_met_by_one_ray_only() -> None:
@@ -322,7 +313,7 @@ def test_blend_irradiance_drops_light_met_by_one_ray_only() -> None:
   flame) down to the rest, its hue kept, and keeps all the light of one that two rays meet (a
   window)."""
   dev = wp.get_device("cpu")
-  settings = rw.settings.GI(spacing=1.0, max_probes=1, rays=32, normal_bias=0.0)
+  settings = rw.settings.GI(spacing=1.0, max_probes=1, rays=32)
   vol = gi_probes.Volume()
   pv = rw.core.shade.gi.ProbeVolume(np.zeros(3), np.ones(3), spacing=1.0, cell=0.25, settings=settings, scale=1.0, device=dev)
   pv.directions()
@@ -362,47 +353,6 @@ def test_blend_irradiance_drops_light_met_by_one_ray_only() -> None:
     if len(hit) == 2:
       assert irr_window[t] == pytest.approx(1000.0 * hit.sum() / weight[t, :n].sum(), rel=2e-3)
   _ = vol
-
-
-def test_directional_ao_uses_wall_clamped_lookup_point_with_ao_tex() -> None:
-  """Audit B P1-7: `cube.directional_ao` clamps `q` via `lookup_point` when `has_ao_tex != 0`."""
-  dev = wp.get_device("cpu")
-  # 4x4x4 cube of 1 m cells starting at (0, 0, 0).
-  ct = gi_cube.CubeTexture((0.0, 0.0, 0.0), (1.0, 1.0, 1.0), (4, 4, 4), gi_cube.FACES, dev)
-  # Mark a wall on x=1->2 (+x face of cell (1, 1, 1) has bit 0 set in walls).
-  walls_np = np.zeros((4, 4, 4, 4), dtype=np.uint8)
-  walls_np[1, 1, 1, 0] = 0  # 0 wall distance along +x from cell (1, 1, 1) -> wall right at boundary
-  walls_np[1, 1, 1, 3] = 255
-  assert ct.walls is not None
-  ct.walls.assign(walls_np)
-  ct.set_walls()
-  # AO volume: cell (1, 1, 1) is open (255), cell (2, 1, 1) behind wall is pitch-dark (0).
-  ao_np = np.full((4, 4, 4, 6), 255, dtype=np.uint8)
-  ao_np[:, :, 2:, :] = 0
-  ct.ao.assign(ao_np)
-  ct.set_ao()
-  assert ct.struct.has_ao_tex == 1
-
-  @wp.kernel
-  def _eval_ao(
-    ao_vol: wp.array4d[wp.uint8],
-    cube: gi_cube.Cube,
-    out_with_tex: wp.array1d[float],
-    out_no_tex: wp.array1d[float],
-  ):
-    p = wp.vec3(1.4, 1.5, 1.5)
-    outward = wp.vec3(1.0, 0.0, 0.0)
-    d = wp.vec3(0.0, 0.0, 1.0)
-    out_with_tex[0] = gi_cube.directional_ao(ao_vol, cube, p, d, outward)
-    c2 = cube
-    c2.has_ao_tex = 0
-    out_no_tex[0] = gi_cube.directional_ao(ao_vol, c2, p, d, outward)
-
-  out_tex = wp.zeros(1, dtype=float, device=dev)
-  out_vol = wp.zeros(1, dtype=float, device=dev)
-  wp.launch(_eval_ao, dim=1, inputs=[ct.ao, ct.struct], outputs=[out_tex, out_vol], device=dev)
-  # Both paths use the exact same wall-clamped `lookup_point` coordinates.
-  np.testing.assert_allclose(out_tex.numpy()[0], out_vol.numpy()[0], atol=0.05)
 
 
 def test_cache_keys_usd_digest_and_gi_key(tmp_path: Path) -> None:

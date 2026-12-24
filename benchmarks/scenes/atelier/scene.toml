@@ -19,3 +19,9 @@ fovy = 41.55
 usd = ["*/o_panda_*"]
 pivot = [3.23, 3.6, 0.92]
 turn = 40.0
+
+[robot]  # the arm on the bench; the scene shows it with these joint positions
+model = "franka"
+usd = "*/o_panda_{}_001/*"
+base = [3.23, 3.6, 0.924]
+joints = [0.25, 0.42, -0.12, -2.02, 0.08, 2.46, 0.95, 0.021, 0.021]

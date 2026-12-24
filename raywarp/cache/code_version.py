@@ -9,8 +9,8 @@ from collections.abc import Iterable
 from pathlib import Path
 from typing import Final
 
-# The files of a package `code_version` reads: its Python sources and the MDL modules it ships.
-CODE_SUFFIXES: Final = (".py", ".mdl")
+# The files of a package `code_version` reads: its Python and C++ sources and its MDL modules.
+CODE_SUFFIXES: Final = (".py", ".cpp", ".mdl")
 
 
 def code_digest(files: Iterable[tuple[str, bytes]]) -> str:
