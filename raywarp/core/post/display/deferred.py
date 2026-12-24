@@ -409,7 +409,13 @@ def _finish_pixel(
   )
 
 
-@wp.kernel(module="unique", enable_backward=False, module_options=_DISPLAY_OPTS)
+# Registers of `deferred_taa_display` (128 without a cap). A GPU core holds 65536: two of its blocks
+# of 256 threads at 128 or 96, three at 80. At 64, a fourth costs more than it gives: too many
+# values wait in memory.
+_TAA_REGISTERS: Final = 80
+
+
+@wp.kernel(module="unique", enable_backward=False, module_options=_DISPLAY_OPTS, cuda_max_registers=_TAA_REGISTERS)
 def deferred_taa_display(  # noqa: PLR0915 (one shared-memory tile: TAA + AO + bloom + display)
   # In:
   src: Source,
