@@ -122,7 +122,9 @@ def optix_trace_closest(
   `mask`, ray `world`). The ray starts at the distance `first` of the scene's ray, its distances are
   `scale` times the scene's."""
 
-def optix_trace_any(handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int) -> bool:
+def optix_trace_any(
+  handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int, world: int
+) -> bool:
   """Whether anything is hit in (tmin, tmax) (terminates on the first hit, no hit programs)."""
 
 def optix_trace_any_world(

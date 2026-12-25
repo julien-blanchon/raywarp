@@ -36,6 +36,7 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
   RQ_SHADOW_RAY,
   RQ_SHADOW_RAYS,
   RQ_SHADOW_REST,
+  RQ_SHADOW_SEEN,
   RQ_SHADOW_SHARE,
   RQ_SHADOW_SURFACE,
   RQ_SUM,
@@ -48,11 +49,11 @@ from raywarp.core.trace.optix.device.thin_fast_rich_programs import (
 )
 
 
-def shadow_point_bytes(rays: int, *, surface: bool, rest: bool, head: bool) -> int:
+def shadow_point_bytes(rays: int, *, seen: bool, surface: bool, rest: bool, head: bool) -> int:
   """Memory of a point with `rays` shadow rays: mark, origin, three lights, 8 bytes a ray, and what
   `QueueSize` adds."""
   size = wp.types.type_size_in_bytes
-  return 4 + 12 + 3 * 8 + 8 * rays + surface * size(ShadowSurface) + rest * size(ShadowRest) + head * 12
+  return 4 + 12 + 3 * 8 + 8 * rays * (1 + seen) + surface * size(ShadowSurface) + rest * size(ShadowRest) + head * 12
 
 
 @final
@@ -68,6 +69,7 @@ class QueueSize:
     sums: several launches add light to a pixel.
     layers: surfaces seen through others (0: no see-through surface).
     shadow_rays: rays a point (0: no shadows).
+    shadow_seen: a ray can find its lamp blocked in part.
     shadow_surface: each point has a `ShadowSurface`.
     shadow_rest: each point has a `ShadowRest`.
     shadow_head: each point has the headlight's light.
@@ -80,6 +82,7 @@ class QueueSize:
   sums: bool
   layers: int
   shadow_rays: int
+  shadow_seen: bool
   shadow_surface: bool
   shadow_rest: bool
   shadow_head: bool
@@ -92,7 +95,7 @@ class QueueSize:
     """Whether queues of this size are much too large for `need`: twice the room, or an array of
     its own for nothing."""
     counts = ("rays", "pixels", "layers", "shadow_rays")
-    parts = ("coated", "shadow_surface", "shadow_rest", "shadow_head")
+    parts = ("coated", "shadow_seen", "shadow_surface", "shadow_rest", "shadow_head")
     return any(getattr(need, n) < getattr(self, n) // 2 for n in counts) or any(
       getattr(self, n) and not getattr(need, n) for n in parts
     )
@@ -127,6 +130,7 @@ _PLACES: Final = {
   RQ_SHADOW_REST: "shadow_rest",
   RQ_SHADOW_HEAD: "shadow_head",
   RQ_SHADOW_RAY: "shadow_ray",
+  RQ_SHADOW_SEEN: "shadow_seen",
 }
 
 
@@ -175,6 +179,7 @@ class PixelQueues:
     self.shadow_lit = empty(points, wp.vec2ui)
     self.shadow_share = empty(points, wp.vec2ui)
     self.shadow_ray = empty(points * max(size.shadow_rays, 1), wp.vec2ui)
+    self.shadow_seen = empty(self.shadow_ray.size, wp.vec4h) if size.shadow_seen else None
     self.shadow_surface = empty(points, ShadowSurface) if size.shadow_surface else None
     self.shadow_rest = empty(points, ShadowRest) if size.shadow_rest else None
     self.shadow_head = empty(points, wp.vec3) if size.shadow_head else None

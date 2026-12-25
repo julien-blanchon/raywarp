@@ -296,9 +296,7 @@ class FastLaunchParams:
   env: FastEnvironmentArrays
   out: FastOutputArrays
   curve_instance: wp.array1d[int]
-  prim_code: wp.array2d[int]
   shared_curve_instance: wp.array1d[int]
-  shared_prim_code: wp.array2d[int]
   face_normal: wp.array1d[wp.uint32]
   offset: wp.int64
   nunit: int
@@ -456,7 +454,7 @@ def build_fast(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
           if native.optix_trace_any_world(handle, t_org, direction, t_min, t_max, mask, t_world):
             return True
         else:
-          if native.optix_trace_any(handle, t_org, direction, t_min, t_max, mask):
+          if native.optix_trace_any(handle, t_org, direction, t_min, t_max, mask, t_world):
             return True
       stage += 1
     return False

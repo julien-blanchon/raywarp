@@ -288,23 +288,23 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
   """The one launch that writes a world's OptiX tables gives the bytes of one launch per table, for
   all kinds of shapes, hidden and out-of-reach ones among them."""
   nworld = 3
-  # 2 tris (boxes), 2 curves (sphere, capsule), 2 custom prims (ellipsoid, cylinder) -> 6 instances.
+  # 4 with a record (boxes, ellipsoid, cylinder), 2 curves (sphere, capsule) -> 6 instances.
   types_list = [
     int(ShapeType.BOX),
     int(ShapeType.BOX),
-    int(ShapeType.SPHERE),
-    int(ShapeType.CAPSULE),
     int(ShapeType.ELLIPSOID),
     int(ShapeType.CYLINDER),
+    int(ShapeType.SPHERE),
+    int(ShapeType.CAPSULE),
   ]
   ninst = len(types_list)
-  ntri, ncurve, nprim = 2, 2, 2
+  nrecord, ncurve = 4, 2
 
   instance_type = wp.array(types_list, dtype=int, device="cpu")
   instance_mesh = wp.zeros((1, ninst), dtype=int, device="cpu")
   instance_material = wp.full((1, ninst), -1, dtype=int, device="cpu")
   instance_size = wp.array(
-    [[[0.4, 0.5, 0.3], [0.2, 0.2, 0.2], [0.25, 0.0, 0.0], [0.15, 0.5, 0.0], [0.3, 0.2, 0.4], [0.2, 0.6, 0.0]]],
+    [[[0.4, 0.5, 0.3], [0.2, 0.2, 0.2], [0.3, 0.2, 0.4], [0.2, 0.6, 0.0], [0.25, 0.0, 0.0], [0.15, 0.5, 0.0]]],
     dtype=wp.vec3,
     device="cpu",
   )
@@ -320,9 +320,9 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
   rng = np.random.default_rng(7)
   pos_np = rng.uniform(-2.0, 2.0, size=(nworld, ninst, 3)).astype(np.float32)
   # Park one capsule in world 2 beyond reach.NEAR_RADIUS.
-  pos_np[2, 3] = np.array([1.0e5, 0.0, 0.0], dtype=np.float32)
+  pos_np[2, 5] = np.array([1.0e5, 0.0, 0.0], dtype=np.float32)
   # High above world 0: a box without a shadow and a transparent one; above world 1: a hidden one.
-  pos_np[0, 0], pos_np[0, 1], pos_np[1, 5] = (0.0, 0.0, 20.0), (0.0, 0.0, 30.0), (0.0, 0.0, 40.0)
+  pos_np[0, 0], pos_np[0, 1], pos_np[1, 3] = (0.0, 0.0, 20.0), (0.0, 0.0, 30.0), (0.0, 0.0, 40.0)
   # Orthonormal rotations via QR.
   rot_np = np.zeros((nworld, ninst, 3, 3), dtype=np.float32)
   for w in range(nworld):
@@ -336,16 +336,15 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
   instance_rot = wp.array(rot_np, dtype=wp.mat33, device="cpu")
   shared_pos = wp.zeros(1, dtype=wp.vec3, device="cpu")
   shared_rot = wp.array([np.eye(3, dtype=np.float32)], dtype=wp.mat33, device="cpu")
-  # Hide cylinder (inst 5) in world 1 via visibility table.
+  # Hide the cylinder in world 1 via visibility table.
   vis_np = np.ones((nworld, ninst), dtype=np.int32)
-  vis_np[1, 5] = 0
+  vis_np[1, 3] = 0
   instance_visible = wp.array(vis_np, dtype=int, device="cpu")
   visible_slot = wp.array(list(range(ninst)), dtype=int, device="cpu")
 
   all_ids = wp.array(list(range(ninst)), dtype=int, device="cpu")
-  tri_ids = wp.array([0, 1], dtype=int, device="cpu")
-  curve_ids = wp.array([2, 3], dtype=int, device="cpu")
-  prim_ids = wp.array([4, 5], dtype=int, device="cpu")
+  record_ids = wp.array([0, 1, 2, 3], dtype=int, device="cpu")
+  curve_ids = wp.array([4, 5], dtype=int, device="cpu")
 
   mesh_lower = wp.zeros(1, dtype=wp.vec3, device="cpu")
   mesh_upper = wp.zeros(1, dtype=wp.vec3, device="cpu")
@@ -356,6 +355,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
   flags_len = ninst
   flags = wp.array((np.arange(flags_len) + 1).astype(np.uint32), dtype=wp.uint32, device="cpu")
   inst_handle = wp.zeros(ninst, dtype=wp.uint64, device="cpu")
+  inst_sbt = wp.array(np.arange(ninst).astype(np.uint32), dtype=wp.uint32, device="cpu")
   grid = wp.vec3i(2, 2, 1)
 
   lim = reach.default_limits()
@@ -367,15 +367,13 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
   def outputs() -> list[wp.array]:
     return [
       wp.zeros(nworld * rt_trace.CELL_SIZE + rt_trace.SHARED_BOX, dtype=wp.vec3, device="cpu"),  # cells
-      wp.zeros(nworld * ntri, dtype=optix_instances.OptixInstance, device="cpu"),
+      wp.zeros(nworld * nrecord, dtype=optix_instances.OptixInstance, device="cpu"),
       wp.zeros(2 * nworld * ncurve, dtype=wp.vec3, device="cpu"),  # curve points
       wp.zeros(2 * nworld * ncurve, dtype=float, device="cpu"),  # curve widths
-      wp.zeros(nworld * nprim, dtype=optix_instances.Aabb, device="cpu"),
-      wp.zeros((nworld, nprim), dtype=int, device="cpu"),  # primitive codes
     ]
 
   # One launch per table.
-  cell, instances, points, widths, boxes, codes = separate = outputs()
+  cell, instances, points, widths = separate = outputs()
   bounds = wp.empty(optix_instances.BOUNDS * nworld, dtype=float, device="cpu")
   wp.launch_tiled(
     optix_instances.world_bounds,
@@ -390,11 +388,11 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
   assert world_bounds[0, 5] > 30.0
   assert max(world_bounds[0, 14], world_bounds[1, 14]) < 3.0
   wp.launch(optix_instances.update_cell, dim=nworld, inputs=[bounds, grid], outputs=[cell], device="cpu")
-  handles = [mesh_handle, mesh_frame_t, wp.uint64(99), hfield_handle, flags, inst_handle, mask]
+  handles = [mesh_handle, mesh_frame_t, wp.uint64(99), hfield_handle, flags, inst_handle, inst_sbt, mask]
   wp.launch(
     optix_instances.write_instances(shared=False),
-    dim=(nworld, ntri),
-    inputs=[instance_type, instance_mesh, 0, *surface, *handles, *shared_poses, tri_ids, tri_ids, cell, lim],
+    dim=(nworld, nrecord),
+    inputs=[instance_type, instance_mesh, 0, *surface, *handles, *shared_poses, record_ids, record_ids, cell, lim],
     outputs=[instances],
     device="cpu",
   )
@@ -405,18 +403,11 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
     outputs=[points, widths],
     device="cpu",
   )
-  wp.launch(
-    optix_instances.write_primitive_bounds(shared=False),
-    dim=(nworld, nprim),
-    inputs=[instance_type, 0, *surface, *shared_poses, prim_ids, prim_ids, cell, lim],
-    outputs=[boxes, codes],
-    device="cpu",
-  )
 
   # All tables in one launch.
   fused = outputs()
-  handles = [mesh_handle, *mesh_box, wp.uint64(99), hfield_handle, hfield_half, flags, inst_handle, mask]
-  counts = [ntri, ncurve, nprim, grid]
+  handles = [mesh_handle, *mesh_box, wp.uint64(99), hfield_handle, hfield_half, flags, inst_handle, inst_sbt, mask]
+  counts = [nrecord, ncurve, grid]
   wp.launch_tiled(
     optix_instances.write_world_fused_mixed(),
     dim=(nworld,),
@@ -428,9 +419,9 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
   for got, want in zip(fused, separate, strict=True):
     assert host_copy(got).tobytes() == host_copy(want).tobytes()
 
-  # The smaller launch for a world of triangles only.
+  # The smaller launch for a world without spheres and capsules.
   mixed, triangles = outputs(), outputs()
-  counts = [ntri, 0, 0, grid]
+  counts = [nrecord, 0, grid]
   for kernel, sizes, tables in (
     (optix_instances.write_world_fused_mixed(), counts, mixed),
     (optix_instances.write_world_fused(), [grid], triangles[:2]),
@@ -438,7 +429,7 @@ def test_write_world_fused_mixed_matches_unfused_bit_exact() -> None:
     wp.launch_tiled(
       kernel,
       dim=(nworld,),
-      inputs=[instance_type, instance_mesh, 0, *surface, *handles, *poses, tri_ids, tri_ids, *sizes, lim],
+      inputs=[instance_type, instance_mesh, 0, *surface, *handles, *poses, record_ids, record_ids, *sizes, lim],
       outputs=tables,
       block_dim=optix_instances.BOUNDS_BLOCK,
       device="cpu",

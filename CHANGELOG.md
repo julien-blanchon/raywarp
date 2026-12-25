@@ -21,6 +21,9 @@
 - raywarp runs on warp-lang 1.18.0, 1.20.0 and 1.20.1 only. Another version raises on import; before, 1.19 could be installed.
 - Loading a scene for the first time is faster: a small C++ file does the slow image work. The disk caches are made
   again once.
+- Objects that can move cost much less time. With 300 of them on a robot's table, `BALANCED` takes 1.2 ms more per frame
+  than with all of them fixed ([what moving objects cost](docs/performance.md#what-moving-objects-cost)).
+- `FAST` and `QUALITY` render faster, `QUALITY` most: its soft shadows cost much less.
 - A large scene with light panels starts faster in a new process: about 1.5 seconds less for one of 4.4 million triangles. The
   cached bakes are made again once.
 - Indirect light is computed faster.

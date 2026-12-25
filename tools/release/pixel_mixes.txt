@@ -1,5 +1,6 @@
 # The mixes of features (`pixel_versions.FEATURES`) of training scenes, each after its weight: 20 for
-# a whole scene, 10 for a robot's scene of MuJoCo, 1 for a small scene made to use one or two features.
+# a whole scene, 60 for a robot's scene of MuJoCo (what most training runs show), 1 for a small scene
+# made to use one or two features.
 13 area boxes rounds reflect twosided shared compact
 2 area boxes rounds reflect twosided shared compact envlit sky
 1 area boxes rounds reflect twosided shared compact o_light o_surface o_hits o_display
@@ -119,8 +120,8 @@
 1 grid boxes twosided shared compact envlit sky
 1 headlight boxes twosided shared compact envlit sky
 1 headlight custom glass boxes reflect own shared sky
-10 headlight custom planes boxes own shared tex sky
-10 headlight custom planes boxes rounds own shared tex sky
+60 headlight custom planes boxes own shared tex sky
+60 headlight custom planes boxes rounds own shared tex sky
 1 headlight custom planes boxes rounds reflect own shared tex sky
 1 headlight custom planes rounds reflect own shared tex sky
 1 headlight flex planes boxes reflect own shared tex sky
@@ -142,14 +143,14 @@
 1 headlight horizon reflect shared tex maps normal orm
 1 headlight horizon reflect shared tex maps normal orm emissive
 1 headlight own tex
-20 headlight planes boxes own shared
+120 headlight planes boxes own shared
 2 headlight planes boxes reflect own shared tex sky
 1 headlight planes boxes reflect own shared tex sky o_light o_surface o_hits o_display
 1 headlight planes fog reflect own tex sky
 2 headlight planes glass boxes reflect own shared tex sky
 1 headlight planes glass boxes rounds reflect own shared tex sky
 2 headlight planes lens reflect own tex sky
-31 headlight planes own tex sky
+181 headlight planes own tex sky
 8 headlight planes reflect own tex sky
 1 headlight planes reflect own tex sky o_light o_surface o_hits o_display
 1 headlight planes reflect own tex sky o_surface o_hits
@@ -171,12 +172,12 @@
 1 headlight spot flex planes reflect own tex sky
 1 headlight spot flex planes rounds own shared tex sky
 1 headlight spot flex planes rounds own tex sky
-10 headlight spot planes boxes rounds own shared tex sky
-10 headlight spot planes own shared tex sky
-10 headlight spot planes own tex sky
+60 headlight spot planes boxes rounds own shared tex sky
+60 headlight spot planes own shared tex sky
+60 headlight spot planes own tex sky
 1 headlight spot planes reflect own tex sky
 1 headlight spot planes rounds own shared tex
-10 headlight spot planes rounds own tex sky
+60 headlight spot planes rounds own tex sky
 1 headlight spot planes tex sky
 3 horizon boxes reflect twosided shared tex maps compact envlit sky normal orm
 1 horizon boxes reflect twosided shared tex maps compact envlit sky normal orm o_light o_surface o_hits o_display

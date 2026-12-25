@@ -176,9 +176,7 @@ class ThinLaunchParams:
 
   geo: ThinGeo
   curve_instance: wp.array1d[int]
-  prim_code: wp.array2d[int]
   shared_curve_instance: wp.array1d[int]
-  shared_prim_code: wp.array2d[int]
   face_normal: wp.array1d[wp.uint32]
   closest_batch: ClosestBatch
   shadow_batch: ShadowBatch
@@ -249,13 +247,12 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
         return True
     if (trace_flags & wp.static(THIN_SHARED)) != 0:
       if rt_trace.shared_span(geo.rt_cell, origin, direction, max_dist):
+        ray_world = worldid + wp.static(SHARED_RAY)
         if shared_world:
-          if native.optix_trace_any_world(
-            geo.rt_shared, origin, direction, 0.0, max_dist, mask, worldid + wp.static(SHARED_RAY)
-          ):
+          if native.optix_trace_any_world(geo.rt_shared, origin, direction, 0.0, max_dist, mask, ray_world):
             return True
         else:
-          if native.optix_trace_any(geo.rt_shared, origin, direction, 0.0, max_dist, mask):
+          if native.optix_trace_any(geo.rt_shared, origin, direction, 0.0, max_dist, mask, ray_world):
             return True
     if (trace_flags & wp.static(THIN_WORLD)) != 0:
       span = rt_trace.clip_to_cell(geo.rt_cell, worldid, origin, direction, max_dist)
@@ -267,7 +264,7 @@ def build_thin(program: str) -> wp.Module:  # noqa: C901, PLR0915  # every progr
         tmax = (span[1] - first) * scale
         if anyhit:
           return native.optix_trace_any_world(geo.rt_handle, start, direction, tmin, tmax, mask, worldid)
-        return native.optix_trace_any(geo.rt_handle, start, direction, tmin, tmax, mask)
+        return native.optix_trace_any(geo.rt_handle, start, direction, tmin, tmax, mask, worldid)
     return False
 
   @wp.func(inline=True)

@@ -4,9 +4,9 @@
 output buffers) and builds or refits it on a stream. `mesh_gases` builds the static triangle
 GASes of the scene's meshes and of the unit cube (`build_static`: every build first, the compacted
 sizes read with one synchronisation, then every compaction; a warm start copies the compacted
-bytes from the bake cache and relocates them, `optixAccelRelocate`). `curves` /
-`custom_primitives` make the build inputs of the world-space GASes refitted every frame
-(`group.InstanceGroup`).
+bytes from the bake cache and relocates them, `optixAccelRelocate`). `curves` makes the build
+input of the world-space GAS refitted every frame (`group.InstanceGroup`), `unit_box` the one
+custom primitive that cylinders and ellipsoids are instances of.
 """
 
 from __future__ import annotations
@@ -299,7 +299,7 @@ def _restored(ctx: DeviceContext, stored: bake_cache.Bake, *, device: wp.Device)
 
 
 def dynamic_build_flags() -> int:
-  """Build flags of the structures refitted every frame (custom primitives, instances)."""
+  """Build flags of the instance arrays, refitted every frame."""
   return api.BUILD_FLAG_ALLOW_UPDATE | api.BUILD_FLAG_PREFER_FAST_TRACE
 
 
@@ -559,20 +559,19 @@ def curves[N: IntVar, M: IntVar](
   return Accel(ctx, bi, curve_build_flags(), device=device, keep=(vertices, widths, index))
 
 
-def custom_primitives[N: IntVar](
-  ctx: DeviceContext, aabbs: wp.array[ops.Aabb, [N]], sbt: wp.array[wp.uint32, [N]], ntypes: int, *, device: wp.Device
-) -> Accel:
-  """Custom-primitive GAS over `aabbs` (`sbt`: SBT record of each primitive, `ntypes` records)."""
+def unit_box(ctx: DeviceContext, *, device: wp.Device) -> Accel:
+  """GAS of one custom primitive in the box [-1, 1]^3: cylinders and ellipsoids are instances of it,
+  each with its type's SBT record."""
+  box = wp.array([-1.0, -1.0, -1.0, 1.0, 1.0, 1.0], dtype=float, device=device)
   bi = api.BuildInput(type=api.BUILD_INPUT_TYPE_CUSTOM_PRIMITIVES)
   c = bi.customPrimitiveArray
-  c.aabbBuffers = (api.CUdeviceptr * 1)(_input(aabbs))
-  c.numPrimitives = aabbs.shape[0]
-  c.flags = (ctypes.c_uint * ntypes)(*[api.GEOMETRY_FLAG_DISABLE_ANYHIT] * ntypes)
-  c.numSbtRecords = ntypes
-  c.sbtIndexOffsetBuffer = _input(sbt)
-  c.sbtIndexOffsetSizeInBytes = 4
-  c.sbtIndexOffsetStrideInBytes = 4
-  return Accel(ctx, bi, dynamic_build_flags(), device=device, keep=(aabbs, sbt))
+  c.aabbBuffers = (api.CUdeviceptr * 1)(_input(box))
+  c.numPrimitives = 1
+  c.flags = (ctypes.c_uint * 1)(api.GEOMETRY_FLAG_DISABLE_ANYHIT)
+  c.numSbtRecords = 1
+  accel = Accel(ctx, bi, api.BUILD_FLAG_PREFER_FAST_TRACE, device=device, keep=(box,))
+  accel.build(stream_handle(wp.get_stream(device)))
+  return accel
 
 
 def instance_array(ctx: DeviceContext, instances: wp.array[ops.OptixInstance, [int]], *, device: wp.Device) -> Accel:

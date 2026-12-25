@@ -93,7 +93,7 @@ class SoftwarePixels(PixelRenderer):
 
   def custom_geometry(self) -> CustomGeometry:
     """Nothing: the traversal intersects curves and primitives itself."""
-    return CustomGeometry(self._dummy_i, self._dummy_i2, self._dummy_i, self._dummy_i2, self._dummy_u32)
+    return CustomGeometry(self._dummy_i, self._dummy_i, self._dummy_u32)
 
   def structures(self, ctx: FrameContext) -> tuple[int, ...]:
     """The addresses of the traversal structures."""

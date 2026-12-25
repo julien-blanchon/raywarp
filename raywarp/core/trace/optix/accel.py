@@ -13,12 +13,14 @@
 - Spheres and capsules: a GAS of OptiX built-in linear curves (round linear, i.e. linear swept
   spheres; hardware-intersected on Blackwell RT cores), a capsule being one segment along its
   axis and a sphere a zero-length segment. World-space, refitted every frame.
-- Ellipsoids and cylinders: a custom-primitive GAS (world-space boxes, refitted every frame) whose
-  intersection programs run MuJoCo Warp's `ray_*` functions (`hits.primitive_hit`).
+- Ellipsoids and cylinders: instances of one custom primitive, a unit box (`gas.unit_box`), scaled
+  to theirs; the intersection programs run MuJoCo Warp's `ray_*` functions (`hits.primitive_hit`).
+  One GAS over all of them, as the curves', made moving cylinders cost up to 5 ms a frame: OptiX
+  builds slow trees from fewer than about 3,000 custom primitives.
 - Planes are not instanced (intersected analytically, `trace.py`).
 
-Two `InstanceGroup`s hold the instances, each an IAS over its mesh and box instances plus one
-identity instance of its curve and custom-primitive GASes:
+Two `InstanceGroup`s hold the instances, each an IAS over these plus one identity instance of its
+curve GAS:
 - `worlds`: per-world instances, each world's geometry uniformly normalized into its unit cell
   on a fixed grid in one binade per axis (`trace.to_cell`; the instances `trace.accel.reach` hides
   are left out); instance id = the instance (`instances.write_instances`).
@@ -198,12 +200,16 @@ class OptixScene:
     self.flex_normal = (
       self.deformables.bvhs.normals if self.deformables is not None else wp.zeros(1, dtype=wp.uint32, device=device)
     )
+    self.primitive_types = custom_types(world[0], instance_type)
+    self.shared_primitive_types = custom_types(shared[0], instance_type)
+    self.has_world_curves, self.has_shared_curves = bool(world[1]), bool(shared[1])
+    self.hit_groups = HitGroups.of(self)
     self.tables = self._tables(
       scene, instance_type, members, mesh_frame, alpha_cutout=alpha_cutout, cut_all=cut_all, micromaps=opacity_micromaps
     )
     cols = _columns(layout)
     slots = _slots(layout)
-    self._groups(members, cols, slots, instance_type)
+    self._groups(members, cols, slots)
     self.bounds = wp.empty(ops.BOUNDS * nworld, dtype=float, device=device)
     per_world_ids = [g for kind in members["worlds"] for g in kind]
     self.bounds_members = bool(per_world_ids)
@@ -213,7 +219,7 @@ class OptixScene:
     self.shared_bounds_members = bool(shared_ids)
     self.shared_bounds_ids = device_ids(shared_ids, device)
     self.shared_bounds_cols = device_ids([int(slots[g]) for g in shared_ids], device)
-    total_world_members = len(self.worlds.tri_ids) + len(self.worlds.curve_ids) + len(self.worlds.prim_ids)
+    total_world_members = len(self.worlds.record_ids) + len(self.worlds.curve_ids)
     self._can_fuse_world_setup = (
       not self.worlds.empty
       and self.deformables is None
@@ -236,7 +242,8 @@ class OptixScene:
     """The static GASes and per-instance tables; sets the mask / any-hit / mesh / box flags
     (`micromaps`: see `__init__`)."""
     ninstance = len(instance_type)
-    tri_ids = members["worlds"][0] + members["shared"][0]
+    record_ids = members["worlds"][0] + members["shared"][0]
+    tri_ids = [g for g in record_ids if int(instance_type[g]) not in rt_trace.CUSTOM_TYPES]
     mask = np.where(np.asarray(self.layout.per_world, bool), rt_trace.WORLD_BITS, rt_trace.SHARED_BITS).astype(np.uint32)
     mask = _shadow_masks(scene, mask, members) if ninstance else np.full(1, rt_trace.WORLD_BITS, np.uint32)
     # Cut-out instances (with alpha_cutout): the triangle hit group's any-hit program runs on their
@@ -267,6 +274,14 @@ class OptixScene:
     # (camera rays disable it by ray flag); the opaque instances keep it disabled.
     self.translucent_triangles = bool(np.any(self.clear[tri_ids])) if tri_ids else False
     flags[:ninstance][self.clear] = api.INSTANCE_FLAG_ENFORCE_ANYHIT
+    sbt_offset = np.zeros(max(ninstance, 1), np.uint32)
+    if len(record_ids) > len(tri_ids):
+      self.unit_box = gas.unit_box(self.ctx, device=self.device)
+      for shared, kind in ((False, "worlds"), (True, "shared")):
+        for g in members[kind][0]:
+          if int(instance_type[g]) in rt_trace.CUSTOM_TYPES:
+            handle[g] = self.unit_box.handle
+            sbt_offset[g] = self.hit_groups.offset(shared=shared, kind=int(instance_type[g]))
     # Double-sided instances (USD doubleSided) are never back-face culled.
     culling = np.where((scene.instance_twosided & TWO_SIDED) != 0, api.INSTANCE_FLAG_DISABLE_TRIANGLE_FACE_CULLING, 0)
     flags[:ninstance] |= culling.astype(np.uint32)
@@ -296,6 +311,7 @@ class OptixScene:
       hfield_half=hfield_half if hfield_half is not None and hfield_half.shape[0] else wp.zeros(1, dtype=wp.vec3, device=dev),
       flags=wp.array(flags, dtype=wp.uint32, device=dev),
       handle=wp.array(handle, dtype=wp.uint64, device=dev),
+      sbt_offset=wp.array(sbt_offset, dtype=wp.uint32, device=dev),
       mask=wp.array(mask, dtype=wp.uint32, device=dev),
       visible_slot=wp.array(self.layout.visible_slot if ninstance else np.full(1, -1, np.int32), dtype=int, device=dev),
       # The worlds' cells, then the shared IAS's box (`trace.shared_span`) and shared shadow box.
@@ -326,18 +342,14 @@ class OptixScene:
       handle[g] = built.handle[s]
     return built
 
-  def _groups(self, members: dict[str, Members], cols: Ids[int], slots: Ids[int], instance_type: Ids[int]) -> None:
-    """The per-world and shared groups (`cols`: per-world pose columns, `slots`: shared pose slots),
-    their SBT records and the flags the programs read."""
+  def _groups(self, members: dict[str, Members], cols: Ids[int], slots: Ids[int]) -> None:
+    """The per-world and shared groups (`cols`: per-world pose columns, `slots`: shared pose
+    slots)."""
     off = api.INSTANCE_FLAG_DISABLE_ANYHIT
     world_curves = api.INSTANCE_FLAG_ENFORCE_ANYHIT if self.translucent_curves[0] or self.cut_curves[0] else off
     shared_any = self.visible_curves or self.translucent_curves[1] or self.cut_curves[1]
     curves = api.INSTANCE_FLAG_ENFORCE_ANYHIT if shared_any else off
     w, s = members["worlds"], members["shared"]
-    self.has_world_curves, self.has_shared_curves = bool(w[1]), bool(s[1])
-    world_types, shared_types = custom_types(w[2], instance_type), custom_types(s[2], instance_type)
-    self.primitive_types, self.shared_primitive_types = world_types, shared_types
-    self.hit_groups = HitGroups(self.has_world_curves, world_types, self.has_shared_curves, shared_types)
     self.worlds = InstanceGroup(
       ctx=self.ctx,
       device=self.device,
@@ -345,9 +357,8 @@ class OptixScene:
       rows=self.nworld,
       members=w,
       cols=cols,
-      instance_type=instance_type,
       hit_groups=self.hit_groups,
-      gas_flags=(world_curves, off),
+      curve_flags=world_curves,
       triangle_gases=self.deformables.gases if self.deformables is not None else (),
     )
     self.shared = InstanceGroup(
@@ -357,9 +368,8 @@ class OptixScene:
       rows=1,
       members=s,
       cols=slots,
-      instance_type=instance_type,
       hit_groups=self.hit_groups,
-      gas_flags=(curves, off),
+      curve_flags=curves,
       # Its box after the worlds' cells (`trace.shared_span`): 8-byte aligned (12-byte entries,
       # an even count before it).
       bounds=address(self.tables.cell) + 12 * self.nworld * rt_trace.CELL_SIZE,
@@ -505,7 +515,7 @@ class OptixScene:
     m, flex = self.tables.meshes, self.deformables
     if self._can_fuse_world_setup:
       t = self.tables
-      if self.worlds.tri_ids and not self.worlds.curve_ids and not self.worlds.prim_ids:
+      if self.worlds.record_ids and not self.worlds.curve_ids:
         wp.launch_tiled(
           ops.write_world_fused(),
           dim=(self.nworld,),
@@ -526,14 +536,15 @@ class OptixScene:
             t.hfield_half,
             t.flags,
             t.handle,
+            t.sbt_offset,
             t.mask,
             f.instance_pos,
             f.instance_rot,
             f.instance_visible,
             t.visible_slot,
             visibility,
-            self.worlds.tri_instance,
-            self.worlds.tri_cols,
+            self.worlds.record_instance,
+            self.worlds.record_cols,
             t.grid,
             t.reach_limits,
           ],
@@ -562,6 +573,7 @@ class OptixScene:
             t.hfield_half,
             t.flags,
             t.handle,
+            t.sbt_offset,
             t.mask,
             f.instance_pos,
             f.instance_rot,
@@ -570,9 +582,8 @@ class OptixScene:
             visibility,
             self.bounds_ids,
             self.bounds_cols,
-            len(self.worlds.tri_ids),
+            len(self.worlds.record_ids),
             len(self.worlds.curve_ids),
-            len(self.worlds.prim_ids),
             t.grid,
             t.reach_limits,
           ],
@@ -581,8 +592,6 @@ class OptixScene:
             self.worlds.instances,
             self.worlds.curve_vertices,
             self.worlds.curve_widths,
-            self.worlds.prim_aabbs,
-            self.worlds.prim_code,
           ],
           block_dim=ops.BOUNDS_BLOCK,
           device=self.device,
@@ -725,14 +734,14 @@ def deforms(scene: GpuScene) -> bool:
 
 
 def _members(ids: list[InstanceId], instance_type: Ids[int]) -> Members:
-  """`ids` split into triangle (mesh, SDF, height field, then box), sphere / capsule and ellipsoid /
-  cylinder instances."""
+  """`ids` split into those with a record of their own (mesh, SDF, height field, box, ellipsoid,
+  cylinder), and spheres and capsules."""
 
   def of(*types: int) -> list[InstanceId]:
     """The members of `ids` of these types."""
     return [g for g in ids if int(instance_type[g]) in types]
 
-  return of(*_TRIANGLE_GASES) + of(int(ShapeType.BOX)), of(*rt_trace.CURVE_TYPES), of(*rt_trace.CUSTOM_TYPES)
+  return of(*_TRIANGLE_GASES) + of(int(ShapeType.BOX)) + of(*rt_trace.CUSTOM_TYPES), of(*rt_trace.CURVE_TYPES)
 
 
 def _columns(layout: Layout) -> Ids[int]:
@@ -749,19 +758,19 @@ def _slots(layout: Layout) -> Ids[int]:
 
 
 def _shadow_masks(scene: GpuScene, mask: np.ndarray, members: dict[str, Members]) -> np.ndarray:
-  """`mask` with `trace.NO_SHADOW_BITS` for the triangle and box instances casting no shadow
-  (`gpu_scene.shadow_free`): the shadow rays skip them. The sphere, capsule, ellipsoid and cylinder
-  instances share their GASes' identity instances: one casting no shadow still does on OptiX
-  (the load report says so; the software traversal skips it)."""
+  """`mask` with `trace.NO_SHADOW_BITS` for the instances casting no shadow
+  (`gpu_scene.shadow_free`): the shadow rays skip them. The spheres and capsules share their
+  GAS's identity instance: one casting no shadow still does on OptiX (the load report says so; the
+  software traversal skips it)."""
   free = shadow_free(scene)
   out = mask.copy()
-  tri = np.asarray([int(g) for kind in ("worlds", "shared") for g in members[kind][0]], np.int64)
-  if len(tri):
-    out[tri[free[tri]]] = rt_trace.NO_SHADOW_BITS
-  analytic = [int(g) for kind in ("worlds", "shared") for g in (*members[kind][1], *members[kind][2]) if free[int(g)]]
-  if analytic:
-    key = "gpu.instance.no_cast_shadow(analytic shape on OptiX: casts)"
-    scene.report.approx(key, scene.instance_names[analytic[0]], len(analytic))
+  own = np.asarray([int(g) for kind in ("worlds", "shared") for g in members[kind][0]], np.int64)
+  if len(own):
+    out[own[free[own]]] = rt_trace.NO_SHADOW_BITS
+  round_ids = [int(g) for kind in ("worlds", "shared") for g in members[kind][1] if free[int(g)]]
+  if round_ids:
+    key = "gpu.instance.no_cast_shadow(sphere or capsule on OptiX: casts)"
+    scene.report.approx(key, scene.instance_names[round_ids[0]], len(round_ids))
   return out
 
 

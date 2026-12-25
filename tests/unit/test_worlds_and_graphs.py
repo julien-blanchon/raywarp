@@ -776,6 +776,7 @@ def test_queues_hold_only_what_the_frame_needs():
     split=False,
     sums=True,
     shadow_rays=0,
+    shadow_seen=False,
     shadow_surface=False,
     shadow_rest=False,
     shadow_head=False,
@@ -796,6 +797,7 @@ def test_queues_hold_only_what_the_frame_needs():
     split=True,
     sums=True,
     shadow_rays=9,
+    shadow_seen=True,
     shadow_surface=True,
     shadow_rest=True,
     shadow_head=True,
@@ -803,7 +805,9 @@ def test_queues_hold_only_what_the_frame_needs():
   rq = pixel_queues.PixelQueues(size, CPU)
   assert rq.unscale.capacity == cap * 4
   assert rq.coat_dir.capacity + rq.coat_open.capacity + rq.coat_weight.capacity == cap * 16
-  assert rq.shadow_surface is not None and rq.shadow_rest is not None and rq.shadow_head is not None
+  assert (
+    rq.shadow_seen is not None and rq.shadow_surface is not None and rq.shadow_rest is not None and rq.shadow_head is not None
+  )
   point = (
     rq.shadow_mark,
     rq.shadow_origin,
@@ -814,8 +818,11 @@ def test_queues_hold_only_what_the_frame_needs():
     rq.shadow_rest,
     rq.shadow_head,
     rq.shadow_ray,
+    rq.shadow_seen,
   )
-  assert sum(a.capacity for a in point) == cap * pixel_queues.shadow_point_bytes(9, surface=True, rest=True, head=True)
+  assert sum(a.capacity for a in point) == cap * pixel_queues.shadow_point_bytes(
+    9, seen=True, surface=True, rest=True, head=True
+  )
   assert rq.shadow_ray.capacity == cap * 9 * 8
 
 
@@ -825,15 +832,15 @@ def test_franka_in_512_worlds_fits_in_memory():
   world = 512 * 512
   mib = 1024 * 1024
   other_mib = 12_220.0 - 6_144.0 - 1_536.0  # outputs, TAA, scene, BVH
-  for rays, rest, most_gib in ((2, False, 5.2), (9, True, 5.31)):
-    point = pixel_queues.shadow_point_bytes(rays, surface=False, rest=rest, head=False)
+  for rays, rest, most_gib in ((2, False, 5.2), (9, True, 5.67)):
+    point = pixel_queues.shadow_point_bytes(rays, seen=True, surface=True, rest=rest, head=False)
     chunk_pix = min(thin_optix.OPTIX_REFL_CHUNK_THREADS, thin_optix.SHADOW_BYTES // point) // world * world
     queues_mib = chunk_pix * (52 + 8 + 16 + 4) / mib  # rays + sums' pixels + sums + vis_inst
     penumbra_mib = chunk_pix * 12 / mib
     shadows_mib = chunk_pix * point / mib
     total_gib = (other_mib + queues_mib + penumbra_mib + shadows_mib) / 1024.0
     assert chunk_pix == 16 * world
-    assert shadows_mib <= 640.0
+    assert shadows_mib <= 896.0
     assert total_gib <= most_gib, f"{rays} rays: {total_gib:.3f} GiB, more than {most_gib}"
 
 

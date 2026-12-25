@@ -155,7 +155,7 @@ def test_diverged_world_stays_out_of_the_cell(monkeypatch, value):
   world0 = rt_trace.CELL_SIZE  # world 0's cell
   np.testing.assert_array_equal(after[:world0], cell[:world0])
   assert np.isfinite(after).all()
-  ntri, k = len(scene.worlds.tri_ids), scene.worlds.tri_ids.index(InstanceId(box))
+  ntri, k = len(scene.worlds.record_ids), scene.worlds.record_ids.index(InstanceId(box))
   records = scene.worlds.instances.numpy()[[k, ntri + k]]
   mask = record_field(records, "visibility_mask")
   assert mask[0] != 0 and mask[1] == 0
@@ -169,8 +169,8 @@ def test_shared_visibility_follows_alpha_every_frame(monkeypatch):
   _ctx, s, scene = _setup(monkeypatch)
   box = s.mjm.geom("static_box").id
   group = scene.shared
-  assert box in group.tri_ids
-  rows = [group.tri_ids.index(InstanceId(box))]
+  assert box in group.record_ids
+  rows = [group.record_ids.index(InstanceId(box))]
   frame = _frame(s)
   _frame_step(scene, frame, False, monkeypatch)
   assert (record_field(group.instances.numpy(), "visibility_mask")[rows] != 0).all()
@@ -205,7 +205,7 @@ def test_gi_bake_structures_hide_the_probe_geometry_s_instances(monkeypatch, cap
   fake, s, scene = _setup(monkeypatch, nworld=2)
   r, ctx = _bake_renderer(scene)
   box = int(np.flatnonzero(s.r.layout.per_world)[-1])  # the free (moving) box
-  rows = [scene.worlds.tri_ids.index(InstanceId(box)) + k * len(scene.worlds.tri_ids) for k in range(2)]
+  rows = [scene.worlds.record_ids.index(InstanceId(box)) + k * len(scene.worlds.record_ids) for k in range(2)]
   frame = _frame(s)
   with no_default_device():
     r.refresh(ctx, frame)
@@ -233,16 +233,16 @@ def test_gi_bake_structures_hide_the_probe_geometry_s_instances(monkeypatch, cap
 
 @pytest.mark.usefixtures("_cpu_device")
 def test_instance_ids_are_the_instances(monkeypatch):
-  """A triangle instance's OptiX id is its instance index in every world: within OptiX's 28 bits at
+  """An instance's OptiX id is its instance index in every world: within OptiX's 28 bits at
   any world count."""
   _ctx, s, scene = _setup(monkeypatch, nworld=3, hidden=40)
-  ntri = len(scene.worlds.tri_ids)
+  ntri = len(scene.worlds.record_ids)
   assert ntri == 1 and s.mjm.ngeom > 40  # the free box
   _frame_step(scene, _frame(s), False, monkeypatch)
   ids = record_field(scene.worlds.instances.numpy(), "instance_id")[: 3 * ntri]
-  np.testing.assert_array_equal(ids, np.tile(np.asarray(scene.worlds.tri_ids), 3))
-  shared = record_field(scene.shared.instances.numpy(), "instance_id")[: len(scene.shared.tri_ids)]
-  np.testing.assert_array_equal(shared, np.asarray(scene.shared.tri_ids))
+  np.testing.assert_array_equal(ids, np.tile(np.asarray(scene.worlds.record_ids), 3))
+  shared = record_field(scene.shared.instances.numpy(), "instance_id")[: len(scene.shared.record_ids)]
+  np.testing.assert_array_equal(shared, np.asarray(scene.shared.record_ids))
 
 
 def _bare_thin_pipeline() -> thin_optix.OptixThinPipeline:
@@ -1182,7 +1182,7 @@ def test_a_body_beyond_near_radius_is_hidden(monkeypatch, distance):
   _frame_step(scene, frame, False, monkeypatch)
   after = scene.tables.cell.numpy()
   np.testing.assert_array_equal(after[: trace.CELL_SIZE], cell[: trace.CELL_SIZE])
-  ntri, k = len(scene.worlds.tri_ids), scene.worlds.tri_ids.index(InstanceId(moves))
+  ntri, k = len(scene.worlds.record_ids), scene.worlds.record_ids.index(InstanceId(moves))
   records = scene.worlds.instances.numpy()[[k, ntri + k]]
   mask = record_field(records, "visibility_mask")
   world1 = after[trace.CELL_SIZE :]
@@ -1447,8 +1447,8 @@ def test_shared_span_launches_only_rays_that_meet_the_shared_box() -> None:
 
 
 def test_instances_casting_no_shadow_take_the_shadow_free_mask_bit() -> None:
-  """A box casting no shadow carries `trace.NO_SHADOW_BITS`, which only shadow and occlusion rays
-  leave out; an analytic shape cannot and is reported."""
+  """A box or cylinder casting no shadow carries `trace.NO_SHADOW_BITS`, which only shadow and
+  occlusion rays leave out; a sphere cannot and is reported."""
   b = rw.SceneBuilder()
   m = b.add_material(rw.Material(base_color=(0.8, 0.8, 0.8)))
   free = int(InstanceFlags.DEFAULT & ~InstanceFlags.CAST_SHADOW)
@@ -1456,12 +1456,13 @@ def test_instances_casting_no_shadow_take_the_shadow_free_mask_bit() -> None:
   b.add_instance("box", material=m, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [0.0, 0.0, 0.3]], flags=free)
   b.add_instance("box", material=m, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [1.0, 0.0, 0.3]])
   b.add_instance("sphere", material=m, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [2.0, 0.0, 0.3]], flags=free)
+  b.add_instance("cylinder", material=m, size=(0.2, 0.2, 0.2), xform=np.c_[eye, [3.0, 0.0, 0.3]], flags=free)
   with wp.ScopedDevice("cpu"):
     gpu = rw.upload(b.build())
   types = np.asarray(gpu.instance_type.numpy(), np.int32)
-  members = {"worlds": accel._members([InstanceId(0), InstanceId(1), InstanceId(2)], types), "shared": ([], [], [])}
-  mask = accel._shadow_masks(gpu, np.full(3, rt_trace.WORLD_BITS, np.uint32), members)
-  assert mask.tolist() == [rt_trace.NO_SHADOW_BITS, rt_trace.WORLD_BITS, rt_trace.WORLD_BITS]
+  members = {"worlds": accel._members([InstanceId(k) for k in range(4)], types), "shared": ([], [])}
+  mask = accel._shadow_masks(gpu, np.full(4, rt_trace.WORLD_BITS, np.uint32), members)
+  assert mask.tolist() == [rt_trace.NO_SHADOW_BITS, rt_trace.WORLD_BITS, rt_trace.WORLD_BITS, rt_trace.NO_SHADOW_BITS]
   assert any("no_cast_shadow" in k for k in gpu.report.approximated)
   assert (255 & ~rt_trace.RAY_MASK_CULL) & rt_trace.NO_SHADOW_BITS  # closest-hit rays see the instances
 

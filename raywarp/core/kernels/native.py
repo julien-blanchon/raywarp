@@ -158,7 +158,7 @@ optix_trace_closest = _optix(
   {**_RAY, "ray_flags": wp.uint32, "mask": wp.uint32, "world": int, "first": float, "scale": float, "best": TraceResult},
   TraceResult,
 )
-optix_trace_any = _optix("trace_any", {**_RAY, "mask": wp.uint32}, wp.bool)
+optix_trace_any = _optix("trace_any", {**_RAY, "mask": wp.uint32, "world": int}, wp.bool)
 optix_trace_any_world = _optix("trace_any_world", {**_RAY, "mask": wp.uint32, "world": int}, wp.bool)
 optix_trace_any_t = _optix("trace_any_t", {**_RAY, "mask": wp.uint32, "world": int}, float)
 optix_trace_any_world_t = _optix("trace_any_world_t", {**_RAY, "mask": wp.uint32, "world": int}, float)

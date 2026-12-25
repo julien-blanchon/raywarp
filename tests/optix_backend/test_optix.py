@@ -223,7 +223,7 @@ def test_per_world_visibility_matches_software():
     s.render()
     out[traversal] = _outputs(s)
   scene = required(optix_build(s.r).scene)
-  assert scene.shared_visible and scene.visible_curves and scene.shared.tri_ids and scene.shared_primitive_types
+  assert scene.shared_visible and scene.visible_curves and scene.shared.record_ids and scene.shared_primitive_types
   (rs, ds, ss), (ro, do, so) = out["software"], out["optix"]
   assert np.mean(ss == so) > 0.998
   same = ss == so
@@ -239,7 +239,7 @@ def test_diverged_world_leaves_the_other_worlds_unchanged():
   free = re.sub(r'(<geom type="(?:sphere|box|capsule|cylinder|ellipsoid)"[^>]*/>)', r"<body><freejoint/>\1</body>", _XML)
   s = _setup(free, 3, cam_res=(48, 40), outputs=rw.Outputs.of(*_ALL))
   rt = required(optix_build(s.r).scene)
-  assert rt.worlds.tri_ids and rt.has_world_curves and rt.primitive_types
+  assert rt.worlds.record_ids and rt.has_world_curves and rt.primitive_types
   s.render()
   before = _outputs(s)
   xpos = s.d.geom_xpos.numpy()

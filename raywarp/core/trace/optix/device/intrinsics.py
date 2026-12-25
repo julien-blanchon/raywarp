@@ -15,7 +15,7 @@ itself, OptiX would save in memory during the trace.
   (`core/shade/materials/octahedral.py`); or p3..p5 the world-space normal of a curve or custom
   primitive, p6: primitive index, with bit 31 for a hit in the world's own IAS, p7..p8: where the
   trace starts along the scene's ray, and the scale of its distances.
-An occlusion trace uses only p1, for the alpha test (`trace_any_world`).
+An occlusion trace uses only p1.
 A shadow trace through translucent casters (`trace_shadow`: its own payload type, 1, and ray type,
 1) sets p0 to 1, p1 the ray's world, p2 the last attenuating instance (-1), p3..p5 the RGB
 transmittance so far: the shadow any-hit and intersection programs of translucent instances
@@ -239,9 +239,9 @@ __device__ inline bool take_hit(float ray_t, int instance, int primitive) {
 }
 
 __device__ inline bool trace_any(wp::uint64 handle, wp::vec3 o, wp::vec3 d, float tmin, float tmax,
-                                 wp::uint32 mask) {
+                                 wp::uint32 mask, int world) {
   // OptiX 9.0 `optixTraverse` runs fixed-function RT-core occlusion with zero CH/MS dispatch.
-  unsigned int p1 = 0u, unused = 0u;
+  unsigned int p1 = (unsigned int)world, unused = 0u;
   optixTraverse(OPTIX_PAYLOAD_TYPE_ID_0, OptixTraversableHandle(handle), make_float3(o[0], o[1], o[2]),
                 make_float3(d[0], d[1], d[2]), tmin, tmax, 0.0f, OptixVisibilityMask(mask),
                 OPTIX_RAY_FLAG_TERMINATE_ON_FIRST_HIT | OPTIX_RAY_FLAG_DISABLE_CLOSESTHIT | OPTIX_RAY_FLAG_DISABLE_ANYHIT,

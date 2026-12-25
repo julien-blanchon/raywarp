@@ -23,11 +23,12 @@ import warp as wp
 from raywarp._base.identity import Same
 from raywarp.core.kernels.abi import structs as kernel_structs
 from raywarp.core.kernels.abi import toggles
-from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DIRECT, OUT_INDIRECT
+from raywarp.core.kernels.abi.output_layout import OUT_DEPTH, OUT_DIRECT, OUT_INDIRECT, OUT_SHADOW
 from raywarp.core.kernels.wf_common import (
   THIN_REFLECT,
   THIN_SINGLE_CAM,
   THIN_TINTED_SHADOWS,
+  THIN_TRANSLUCENT_SHADOWS,
   ClosestBatch,
   ShadowBatch,
   WavefrontGeo,
@@ -129,8 +130,9 @@ OPTIX_REFL_CHUNK_THREADS: Final = 4_194_304
 # empty launches (at most 1 % of a frame of 64 worlds); the real number is known on the GPU only.
 REFL_QUEUE_RAYS: Final = OPTIX_REFL_CHUNK_THREADS
 # Most memory of the points with shadow rays: 16 worlds of 512x512 to a part in BALANCED (9 rays,
-# 152 bytes each). A frame that shades more lamps exactly renders in smaller parts.
-SHADOW_BYTES: Final = 5 << 27
+# 224 bytes a point). A frame that shades more lamps exactly renders in smaller parts, and each part
+# costs time: 6 parts instead of 4 made 64 worlds 4 to 7 % slower.
+SHADOW_BYTES: Final = 7 << 27
 
 
 type ThinPipelineLike = OptixThinPipeline | OptixThinFastPipeline | OptixThinFastRichPipeline
@@ -142,11 +144,6 @@ type CutFn = Callable[[ThinPipelineLike, Callable[[], Callable[[wp.Stream], None
 @functools.cache
 def _dummy_int(device_str: str) -> wp.array1d[int]:
   return wp.empty(0, dtype=int, device=wp.get_device(device_str))
-
-
-@functools.cache
-def _dummy_int2d(device_str: str) -> wp.array2d[int]:
-  return wp.empty((0, 0), dtype=int, device=wp.get_device(device_str))
 
 
 @functools.cache
@@ -543,16 +540,12 @@ class CustomGeometry(NamedTuple):
 
   Attributes:
     curves: instance of each curve of the per-world structures.
-    primitives: type and instance of their custom primitives.
     shared_curves: `curves` of the shared structure.
-    shared_primitives: `primitives` of the shared structure.
     face_normals: packed face normals of the meshes.
   """
 
   curves: wp.array
-  primitives: wp.array
   shared_curves: wp.array
-  shared_primitives: wp.array
   face_normals: wp.array
 
 
@@ -649,7 +642,6 @@ class PixelRenderer(abc.ABC):
     self._rich_aux_key: tuple[int, ...] | None = None
     dev_str = str(wp.get_device(device))
     self._dummy_i = _dummy_int(dev_str)
-    self._dummy_i2 = _dummy_int2d(dev_str)
     self._dummy_u32 = _dummy_u32(dev_str)
     # The launch parameters of the last frame, reused while nothing changed (building them takes
     # about 0.5 ms).
@@ -762,7 +754,7 @@ class PixelRenderer(abc.ABC):
       if on:
         flags |= bit
 
-    curve_arr, prim_arr, shared_curve_arr, shared_prim_arr, fn_arr = self.custom_geometry()
+    curve_arr, shared_curve_arr, fn_arr = self.custom_geometry()
 
     use_soft_filter = soft_filter and ncam > 0
     sf_samples = 2 if ctx.settings.shadows.samples == 2 else 1
@@ -774,13 +766,14 @@ class PixelRenderer(abc.ABC):
 
     see_through = has_primary_glass and total_threads > 0
     use_2pass_refl = reflections and total_threads > 0
-    # The most shadow rays of a point: its listed lamps and the one fading in.
+    # The most shadow rays of a point: its listed lamps, the one fading in, the shadow output's.
     shadow_rays = min(lit.nlight, geo.rt.light_cap + 1) if light_cap else lit.nlight
-    shadow_rays = shadow_rays if shadows and total_threads > 0 else 0
+    shadow_rays = shadow_rays + ((out.bits & OUT_SHADOW) != 0) if shadows and total_threads > 0 else 0
     if shadow_rays and lit.nlight > SHADOW_LAMPS:
       raise ValueError(f"{lit.nlight} lights: a scene with shadows can have at most {SHADOW_LAMPS}")
     cloth = (geo.bits2 & toggles.LAYER_FUZZ) != 0
     area = (lit.bits & toggles.CLASS_AREA) != 0
+    shadow_seen = shadow_rays > 0 and (use_soft_filter or soft_shadows or (trace_flags & THIN_TRANSLUCENT_SHADOWS) != 0)
     shadow_surface = shadow_rays > 0 and (use_soft_filter or soft_shadows or area or cloth)
     shadow_rest = shadow_rays > 0 and (light_grid or light_cap)
     shadow_head = shadow_rays > 0 and (out.bits & OUT_DIRECT) != 0
@@ -803,7 +796,7 @@ class PixelRenderer(abc.ABC):
     sums = self._buffer("sums", wp.vec4, ctx.nworld * ctx.nray) if samples > 1 else None
 
     # A part holds whole worlds where one fits, so no buffer of a part is shared between two.
-    point_bytes = shadow_point_bytes(shadow_rays, surface=shadow_surface, rest=shadow_rest, head=shadow_head)
+    point_bytes = shadow_point_bytes(shadow_rays, seen=shadow_seen, surface=shadow_surface, rest=shadow_rest, head=shadow_head)
     chunk_lim = min(OPTIX_REFL_CHUNK_THREADS, SHADOW_BYTES // point_bytes) if shadow_rays else OPTIX_REFL_CHUNK_THREADS
     if threads_per_world > 0 and threads_per_world <= chunk_lim:
       chunk_worlds = max(1, min(ctx.nunit, chunk_lim // threads_per_world))
@@ -852,6 +845,7 @@ class PixelRenderer(abc.ABC):
           sums=use_2pass_refl or glass,
           layers=chunk_pix * _queued_layers(env.params.max_layers) if see_through else 0,
           shadow_rays=shadow_rays,
+          shadow_seen=shadow_seen,
           shadow_surface=shadow_surface,
           shadow_rest=shadow_rest,
           shadow_head=shadow_head,
@@ -875,12 +869,8 @@ class PixelRenderer(abc.ABC):
       _pointer(rq.table) if rq is not None else 0,
       _pointer(curve_arr),
       int(curve_arr.shape[0]),
-      _pointer(prim_arr),
-      int(prim_arr.shape[1]),
       _pointer(shared_curve_arr),
       int(shared_curve_arr.shape[0]),
-      _pointer(shared_prim_arr),
-      int(shared_prim_arr.shape[1]),
       *_bundle_entries(ctx.cameras),
     )
     if self._rich_aux_ptrs is None:
@@ -1094,9 +1084,7 @@ class OptixThinTracer(PixelRenderer):
     sc = self.scene
     return CustomGeometry(
       curves=sc.worlds.curve_instance if sc.has_world_curves else self._dummy_i,
-      primitives=sc.worlds.prim_code if sc.primitive_types else self._dummy_i2,
       shared_curves=sc.shared.curve_instance if sc.has_shared_curves else self._dummy_i,
-      shared_primitives=sc.shared.prim_code if sc.shared_primitive_types else self._dummy_i2,
       face_normals=sc.tables.meshes.face_normal if sc.has_mesh else self._dummy_u32,
     )
 
@@ -1136,7 +1124,7 @@ class OptixThinTracer(PixelRenderer):
   def _batch_params(self, geo: WavefrontGeo, trace_flags: int) -> ThinLaunchParams:
     p = ThinLaunchParams()
     p.geo = self._thin_geo(geo)
-    p.curve_instance, p.prim_code, p.shared_curve_instance, p.shared_prim_code, p.face_normal = self.custom_geometry()
+    p.curve_instance, p.shared_curve_instance, p.face_normal = self.custom_geometry()
     p.offset = wp.int64(0)
     p.trace_flags = trace_flags
     return p
@@ -1208,7 +1196,7 @@ class OptixThinTracer(PixelRenderer):
       alpha_ptr = _pointer(alpha_tile)
       alpha_len = int(alpha_tile.shape[0])
 
-    curve_arr, prim_arr, shared_curve_arr, shared_prim_arr, fn_arr = self.custom_geometry()
+    curve_arr, shared_curve_arr, fn_arr = self.custom_geometry()
 
     fast_key = (
       id(geo),
@@ -1239,9 +1227,7 @@ class OptixThinTracer(PixelRenderer):
       alpha_ptr,
       alpha_len,
       _pointer(curve_arr),
-      _pointer(prim_arr),
       _pointer(shared_curve_arr),
-      _pointer(shared_prim_arr),
       _pointer(fn_arr),
     )
     if self._fast_params_cache is not None and self._fast_params_cache[0] == fast_key:
@@ -1254,9 +1240,7 @@ class OptixThinTracer(PixelRenderer):
       p.env = _tf_common.fast_env_from(env)
       p.out = _tf_common.fast_out_from(out)
       p.curve_instance = curve_arr
-      p.prim_code = prim_arr
       p.shared_curve_instance = shared_curve_arr
-      p.shared_prim_code = shared_prim_arr
       p.face_normal = fn_arr
       p.offset = wp.int64(0)
       p.trace_flags = flags

@@ -2,8 +2,8 @@
 (`define_hit_programs`): what they read from the launch parameters is passed in (`HitTables`).
 
 Every hit program reports the hit's instance itself: a triangle instance's OptiX id is its
-instance (`instance_of`), the curve and intersection programs find theirs from the primitive
-index (`world_instance`).
+instance, and so is a cylinder's or an ellipsoid's (`instance_of`); the curve programs find theirs
+from the primitive index (`world_instance`).
 """
 
 from __future__ import annotations
@@ -52,8 +52,6 @@ class HitParamTables(Protocol):
   face_normal: wp.array1d[wp.uint32]
   curve_instance: wp.array1d[int]
   shared_curve_instance: wp.array1d[int]
-  prim_code: wp.array2d[int]
-  shared_prim_code: wp.array2d[int]
 
 
 # Relative distance by which the analytic curve hit may differ from OptiX's (`_curve_hit_at`).
@@ -92,8 +90,9 @@ def instance_of(
   payload_world: int,
   instance_id: int,
 ) -> tuple[int, int]:
-  """(world, instance) of a triangle hit: the ray's payload world (`SHARED_RAY` added for the
-  shared IAS) and OptiX's instance id, the instance itself (`instances.write_instances`)."""
+  """(world, instance) of a hit on an instance of its own: the ray's payload world (`SHARED_RAY`
+  added for the shared IAS) and OptiX's instance id, the instance itself
+  (`instances.write_instances`)."""
   world = wp.where(payload_world >= SHARED_RAY, payload_world - SHARED_RAY, payload_world)
   return world, instance_id
 
@@ -201,7 +200,6 @@ class HitTables(NamedTuple):
 
   face_normal: Callable  # (p, k) -> the packed object-space normal of mesh face k (of all meshes)
   curves: Callable  # (p, shared) -> the instance of each curve primitive
-  custom: Callable  # (p, shared, index) -> (world, instance) of a custom primitive, instance < 0: hidden
 
 
 @wp.func(inline=True)
@@ -218,18 +216,8 @@ def _curves[P: HitParamTables](p: P, shared: bool) -> wp.array1d[int]:
   return p.curve_instance
 
 
-@wp.func(inline=True)
-@device_generic
-def _custom[P: HitParamTables](p: P, shared: bool, index: int) -> tuple[int, int]:
-  if shared:
-    return 0, p.shared_prim_code[0, index]
-  n = p.prim_code.shape[1]
-  worldid = index // n
-  return worldid, p.prim_code[worldid, index - worldid * n]
-
-
 # The tables as arrays in the launch parameters.
-PARAM_TABLES: Final = HitTables(_face_normal, _curves, _custom)
+PARAM_TABLES: Final = HitTables(_face_normal, _curves)
 
 
 def define_hit_programs[P: HitParams](  # noqa: C901, PLR0915  # every hit program
@@ -247,7 +235,7 @@ def define_hit_programs[P: HitParams](  # noqa: C901, PLR0915  # every hit progr
   (`attenuate_shadow`; None: every caster blocks).
   """
   params = programs.params
-  face_normal, curves, custom = tables
+  face_normal, curves = tables
   passes = passes_shadow or compiled_out
 
   def cut_away(*types: ShapeType):
@@ -415,12 +403,10 @@ def define_hit_programs[P: HitParams](  # noqa: C901, PLR0915  # every hit progr
         native.optix_payload_type_shadow()
       else:
         native.optix_payload_type_camera()
-      worldid, gi = custom(p, wp.static(shared), native.optix_primitive_index())
-      if gi < 0:
-        return
-      ray_world = worldid
+      ray_world, gi = instance_of(native.optix_payload_world(), native.optix_instance_id())
+      worldid = ray_world
       if wp.static(shared):
-        ray_world = native.optix_payload_world() - wp.static(SHARED_RAY)
+        worldid = 0
         if (p.trace_flags & wp.static(THIN_SHARED_VISIBLE)) != 0:
           if not instance_visible(p.geo.visible_slot, p.geo.instance_visible, ray_world, gi):
             return

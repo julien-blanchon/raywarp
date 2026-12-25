@@ -101,15 +101,15 @@ RAY_FLAG_CULL_BACK_FACING_TRIANGLES: Final = 1 << 4
 # back faces only for them (`hits.primitive_hit`), so one build serves culling and unculled
 # queries (the light grid's, translucent shadows, the alpha test's). No instance has it (below).
 RAY_MASK_CULL: Final = 1 << 7
-# Visibility-mask bits of the instances: per-world mesh and box instances on `WORLD_BITS`, shared
-# ones on `SHARED_BITS`, the identity instances of the curve and custom-primitive GASes on
-# `GAS_BITS`, the deformables' on `FLEX_BITS`. The render's queries trace every bit (255, but for
-# `RAY_MASK_CULL`); the shared bakes' (`BAKE_RAY_MASK`) leave the deformables out.
+# Visibility-mask bits of the instances: per-world ones on `WORLD_BITS`, shared ones on
+# `SHARED_BITS`, the identity instances of the curve GASes (spheres, capsules) on `GAS_BITS`, the
+# deformables' on `FLEX_BITS`. The render's queries trace every bit (255, but for `RAY_MASK_CULL`);
+# the shared bakes' (`BAKE_RAY_MASK`) leave the deformables out.
 WORLD_BITS: Final = 1
 SHARED_BITS: Final = 2
 GAS_BITS: Final = 4
 FLEX_BITS: Final = 8
-# Visibility-mask bit of the (per-world or shared) triangle and box instances that cast no shadow
+# Visibility-mask bit of the instances but spheres and capsules that cast no shadow
 # (`types.NO_SHADOW`, USD `primvars:doNotCastShadows`): in place of their WORLD_BITS / SHARED_BITS,
 # so that the shadow and occlusion queries (`make_any`, `make_shadow`), whose rays leave it out,
 # skip them at no cost, while the closest-hit queries (camera, reflection, GI probe rays) see them.

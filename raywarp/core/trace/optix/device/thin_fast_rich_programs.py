@@ -210,7 +210,9 @@ RQ_GLASS_PIXEL: Final = 20
 # scenes that need them (`_keeps_surface`, `_keeps_rest`) a `ShadowSurface` and a `ShadowRest`; for
 # the direct output, which is stored once, the headlight's light. The rays, a lamp and its light
 # before the shadow (`pack_lamp_light`): the first one of each point, then the second ones ..., at
-# most `RQ_SHADOW_RAYS` a point.
+# most `RQ_SHADOW_RAYS` a point. In the same places, where a shadow is not all or nothing
+# (`_keeps_seen`): the share of the light that something blocks, and that share times the
+# blocker's distance.
 RQ_SHADOW_MARK: Final = 21
 RQ_SHADOW_ORIGIN: Final = 22
 RQ_SHADOW_LIT: Final = 23
@@ -221,7 +223,8 @@ RQ_SHADOW_REST: Final = 27
 RQ_SHADOW_RAY: Final = 28
 RQ_SHADOW_RAYS: Final = 29
 RQ_SHADOW_HEAD: Final = 30
-RQ_PTRS_LEN: Final = 31
+RQ_SHADOW_SEEN: Final = 31
+RQ_PTRS_LEN: Final = 32
 # In a slot's pixel: its thread wrote the pixel itself, or had none.
 RQ_NOTHING: Final = 0xFFFFFFFF
 # Entries of the counter array: queued reflection rays, layers, see-through pixels.
@@ -252,21 +255,17 @@ AUX_SOFT_META_PTR: Final = 14
 AUX_REFL_QUEUE_PTR: Final = 15
 AUX_CURVE_INST_PTR: Final = 16
 AUX_CURVE_INST_LEN: Final = 17
-AUX_PRIM_CODE_PTR: Final = 18
-AUX_PRIM_CODE_COLS: Final = 19
-AUX_SHARED_CURVE_PTR: Final = 20
-AUX_SHARED_CURVE_LEN: Final = 21
-AUX_SHARED_PRIM_PTR: Final = 22
-AUX_SHARED_PRIM_COLS: Final = 23
+AUX_SHARED_CURVE_PTR: Final = 18
+AUX_SHARED_CURVE_LEN: Final = 19
 # The ray bundle (`kernel_structs.RayBundle`): its arrays, and how many rays they hold.
-AUX_BUNDLE_ORIGIN_PTR: Final = 24
-AUX_BUNDLE_DIRECTION_PTR: Final = 25
-AUX_BUNDLE_CONE_PTR: Final = 26
-AUX_BUNDLE_ADR_PTR: Final = 27
-AUX_BUNDLE_RES_PTR: Final = 28
-AUX_BUNDLE_STRIDE: Final = 29
-AUX_BUNDLE_LEN: Final = 30
-AUX_PTRS_LEN: Final = 31
+AUX_BUNDLE_ORIGIN_PTR: Final = 20
+AUX_BUNDLE_DIRECTION_PTR: Final = 21
+AUX_BUNDLE_CONE_PTR: Final = 22
+AUX_BUNDLE_ADR_PTR: Final = 23
+AUX_BUNDLE_RES_PTR: Final = 24
+AUX_BUNDLE_STRIDE: Final = 25
+AUX_BUNDLE_LEN: Final = 26
+AUX_PTRS_LEN: Final = 27
 
 # Cosine threshold for Base + Clearcoat Single-Ray Merge (`dot(base_dir, coat_dir) > 0.999`,
 # < 2.56 deg; exact sky-miss radiance preserved, < 0.002 sRGB parity on coated hits).
@@ -697,13 +696,14 @@ class ShadePoint:
 SHADOW_COUNT: Final = (1 << 24) - 1
 SHADOW_FILTERED: Final = 1 << 24  # its soft shadows go to the filter: the pixel shows one opaque surface
 SHADOW_DIRECT: Final = 1 << 25  # its light also goes to the direct output
-SHADOW_OUTPUT: Final = 1 << 26  # a ray for the shadow output
+SHADOW_OUTPUT: Final = 1 << 26  # one more ray, for the shadow output
 SHADOW_LIT: Final = 1 << 27  # it has light of lamps without a shadow
 SHADOW_SHARED: Final = 1 << 28  # its share of the pixel is not 1
 SHADOW_ENDS: Final = 1 << 29  # no other launch adds light to the pixel: the shadow program writes it
 SHADOW_FADES: Final = 1 << 30  # its last ray is the next lamp's in rank, which fades in
-# Lamps a shadow ray can name (`pack_lamp_light`).
-SHADOW_LAMPS: Final = 1 << 17
+# Lamps a shadow ray can name (`pack_lamp_light`), and the bit for one that something blocks.
+SHADOW_LAMPS: Final = 1 << 16
+LAMP_BLOCKED: Final = 1 << 29
 
 
 @wp.struct
@@ -834,17 +834,8 @@ def _aux_curves(p: RichLaunchParams, shared: bool) -> wp.array1d[int]:
   return wp.array(ptr=_rich_aux(p.aux_ptrs, ptr), dtype=int, shape=(int(_rich_aux(p.aux_ptrs, n)),))
 
 
-@wp.func(inline=True)
-def _aux_custom(p: RichLaunchParams, shared: bool, index: int) -> tuple[int, int]:
-  ptr = wp.where(shared, wp.static(AUX_SHARED_PRIM_PTR), wp.static(AUX_PRIM_CODE_PTR))
-  columns = wp.where(shared, wp.static(AUX_SHARED_PRIM_COLS), wp.static(AUX_PRIM_CODE_COLS))
-  n = wp.max(int(_rich_aux(p.aux_ptrs, columns)), 1)
-  rows = wp.where(shared, 1, p.cams.camera_pos.shape[0])
-  return index // n, wp.array(ptr=_rich_aux(p.aux_ptrs, ptr), dtype=int, shape=(rows * n,))[index]
-
-
 # The hit programs' tables, behind `RichLaunchParams.aux_ptrs`.
-_AUX_TABLES: Final = hits.HitTables(_aux_face_normal, _aux_curves, _aux_custom)
+_AUX_TABLES: Final = hits.HitTables(_aux_face_normal, _aux_curves)
 
 
 @wp.func(inline=True)
@@ -898,12 +889,12 @@ def pack_lamp_light(v: wp.vec3, lamp: int) -> wp.vec2ui:
 
 @wp.func(inline=True)
 def unpack_lamp_light(v: wp.vec2ui) -> tuple[wp.vec3, int]:
-  """The light and the lamp `pack_lamp_light` stored."""
+  """The light and the lamp `pack_lamp_light` stored, without `LAMP_BLOCKED`."""
   part = wp.uint32(8191)
   power = (v[0] >> wp.uint32(26)) | ((v[1] >> wp.uint32(30)) << wp.uint32(6))
   scale = wp.cast((power - wp.uint32(12)) << wp.uint32(23), wp.float32)
   light = wp.vec3(float(v[0] & part), float((v[0] >> wp.uint32(13)) & part), float(v[1] & part)) * scale
-  return light, int((v[1] >> wp.uint32(13)) & wp.uint32(131071))
+  return light, int((v[1] >> wp.uint32(13)) & wp.uint32(65535))
 
 
 @wp.func(inline=True)
@@ -1176,30 +1167,32 @@ def make_optix_rays(*, see_through: bool, bound: int):  # noqa: C901, PLR0915 (o
           start = rt_trace.to_cell(p.geo.rt_cell, worldid, origin + offset * direction)
         else:
           span = rt_trace.shared_shadow_clip(p.geo.rt_cell, origin, direction, max_dist)
-        if span[0] <= span[1] and wp.max(t[0], wp.max(t[1], t[2])) > 0.0:
-          t_min = (span[0] - offset) * scale
-          t_max = (span[1] - offset) * scale
-          t_blocker = float(-1.0)
-          if linked:
-            r = intrinsics.optix_trace_shadow_linked_t(
-              handle, start, direction, t_min, t_max, mask, ray_world, t, light_idx, use_translucent
-            )
+        # A ray with nothing left to meet is traced too, with an empty mask (`make_closest_ray`).
+        meets = span[0] <= span[1] and wp.max(t[0], wp.max(t[1], t[2])) > 0.0
+        t_min = wp.where(meets, (span[0] - offset) * scale, 0.0)
+        t_max = wp.where(meets, (span[1] - offset) * scale, 0.0)
+        seen = wp.where(meets, mask, wp.uint32(0))
+        t_blocker = float(-1.0)
+        if linked:
+          r = intrinsics.optix_trace_shadow_linked_t(
+            handle, start, direction, t_min, t_max, seen, ray_world, t, light_idx, use_translucent
+          )
+          t = wp.vec3(r[0], r[1], r[2])
+          t_blocker = r[3]
+        elif use_translucent:
+          if wp.static(see_through):
+            r = intrinsics.optix_trace_shadow_t(handle, start, direction, t_min, t_max, seen, ray_world, t)
             t = wp.vec3(r[0], r[1], r[2])
             t_blocker = r[3]
-          elif use_translucent:
-            if wp.static(see_through):
-              r = intrinsics.optix_trace_shadow_t(handle, start, direction, t_min, t_max, mask, ray_world, t)
-              t = wp.vec3(r[0], r[1], r[2])
-              t_blocker = r[3]
-          elif (trace_flags & wp.static(THIN_ALPHA_CUTOUT)) != 0 or (
-            not in_world and (trace_flags & wp.static(THIN_SHARED_VISIBLE)) != 0
-          ):
-            t_blocker = native.optix_trace_any_world_t(handle, start, direction, t_min, t_max, mask, ray_world)
-          else:
-            t_blocker = native.optix_trace_any_t(handle, start, direction, t_min, t_max, mask, ray_world)
-          if t_blocker >= 0.0:
-            t = wp.vec3(0.0)
-            blocker = offset + t_blocker / scale
+        elif (trace_flags & wp.static(THIN_ALPHA_CUTOUT)) != 0 or (
+          not in_world and (trace_flags & wp.static(THIN_SHARED_VISIBLE)) != 0
+        ):
+          t_blocker = native.optix_trace_any_world_t(handle, start, direction, t_min, t_max, seen, ray_world)
+        else:
+          t_blocker = native.optix_trace_any_t(handle, start, direction, t_min, t_max, seen, ray_world)
+        if t_blocker >= 0.0:
+          t = wp.vec3(0.0)
+          blocker = offset + t_blocker / scale
     return wp.where(grey, wp.vec3(t[0]), t), blocker
 
   return trace_closest, _rich_vis_ray
@@ -2495,12 +2488,11 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
 
     @wp.func(inline=True)
     @concrete(p=params)
-    def _queue_shadow_ray(p: PixelParams, s: wp.ref[ShadePoint], lamp: int, light: wp.vec3) -> None:
-      """Leaves a ray to `lamp` and the `light` it decides on."""
+    def _leave_shadow_ray(p: PixelParams, s: wp.ref[ShadePoint], lamp: int, light: wp.vec3) -> None:
+      """Leaves a ray to `lamp` and the `light` it decides on, after those counted in `s.mark`."""
       queue = _queue_table(p)
       at = (s.mark & wp.static(SHADOW_COUNT)) * int(queue[wp.static(RQ_SUM_CAP)]) + s.thread
       wp.array(ptr=queue[wp.static(RQ_SHADOW_RAY)], dtype=wp.vec2ui, shape=(at + 1,))[at] = pack_lamp_light(light, lamp)
-      s.mark = s.mark + 1
 
     @wp.func(inline=True)
     @concrete(p=params)
@@ -2568,7 +2560,8 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
           continue
         casts = shadows_on and light.cast_shadow
         if casts or (k == lights.end and (s.mark & wp.static(SHADOW_COUNT)) != 0):
-          _queue_shadow_ray(p, s, j, c)
+          _leave_shadow_ray(p, s, j, c)
+          s.mark = s.mark + 1
           if k == lights.end:
             s.mark = s.mark | wp.static(SHADOW_FADES)
         elif k == lights.end:
@@ -3360,7 +3353,10 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
             display.store_ambient(p.out, worldid, adr, wp.cw_mul(around.light, share))
           if wants.light:
             seen, by_ray = _shadow_output(p, worldid, s)
-            s.mark = s.mark | wp.static(SHADOW_DIRECT) | wp.where(by_ray, wp.static(SHADOW_OUTPUT), 0)
+            s.mark = s.mark | wp.static(SHADOW_DIRECT)
+            if by_ray:
+              _leave_shadow_ray(p, s, p.out.table.shadow_light, wp.vec3(0.0))
+              s.mark = s.mark | wp.static(SHADOW_OUTPUT)
             _write_light_parts(p, worldid, adr, direct, around.light, seen)
           light = wp.cw_mul(light + direct + around.light, share) + haze
           waits = (s.mark & wp.static(SHADOW_COUNT | SHADOW_OUTPUT)) != 0
@@ -3577,92 +3573,166 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
 
     @wp.func(inline=True)
     @concrete(p=params)
-    def _light_visibility(
-      p: PixelParams, index: int, worldid: int, pix: camera.Pixel, j: int, filtered: bool
-    ) -> tuple[wp.vec3, float, float]:
-      """Share of light `j` that reaches the point thread `index` left; with `filtered`, its
-      penumbra's width in pixels times the blocked share, and that share.
-
-      Each ray reads the point and the light again: kept across the rays, they made soft shadows 10
-      times slower."""
-      nsample = int(0)
-      if filtered:
-        nsample = p.soft_filter
-      elif (p.trace_flags & wp.static(RICH_SOFT_SHADOWS)) != 0:
-        light = punctual.fetch(p.lit, worldid, j)
-        if p.geo.rt.shadow_samples > 1 and _has_extent(p, light):
-          nsample = p.geo.rt.shadow_samples
-      seen = wp.vec3(0.0)
-      weight = float(0.0)
-      width = float(0.0)
-      blocked = float(0.0)
-      for k in range(nsample + 1):
-        if k == nsample and weight > 0.0:
-          break
-        s = _shadow_point(p, index, worldid, pix)
-        ray = _ray_to_light(p, worldid, j, s, k, nsample, filtered)
-        if ray.weight <= 0.0:
-          continue
-        vis = wp.vec3(1.0)
-        t_blocker = float(-1.0)
-        if ray.traced:
-          vis, t_blocker = _rich_vis_ray(p, worldid, ray.origin, ray.direction, ray.length, s.translucent, j)
-        seen = seen + vis * ray.weight
-        weight = weight + ray.weight
-        if filtered:
-          w_px, share = shadow_penumbra.penumbra_px(vis, t_blocker, ray.is_dir, ray.light_dist, ray.light_radius, ray.cone)
-          width = width + w_px * share
-          blocked = blocked + share
-      return seen / weight, width, blocked
+    def _shadow_pixel(p: PixelParams, index: int) -> tuple[int, int, int, camera.Pixel]:
+      """The thread that started the pixel of thread `index`'s point; its world, unit and pixel."""
+      launch = index
+      if p.layers_from > 0:
+        item = index + p.layers_from - 1
+        launch = wp.array(ptr=_queue_table(p)[wp.static(RQ_LAYER_PIXEL)], dtype=wp.vec2i, shape=(item + 1,))[item][0]
+      worldid, unit, pix = _rich_decode_pixel(p, int(p.offset + wp.int64(launch)), out_on(p.out.bits, wp.static(_RICH_SHADED)))
+      return launch, worldid, unit, pix
 
     @wp.func(inline=True)
     @concrete(p=params)
-    def _shadow_ray(p: PixelParams, index: int, k: int) -> tuple[wp.vec3, int]:
-      """Ray `k` of the point that thread `index` left: a lamp and its light before the shadow."""
+    def _shadow_ray(p: PixelParams, index: int, k: int) -> wp.vec2ui:
+      """Ray `k` of the point that thread `index` left (`pack_lamp_light`)."""
       queue = _queue_table(p)
       at = k * int(queue[wp.static(RQ_SUM_CAP)]) + index
-      return unpack_lamp_light(wp.array(ptr=queue[wp.static(RQ_SHADOW_RAY)], dtype=wp.vec2ui, shape=(at + 1,))[at])
+      return wp.array(ptr=queue[wp.static(RQ_SHADOW_RAY)], dtype=wp.vec2ui, shape=(at + 1,))[at]
+
+    @wp.func(inline=True)
+    @concrete(p=params)
+    def _keeps_seen(p: PixelParams) -> bool:
+      """Whether a lamp can be seen in part (`RQ_SHADOW_SEEN`)."""
+      return p.soft_filter != 0 or (p.trace_flags & wp.static(RICH_SOFT_SHADOWS | THIN_TRANSLUCENT_SHADOWS)) != 0
+
+    @wp.func(inline=True)
+    @concrete(p=params)
+    def _blocked(p: PixelParams, index: int, k: int, ray: wp.vec2ui) -> tuple[wp.vec3, float]:
+      """What `_add_blocked` left for ray `k`, whose lamp and light are `ray`."""
+      if (ray[1] & wp.uint32(wp.static(LAMP_BLOCKED))) == wp.uint32(0):
+        return wp.vec3(0.0), 0.0
+      if not _keeps_seen(p):
+        return wp.vec3(1.0), 0.0
+      queue = _queue_table(p)
+      at = k * int(queue[wp.static(RQ_SUM_CAP)]) + index
+      stored = wp.array(ptr=queue[wp.static(RQ_SHADOW_SEEN)], dtype=wp.vec4h, shape=(at + 1,))[at]
+      return unpack_rq_vec3(stored), float(stored[3])
+
+    @wp.func(inline=True)
+    @concrete(p=params)
+    def _add_blocked(p: PixelParams, index: int, k: int, share: wp.vec3, dist: float) -> None:
+      """Adds a `share` to what is blocked of ray `k`'s light, by something at `dist`."""
+      queue = _queue_table(p)
+      at = k * int(queue[wp.static(RQ_SUM_CAP)]) + index
+      rays = wp.array(ptr=queue[wp.static(RQ_SHADOW_RAY)], dtype=wp.vec2ui, shape=(at + 1,))
+      ray = rays[at]
+      rays[at] = wp.vec2ui(ray[0], ray[1] | wp.uint32(wp.static(LAMP_BLOCKED)))
+      if _keeps_seen(p):
+        stored = wp.array(ptr=queue[wp.static(RQ_SHADOW_SEEN)], dtype=wp.vec4h, shape=(at + 1,))
+        before, far = _blocked(p, index, k, ray)
+        stored[at] = pack_rq_vec4h(before + share, far + dist * wp.min(share[0], wp.min(share[1], share[2])))
+
+    @wp.func(inline=True)
+    @concrete(p=params)
+    def _divide_blocked(p: PixelParams, index: int, k: int, weight: float) -> None:
+      """Divides what `_add_blocked` left for ray `k` by the `weight` of all its samples."""
+      if _keeps_seen(p):
+        queue = _queue_table(p)
+        at = k * int(queue[wp.static(RQ_SUM_CAP)]) + index
+        stored = wp.array(ptr=queue[wp.static(RQ_SHADOW_SEEN)], dtype=wp.vec4h, shape=(at + 1,))
+        stored[at] = pack_rq_vec4h(unpack_rq_vec3(stored[at]) / weight, float(stored[at][3]) / weight)
+
+    @wp.func(inline=True)
+    @concrete(p=params)
+    def _strongest_casters(p: PixelParams, index: int, queued: int, budget: int) -> tuple[shadow_budget.CasterSlots, wp.vec3]:
+      """The `budget` strongest of a point's `queued` rays, by their number; the light of all."""
+      slots = shadow_budget.no_casters(budget)
+      casters = wp.vec3(0.0)
+      for k in range(queued):
+        c, _lamp = unpack_lamp_light(_shadow_ray(p, index, k))
+        casters = casters + c
+        shadow_budget.offer(slots, k, c)
+      return slots, casters
+
+    @wp.func(inline=True)
+    @concrete(p=params)
+    def _light_samples(p: PixelParams, light: wp.ref[punctual.Light], filtered: bool) -> int:
+      """How many points of `light` a point's shadow rays go to (0: its centre alone)."""
+      if filtered:
+        return p.soft_filter
+      if (p.trace_flags & wp.static(RICH_SOFT_SHADOWS)) != 0 and p.geo.rt.shadow_samples > 1 and _has_extent(p, light):
+        return p.geo.rt.shadow_samples
+      return 0
+
+    @wp.func(inline=True)
+    @concrete(p=params)
+    def _trace_shadow_rays(p: PixelParams, index: int, mark: int) -> None:
+      """Traces the shadow rays of the point that thread `index` left, and adds up what they find
+      blocked (`_add_blocked`)."""
+      _launch, worldid, _unit, pix = _shadow_pixel(p, index)
+      count = mark & wp.static(SHADOW_COUNT)
+      budget = _caster_budget(p.geo.rt.flags, p.geo.bits2, p.geo.rt.budget)
+      slots = shadow_budget.no_casters(budget)
+      if budget > 0:
+        slots, _casters = _strongest_casters(p, index, count, budget)
+        count = budget + 1
+      for k in range(count + wp.where((mark & wp.static(SHADOW_OUTPUT)) != 0, 1, 0)):
+        output = k == count
+        ray = k
+        if output:
+          ray = mark & wp.static(SHADOW_COUNT)
+        elif budget > 0:
+          ray, _c = shadow_budget.slot(slots, k)
+        if ray < 0:
+          continue
+        _c, lamp = unpack_lamp_light(_shadow_ray(p, index, ray))
+        light = punctual.fetch(p.lit, worldid, lamp)
+        if not light.cast_shadow:  # the fading lamp may cast none
+          continue
+        filtered = not output and (mark & wp.static(SHADOW_FILTERED)) != 0 and _has_extent(p, light)
+        samples = _light_samples(p, light, filtered)
+        weight = float(0.0)
+        for n in range(samples + 1):
+          if n == samples and weight > 0.0:
+            break
+          s = _shadow_point(p, index, worldid, pix)
+          way = _ray_to_light(p, worldid, lamp, s, n, samples, filtered)
+          if way.weight <= 0.0:
+            continue
+          weight = weight + way.weight
+          if way.traced:
+            seen, t_blocker = _rich_vis_ray(p, worldid, way.origin, way.direction, way.length, s.translucent, lamp)
+            if wp.min(seen[0], wp.min(seen[1], seen[2])) < 1.0:
+              _add_blocked(p, index, ray, (wp.vec3(1.0) - seen) * way.weight, t_blocker)
+        if weight > 0.0 and weight != 1.0:
+          _divide_blocked(p, index, ray, weight)
 
     @tracer.raygen(programs, RICH_SHADOW)
     @wp.func(inline=True)
     @concrete(p=params)
     def raygen_fast_shadow(p: PixelParams, index: int):  # noqa: C901, PLR0915 (one point: its lamps, their sum, the outputs)
-      """Traces the shadow rays of one waiting point and adds its lamps' light to its pixel.
+      """Traces the shadow rays of one waiting point, then adds its lamps' light to its pixel.
 
       Every lamp gets a ray, or with a shadow budget only the strongest ones: their visible share
       stands for the others'. The next lamp in rank fades in.
 
-      What a ray does not change is read after it, not kept across it: OptiX saves in memory what
-      lives across a trace."""
+      The rays add up what they find in the queue, and the sums start after the last one: OptiX
+      saves in memory, at every ray, what lives across it."""
       queue = _queue_table(p)
       mark = wp.array(ptr=queue[wp.static(RQ_SHADOW_MARK)], dtype=int, shape=(index + 1,))[index]
       if mark == 0:
         return
-      launch = index  # the thread that started the pixel
-      if p.layers_from > 0:
-        item = index + p.layers_from - 1
-        launch = wp.array(ptr=queue[wp.static(RQ_LAYER_PIXEL)], dtype=wp.vec2i, shape=(item + 1,))[item][0]
-      worldid, unit, pix = _rich_decode_pixel(p, int(p.offset + wp.int64(launch)), out_on(p.out.bits, wp.static(_RICH_SHADED)))
-      adr = camera.buffer_index(pix)
-      queued = mark & wp.static(SHADOW_COUNT)
+      _trace_shadow_rays(p, index, mark)
 
+      queue = _queue_table(p)
+      mark = wp.array(ptr=queue[wp.static(RQ_SHADOW_MARK)], dtype=int, shape=(index + 1,))[index]
+      launch, worldid, unit, pix = _shadow_pixel(p, index)
+      adr = camera.buffer_index(pix)
+      count = mark & wp.static(SHADOW_COUNT)
+      margin = float(1.0)
+      has_rest = _keeps_rest(p) and count > 0  # not with the shadow output's ray alone
+      if has_rest:
+        margin = wp.array(ptr=queue[wp.static(RQ_SHADOW_REST)], dtype=ShadowRest, shape=(index + 1,))[index].margin
       budget = _caster_budget(p.geo.rt.flags, p.geo.bits2, p.geo.rt.budget)
       slots = shadow_budget.no_casters(budget)
       casters = wp.vec3(0.0)
       traced = wp.vec3(0.0)
-      margin = float(1.0)
-      has_rest = _keeps_rest(p) and queued > 0  # not with the shadow output's ray alone
-      if has_rest:
-        margin = wp.array(ptr=queue[wp.static(RQ_SHADOW_REST)], dtype=ShadowRest, shape=(index + 1,))[index].margin
-      count = queued
       if budget > 0:
-        for k in range(queued):
-          c, lamp = _shadow_ray(p, index, k)
-          casters = casters + c
-          shadow_budget.offer(slots, lamp, c)
+        slots, casters = _strongest_casters(p, index, count, budget)
         traced = shadow_budget.held(slots)
         margin = shadow_budget.fade_margin(slots.weakest_y, slots.next_y)
-        count = slots.count + 1
+        count = budget + 1
 
       pen = shadow_penumbra.Penumbra()
       pen.shown = ambient.display_exposure(p.env, worldid)
@@ -3670,38 +3740,28 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
       unlit = wp.vec3(0.0)
       next_lit = wp.vec3(0.0)
       next_unlit = wp.vec3(0.0)
-      # The last one is the shadow output's own ray.
-      for k in range(count + wp.where((mark & wp.static(SHADOW_OUTPUT)) != 0, 1, 0)):
-        j = p.out.table.shadow_light
-        c = wp.vec3(0.0)
-        fading = bool(False)
-        if k < count:
-          if budget > 0:
-            j, c = shadow_budget.slot(slots, k)
-            fading = k == slots.count
-          else:
-            _c, lamp = _shadow_ray(p, index, k)
-            j = lamp
-            fading = k == count - 1 and (mark & wp.static(SHADOW_FADES)) != 0
-        if j < 0:
+      for k in range(count):
+        ray = k
+        fading = k == count - 1 and (budget > 0 or (mark & wp.static(SHADOW_FADES)) != 0)
+        if budget > 0:
+          ray, _c = shadow_budget.slot(slots, k)
+        if ray < 0:
           continue
-        light = punctual.fetch(p.lit, worldid, j)
-        filtered = k < count and (mark & wp.static(SHADOW_FILTERED)) != 0 and _has_extent(p, light)
-        seen = wp.vec3(1.0)
-        width = float(0.0)
-        blocked = float(0.0)
-        casts = light.cast_shadow or k == count  # the fading lamp may cast none
-        if casts:
-          seen, width, blocked = _light_visibility(p, index, worldid, pix, j, filtered)
-        if k == count:
-          half = out_half(p.out.half, wp.static(OUT_SHADOW))
-          put1(p.out, half, p.out.table.shadow, worldid, adr, (seen[0] + seen[1] + seen[2]) / 3.0)
-        elif budget <= 0:
-          c, _lamp = _shadow_ray(p, index, k)
+        stored = _shadow_ray(p, index, ray)
+        c, lamp = unpack_lamp_light(stored)
+        blocked, far = _blocked(p, index, ray, stored)
+        seen = wp.vec3(1.0) - blocked
         shadowed = wp.cw_mul(c, seen)
-        if casts and filtered:
+        if fading:
+          next_lit = shadowed
+          next_unlit = c
+        else:
+          lit = lit + shadowed
+          unlit = unlit + c
+        if (mark & wp.static(SHADOW_FILTERED)) != 0:
+          light = punctual.fetch(p.lit, worldid, lamp)
           y = wp.max(grading_color.luminance(c), 1.0e-6)
-          if not shadow_penumbra.too_dim(y, pen.shown):
+          if light.cast_shadow and _has_extent(p, light) and not shadow_penumbra.too_dim(y, pen.shown):
             # The filter gets all the light that this lamp's visibility scales. A light too dim to
             # show keeps its noise.
             stands_for = c * wp.where(fading, 1.0 - margin, 1.0)
@@ -3710,18 +3770,18 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
               if not fading:
                 stands_for = stands_for + shadow_budget.stands_for(c, casters, traced) * margin
             most = wp.max(seen[0], wp.max(seen[1], seen[2]))
+            if most < 1.0:
+              s = _shadow_point(p, index, worldid, pix)
+              way = _ray_to_light(p, worldid, lamp, s, 0, p.soft_filter, True)
+              width, part = shadow_penumbra.penumbra_px(
+                seen, far / (1.0 - most), way.is_dir, way.light_dist, way.light_radius, way.cone
+              )
+              pen.width = pen.width + width * part * y
+              pen.weight = pen.weight + part * y
             pen.lit = pen.lit + wp.cw_mul(stands_for, seen)
             pen.unlit = pen.unlit + stands_for
-            pen.width = pen.width + width * y
-            pen.weight = pen.weight + blocked * y
             pen.any_lit = pen.any_lit or most > 0.001
             pen.any_dark = pen.any_dark or most < 0.999
-        if fading:
-          next_lit = shadowed
-          next_unlit = c
-        else:
-          lit = lit + shadowed
-          unlit = unlit + c
 
       free = wp.vec3(0.0)  # light of the lamps without a shadow
       if (mark & wp.static(SHADOW_LIT)) != 0:
@@ -3745,6 +3805,11 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
       if (budget > 0 or has_rest) and margin < 1.0:
         direct = more + (direct - more) * margin
 
+      if (mark & wp.static(SHADOW_OUTPUT)) != 0:
+        place = mark & wp.static(SHADOW_COUNT)
+        blocked, _far = _blocked(p, index, place, _shadow_ray(p, index, place))
+        half = out_half(p.out.half, wp.static(OUT_SHADOW))
+        put1(p.out, half, p.out.table.shadow, worldid, adr, 1.0 - (blocked[0] + blocked[1] + blocked[2]) / 3.0)
       if (mark & wp.static(SHADOW_FILTERED)) != 0:
         state = wp.where(pen.any_lit, 1, 0) | wp.where(pen.any_dark, 2, 0)
         width = pen.width / wp.max(pen.weight, 1.0e-9)

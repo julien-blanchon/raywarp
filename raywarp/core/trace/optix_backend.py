@@ -82,7 +82,7 @@ class OptixBackend:
 
   @staticmethod
   def first_frame_kernels(f: Features, model: CameraModel, caps: DeviceCaps) -> list[wp.Kernel]:  # noqa: ARG004 (TraceBackend)
-    """The Warp kernels beside the fixed thin OptiX module: instance/curve/primitive writers,
+    """The Warp kernels beside the fixed thin OptiX module: instance and curve writers,
     dynamic bodies, micromaps, and launch-parameter store (active Wavefront kernels are added by
     `warmup.first_frame`)."""
     from raywarp.core.trace.optix import dynamic, instances, mesh_inputs  # noqa: PLC0415
@@ -92,18 +92,9 @@ class OptixBackend:
     default = [instances.write_instances(shared=shared) for shared in (False, True)]
     default.append(instances.write_world_fused())
     default.append(instances.write_world_fused_mixed())
-    shape_set = set(f.shape_types)
     default += [instances.write_curves(shared=shared) for shared in (False, True)]
-    if shape_set & {
-      int(ShapeType.SPHERE),
-      int(ShapeType.CAPSULE),
-      int(ShapeType.ELLIPSOID),
-      int(ShapeType.CYLINDER),
-      int(ShapeType.BOX),
-    }:
-      default += [instances.write_primitive_bounds(shared=shared) for shared in (False, True)]
     mods: list[types.ModuleType] = [instances, mesh_inputs]
-    if int(ShapeType.FLEX) in shape_set:
+    if int(ShapeType.FLEX) in f.shape_types:
       mods.append(dynamic)
     if f.alpha_cutout:
       mods.append(omm_kernels)

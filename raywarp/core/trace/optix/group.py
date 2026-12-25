@@ -1,5 +1,5 @@
-"""One OptiX instance group (`InstanceGroup`: an IAS over mesh / box instances plus the identity
-instances of its curve and custom-primitive GASes) and the per-instance tables its records read
+"""One OptiX instance group (`InstanceGroup`: an IAS over mesh, box, cylinder and ellipsoid
+instances plus the identity instance of its curve GAS) and the per-instance tables its records read
 (`InstanceTables`); `accel.OptixScene` holds two (module doc of `trace/optix/accel.py`)."""
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ class _GasSlot:
   """Identity instance of a world-space GAS in its group's IAS.
 
   Attributes:
-    accel: the curve, custom-primitive or deformable-triangle GAS.
+    accel: the curve or deformable-triangle GAS.
     sbt_offset: SBT record of its hit group.
     index: its record in `InstanceGroup.instances`.
     flags: OptixInstance flags of that record (any-hit disabled, or enforced: the shared curves'
@@ -56,7 +56,7 @@ class _GasSlot:
 @final
 @dataclasses.dataclass(frozen=True, slots=True, kw_only=True)
 class InstanceTables:
-  """Per-instance tables every triangle-instance record reads (`instances.write_instances`).
+  """Per-instance tables every instance record reads (`instances.write_instances`).
 
   Attributes:
     instance_type: (ninstance,) shape type of every instance.
@@ -69,7 +69,8 @@ class InstanceTables:
     flags: (max(ninstance, 1),) OptixInstance flags (any-hit on cut-out instances and shared ones
       with a per-world visibility, face culling).
     handle: (max(ninstance, 1),) GAS of an instance with its own (a cut-out mesh with opacity
-      micromaps, `omm/micromaps.py`), 0: its mesh's.
+      micromaps, `omm/micromaps.py`; the unit box of a cylinder or ellipsoid), 0: its mesh's.
+    sbt_offset: (max(ninstance, 1),) first SBT record of its hit group (`HitGroups.offset`).
     mask: (max(ninstance, 1),) visibility mask bits (`trace.WORLD_BITS` / `SHARED_BITS`).
     visible_slot: (max(ninstance, 1),) column in the per-world visibility table
       (`Layout.visible_slot`).
@@ -86,6 +87,7 @@ class InstanceTables:
   hfield_half: wp.array[wp.vec3, [int]]
   flags: wp.array[wp.uint32, [int]]
   handle: wp.array[wp.uint64, [int]]
+  sbt_offset: wp.array[wp.uint32, [int]]
   mask: wp.array[wp.uint32, [int]]
   visible_slot: wp.array[int, [int]]
   cell: wp.array[wp.vec3, [int]]
@@ -100,9 +102,9 @@ type Poses = tuple[
 ]
 
 
-# An instance group's triangle (mesh, SDF, height field, then box), sphere / capsule and ellipsoid /
-# cylinder members.
-type Members = tuple[list[InstanceId], list[InstanceId], list[InstanceId]]
+# An instance group's members with a record of their own (mesh, SDF, height field, box, then
+# ellipsoid and cylinder), and its spheres and capsules.
+type Members = tuple[list[InstanceId], list[InstanceId]]
 
 
 # `HitGroups.members` kind of a structure's curves (the others: their custom-primitive type).
@@ -164,11 +166,8 @@ class InstanceGroup:
   Attributes:
     shared: the shared scenery (instances in scene coordinates, world 0's sizes and alpha).
     rows: worlds the records repeat over.
-    tri_ids, curve_ids, prim_ids: the mesh / box, sphere / capsule and ellipsoid / cylinder members.
-    primitive_types: custom-primitive types present, in SBT order.
-    tri_instance, curve_instance, prim_instance: device copies of the member lists.
-    prim_code: (rows, nprim) the instance of each custom primitive, -1 - instance when hidden (its
-      intersection program's input).
+    record_ids, curve_ids: the members (`Members`).
+    record_instance, curve_instance: device copies of the member lists.
     built: built once (later frames may refit).
     handle: the IAS's traversable handle (0: no member).
   """
@@ -182,52 +181,39 @@ class InstanceGroup:
     rows: int,
     members: Members,
     cols: Ids[int],
-    instance_type: Ids[int],
     hit_groups: HitGroups,
-    gas_flags: tuple[int, int],
+    curve_flags: int,
     triangle_gases: Sequence[tuple[gas.Accel, int]] = (),
     bounds: int = 0,
   ) -> None:
     """Allocates the group's build inputs on `device` (`ctx`'s); `cols`: each instance's pose
-    column or shared slot; `hit_groups`: the scene's, holding the group's custom-primitive types and
-    its curve and custom-primitive GASes' records; `gas_flags`: those GASes' instance flags;
+    column or shared slot; `hit_groups`: the scene's; `curve_flags`: the curve GAS's instance flags;
     `triangle_gases`: (GAS, instance id) of the world-space triangle
     GASes it also holds (deformables, `dynamic.py`: the triangle hit group, any-hit disabled, on
     `trace.FLEX_BITS`); `bounds`: the device address each IAS build and refit writes the IAS's
     AABB to (OptiX's emitted `PROPERTY_TYPE_AABBS`, 8-byte aligned; 0: none)."""
     self.shared, self.rows, self.device = shared, rows, device
     self._emit = (api.AccelEmitDesc * 1)(api.AccelEmitDesc(result=bounds, type=api.PROPERTY_TYPE_AABBS)) if bounds else None
-    self.tri_ids, self.curve_ids, self.prim_ids = members
-    self.primitive_types = hit_groups.shared_types if shared else hit_groups.world_types
-    self.tri_instance, self.curve_instance, self.prim_instance = (device_ids(ids, device) for ids in members)
-    self.tri_cols, self.curve_cols, self.prim_cols = (device_ids([int(cols[g]) for g in ids], device) for ids in members)
-    ncurve, nprim = rows * len(self.curve_ids), rows * len(self.prim_ids)
+    self.record_ids, self.curve_ids = members
+    self.record_instance, self.curve_instance = (device_ids(ids, device) for ids in members)
+    self.record_cols, self.curve_cols = (device_ids([int(cols[g]) for g in ids], device) for ids in members)
+    ncurve = rows * len(self.curve_ids)
     self.curve_vertices = wp.zeros(max(2 * ncurve, 1), dtype=wp.vec3, device=device)
     self.curve_widths = wp.zeros(max(2 * ncurve, 1), dtype=float, device=device)
-    self.prim_aabbs = wp.zeros(max(nprim, 1), dtype=ops.Aabb, device=device)
-    self.prim_code = wp.zeros((rows, max(len(self.prim_ids), 1)), dtype=int, device=device)
-    # (GAS, which of `gas_flags`, its hit group): the curve GAS, then the custom-primitive one.
-    world_gases: list[tuple[gas.Accel, int, int]] = []
+    # The world-space GASes' identity instances follow the members' records.
+    first = rows * len(self.record_ids)
+    self.slots: list[_GasSlot] = []
     if ncurve:
       segments = wp.array(np.arange(ncurve).astype(np.uint32) * 2, dtype=wp.uint32, device=device)
-      world_gases.append((gas.curves(ctx, self.curve_vertices, self.curve_widths, segments, device=device), 0, CURVES))
-    if nprim:
-      types = [self.primitive_types.index(int(instance_type[g])) for g in self.prim_ids]
-      prim_sbt = wp.array(np.tile(np.asarray(types, np.uint32), rows), dtype=wp.uint32, device=device)
-      ntypes = len(self.primitive_types)
-      prims = gas.custom_primitives(ctx, self.prim_aabbs, prim_sbt, ntypes, device=device)
-      world_gases.append((prims, 1, self.primitive_types[0]))
-    # Their identity instances follow the triangle instances.
-    first = rows * len(self.tri_ids)
-    self.slots = [
-      _GasSlot(accel=accel, sbt_offset=hit_groups.offset(shared=shared, kind=kind), index=first + j, flags=gas_flags[flag])
-      for j, (accel, flag, kind) in enumerate(world_gases)
-    ]
+      accel = gas.curves(ctx, self.curve_vertices, self.curve_widths, segments, device=device)
+      offset = hit_groups.offset(shared=shared, kind=CURVES)
+      self.slots.append(_GasSlot(accel=accel, sbt_offset=offset, index=first, flags=curve_flags))
+    after = first + len(self.slots)
     self.slots += [
       _GasSlot(
         accel=accel,
         sbt_offset=0,
-        index=first + len(world_gases) + j,
+        index=after + j,
         flags=api.INSTANCE_FLAG_DISABLE_ANYHIT,
         instance_id=iid,
         mask=rt_trace.FLEX_BITS,
@@ -267,15 +253,7 @@ class InstanceGroup:
         outputs=[self.curve_vertices, self.curve_widths],
         device=self.device,
       )
-    if self.prim_ids:
-      wp.launch(
-        ops.write_primitive_bounds(shared=self.shared),
-        dim=(self.rows, len(self.prim_ids)),
-        inputs=[t.instance_type, *shading, *data(self.prim_instance, self.prim_cols)],
-        outputs=[self.prim_aabbs, self.prim_code],
-        device=self.device,
-      )
-    if self.tri_ids:
+    if self.record_ids:
       m = t.meshes
       model = [
         t.instance_type,
@@ -287,12 +265,13 @@ class InstanceGroup:
         t.hfield_handle,
         t.flags,
         t.handle,
+        t.sbt_offset,
         t.mask,
       ]
       wp.launch(
         ops.write_instances(shared=self.shared),
-        dim=(self.rows, len(self.tri_ids)),
-        inputs=[*model, *data(self.tri_instance, self.tri_cols)],
+        dim=(self.rows, len(self.record_ids)),
+        inputs=[*model, *data(self.record_instance, self.record_cols)],
         outputs=[self.instances],
         device=self.device,
       )

@@ -75,13 +75,16 @@ A kernel is a function that runs on the device, written in Python and compiled b
 
 ### If a pixel program gets slower
 
-With OptiX, two things cost more than the arithmetic you see:
+With OptiX, three things cost more than the arithmetic you see:
 
 - **What a program still needs after a ray.** OptiX saves it to memory before each ray and loads it afterwards. Read a
-  value again after the ray instead of keeping it, and trace first, then shade.
+  value again after the ray instead of keeping it. With several rays, write what each one found to memory and add up
+  after the last (`_trace_shadow_rays` in `thin_fast_rich_programs.py`).
 - **Rays that skip a call.** The GPU runs rays in groups. If some skip a ray that others trace, the group splits, and the
   code that follows runs once for each part. Before long code, let every ray make the call and give those that do not
   need it an empty mask (`make_closest_ray` in `closest.py`).
+- **Small acceleration structures of our own shapes.** OptiX builds a slow one from a few hundred custom boxes. Make a
+  new shape an instance of the shared unit box, as cylinders and ellipsoids are (`gas.unit_box`).
 
 Time the change on several scenes, with and without moving objects. A gain on one scene is often a loss on another.
 

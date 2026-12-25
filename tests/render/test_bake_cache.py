@@ -178,12 +178,14 @@ def test_warm_leaves_a_renderer_nothing_to_compile_or_bake(monkeypatch, tmp_path
   assert [p.name for p in warmed.parts] == ["renderer", "frame"]
   assert {p.parent.name for p in tmp_path.rglob("*.npz")} >= {"light_grid", "gi"}
   compiled = _count_compiles(monkeypatch)
+  stored = set(tmp_path.rglob("*.npz"))
   with monkeypatch.context() as m:
     _forbid(m, bvh=True)
-    again = rw.Renderer.warm(gpu, sim=d, **config).result()
+    rw.Renderer.warm(gpu, sim=d, **config).result()
     rw.Renderer(gpu, **config).render(d)
   assert compiled == []
-  assert again.parts[1].added == 0, again  # the frame: every bake a cache hit
+  # Every bake a cache hit (`Part.added` also counts what other test processes compile meanwhile).
+  assert set(tmp_path.rglob("*.npz")) == stored
 
 
 def test_concurrent_warms_share_their_work(monkeypatch, tmp_path):

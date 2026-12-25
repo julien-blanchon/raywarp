@@ -5,16 +5,13 @@ The OptiX structures (`accel.py`) hold two groups: per-world instances in their 
 sizes, alpha and meshes. Each writer is one kernel factory over a compile-time `shared` flag
 (launch dim (nworld, n) per world, (1, n) shared), so both groups apply one rule:
 
-* `write_instances`: triangle instances (meshes and boxes) of the instance acceleration structure
-  (IAS); hidden instances (alpha 0, per-world visibility table, no mesh, not drawn:
+* `write_instances`: the mesh, box, ellipsoid and cylinder instances of the instance acceleration
+  structure (IAS); hidden instances (alpha 0, per-world visibility table, no mesh, not drawn:
   `trace.accel.reach`) get visibility mask 0 (the shared group's records are written once for every
   world: its per-world visibility is the any-hit / intersection programs' test, `programs.py`).
 * `write_curves`: the linear-curve segment of a sphere / capsule (radius 0 when hidden).
-* `write_primitive_bounds`: the world box of an ellipsoid / cylinder (`bounds.world_aabb`, padded;
-  a point when hidden) and its code (the instance, -1 - instance when hidden), read by the
-  intersection programs.
 
-Instance ids (OptiX keeps 28 bits): a triangle instance's id is its instance index in both groups
+Instance ids (OptiX keeps 28 bits): an instance's id is its instance index in both groups
 (the ray's world is the payload's, `hits.instance_of`).
 Per-world kernels compute each world's bounds from the frame's poses alone (`world_bounds`: its
 instances drawn, `trace.accel.reach`) and derive its cell's uniform scale (`update_cell`): a world's
@@ -76,10 +73,6 @@ class OptixInstance:
   handle: wp.uint64
   pad0: wp.uint32
   pad1: wp.uint32
-
-
-# A custom primitive's box: lower xyz, upper xyz (OptixAabb).
-Aabb = wp.types.vector(length=6, dtype=float)
 
 
 @wp.func
@@ -159,6 +152,7 @@ def _make_tri_instance(*, scale_rot: bool = True):
     hfield_handle: wp.array1d[wp.uint64],
     instance_flags: wp.array1d[wp.uint32],
     instance_handle: wp.array1d[wp.uint64],
+    instance_sbt: wp.array1d[wp.uint32],
     instance_mask: wp.array1d[wp.uint32],
     worldid: int,
     gi: int,
@@ -186,13 +180,22 @@ def _make_tri_instance(*, scale_rot: bool = True):
       hid = batched(instance_mesh, worldid, gi)
       handle = hfield_handle[wp.clamp(hid, 0, hfield_handle.shape[0] - 1)]
       visible = visible and hid >= 0 and hid < hfield_handle.shape[0] and handle != wp.uint64(0)
+    elif gtype == int(ShapeType.ELLIPSOID) or gtype == int(ShapeType.CYLINDER):
+      handle = instance_handle[gi]
+      half = wp.vec3(wp.abs(size[0]), wp.abs(size[1]), wp.abs(size[2]))
+      if gtype == int(ShapeType.CYLINDER):  # radius, half length
+        half = wp.vec3(half[0], half[0], half[1])
+      # Padded so that grazing hits survive rounding.
+      largest = wp.max(wp.abs(pos)) + wp.max(half) * scale
+      pad = (wp.static(_BOUND_PAD_ABS) + largest * wp.static(_BOUND_PAD_ULP)) / scale
+      rot = rot @ wp.diag(half * wp.static(1.0 + _BOUND_PAD_REL) + wp.vec3(pad))
     elif ok:
       rot = rot @ wp.diag(size)
     if wp.static(scale_rot):
       rot = rot * scale
     inst = transform_rows(rot, pos, OptixInstance())
     inst.instance_id = wp.uint32(gi)
-    inst.sbt_offset = wp.uint32(0)
+    inst.sbt_offset = instance_sbt[gi]
     inst.visibility_mask = wp.where(visible, instance_mask[gi], wp.uint32(0))
     inst.flags = instance_flags[gi]
     inst.handle = handle
@@ -228,6 +231,7 @@ def write_instances(*, shared: bool) -> wp.Kernel:
     hfield_handle: wp.array1d[wp.uint64],
     instance_flags: wp.array1d[wp.uint32],
     instance_handle: wp.array1d[wp.uint64],
+    instance_sbt: wp.array1d[wp.uint32],
     instance_mask: wp.array1d[wp.uint32],
     # Data in:
     instance_pos_in: wp.array2d[wp.vec3],
@@ -262,6 +266,7 @@ def write_instances(*, shared: bool) -> wp.Kernel:
       hfield_handle,
       instance_flags,
       instance_handle,
+      instance_sbt,
       instance_mask,
       worldid,
       gi,
@@ -337,82 +342,6 @@ def write_curves(*, shared: bool) -> wp.Kernel:
   return curves
 
 
-@wp.func
-def padded_aabb(
-  # In:
-  gtype: int,
-  pos: wp.vec3,
-  rot: wp.mat33,
-  size: wp.vec3,
-) -> Aabb:
-  """The world box of a primitive (`bounds.world_aabb`), padded so that grazing hits survive
-  rounding."""
-  lower, upper = world_aabb(gtype, pos, rot, size)
-  largest = wp.max(wp.max(wp.abs(lower), wp.abs(upper)))
-  pad = (upper - lower) * wp.static(0.5 * _BOUND_PAD_REL) + wp.vec3(
-    wp.static(_BOUND_PAD_ABS) + largest * wp.static(_BOUND_PAD_ULP)
-  )
-  lower = lower - pad
-  upper = upper + pad
-  return Aabb(lower[0], lower[1], lower[2], upper[0], upper[1], upper[2])
-
-
-@specialize
-def write_primitive_bounds(*, shared: bool) -> wp.Kernel:
-  """Kernel writing the box of custom primitive (world, k), ellipsoid / cylinder `ids[k]`, and its
-  code.
-
-  The code is the instance, -1 - instance when hidden: hidden instances also shrink to a point.
-  """
-  pose = _make_pose(shared=shared)
-
-  @wp.kernel(module="unique", enable_backward=False)
-  def primitive_bounds(
-    # Model:
-    instance_type: wp.array1d[int],
-    color_rule: int,
-    instance_material: wp.array2d[int],
-    instance_size: wp.array2d[wp.vec3],
-    instance_color: wp.array2d[wp.vec4],
-    material_base_color: wp.array2d[wp.vec4],
-    # Data in:
-    instance_pos_in: wp.array2d[wp.vec3],
-    instance_rot_in: wp.array2d[wp.mat33],
-    shared_pos_in: wp.array1d[wp.vec3],
-    shared_rot_in: wp.array1d[wp.mat33],
-    instance_visible_in: wp.array2d[int],
-    visible_slot: wp.array1d[int],
-    # In:
-    use_visible: bool,
-    ids: wp.array1d[int],
-    cols: wp.array1d[int],
-    cell: wp.array1d[wp.vec3],
-    reach_limits: wp.vec3,
-    # Out:
-    aabbs_out: wp.array1d[Aabb],
-    code_out: wp.array2d[int],
-  ):
-    """Box and code of primitive (world, k) of the group (see `write_primitive_bounds`)."""
-    worldid, k = wp.tid()
-    gi = ids[k]
-    col = cols[k]
-    rgba, _ = instance_rgba(color_rule, instance_material, instance_color, material_base_color, worldid, gi)
-    size = batched(instance_size, worldid, gi)
-    center, rot, ok = pose(
-      instance_pos_in, instance_rot_in, shared_pos_in, shared_rot_in, cell, worldid, col, size, reach_limits
-    )
-    if wp.static(not shared):
-      size = size * rt_trace.world_scale(cell, worldid)
-    visible = ok and instance_shown(visible_slot, instance_visible_in, rgba, use_visible, worldid, gi)
-    i = worldid * ids.shape[0] + k
-    aabbs_out[i] = Aabb(center[0], center[1], center[2], center[0], center[1], center[2])
-    if visible:
-      aabbs_out[i] = padded_aabb(instance_type[gi], center, rot, size)
-    code_out[worldid, k] = wp.where(visible, gi, -1 - gi)
-
-  return primitive_bounds
-
-
 @wp.kernel
 def write_gas_instance(
   # In:
@@ -425,7 +354,7 @@ def write_gas_instance(
   # Out:
   instances_out: wp.array1d[OptixInstance],
 ):
-  """Identity instance `index` of a world-space GAS (curves, custom primitives, a deformable),
+  """Identity instance `index` of a world-space GAS (curves, a deformable),
   with visibility mask `mask` (`trace.GAS_BITS`, a deformable's `trace.FLEX_BITS`)."""
   inst = transform_rows(wp.identity(3, dtype=float), wp.vec3(0.0), OptixInstance())
   inst.instance_id = instance_id
@@ -818,6 +747,7 @@ def write_world_fused() -> wp.Kernel:
     hfield_half: wp.array1d[wp.vec3],
     instance_flags: wp.array1d[wp.uint32],
     instance_handle: wp.array1d[wp.uint64],
+    instance_sbt: wp.array1d[wp.uint32],
     instance_mask: wp.array1d[wp.uint32],
     # Data in:
     instance_pos_in: wp.array2d[wp.vec3],
@@ -884,6 +814,7 @@ def write_world_fused() -> wp.Kernel:
         hfield_handle,
         instance_flags,
         instance_handle,
+        instance_sbt,
         instance_mask,
         worldid,
         gi,
@@ -935,6 +866,7 @@ def write_world_fused_mixed() -> wp.Kernel:
     hfield_half: wp.array1d[wp.vec3],
     instance_flags: wp.array1d[wp.uint32],
     instance_handle: wp.array1d[wp.uint64],
+    instance_sbt: wp.array1d[wp.uint32],
     instance_mask: wp.array1d[wp.uint32],
     # Data in:
     instance_pos_in: wp.array2d[wp.vec3],
@@ -947,7 +879,6 @@ def write_world_fused_mixed() -> wp.Kernel:
     cols: wp.array1d[int],
     ntri: int,
     ncurve: int,
-    nprim: int,
     grid: wp.vec3i,
     reach_limits: wp.vec3,
     # Out:
@@ -955,13 +886,11 @@ def write_world_fused_mixed() -> wp.Kernel:
     instances_out: wp.array1d[OptixInstance],
     curve_vertices_out: wp.array1d[wp.vec3],
     curve_widths_out: wp.array1d[float],
-    prim_aabbs_out: wp.array1d[Aabb],
-    prim_code_out: wp.array2d[int],
   ):
     """Fused bounds, cell, and triangle / curve / primitive writer for one world per block."""
     worldid, lane = wp.tid()
     lanes = wp.block_dim()
-    n = ntri + ncurve + nprim
+    n = ntri + ncurve
     ref, w_lo, w_hi, ws_lo, ws_hi = _reduce_world_bounds(
       instance_type,
       instance_mesh,
@@ -1010,6 +939,7 @@ def write_world_fused_mixed() -> wp.Kernel:
           hfield_handle,
           instance_flags,
           instance_handle,
+          instance_sbt,
           instance_mask,
           worldid,
           gi,
@@ -1021,7 +951,7 @@ def write_world_fused_mixed() -> wp.Kernel:
           ok,
           visible,
         )
-      elif k < ntri + ncurve:
+      else:
         ck = k - ntri
         csize = size * scale
         caxis = wp.vec3(0.0)
@@ -1033,13 +963,5 @@ def write_world_fused_mixed() -> wp.Kernel:
         radius = wp.where(visible, csize[0], 0.0)
         curve_widths_out[2 * ci] = radius
         curve_widths_out[2 * ci + 1] = radius
-      else:
-        pk = k - ntri - ncurve
-        csize = size * scale
-        pi = worldid * nprim + pk
-        prim_aabbs_out[pi] = Aabb(cpos[0], cpos[1], cpos[2], cpos[0], cpos[1], cpos[2])
-        if visible:
-          prim_aabbs_out[pi] = padded_aabb(gtype, cpos, crot, csize)
-        prim_code_out[worldid, pk] = wp.where(visible, gi, -1 - gi)
 
   return fused_world_setup_mixed

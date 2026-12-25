@@ -150,7 +150,7 @@ def test_a_frame_in_parts_drops_no_shadow_ray(monkeypatch: pytest.MonkeyPatch) -
   scene = rw.upload(b.build())
   settings = SETTINGS.replace({"lighting.max_exact": None, "shadows.max_casters": None})
   images = {}
-  few = 200 * pixel_queues.shadow_point_bytes(12, surface=False, rest=False, head=False)
+  few = 200 * pixel_queues.shadow_point_bytes(12, seen=False, surface=False, rest=False, head=False)
   for shadows, memory in ((True, 1 << 30), (True, few), (False, 1 << 30)):
     monkeypatch.setattr(thin_optix, "SHADOW_BYTES", memory)
     config = settings.replace({"shadows.enabled": shadows})
