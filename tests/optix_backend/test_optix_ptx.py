@@ -176,8 +176,9 @@ def test_a_module_holds_a_raygen_alone_or_every_hit_program() -> None:
   assert set(_Source(1, HIT_PROGRAMS).define().kernels) == {"__miss__test"}
 
 
-def test_the_key_names_the_code_and_not_the_install_folder(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_the_key_names_the_code_and_not_the_install_folder_or_the_cpu(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
   keys = {ptx.key(FastPrograms(name).define()) for name in (FAST_PBR_NOTEX, FAST_PBR_TEX, HIT_PROGRAMS)}
   assert len(keys) == 3
   monkeypatch.setattr(intrinsics, "INCLUDE_DIR", tmp_path)
+  monkeypatch.setattr(wp.config, "cpu_compiler_flags", "-march=armv8-a")  # Warp's default depends on the CPU
   assert ptx.key(FastPrograms(FAST_PBR_TEX).define()) in keys

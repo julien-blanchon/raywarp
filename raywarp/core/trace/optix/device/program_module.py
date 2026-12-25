@@ -56,6 +56,7 @@ class ProgramModule[Params]:
         "fast_math": True,
         "max_unroll": MAX_UNROLL,
         "strip_hash": True,  # OptiX looks the programs up by name
+        "cpu_compiler_flags": "",  # unused, but hashed: Warp's default differs between x86 and ARM
       },
       self.module,
     )
