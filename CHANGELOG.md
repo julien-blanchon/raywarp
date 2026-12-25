@@ -23,6 +23,7 @@
   again once.
 - Objects that can move cost much less time. With 300 of them on a robot's table, `BALANCED` takes 1.2 ms more per frame
   than with all of them fixed ([what moving objects cost](docs/performance.md#what-moving-objects-cost)).
+- Large batches render 4 to 8 % faster and use more GPU memory: about 1.7 GB with 64 worlds at 512 x 512 in `BALANCED`.
 - `FAST` and `QUALITY` render faster, `QUALITY` most: its soft shadows cost much less.
 - A large scene with light panels starts faster in a new process: about 1.5 seconds less for one of 4.4 million triangles. The
   cached bakes are made again once.

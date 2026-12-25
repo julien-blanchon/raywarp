@@ -765,7 +765,7 @@ def test_per_world_randomisation_untouched_worlds_bit_exact() -> None:
 def test_queues_hold_only_what_the_frame_needs():
   """`PixelQueues` allocates 52 bytes a reflection ray (68 with coats, 4
   more for the indirect output) and, only with shadows, a point and its rays for every pixel."""
-  assert thin_optix.OPTIX_REFL_CHUNK_THREADS == 4_194_304
+  assert thin_optix.OPTIX_REFL_CHUNK_THREADS == 8_388_608
 
   cap = 1024
   size = pixel_queues.QueueSize(
@@ -832,15 +832,15 @@ def test_franka_in_512_worlds_fits_in_memory():
   world = 512 * 512
   mib = 1024 * 1024
   other_mib = 12_220.0 - 6_144.0 - 1_536.0  # outputs, TAA, scene, BVH
-  for rays, rest, most_gib in ((2, False, 5.2), (9, True, 5.67)):
+  for rays, rest, most_gib in ((2, False, 5.88), (9, True, 6.91)):
     point = pixel_queues.shadow_point_bytes(rays, seen=True, surface=True, rest=rest, head=False)
     chunk_pix = min(thin_optix.OPTIX_REFL_CHUNK_THREADS, thin_optix.SHADOW_BYTES // point) // world * world
     queues_mib = chunk_pix * (52 + 8 + 16 + 4) / mib  # rays + sums' pixels + sums + vis_inst
     penumbra_mib = chunk_pix * 12 / mib
     shadows_mib = chunk_pix * point / mib
     total_gib = (other_mib + queues_mib + penumbra_mib + shadows_mib) / 1024.0
-    assert chunk_pix == 16 * world
-    assert shadows_mib <= 896.0
+    assert chunk_pix == 32 * world
+    assert shadows_mib <= 1792.0
     assert total_gib <= most_gib, f"{rays} rays: {total_gib:.3f} GiB, more than {most_gib}"
 
 

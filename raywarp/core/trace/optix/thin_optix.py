@@ -122,17 +122,17 @@ if TYPE_CHECKING:
   from raywarp.core.trace.context import FrameContext
   from raywarp.core.trace.optix import accel
 
-# Most pixels one part of a frame renders at once: a whole 1080p image, or 16 worlds of 512x512.
+# Most pixels one part of a frame renders at once: a whole 4K image, or 32 worlds of 512x512.
 # The per-pixel buffers are sized for one part, so this bounds their memory.
-OPTIX_REFL_CHUNK_THREADS: Final = 4_194_304
+OPTIX_REFL_CHUNK_THREADS: Final = 8_388_608
 # Reflection rays queued at once where a pixel can have several (52 to 76 bytes each).
 # Room for every ray a part can have (4 per pixel) would double the queue's memory to save almost
 # empty launches (at most 1 % of a frame of 64 worlds); the real number is known on the GPU only.
 REFL_QUEUE_RAYS: Final = OPTIX_REFL_CHUNK_THREADS
-# Most memory of the points with shadow rays: 16 worlds of 512x512 to a part in BALANCED (9 rays,
+# Most memory of the points with shadow rays: 32 worlds of 512x512 to a part in BALANCED (9 rays,
 # 224 bytes a point). A frame that shades more lamps exactly renders in smaller parts, and each part
-# costs time: 6 parts instead of 4 made 64 worlds 4 to 7 % slower.
-SHADOW_BYTES: Final = 7 << 27
+# costs time: with 4 parts instead of 2, 64 worlds take 4 to 8 % longer and 1.7 GB less.
+SHADOW_BYTES: Final = 7 << 28
 
 
 type ThinPipelineLike = OptixThinPipeline | OptixThinFastPipeline | OptixThinFastRichPipeline
