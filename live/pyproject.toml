@@ -1,0 +1,45 @@
+[build-system]
+requires = ["uv_build>=0.9,<0.15"]
+build-backend = "uv_build"
+
+[project]
+name = "raywarp-live"
+version = "0.0.1"
+description = "Keeps one scene open in one process, so an edited scene file is rendered again at once"
+readme = "README.md"
+requires-python = ">=3.13"
+dependencies = ["raywarp[mujoco,usd]"]
+
+[project.scripts]
+raywarp-live = "raywarp_live.cli:main"
+
+[dependency-groups]
+dev = ["mujoco-stubs>=3.13", "pyrefly>=1.4", "pytest", "ruff"]
+
+[[tool.uv.index]]
+name = "nvidia"
+url = "https://pypi.nvidia.com/"
+explicit = true
+
+[tool.uv.sources]
+raywarp = { path = "..", editable = true }
+warp-lang = { index = "nvidia" }
+
+[tool.ruff]
+line-length = 128
+indent-width = 2
+
+[tool.ruff.lint]
+select = ["D", "I", "W", "E", "F", "B", "UP", "RUF", "BLE", "C4", "ANN401", "ARG", "C901"]
+ignore = ["D100", "D104", "D205", "D209"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["D"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "google"
+
+[tool.pyrefly]
+project-includes = ["src", "tests", "reliability"]
+search-path = ["src", ".", ".."]
+replace-imports-with-any = ["pxr", "pxr.*"]  # its stubs miss most of the C++ classes

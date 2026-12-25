@@ -1,7 +1,7 @@
 title = "Loading yard: the yard of an industrial building after rain, low sun, a robot dog and a fallen drum"
-licence = "own scene; CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data"
+licence = "CC BY 4.0 (own scene); CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see LICENSE.md and ATTRIBUTION.md in the data"
 source = "raywarp"
-data = "hf://buckets/blanchon/raywarp-build-cache/scenes/loading_yard"
+data = "hf://buckets/blanchon/raywarp-assets/scenes/loading_yard"
 original = "usd"
 ev100 = 12.316
 

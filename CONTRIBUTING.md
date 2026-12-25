@@ -42,6 +42,7 @@ raywarp/
 tests/               one folder per area
 benchmarks/          the benchmark tool and its scenes
 examples/            small scripts, and the demos of the gallery
+live/                raywarp-live: keeps a scene open and renders again after an edit
 tools/               maintenance scripts
 ```
 

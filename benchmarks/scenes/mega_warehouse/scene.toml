@@ -1,7 +1,7 @@
 title = "Mega warehouse: eight 100 m aisles with racks to 10 m at night, 230 lamps, 27,712 instances"
-licence = "own scene; CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data"
+licence = "CC BY 4.0 (own scene); CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see LICENSE.md and ATTRIBUTION.md in the data"
 source = "raywarp"
-data = "hf://buckets/blanchon/raywarp-build-cache/scenes/mega_warehouse"
+data = "hf://buckets/blanchon/raywarp-assets/scenes/mega_warehouse"
 original = "usd"
 ev100 = 6.116
 

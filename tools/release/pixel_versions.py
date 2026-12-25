@@ -88,17 +88,18 @@ COST: Final[dict[str, float]] = {
 }
 # The same for each feature that the shadow program reads, measured in a flat and in a workshop with
 # 8 lamps (`atelier`). Soft shadows and the shadow budget cost most: they keep much across a ray.
+# Glass and light linking need the kind of ray that carries a colour.
 SHADOW_COST: Final[dict[str, float]] = {
   "area": 12.0,
   "grid": 0.5,
   "ranking": 0.3,
   "cap": 0.5,
-  "linking": 0.3,
+  "linking": 5.0,
   "planes": 4.0,
   "soft": 40.0,
   "budget": 20.0,
   "cutout": 0.5,
-  "glass": 0.3,
+  "glass": 5.0,
   "hidden": 0.3,
   "own": 4.0,
   "shared": 0.3,

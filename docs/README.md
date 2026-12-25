@@ -13,6 +13,7 @@ New here? [Install raywarp](install.md), then render your first scene with the [
 | find out why an image looks wrong or an error stops you | [Troubleshooting](faq.md) |
 | make it faster or use less memory | [Performance](performance.md) |
 | see examples with their scripts | [Gallery](gallery.md), and the short scripts in [`examples/`](../examples/README.md) |
+| edit a scene file and see it again within about a second | [raywarp-live](../live/README.md), a separate tool |
 | understand what happens in a frame | [How it works](how-it-works.md) |
 | change raywarp itself | [CONTRIBUTING.md](../CONTRIBUTING.md) |
 

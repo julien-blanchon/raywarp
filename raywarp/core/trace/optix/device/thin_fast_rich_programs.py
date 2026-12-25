@@ -1139,9 +1139,13 @@ def make_optix_rays(*, see_through: bool, bound: int):  # noqa: C901, PLR0915 (o
     use_translucent = wp.static(see_through) and use_translucent
     cull = (trace_flags & wp.static(THIN_CULL)) != 0
     mask = wp.uint32(wp.where(cull, 255, 255 & ~wp.static(rt_trace.RAY_MASK_CULL)) & ~wp.static(rt_trace.NO_SHADOW_BITS))
-    linked = (p.trace_flags & wp.static(RICH_LIGHT_LINKING)) != 0 and light_idx >= 0
-    has_shared = (trace_flags & wp.static(THIN_SHARED)) != 0
-    has_world = (trace_flags & wp.static(THIN_WORLD)) != 0
+    # One kind of ray call for each structure, chosen by what the version holds (a constant): beside
+    # a choice made at run time, OptiX saves much more at each ray.
+    held = p.handled.trace
+    tints = (wp.static(see_through) and (held & wp.static(THIN_TRANSLUCENT_SHADOWS)) != 0) or (
+      held & wp.static(RICH_LIGHT_LINKING)
+    ) != 0
+    link = wp.where((trace_flags & wp.static(RICH_LIGHT_LINKING)) != 0, light_idx, -1)
     grey = use_translucent and p.tinted_shadows == 0
 
     t = wp.vec3(1.0)
@@ -1151,45 +1155,40 @@ def make_optix_rays(*, see_through: bool, bound: int):  # noqa: C901, PLR0915 (o
         return wp.vec3(0.0), -1.0
     blocker = float(-1.0)
     for stage in range(2):
-      if wp.where(stage == 0, has_shared, has_world):
-        in_world = stage == 1
-        handle = p.geo.rt_shared
+      own = stage == 1
+      part = wp.where(own, wp.static(THIN_WORLD), wp.static(THIN_SHARED))
+      if (held & part) != 0:
+        handle = wp.uint64(0)  # nothing to meet
         start = origin
-        ray_world = worldid + wp.static(SHARED_RAY)
+        ray_world = worldid
+        span = wp.vec2(1.0, 0.0)
         offset = float(0.0)
         scale = float(1.0)
-        if in_world:
-          span = rt_trace.clip_to_shadow_cell(p.geo.rt_cell, worldid, origin, direction, max_dist)
-          handle = p.geo.rt_handle
-          ray_world = worldid
-          offset = cell_start(span[0], trace_flags, p.geo.cut.mip_coverage)
-          scale = rt_trace.world_scale(p.geo.rt_cell, worldid)
-          start = rt_trace.to_cell(p.geo.rt_cell, worldid, origin + offset * direction)
-        else:
-          span = rt_trace.shared_shadow_clip(p.geo.rt_cell, origin, direction, max_dist)
+        alpha = (trace_flags & wp.static(THIN_ALPHA_CUTOUT)) != 0
+        if (trace_flags & part) != 0:
+          if own:
+            handle = p.geo.rt_handle
+            span = rt_trace.clip_to_shadow_cell(p.geo.rt_cell, worldid, origin, direction, max_dist)
+            offset = cell_start(span[0], trace_flags, p.geo.cut.mip_coverage)
+            scale = rt_trace.world_scale(p.geo.rt_cell, worldid)
+            start = rt_trace.to_cell(p.geo.rt_cell, worldid, origin + offset * direction)
+          else:
+            handle = p.geo.rt_shared
+            span = rt_trace.shared_shadow_clip(p.geo.rt_cell, origin, direction, max_dist)
+            ray_world = worldid + wp.static(SHARED_RAY)
+            alpha = alpha or (trace_flags & wp.static(THIN_SHARED_VISIBLE)) != 0
         # A ray with nothing left to meet is traced too, with an empty mask (`make_closest_ray`).
         meets = span[0] <= span[1] and wp.max(t[0], wp.max(t[1], t[2])) > 0.0
         t_min = wp.where(meets, (span[0] - offset) * scale, 0.0)
         t_max = wp.where(meets, (span[1] - offset) * scale, 0.0)
         seen = wp.where(meets, mask, wp.uint32(0))
         t_blocker = float(-1.0)
-        if linked:
-          r = intrinsics.optix_trace_shadow_linked_t(
-            handle, start, direction, t_min, t_max, seen, ray_world, t, light_idx, use_translucent
-          )
+        if tints:
+          r = intrinsics.optix_trace_shadow_t(handle, start, direction, t_min, t_max, seen, ray_world, t, link, use_translucent)
           t = wp.vec3(r[0], r[1], r[2])
           t_blocker = r[3]
-        elif use_translucent:
-          if wp.static(see_through):
-            r = intrinsics.optix_trace_shadow_t(handle, start, direction, t_min, t_max, seen, ray_world, t)
-            t = wp.vec3(r[0], r[1], r[2])
-            t_blocker = r[3]
-        elif (trace_flags & wp.static(THIN_ALPHA_CUTOUT)) != 0 or (
-          not in_world and (trace_flags & wp.static(THIN_SHARED_VISIBLE)) != 0
-        ):
-          t_blocker = native.optix_trace_any_world_t(handle, start, direction, t_min, t_max, seen, ray_world)
         else:
-          t_blocker = native.optix_trace_any_t(handle, start, direction, t_min, t_max, seen, ray_world)
+          t_blocker = native.optix_trace_any_t(handle, start, direction, t_min, t_max, seen, ray_world, alpha)
         if t_blocker >= 0.0:
           t = wp.vec3(0.0)
           blocker = offset + t_blocker / scale
@@ -2363,9 +2362,10 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
     normal: wp.vec3,
     instance: int,
     cap: int,
+    mirror: wp.vec3,
   ) -> light_ranking.LightList:
-    """The lights to shade at `point`: at most `cap` of them (0: all), the strongest there; the rest
-    is `far`."""
+    """The lights to shade at `point`: at most `cap` of them (0: all), the strongest there, with
+    their highlights around `mirror` (`light_ranking.rank`); the rest is `far`."""
     lights = light_ranking.LightList()
     lights.cell = -1
     lights.end = p.lit.nlight
@@ -2380,7 +2380,7 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
       lights.far = far
     if cap > 0 and lights.end - lights.start > cap:
       return light_ranking.rank_top(
-        p.lit, worldid, lights.cell, lights.start, lights.end, cap, lights.far, point, normal, ies_on, link_on, instance
+        p.lit, worldid, lights.cell, lights.start, lights.end, cap, lights.far, point, normal, ies_on, link_on, instance, mirror
       )
     return lights
 
@@ -2532,7 +2532,9 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
       cap = wp.where(
         (p.trace_flags & wp.static(RICH_LIGHT_CAP)) != 0, wp.min(p.geo.rt.light_cap, wp.static(RICH_LIGHT_CAP_MAX)), 0
       )
-      lights = _light_list(p, worldid, s.position, s.normal, s.instance, cap)
+      shiny = wp.min(lobes.alpha, wp.where(lobes.coat > 0.0, lobes.coat_alpha, 1.0)) < wp.static(light_ranking.GLOSS_ALPHA)
+      mirror = (s.normal * (2.0 * s.nov) - s.view) * wp.where(shiny, 1.0, 0.0)
+      lights = _light_list(p, worldid, s.position, s.normal, s.instance, cap, mirror)
 
       lit = wp.vec3(0.0)
       head = wp.vec3(0.0)
@@ -2591,9 +2593,10 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
 
     @wp.func
     @concrete(p=params)
-    def _panel_seen(p: PixelParams, worldid: int, instance: int, origin: wp.vec3, normal: wp.vec3) -> float:
-      """How much of `instance`'s emission the point at `origin` already has as the highlight of its
-      panel light (0: not a panel, or its light was not shaded exactly)."""
+    def _panel_seen(p: PixelParams, worldid: int, instance: int, source: wp.ref[ShadePoint], ray: wp.ref[LobeRay]) -> float:
+      """How much of the emission of `instance`, hit by `ray`, its point `source` already has as the
+      highlight of its panel light (0: not a panel, or its light was not shaded exactly)."""
+      origin = source.shadow_origin
       if (p.trace_flags & wp.static(RICH_LIGHT_PANELS)) == 0 or (p.lit.bits & wp.static(toggles.CLASS_AREA)) == 0:
         return 0.0
       if (p.geo.rt.flags & wp.static(toggles.LIGHT_PANELS)) == 0 or instance < 0:
@@ -2619,7 +2622,9 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
         return 1.0
       k_cap = wp.where(use_cap, p.geo.rt.light_cap, 0)
       fades = _caster_budget(p.geo.rt.flags, p.geo.bits2, p.geo.rt.budget) == 0
-      return light_ranking.exact_share(p.lit, worldid, j, origin, normal, k_cap, use_grid, fades)
+      shiny = ray.spread < wp.static(2.0 * light_ranking.GLOSS_ALPHA)
+      mirror = ray.direction * wp.where(shiny, 1.0, 0.0)
+      return light_ranking.exact_share(p.lit, worldid, j, origin, source.normal, k_cap, use_grid, fades, mirror)
 
     @wp.func(inline=True)  # as `_rich_camera_ray_and_cone`
     @concrete(p=params)
@@ -2665,7 +2670,7 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
       around = _rich_indirect(p, worldid, lobes, s, ray.spread, True)
       light_sum = around.light
       if surf.emissive[0] + surf.emissive[1] + surf.emissive[2] > 0.0:
-        unseen = 1.0 - _panel_seen(p, worldid, hit.instance_id, source.shadow_origin, source.normal)
+        unseen = 1.0 - _panel_seen(p, worldid, hit.instance_id, source, ray)
         if unseen > 0.0:
           emitted = _emission(p, surf, s.exposure) * unseen
           if coated:
@@ -2673,7 +2678,7 @@ def build_rich(program: str, tracer: PixelTracer = OPTIX) -> wp.Module:  # noqa:
           light_sum = light_sum + emitted
 
       cap = wp.min(p.geo.rt.hit_light_cap, wp.static(RICH_LIGHT_CAP_MAX))
-      lights = _light_list(p, worldid, point, normal, hit.instance_id, cap)
+      lights = _light_list(p, worldid, point, normal, hit.instance_id, cap, wp.vec3(0.0))
       light_sum = light_sum + light_ranking.far_remainder(lights.far, lobes)
       ltc_t1 = wp.vec3(0.0)
       ltc_m = wp.vec4(0.0)

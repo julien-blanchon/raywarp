@@ -1,7 +1,7 @@
 title = "An apartment furnished with Poly Haven models"
 licence = "CC0-1.0"
 source = "https://polyhaven.com"
-data = "hf://buckets/blanchon/raywarp-build-cache/scenes/polyhaven_apartment"
+data = "hf://buckets/blanchon/raywarp-assets/scenes/polyhaven_apartment"
 original = "usd"
 ev100 = 10.2
 

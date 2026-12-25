@@ -82,7 +82,7 @@ sparkle and crawling. The numbers cover only the films with a still camera.
 <!-- benchmark-scenes:begin (generated: python tools/settings_table.py --write) -->
 | scene | what it is | licence | source |
 | --- | --- | --- | --- |
-| `atelier` | Franka Atelier: a robotics workshop in the evening sun, two arms, a robot dog, glassware | own scene; CC0 assets (Poly Haven) and MuJoCo Menagerie robots, see ATTRIBUTION.md in the data | raywarp |
+| `atelier` | Franka Atelier: a robotics workshop in the evening sun, two arms, a robot dog, glassware | CC BY 4.0 (own scene); CC0 assets (Poly Haven) and MuJoCo Menagerie robots, see LICENSE.md and ATTRIBUTION.md in the data | raywarp |
 | `bistro` | Bistro: a Paris street with 97 lamps, by day under a cloudy sky | CC-BY-4.0 (Amazon Lumberyard, NVIDIA ORCA); sky CC0-1.0 (Poly Haven) | [github.com](https://github.com/zeux/niagara_bistro) |
 | `blender_classroom` | Classroom by Christophe Seux: a dim room lit through its windows | CC0-1.0 | [blender.org](https://www.blender.org/download/demo-files/) |
 | `details` | Details: a mirror, thin bars, a screen with small text and glass, which temporal filters find hard | CC0-1.0, made for this benchmark | raywarp |
@@ -91,19 +91,20 @@ sparkle and crawling. The numbers cover only the films with a still camera.
 | `isaac_hospital` | Isaac Sim's hospital: corridors and rooms with furniture | NVIDIA Isaac Sim assets, for local use: not redistributed | [docs.isaacsim.omniverse.nvidia.com](https://docs.isaacsim.omniverse.nvidia.com/latest/assets/usd_assets_environments.html) |
 | `isaac_warehouse` | Isaac Sim's full warehouse: racks, pallets and ceiling lamps | NVIDIA Isaac Sim assets, for local use: not redistributed | [docs.isaacsim.omniverse.nvidia.com](https://docs.isaacsim.omniverse.nvidia.com/latest/assets/usd_assets_environments.html) |
 | `layered_glass` | Solid refractive glass | own test scene | raywarp |
-| `loading_yard` | Loading yard: the yard of an industrial building after rain, low sun, a robot dog and a fallen drum | own scene; CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data | raywarp |
+| `loading_yard` | Loading yard: the yard of an industrial building after rain, low sun, a robot dog and a fallen drum | CC BY 4.0 (own scene); CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see LICENSE.md and ATTRIBUTION.md in the data | raywarp |
 | `lobby_city` | A residential lobby with large windows, under a city sky | NVIDIA OpenUSD sample dataset (Residential Lobby); sky CC0-1.0 (Poly Haven) | [developer.nvidia.com](https://developer.nvidia.com/usd) |
-| `mega_warehouse` | Mega warehouse: eight 100 m aisles with racks to 10 m at night, 230 lamps, 27,712 instances | own scene; CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data | raywarp |
-| `morning_kitchen` | Morning kitchen: a family kitchen in the sun of a garden door, a Franka arm at the table | own scene; CC0 assets (Poly Haven, ambientCG) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data | raywarp |
+| `mega_warehouse` | Mega warehouse: eight 100 m aisles with racks to 10 m at night, 230 lamps, 27,712 instances | CC BY 4.0 (own scene); CC0 assets (Poly Haven) and a MuJoCo Menagerie robot, see LICENSE.md and ATTRIBUTION.md in the data | raywarp |
+| `morning_kitchen` | Morning kitchen: a family kitchen in the sun of a garden door, a Franka arm at the table | CC BY 4.0 (own scene); CC0 assets (Poly Haven, ambientCG) and a MuJoCo Menagerie robot, see LICENSE.md and ATTRIBUTION.md in the data | raywarp |
 | `old_attic` | Old Attic: a cluttered attic of furniture, cloth and toys in low window light | NVIDIA Omniverse sample content, for local use | [docs.omniverse.nvidia.com](https://docs.omniverse.nvidia.com/usd/latest/usd_content_samples/sampled_assets.html) |
 | `polyhaven_apartment` | An apartment furnished with Poly Haven models | CC0-1.0 | [polyhaven.com](https://polyhaven.com) |
 | `sponza` | Intel's New Sponza: a courtyard with columns under a low sun and a sky | CC-BY-4.0 (Intel Corporation, Intel Graphics Research Samples) | [intel.com](https://www.intel.com/content/www/us/en/developer/topic-technology/graphics-research/samples.html) |
-| `titration_bench` | Titration bench: a windowless teaching lab full of glassware, four ceiling panels, one task lamp, a Franka arm | own scene; CC0 assets and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data | raywarp |
+| `titration_bench` | Titration bench: a windowless teaching lab full of glassware, four ceiling panels, one task lamp, a Franka arm | CC0-1.0 (own scene and Poly Haven) and a MuJoCo Menagerie robot (Apache-2.0), see LICENSE.md and ATTRIBUTION.md in the data | raywarp |
 | `unitree_g1` | Unitree G1 humanoid on a checker floor | BSD-3-Clause (MuJoCo Menagerie, unitree_g1) | [github.com](https://github.com/google-deepmind/mujoco_menagerie) |
 <!-- benchmark-scenes:end -->
 
 "raywarp" as the source means that the scene was made for this project. The files of the scenes are not in this
-repository, except the small test scenes.
+repository, except the small test scenes: raywarp's own scenes, `franka` and `polyhaven_apartment` download from the public
+bucket [raywarp-assets](https://huggingface.co/buckets/blanchon/raywarp-assets/tree/scenes).
 
 ## Add a scene
 

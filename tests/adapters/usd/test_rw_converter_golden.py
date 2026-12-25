@@ -3,9 +3,7 @@ SDK) with `PYTHONPATH=. python tests/adapters/usd/test_rw_converter_golden.py`."
 
 from __future__ import annotations
 
-import hashlib
 import json
-import os
 import sys
 from pathlib import Path
 
@@ -14,7 +12,7 @@ import pytest
 pytest.importorskip("pxr")
 
 import raywarp.formats.usd
-from raywarp.scene.model.scene import Scene
+from tools.release.mdl_smoke import digest
 
 # Its own path, not conftest: the file also runs as a script (to rewrite the golden).
 ROOT = Path(__file__).resolve().parents[3]
@@ -28,22 +26,6 @@ FIXTURES = ("materials", "lights_area", "cutouts", "instancing", "environment", 
 # MaterialX library and raywarp's MDL library.
 CONVERTER_DATA = ROOT / "tests" / "data" / "converter"
 SDK_FIXTURES = ("mdl", "mtlx", "layered_coat", "layered_fuzz")
-
-
-def digest(scene: Scene) -> str:
-  """The digest of a converted scene: every array and the metadata, file paths by name (the
-  machine's absolute paths are not converter output)."""
-  h = hashlib.sha256()
-  for name, array in sorted(scene.arrays().items()):
-    if name.startswith("images.paths."):
-      continue
-    h.update(f"{name}{array.dtype.str}{array.shape}".encode())
-    h.update(array.tobytes())
-  h.update(json.dumps([os.path.basename(p) for p in scene.images.paths]).encode())
-  # Image file times and the mesh digest, kept for the next build, are not output either.
-  meta = {k: v for k, v in scene.meta.items() if k not in ("source", "image_sources", "mesh_digest")}
-  h.update(json.dumps(meta, sort_keys=True).encode())
-  return h.hexdigest()[:24]
 
 
 def convert(name: str) -> str:

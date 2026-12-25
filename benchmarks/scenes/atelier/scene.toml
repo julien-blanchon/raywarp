@@ -1,7 +1,7 @@
 title = "Franka Atelier: a robotics workshop in the evening sun, two arms, a robot dog, glassware"
-licence = "own scene; CC0 assets (Poly Haven) and MuJoCo Menagerie robots, see ATTRIBUTION.md in the data"
+licence = "CC BY 4.0 (own scene); CC0 assets (Poly Haven) and MuJoCo Menagerie robots, see LICENSE.md and ATTRIBUTION.md in the data"
 source = "raywarp"
-data = "hf://buckets/blanchon/raywarp-build-cache/scenes/atelier"
+data = "hf://buckets/blanchon/raywarp-assets/scenes/atelier"
 original = "usd"
 ev100 = 9.4
 

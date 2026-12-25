@@ -69,7 +69,7 @@ What changed between versions is in the [changelog](CHANGELOG.md). To work on ra
   author = {Blanchon, Julien},
   title = {raywarp: batched physically based ray tracing for robot learning},
   url = {https://github.com/julien-blanchon/raywarp},
-  version = {0.4.0},
+  version = {0.4.1},
   year = {2026},
 }
 ```

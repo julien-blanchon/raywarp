@@ -1,7 +1,7 @@
 title = "Titration bench: a windowless teaching lab full of glassware, four ceiling panels, one task lamp, a Franka arm"
-licence = "own scene; CC0 assets and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data"
+licence = "CC0-1.0 (own scene and Poly Haven) and a MuJoCo Menagerie robot (Apache-2.0), see LICENSE.md and ATTRIBUTION.md in the data"
 source = "raywarp"
-data = "hf://buckets/blanchon/raywarp-build-cache/scenes/titration_bench"
+data = "hf://buckets/blanchon/raywarp-assets/scenes/titration_bench"
 original = "usd"
 ev100 = 6.166
 

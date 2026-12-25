@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.4.1 (unreleased)
+## 0.4.1 (25 December 2026)
 
 ### Added
 
@@ -9,6 +9,7 @@
 - `raywarp profile` and `Renderer.profile`: the time of each step and the memory by owner.
 - `raywarp profile --features`: what each effect costs in your scene and the setting that turns it off
   ([performance](docs/performance.md#turn-off-what-you-do-not-need)).
+- [raywarp-live](live/README.md), in the repository only: it keeps a scene open and renders it again after you edit its files.
 - One benchmark tool, `python -m benchmarks`, with raywarp, MuJoCo Warp, Newton, Madrona and ManiSkill.
 - Cameras of different sizes work with TAA and with the `motion` output.
 - UDIM texture sets are read on MDL and MaterialX inputs too.
@@ -17,13 +18,14 @@
 
 - `raywarp warmup` compiles raywarp's programs once, for every scene ([setup](docs/install.md#the-one-time-setup)). A new
   scene or setting then compiles nothing.
-- A release brings its OptiX programs compiled, so `raywarp warmup` takes about 1 min 45 s with 16 CPU cores.
+- A release brings its OptiX programs compiled, so `raywarp warmup` takes about 1 min 25 s with 16 CPU cores.
 - raywarp runs on warp-lang 1.18.0, 1.20.0 and 1.20.1 only. Another version raises on import; before, 1.19 could be installed.
 - Loading a scene for the first time is faster: a small C++ file does the slow image work. The disk caches are made
   again once.
-- Objects that can move cost much less time. With 300 of them on a robot's table, `BALANCED` takes 1.2 ms more per frame
+- Objects that can move cost much less time. With 300 of them on a robot's table, `BALANCED` takes 0.8 ms more per frame
   than with all of them fixed ([what moving objects cost](docs/performance.md#what-moving-objects-cost)).
 - Large batches render 4 to 8 % faster and use more GPU memory: about 1.7 GB with 64 worlds at 512 x 512 in `BALANCED`.
+- Ceiling lamps mirrored in a shiny floor look like lamps: in a scene with many lights they were broken into white dots.
 - `FAST` and `QUALITY` render faster, `QUALITY` most: its soft shadows cost much less.
 - A large scene with light panels starts faster in a new process: about 1.5 seconds less for one of 4.4 million triangles. The
   cached bakes are made again once.

@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "raywarp"
-version = "0.4.0"
+version = "0.4.1"
 description = "Batched GPU physically based renderer in NVIDIA Warp for batch RL and dataset generation: MuJoCo / MuJoCo Warp, Newton, Isaac Lab, mjlab, USD and glTF"
 readme = {file = "README.md", content-type = "text/markdown"}
 license = "Apache-2.0"

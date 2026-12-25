@@ -26,7 +26,8 @@ FIXTURES = ("mdl", "mtlx", "layered_coat", "layered_fuzz")
 
 
 def digest(scene: Scene) -> str:
-  """The golden test's digest of a converted scene (every array and the metadata, paths by name)."""
+  """The digest of a converted scene: every array and the metadata, file paths by name (the
+  machine's absolute paths are not converter output)."""
   h = hashlib.sha256()
   for name, array in sorted(scene.arrays().items()):
     if name.startswith("images.paths."):
@@ -34,7 +35,8 @@ def digest(scene: Scene) -> str:
     h.update(f"{name}{array.dtype.str}{array.shape}".encode())
     h.update(array.tobytes())
   h.update(json.dumps([os.path.basename(p) for p in scene.images.paths]).encode())
-  meta = {k: v for k, v in scene.meta.items() if k != "source"}
+  # Image file times and the mesh digest, kept for the next build, are not output either.
+  meta = {k: v for k, v in scene.meta.items() if k not in ("source", "image_sources", "mesh_digest")}
   h.update(json.dumps(meta, sort_keys=True).encode())
   return h.hexdigest()[:24]
 

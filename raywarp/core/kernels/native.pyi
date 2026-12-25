@@ -133,14 +133,9 @@ def optix_trace_any_world(
   """`optix_trace_any` whose candidate hits run the alpha test's any-hit program (ray `world`)."""
 
 def optix_trace_any_t(
-  handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int, world: int
+  handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int, world: int, alpha: bool
 ) -> float:
   """First-hit distance in (tmin, tmax) (`< 0` on miss); runs closest-hit on first accepted hit."""
-
-def optix_trace_any_world_t(
-  handle: wp.uint64 | int, o: wp.vec3, d: wp.vec3, tmin: float, tmax: float, mask: wp.uint32 | int, world: int
-) -> float:
-  """`optix_trace_any_t` whose candidate hits run the alpha test's any-hit program (ray `world`)."""
 
 def optix_payload_world() -> int:
   """The ray's world (payload 1), in hit programs."""

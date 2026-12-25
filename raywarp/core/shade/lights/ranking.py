@@ -32,6 +32,16 @@ LIGHT_CAP_MAX: Final = 8
 TopLightIds = wp.types.vector(length=LIGHT_CAP_MAX, dtype=int)
 TopLightStrengths = wp.types.vector(length=LIGHT_CAP_MAX, dtype=float)
 
+# The mirror lobe that ranks a shiny point's lights (`rank`), one for every surface, so that a
+# reflection ray finds the rank its lamp had: half-vector slope, and specular over diffuse albedo
+# (high: a dim lamp seen in the floor goes before the brighter ones beside it).
+_LOBE_SLOPE: Final = 0.03
+_LOBE_STRENGTH: Final = 1.0
+# Lights farther than this from the mirror direction [slopes of the lobe] show no highlight.
+_LOBE_END: Final = 6.0
+# Below this GGX alpha a surface shows the shape of a lamp: only there do highlights count.
+GLOSS_ALPHA: Final = 0.1
+
 
 @wp.struct
 class LightList:
@@ -258,6 +268,42 @@ def hot_estimate[L: RichLightFields](
 
 @wp.func(inline=True)
 @device_generic
+def rank[L: RichLightFields](
+  lit: L, hot_row: int, worldid: int, li: int, point: wp.vec3, normal: wp.vec3, mirror: wp.vec3, irradiance: wp.vec3
+) -> float:
+  """The rank of light `li`: the luminance of its `irradiance` at `point` and, on a glossy surface
+  (`mirror`: the view mirrored at the normal; 0 on others), of its highlight: GGX at the point of
+  the light nearest to `mirror`, spread over the light."""
+  y = grading_color.luminance(irradiance)
+  nov = wp.dot(normal, mirror)
+  if y <= 0.0 or nov <= 0.0:
+    return y
+  a = punctual._hot_quad(lit.hot, hot_row, li, 0)
+  c = punctual._hot_quad(lit.hot, hot_row, li, 2)
+  to = wp.vec3(a[0], a[1], a[2]) - point
+  if (punctual._bits(c[3]) & wp.static(punctual.HOT_TYPE_MASK)) == wp.static(punctual.LIGHT_DIRECTIONAL):
+    to = wp.vec3(-c[0], -c[1], -c[2])
+  along = wp.dot(mirror, to)
+  if along <= 0.0 or along * along <= 0.6 * wp.length_sq(to):
+    return y
+  dist = wp.length(to)
+  light = punctual.fetch(lit, worldid, li)
+  size = wp.max(wp.max(light.half[0], light.half[1]), light.radius)
+  gap = mirror * along - to  # from the light's centre to the mirror ray
+  away = wp.length(gap)
+  if away > size + wp.static(2.0 * _LOBE_END * _LOBE_SLOPE) * dist:
+    return y
+  l_dir = wp.normalize(to + gap * wp.min(1.0, size / wp.max(away, 1.0e-6)))
+  noh = wp.dot(normal, wp.normalize(l_dir - mirror + normal * (2.0 * nov)))
+  a2 = wp.static(_LOBE_SLOPE * _LOBE_SLOPE)
+  q = 1.0 + (1.0 / wp.max(noh * noh, 1.0e-4) - 1.0) / a2
+  spread = 0.5 * size / dist
+  peak = wp.static(0.25 * _LOBE_STRENGTH) / ((a2 + spread * spread) * nov * wp.max(wp.dot(normal, l_dir), 0.02))
+  return y * (1.0 + peak / (q * q))
+
+
+@wp.func(inline=True)
+@device_generic
 def light_estimate_rem[L: RichLightFields](
   lit: L,
   worldid: int,
@@ -380,8 +426,9 @@ def rank_top[L: RichLightFields](
   use_ies: bool,
   use_link: bool,
   inst_id: int,
+  mirror: wp.vec3,
 ) -> LightList:
-  """The `cap` strongest at `point` of the lights `[first, last)` of grid cell `cell`."""
+  """The `cap` strongest at `point` (`rank`) of the lights `[first, last)` of grid cell `cell`."""
   hot_row = punctual.table_row(worldid, lit.hot.shape[0])
   spotted = (lit.bits & wp.static(toggles.SCENE_SPOT)) != 0
   top = no_lights(cap)
@@ -389,7 +436,7 @@ def rank_top[L: RichLightFields](
   for j in range(first, last):
     li = cell_light(lit, cell, j)
     e, mean = hot_estimate_pair(lit, hot_row, worldid, li, spotted, lit.falloff_floor, point, normal, use_ies)
-    y = grading_color.luminance(e)
+    y = rank(lit, hot_row, worldid, li, point, normal, mirror, e)
     # No `continue`: with one, the compiler loses the address space of the parameters.
     if y > 0.0 and (not use_link or linking.light_linked(lit.links[0], li, inst_id)):
       total = total + mean
@@ -408,6 +455,7 @@ def exact_share[L: RichLightFields](
   k_cap: int,
   use_grid: bool,
   fades: bool,
+  mirror: wp.vec3,
 ) -> float:
   """How much of light `li` the direct light at a point shades exactly: 1 for the `k_cap` strongest,
   0 for the rest. `fades`: the next one in rank fades in."""
@@ -423,7 +471,8 @@ def exact_share[L: RichLightFields](
   falloff = lit.falloff_floor
   y = float(0.0)
   if ranked:
-    y = grading_color.luminance(hot_estimate(lit, hot_row, worldid, li, spotted, falloff, point, normal))
+    e = hot_estimate(lit, hot_row, worldid, li, spotted, falloff, point, normal)
+    y = rank(lit, hot_row, worldid, li, point, normal, mirror, e)
   found = bool(False)
   above = int(0)
   weakest = y
@@ -432,7 +481,8 @@ def exact_share[L: RichLightFields](
     if other == li:
       found = True
     elif ranked and above <= cap:
-      other_y = grading_color.luminance(hot_estimate(lit, hot_row, worldid, other, spotted, falloff, point, normal))
+      e = hot_estimate(lit, hot_row, worldid, other, spotted, falloff, point, normal)
+      other_y = rank(lit, hot_row, worldid, other, point, normal, mirror, e)
       if other_y > y or (other_y == y and not found):
         weakest = wp.where(above == 0, other_y, wp.min(weakest, other_y))
         above += 1

@@ -1,7 +1,7 @@
 title = "Morning kitchen: a family kitchen in the sun of a garden door, a Franka arm at the table"
-licence = "own scene; CC0 assets (Poly Haven, ambientCG) and a MuJoCo Menagerie robot, see ATTRIBUTION.md in the data"
+licence = "CC BY 4.0 (own scene); CC0 assets (Poly Haven, ambientCG) and a MuJoCo Menagerie robot, see LICENSE.md and ATTRIBUTION.md in the data"
 source = "raywarp"
-data = "hf://buckets/blanchon/raywarp-build-cache/scenes/morning_kitchen"
+data = "hf://buckets/blanchon/raywarp-assets/scenes/morning_kitchen"
 original = "usd"
 ev100 = 8.066
 

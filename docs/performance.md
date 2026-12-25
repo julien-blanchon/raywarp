@@ -100,22 +100,22 @@ objects, among them glasses, cans and balls, takes almost the same time whether 
 
 | 64 worlds, 512 x 512 | only the robot moves | all 300 objects can move |
 | --- | ---: | ---: |
-| `FAST` | 12.2 ms | 12.5 ms |
-| `BALANCED` | 15.8 ms | 17.0 ms |
-| `QUALITY` | 36.0 ms | 36.9 ms |
+| `FAST` | 12.3 ms | 12.6 ms |
+| `BALANCED` | 15.6 ms | 16.4 ms |
+| `QUALITY` | 31.2 ms | 31.7 ms |
 
 In a scene where nothing moves yet, the first object costs the most, because each ray then also looks for the world's own
 objects. With a robot you pay that anyway. Hundreds more add little:
 
 | `BALANCED`, 64 worlds, 512 x 512 | all fixed | 10 can move | every small object can move |
 | --- | ---: | ---: | ---: |
-| Apartment | 12.2 ms | 13.5 ms | 14.0 ms (98 objects) |
-| Loading yard, outdoors | 21.6 ms | 23.4 ms | 24.7 ms (691) |
-| Classroom | 27.5 ms | 29.8 ms | 31.5 ms (637) |
-| Atelier | 31.8 ms | 34.7 ms | 37.6 ms (845) |
-| Laboratory with glassware | 37.6 ms | 41.9 ms | 44.8 ms (748) |
-| Kitchen | 44.6 ms | 48.6 ms | 52.1 ms (2,060) |
-| Warehouse, 230 lamps | 54.4 ms | 57.7 ms | 64.1 ms (2,872) |
+| Apartment | 11.8 ms | 12.9 ms | 13.5 ms (98 objects) |
+| Loading yard, outdoors | 20.4 ms | 22.0 ms | 23.2 ms (691) |
+| Classroom | 26.7 ms | 28.7 ms | 30.4 ms (637) |
+| Atelier | 30.1 ms | 32.6 ms | 35.3 ms (845) |
+| Laboratory with glassware | 35.7 ms | 39.5 ms | 42.5 ms (748) |
+| Kitchen | 43.6 ms | 46.6 ms | 49.7 ms (2,060) |
+| Warehouse, 230 lamps | 53.4 ms | 56.3 ms | 62.6 ms (2,872) |
 
 A lamp that can move costs more than another object, because its light then differs between worlds. Walls and floors
 should stay fixed: only fixed objects give indirect light.
@@ -155,16 +155,16 @@ you edit a scene. It needs OptiX; the software tracer raises.
 
 | 64 worlds, 512 x 512 | ready-made | compiled for the scene |
 | --- | ---: | ---: |
-| Franka arm on a plain floor (`franka`) | 5.84 ms | 5.01 ms |
-| Unitree G1 (`unitree_g1`) | 5.06 ms | 4.57 ms |
-| Apartment (`polyhaven_apartment`) | 12.6 ms | 10.7 ms |
-| Classroom (`blender_classroom`) | 27.5 ms | 25.2 ms |
-| Atelier (`atelier`) | 33.4 ms | 29.8 ms |
-| Kitchen (`morning_kitchen`) | 40.2 ms | 35.7 ms |
-| Laboratory with glassware (`titration_bench`) | 40.3 ms | 34.3 ms |
-| Warehouse, 230 lamps (`mega_warehouse`) | 55.1 ms | 49.2 ms |
+| Franka arm on a plain floor (`franka`) | 5.60 ms | 4.81 ms |
+| Unitree G1 (`unitree_g1`) | 4.89 ms | 4.42 ms |
+| Apartment (`polyhaven_apartment`) | 12.0 ms | 10.3 ms |
+| Classroom (`blender_classroom`) | 26.8 ms | 24.3 ms |
+| Atelier (`atelier`) | 31.6 ms | 28.0 ms |
+| Kitchen (`morning_kitchen`) | 39.0 ms | 34.6 ms |
+| Laboratory with glassware (`titration_bench`) | 38.3 ms | 32.4 ms |
+| Warehouse, 230 lamps (`mega_warehouse`) | 53.9 ms | 48.7 ms |
 
-These scenes make 9 to 18 % more images per second. The ready-made programs lose time in two ways: they check for kinds of
+These scenes make 10 to 18 % more images per second. The ready-made programs lose time in two ways: they check for kinds of
 light and material that your scene does not have, and they read values that the driver can only build in for one scene.
 Glass repeats this at each surface that a ray crosses.
 
@@ -184,19 +184,19 @@ Glass repeats this at each surface that a ray crosses.
 
 | scene | 1 world, 512 x 512 | 64 worlds, 512 x 512: images/s | 512 worlds, 128 x 128: images/s | 1 world, 1920 x 1080 | the same, `aa.scale` 2/3 |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Franka arm on a plain floor, poses read every frame (`franka`) | 0.54 ms | 11,000 | 149,000 | 1.11 ms | 0.84 ms |
-| Unitree G1, poses read every frame (`unitree_g1`) | 0.38 ms | 12,700 | 169,000 | 0.87 ms | 0.65 ms |
-| Apartment (`polyhaven_apartment`) | 0.34 ms | 5,150 | 75,100 | 1.62 ms | 0.90 ms |
-| Sponza courtyard (`sponza`) | 0.83 ms | 3,270 | 43,700 | 2.58 ms | 1.56 ms |
-| Loading yard, outdoors (`loading_yard`) | 0.82 ms | 2,990 | 39,000 | 3.08 ms | 1.81 ms |
-| Classroom (`blender_classroom`) | 0.88 ms | 2,320 | 32,800 | 3.54 ms | 2.03 ms |
-| Atelier (`atelier`) | 1.53 ms | 1,920 | 25,600 | 4.32 ms | 2.71 ms |
-| Kitchen (`morning_kitchen`) | 1.55 ms | 1,590 | 20,500 | 5.33 ms | 3.10 ms |
-| Laboratory with glassware (`titration_bench`) | 1.61 ms | 1,580 | 20,800 | 4.73 ms | 2.87 ms |
-| Warehouse, 230 lamps (`mega_warehouse`) | 1.67 ms | 1,160 | 14,500 | 6.31 ms | 3.46 ms |
+| Franka arm on a plain floor, poses read every frame (`franka`) | 0.53 ms | 11,400 | 152,000 | 1.09 ms | 0.83 ms |
+| Unitree G1, poses read every frame (`unitree_g1`) | 0.38 ms | 13,100 | 174,000 | 0.85 ms | 0.65 ms |
+| Apartment (`polyhaven_apartment`) | 0.34 ms | 5,330 | 77,600 | 1.61 ms | 0.90 ms |
+| Sponza courtyard (`sponza`) | 0.82 ms | 3,530 | 46,400 | 2.51 ms | 1.55 ms |
+| Loading yard, outdoors (`loading_yard`) | 0.82 ms | 3,160 | 40,900 | 3.04 ms | 1.81 ms |
+| Classroom (`blender_classroom`) | 0.90 ms | 2,400 | 33,300 | 3.56 ms | 2.06 ms |
+| Atelier (`atelier`) | 1.55 ms | 2,030 | 26,800 | 4.33 ms | 2.72 ms |
+| Kitchen (`morning_kitchen`) | 1.57 ms | 1,640 | 20,900 | 5.34 ms | 3.12 ms |
+| Laboratory with glassware (`titration_bench`) | 1.59 ms | 1,670 | 21,800 | 4.65 ms | 2.84 ms |
+| Warehouse, 230 lamps (`mega_warehouse`) | 1.72 ms | 1,180 | 14,700 | 6.37 ms | 3.52 ms |
 
-With 4,096 worlds at 128 x 128 the images per second stay within 1 % of those with 512; the two robots make 12 to
-16 % more.
+With 4,096 worlds at 128 x 128 the images per second stay within 1 % of those with 512; the two robots make 10 to
+14 % more.
 
 <details><summary>How it was measured</summary>
 
@@ -205,7 +205,7 @@ With 4,096 worlds at 128 x 128 the images per second stay within 1 % of those wi
 - No physics runs, and the indirect light was baked before.
 - Only `franka` and `unitree_g1` can move: their robot follows the simulator's state, as in a training loop.
 - With more than one world, the yard, the kitchen, the laboratory and the warehouse use smaller textures.
-- The version is 0.4.1 before its release.
+- The version is 0.4.1.
 
 </details>
 

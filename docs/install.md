@@ -54,8 +54,8 @@ stores them on disk, so that your first run does not wait for them.
 
 | | 16 CPU cores | 8 CPU cores |
 | --- | ---: | ---: |
-| a release, which brings its OptiX programs compiled | 1 min 45 s | 2 min 40 s |
-| a checkout | 3 min 10 s | about 4 min 30 s |
+| a release, which brings its OptiX programs compiled | 1 min 25 s | 2 min 25 s |
+| a checkout | 2 min 40 s | about 4 min 30 s |
 
 **Run it again** after you upgrade raywarp, Warp or the NVIDIA driver, add a simulator, or move to another type of GPU.
 If nothing changed, it ends at once. If you skip it, the first run compiles what it needs and takes longer.
